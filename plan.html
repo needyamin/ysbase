@@ -1,0 +1,1913 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YSBASE — Enterprise Reference Architecture for a Spid3r-Built PostgreSQL-Compatible Database on YamOS</title>
+<style>
+  :root {
+    --ink: #10202a;
+    --ink-2: #334155;
+    --muted: #64748b;
+    --paper: #f3f0e9;
+    --card: #fffdf9;
+    --card-2: #faf7f0;
+    --line: #e2ddd2;
+    --line-strong: #cfc8b9;
+    --navy: #0b1f2a;
+    --navy-2: #123541;
+    --teal: #0f766e;
+    --teal-2: #0d9488;
+    --teal-soft: #e6f4f1;
+    --amber: #b45309;
+    --amber-soft: #fdf3e3;
+    --red: #b42318;
+    --red-soft: #fdecea;
+    --green: #067647;
+    --green-soft: #e8f5ee;
+    --blue: #175cd3;
+    --blue-soft: #eaf1fd;
+    --radius: 18px;
+    --shadow: 0 1px 2px rgba(16, 32, 42, .04), 0 14px 36px rgba(16, 32, 42, .06);
+    --mono: "Cascadia Code", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(1200px 600px at 85% -10%, rgba(13, 148, 136, .08), transparent 60%),
+      var(--paper);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 15.5px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--teal); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  a:hover { color: #0b5f59; }
+  p { margin: 0 0 1em; }
+  strong { color: #0b1c25; }
+  code {
+    font-family: var(--mono);
+    font-size: .88em;
+    background: #efeae0;
+    border: 1px solid #e2dccf;
+    border-radius: 5px;
+    padding: .08em .35em;
+    color: #17313c;
+  }
+  pre {
+    margin: 14px 0 0;
+    background: #0b1720;
+    color: #dbe7ee;
+    border: 1px solid #1b3340;
+    border-radius: 14px;
+    padding: 18px 20px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.62;
+    tab-size: 2;
+    max-width: 100%;
+  }
+  pre code { background: none; border: 0; padding: 0; color: inherit; font-size: inherit; }
+  .code-label {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+    margin-top: 18px; color: var(--muted); font-size: 11px; font-weight: 700;
+    letter-spacing: .1em; text-transform: uppercase;
+  }
+  .code-label + pre { margin-top: 8px; }
+  pre .c { color: #7fb7c9; }
+
+  /* Layout */
+  .layout {
+    display: grid;
+    grid-template-columns: 276px minmax(0, 1fr);
+    max-width: 1520px;
+    margin: 0 auto;
+  }
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    background:
+      radial-gradient(400px 260px at 20% 0%, rgba(13, 148, 136, .22), transparent 70%),
+      linear-gradient(180deg, #0a1c26 0%, #0c222d 100%);
+    color: #cfe0e6;
+    padding: 26px 20px 32px;
+    border-right: 1px solid #1b3541;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 26px; }
+  .brand-mark {
+    width: 38px; height: 38px; border-radius: 11px;
+    background: linear-gradient(145deg, #2dd4bf, #0f766e);
+    color: #062026; display: grid; place-items: center;
+    font-family: var(--serif); font-weight: 800; font-size: 22px;
+    box-shadow: 0 8px 18px rgba(13, 148, 136, .28);
+  }
+  .brand-name { font-weight: 750; letter-spacing: .02em; color: #fff; font-size: 15px; line-height: 1.2; }
+  .brand-sub { font-size: 11px; color: #8fb1bd; letter-spacing: .08em; text-transform: uppercase; margin-top: 2px; }
+  .nav-group { margin: 20px 0 8px; font-size: 10.5px; letter-spacing: .14em; text-transform: uppercase; color: #7fa3af; font-weight: 750; }
+  .nav { display: flex; flex-direction: column; gap: 2px; }
+  .nav a {
+    display: block; color: #c2d7df; text-decoration: none;
+    padding: 6px 10px; border-radius: 8px; font-size: 13px; line-height: 1.35;
+    border-left: 2px solid transparent;
+  }
+  .nav a:hover { background: rgba(255, 255, 255, .06); color: #fff; }
+  .nav a.active { background: rgba(45, 212, 191, .12); color: #8ff0e3; border-left-color: #2dd4bf; }
+  .sidebar-note {
+    margin-top: 26px; padding: 12px 13px; border: 1px solid #1f3d49;
+    border-radius: 12px; background: rgba(255, 255, 255, .03);
+    font-size: 11.5px; line-height: 1.55; color: #9ebbc5;
+  }
+  .sidebar-note strong { color: #d9f5ef; }
+
+  .main { padding: 28px 42px 90px; min-width: 0; }
+  .hero {
+    position: relative; overflow: hidden;
+    background:
+      radial-gradient(700px 360px at 88% 0%, rgba(45, 212, 191, .24), transparent 65%),
+      linear-gradient(135deg, #0b1f2a 0%, #0f2e3a 55%, #12424b 100%);
+    color: #f4fbfc; border-radius: 26px; padding: 46px 48px 38px;
+    box-shadow: 0 24px 60px rgba(8, 26, 34, .22);
+  }
+  .hero::before {
+    content: ""; position: absolute; inset: 0;
+    background-image:
+      linear-gradient(rgba(255, 255, 255, .045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, .045) 1px, transparent 1px);
+    background-size: 46px 46px;
+    mask-image: linear-gradient(115deg, transparent 20%, #000 100%);
+    pointer-events: none;
+  }
+  .hero > * { position: relative; z-index: 1; }
+  .hero-eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-size: 11px; letter-spacing: .14em; text-transform: uppercase;
+    color: #8ff0e3; font-weight: 750; margin-bottom: 16px;
+  }
+  .hero-eyebrow::before { content: ""; width: 22px; height: 1px; background: #2dd4bf; }
+  .hero h1 {
+    margin: 0 0 14px; max-width: 900px;
+    font-family: var(--serif); font-weight: 650; font-size: clamp(38px, 5.2vw, 64px);
+    line-height: 1.04; letter-spacing: -.02em; color: #fff;
+  }
+  .hero h1 em { font-style: italic; color: #8ff0e3; }
+  .hero-lead { max-width: 800px; font-size: 17px; line-height: 1.6; color: #cfe2e8; margin-bottom: 24px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, .16);
+    background: rgba(255, 255, 255, .06);
+    color: #d8e9ee; font-size: 11.5px; line-height: 1.3;
+  }
+  .chip strong { color: #fff; font-weight: 650; }
+  .hero-stats {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 0;
+    margin-top: 34px; padding-top: 24px; border-top: 1px solid rgba(255, 255, 255, .14);
+  }
+  .hero-stat { padding: 0 20px; border-left: 1px solid rgba(255, 255, 255, .12); }
+  .hero-stat:first-child { padding-left: 0; border-left: 0; }
+  .hero-stat .num {
+    display: block; font-family: var(--serif); font-size: 36px; line-height: 1.05;
+    color: #fff; letter-spacing: -.02em;
+  }
+  .hero-stat .lbl { display: block; margin-top: 6px; color: #9fc0ca; font-size: 11.5px; line-height: 1.4; }
+
+  section { margin-top: 58px; scroll-margin-top: 24px; }
+  .eyebrow {
+    display: flex; align-items: center; gap: 9px;
+    color: var(--teal); font-size: 11px; font-weight: 800;
+    letter-spacing: .15em; text-transform: uppercase; margin-bottom: 8px;
+  }
+  .eyebrow::before { content: ""; width: 18px; height: 2px; background: var(--teal); border-radius: 2px; }
+  h2 {
+    margin: 0 0 14px; font-family: var(--serif); font-weight: 650;
+    font-size: clamp(30px, 3.4vw, 42px); line-height: 1.1; letter-spacing: -.015em; color: #0d222d;
+  }
+  h3 { margin: 28px 0 10px; font-size: 19px; line-height: 1.3; letter-spacing: -.01em; color: #102a35; }
+  h4 { margin: 0 0 6px; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+  .lede { font-size: 17.5px; line-height: 1.65; color: #334755; max-width: 880px; margin-bottom: 22px; }
+  .section-intro { max-width: 900px; color: #4b5f6b; margin-bottom: 22px; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 24px; box-shadow: var(--shadow);
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+  .two-col > *, .grid-2 > *, .grid-3 > *, .grid-4 > * { min-width: 0; }
+  .mt-16 { margin-top: 16px; } .mt-24 { margin-top: 24px; } .mb-0 { margin-bottom: 0; }
+
+  .callout {
+    border-radius: 14px; padding: 18px 20px; margin: 20px 0;
+    border: 1px solid var(--line); border-left: 4px solid var(--teal);
+    background: var(--teal-soft); color: #12313a;
+  }
+  .callout strong { color: inherit; }
+  .callout.warn { background: var(--amber-soft); border-left-color: var(--amber); color: #4a2c08; }
+  .callout.danger { background: var(--red-soft); border-left-color: var(--red); color: #4a130e; }
+  .callout.ok { background: var(--green-soft); border-left-color: var(--green); color: #0c3524; }
+  .callout .label {
+    display: block; font-size: 10.5px; letter-spacing: .13em; text-transform: uppercase;
+    font-weight: 800; margin-bottom: 5px; opacity: .82;
+  }
+  .callout p:last-child { margin-bottom: 0; }
+
+  .pill {
+    display: inline-flex; align-items: center; white-space: nowrap;
+    padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 750;
+    letter-spacing: .02em; line-height: 1.45; border: 1px solid transparent;
+  }
+  .pill.good { background: var(--green-soft); color: var(--green); border-color: #bfe3cf; }
+  .pill.warn { background: var(--amber-soft); color: var(--amber); border-color: #f0d6a8; }
+  .pill.bad { background: var(--red-soft); color: var(--red); border-color: #f2c3bd; }
+  .pill.info { background: var(--blue-soft); color: var(--blue); border-color: #c6d9f8; }
+  .pill.neutral { background: #eef1f3; color: #475569; border-color: #d9e0e5; }
+
+  /* Tables */
+  .table-wrap {
+    margin: 16px 0 0; overflow-x: auto; border: 1px solid var(--line);
+    border-radius: 14px; background: var(--card); box-shadow: var(--shadow);
+  }
+  table { width: 100%; border-collapse: collapse; min-width: 680px; }
+  th {
+    text-align: left; padding: 11px 14px; background: #f0ece3;
+    color: #42535e; font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase;
+    font-weight: 800; border-bottom: 1px solid var(--line-strong); white-space: nowrap;
+  }
+  td { padding: 12px 14px; border-top: 1px solid #ece7dc; vertical-align: top; font-size: 13.5px; line-height: 1.5; color: #334754; }
+  tr:first-child td { border-top: 0; }
+  td strong { color: #10232e; }
+  td code { font-size: .86em; }
+  .num-cell { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* Architecture */
+  .arch-card { padding: 24px 26px; }
+  .arch-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 18px; align-items: start; padding: 15px 0; border-bottom: 1px dashed #e3ddd1; }
+  .arch-row:last-child { border-bottom: 0; }
+  .arch-label { font-size: 10.5px; letter-spacing: .12em; text-transform: uppercase; font-weight: 800; color: var(--muted); padding-top: 5px; }
+  .arch-label small { display: block; margin-top: 4px; font-size: 11px; letter-spacing: 0; text-transform: none; font-weight: 500; color: #7b8b95; line-height: 1.4; }
+  .arch-boxes { display: flex; flex-wrap: wrap; gap: 9px; }
+  .arch-box {
+    flex: 1 1 180px; min-width: 0; border: 1px solid #dcd6c9; background: #fff;
+    border-radius: 11px; padding: 10px 12px; font-size: 12.5px; line-height: 1.45; color: #263c48;
+  }
+  .arch-box strong { display: block; font-size: 13px; color: #10232e; margin-bottom: 2px; }
+  .arch-box small { display: block; color: #6b7d88; font-size: 11.5px; line-height: 1.4; }
+  .arch-box.gateway { border-top: 3px solid #2563eb; background: #f8fbff; }
+  .arch-box.query { border-top: 3px solid #7c3aed; background: #fbf9ff; }
+  .arch-box.txn { border-top: 3px solid #b45309; background: #fffcf7; }
+  .arch-box.storage { border-top: 3px solid #0f766e; background: #f7fcfb; }
+  .arch-box.client { border-top: 3px solid #475569; background: #fbfcfd; }
+  .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+  .flow-step { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: 13px; padding: 15px 16px 14px; }
+  .flow-step .n { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 8px; background: var(--teal); color: #fff; font-family: var(--mono); font-size: 11px; font-weight: 700; margin-bottom: 8px; }
+  .flow-step h4 { font-size: 12px; letter-spacing: .04em; text-transform: none; color: #10232e; margin-bottom: 4px; }
+  .flow-step p { margin: 0; font-size: 12.8px; line-height: 1.5; color: #526572; }
+
+  /* Phases */
+  .phase {
+    display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 22px;
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 24px 26px 24px 22px; margin-top: 14px; box-shadow: var(--shadow);
+    border-top: 4px solid var(--teal);
+  }
+  .phase.p0 { border-top-color: #475569; } .phase.p1 { border-top-color: #2563eb; } .phase.p2 { border-top-color: #0f766e; }
+  .phase.p3 { border-top-color: #7c3aed; } .phase.p4 { border-top-color: #b45309; } .phase.p5 { border-top-color: #be123c; }
+  .phase-num { font-family: var(--serif); font-size: 50px; line-height: .95; color: #d9d2c4; letter-spacing: -.04em; }
+  .phase-num small { display: block; margin-top: 7px; font-family: var(--sans); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: #8b999f; font-weight: 800; }
+  .phase-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; margin-bottom: 4px; }
+  .phase-head h3 { margin: 0; font-size: 21px; }
+  .phase-meta { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 12px; }
+  .phase-goal { margin: 0 0 14px; color: #3e525e; font-size: 14px; }
+  .phase-cols { display: grid; grid-template-columns: 1.15fr .85fr; gap: 20px; }
+  .phase h4 { margin: 0 0 7px; }
+  ul.check, ul.plain { margin: 0; padding: 0; list-style: none; }
+  ul.check li { position: relative; padding-left: 22px; margin: 5px 0; font-size: 13.3px; line-height: 1.5; color: #40535f; }
+  ul.check li::before { content: "✓"; position: absolute; left: 0; top: 0; color: var(--teal); font-weight: 800; font-size: 12px; }
+  .gate { background: var(--green-soft); border: 1px solid #c5e3d2; border-radius: 12px; padding: 13px 14px; margin-top: 12px; }
+  .gate h4 { color: var(--green); margin-bottom: 5px; }
+  .gate p, .gate li { font-size: 12.8px; line-height: 1.5; color: #194534; margin: 0; }
+  .avoid { background: var(--amber-soft); border: 1px solid #f0d7ae; border-radius: 12px; padding: 13px 14px; margin-top: 12px; }
+  .avoid h4 { color: var(--amber); margin-bottom: 5px; }
+  .avoid p { font-size: 12.8px; line-height: 1.5; color: #5a3a12; margin: 0; }
+
+  /* Security */
+  .inv-list { counter-reset: inv; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 16px 0 0; padding: 0; list-style: none; }
+  .inv-list li { counter-increment: inv; position: relative; padding: 12px 14px 12px 42px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; font-size: 13.2px; line-height: 1.5; color: #3c505c; }
+  .inv-list li::before { content: counter(inv, decimal-leading-zero); position: absolute; left: 13px; top: 12px; font-family: var(--mono); font-size: 10.5px; font-weight: 700; color: var(--teal); background: var(--teal-soft); border: 1px solid #c5e4df; border-radius: 6px; padding: 1px 4px; }
+
+  /* DoD / checklist */
+  .dod { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 18px; margin-top: 12px; }
+  .dod label { display: flex; gap: 9px; align-items: flex-start; font-size: 13.3px; line-height: 1.5; color: #3d505c; }
+  .dod input { margin-top: 3px; accent-color: var(--teal); flex: 0 0 auto; }
+  .dod code { white-space: nowrap; font-size: .82em; }
+
+  .idiom { padding: 18px; }
+  .idiom h3 { margin: 0 0 5px; font-size: 15px; }
+  .idiom p { margin: 0; font-size: 13.2px; color: #4b5f6b; line-height: 1.55; }
+  .idiom ul { margin: 6px 0 0; padding-left: 17px; font-size: 12.8px; line-height: 1.5; color: #4b5f6b; }
+  .idiom li { margin: 3px 0; }
+
+  .krc { border: 1px solid var(--line); border-radius: 14px; background: var(--card); padding: 16px 18px; }
+  .krc h4 { display: flex; align-items: center; gap: 8px; font-size: 11px; letter-spacing: .12em; margin-bottom: 8px; }
+  .krc ul { margin: 0; padding-left: 18px; font-size: 13.5px; line-height: 1.55; color: #3c4f5b; }
+  .krc li { margin: 4px 0; }
+  .krc.keep { border-left: 4px solid var(--green); }
+  .krc.rework { border-left: 4px solid var(--amber); }
+  .krc.cut { border-left: 4px solid var(--red); }
+  .krc.keep h4 { color: var(--green); } .krc.rework h4 { color: var(--amber); } .krc.cut h4 { color: var(--red); }
+
+  .sources li { margin: 7px 0; font-size: 13.2px; line-height: 1.55; color: #40535f; }
+  .sources ul { padding-left: 18px; margin: 8px 0 0; }
+  .source-meta { font-family: var(--mono); font-size: 11px; color: #6f818c; }
+  .footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; color: #7b8b95; font-size: 12px; }
+  .footer a { color: #5d707c; }
+
+  @media (max-width: 1080px) {
+    .layout { display: block; }
+    .sidebar { position: static; height: auto; padding: 18px 22px; border-right: 0; border-bottom: 1px solid #1b3541; }
+    .brand { margin-bottom: 12px; }
+    .nav { flex-direction: row; flex-wrap: wrap; gap: 4px; }
+    .nav-group { display: none; }
+    .nav a { border-left: 0; border-bottom: 2px solid transparent; padding: 5px 9px; font-size: 12px; }
+    .nav a.active { border-left-color: transparent; border-bottom-color: #2dd4bf; }
+    .sidebar-note { display: none; }
+    .main { padding: 22px 22px 70px; }
+    .hero { padding: 34px 28px 30px; border-radius: 22px; }
+    .hero-stats { grid-template-columns: repeat(2, 1fr); gap: 18px 0; }
+    .hero-stat:nth-child(3) { padding-left: 0; border-left: 0; }
+  }
+  @media (max-width: 860px) {
+    .two-col, .phase-cols { grid-template-columns: 1fr; }
+    .grid-3, .grid-4, .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .inv-list, .dod { grid-template-columns: 1fr; }
+    .phase { grid-template-columns: 1fr; gap: 8px; padding: 20px; }
+    .phase-num { font-size: 38px; display: flex; align-items: baseline; gap: 10px; }
+    .phase-num small { margin-top: 0; }
+    .arch-row { grid-template-columns: 1fr; gap: 8px; }
+    .arch-label { padding-top: 0; }
+  }
+  @media (max-width: 600px) {
+    .main { padding: 14px 14px 60px; }
+    .hero { padding: 26px 20px 24px; }
+    .hero-lead { font-size: 15px; }
+    .hero-stats { grid-template-columns: 1fr 1fr; }
+    .hero-stat { padding: 0 12px; }
+    .hero-stat .num { font-size: 28px; }
+    .grid-2, .grid-3, .grid-4, .flow { grid-template-columns: 1fr; }
+    .card { padding: 18px; }
+  }
+  @media print {
+    body { background: #fff; font-size: 11pt; }
+    .layout { display: block; max-width: none; }
+    .sidebar { display: none; }
+    .main { padding: 0; max-width: none; }
+    .hero { box-shadow: none; border-radius: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    section { margin-top: 28px; }
+    .card, .phase, .table-wrap, .callout, .arch-card { box-shadow: none; break-inside: avoid; }
+    a { color: #10202a; text-decoration: none; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .card, .phase, .flow-step { transition: transform .18s ease, box-shadow .18s ease; }
+    .phase:hover { box-shadow: 0 2px 4px rgba(16, 32, 42, .05), 0 20px 44px rgba(16, 32, 42, .09); }
+  }
+
+  .platform-band { margin-top: 16px; border-radius: 14px; padding: 14px 16px; background: #0f2732; color: #cfe3e9; border: 1px solid #1d3d4a; }
+  .platform-band .band-title { font-size: 10.5px; letter-spacing: .13em; text-transform: uppercase; color: #8fd8cf; font-weight: 800; margin-bottom: 8px; }
+  .platform-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+  .platform-chips span { font-size: 11.5px; padding: 4px 9px; border-radius: 7px; background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .1); color: #d8e9ee; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">Y</div>
+      <div>
+        <div class="brand-name">YSBASE</div>
+        <div class="brand-sub">Spid3r · YamOS</div>
+      </div>
+    </div>
+
+    <div class="nav-group">Scope</div>
+    <nav class="nav" aria-label="Scope">
+      <a href="#scope">What YSBASE is</a>
+      <a href="#stages">Two stages: here → YamOS</a>
+      <a href="#platform">Platform reality</a>
+    </nav>
+
+    <div class="nav-group">Architecture</div>
+    <nav class="nav" aria-label="Architecture">
+      <a href="#architecture">Component architecture</a>
+      <a href="#sql">SQL &amp; wire protocol</a>
+      <a href="#storage">Storage engine</a>
+      <a href="#console">YSBASE Console (web UI)</a>
+    </nav>
+
+    <div class="nav-group">Scale</div>
+    <nav class="nav" aria-label="Scale">
+      <a href="#topology">Topology &amp; sizing</a>
+      <a href="#scalability">Scalability</a>
+      <a href="#performance">Performance</a>
+    </nav>
+
+    <div class="nav-group">Resilience</div>
+    <nav class="nav" aria-label="Resilience">
+      <a href="#reliability">Reliability &amp; DR</a>
+      <a href="#backup">Backup &amp; PITR</a>
+      <a href="#change">Change management</a>
+    </nav>
+
+    <div class="nav-group">Security</div>
+    <nav class="nav" aria-label="Security">
+      <a href="#security">Security architecture</a>
+      <a href="#access">Access control</a>
+      <a href="#encryption">Encryption &amp; keys</a>
+      <a href="#audit">Auditability</a>
+      <a href="#data-handling">Data handling</a>
+      <a href="#network">Network &amp; isolation</a>
+      <a href="#sdlc">Secure SDLC</a>
+    </nav>
+
+    <div class="nav-group">Operate</div>
+    <nav class="nav" aria-label="Operate">
+      <a href="#maintainability">Maintainability</a>
+      <a href="#observability">Observability &amp; SLOs</a>
+      <a href="#runbooks">Runbooks</a>
+    </nav>
+
+    <div class="nav-group">Deliver</div>
+    <nav class="nav" aria-label="Deliver">
+      <a href="#rollout">52-week plan</a>
+      <a href="#checklist">Go-live checklist</a>
+      <a href="#decisions">Decisions to confirm</a>
+      <a href="#sources">Sources</a>
+    </nav>
+
+    <div class="sidebar-note">
+      <strong>Stage 1:</strong> desktop Spid3r build + YSBASE Console (web UI). <strong>Stage 2:</strong> AOT port to YamOS 1.0.0-LTS. Verified limits: 64-bit int, 16 MiB <code>bytes</code>, sequential file I/O, no unsafe, no embeddable VM.
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="hero">
+      <div class="hero-eyebrow">YSBASE · Enterprise reference architecture · Spid3r on YamOS · 24 December 2026</div>
+      <h1>YSBASE — PostgreSQL-compatible, <em>enterprise-grade</em>, written in Spid3r</h1>
+      <p class="hero-lead">A relational database engine implemented entirely in Spid3r. Built and used on your desktop first — with a phpMyAdmin-style web console written in Spid3r — then AOT-compiled and permanently deployed on YamOS: scalable, resilient, maintainable, and built to protect sensitive data.</p>
+      <div class="chips">
+        <span class="chip"><strong>Stage 1:</strong> desktop build + YSBASE Console</span>
+        <span class="chip"><strong>Stage 2:</strong> YamOS 1.0.0-LTS (x86_64-unknown-yamos)</span>
+        <span class="chip"><strong>Engine:</strong> Spid3r (host native → YamOS AOT)</span>
+        <span class="chip"><strong>Wire:</strong> PostgreSQL protocol v3</span>
+        <span class="chip"><strong>Compliance:</strong> SOC 2 / ISO 27001 baseline</span>
+      </div>
+      <div class="hero-stats">
+        <div class="hero-stat"><span class="num">99.95%</span><span class="lbl">monthly availability SLO</span></div>
+        <div class="hero-stat"><span class="num">RPO 0</span><span class="lbl">in-region, synchronous standby</span></div>
+        <div class="hero-stat"><span class="num">≤15 min</span><span class="lbl">in-region failover RTO (v1.0, runbook)</span></div>
+        <div class="hero-stat"><span class="num">0</span><span class="lbl">lines of C or Rust in the engine</span></div>
+      </div>
+    </header>
+
+    <!-- ============================================================ SCOPE -->
+    <section id="scope">
+      <div class="eyebrow">Scope</div>
+      <h2>What YSBASE is — and what v1.0 deliberately is not</h2>
+      <p class="lede">YSBASE is a relational database that speaks the PostgreSQL wire protocol and runs as a single AOT-compiled Spid3r binary on YamOS. This document is its enterprise design: the guarantees it must provide, how the Spid3r implementation delivers them, and where YamOS forces a different answer from a Linux-based PostgreSQL.</p>
+
+      <div class="callout">
+        <span class="label">Baseline assumptions</span>
+        <p>Single-writer relational engine · PostgreSQL wire protocol v3 plus a published SQL subset · MVCC with <code>commit_seq</code>, WAL, B-tree indexes · primary + synchronous standby + asynchronous read replicas · 1–50 TB, 80/20 read/write OLTP · multi-tenant, sensitive data · SOC 2 / ISO 27001 baseline · team of 4–6 Spid3r engineers · x86_64 servers with NVMe and 128–512 GB RAM running YamOS 1.0.0-LTS. <strong>Development is desktop-first (Stage 1) with the YamOS port in Stage 2</strong>; the YamOS-specific constraints in §Platform reality bind Stage 2.</p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:17%">Requirement</th><th style="width:31%">Target</th><th>Design consequence in Spid3r / YamOS</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Workload</strong></td><td>OLTP, large tables, 2–5k QPS peak with bursts</td><td>AOT engine, single-writer shards, MVCC via <code>commit_seq</code>, B-tree indexes, range/hash partitioning</td></tr>
+            <tr><td><strong>Availability</strong></td><td>99.95% monthly</td><td>WAL shipping to a synchronous standby; fencing epoch; assisted failover runbook in v1.0</td></tr>
+            <tr><td><strong>Disaster recovery</strong></td><td>RPO 0 in-region · ≤ 5 min async · RTO ≤ 15 min in-region, ≤ 60 min regional</td><td>Async replica, full/incremental backups, WAL archive, PITR, quarterly game day</td></tr>
+            <tr><td><strong>Security</strong></td><td>PII, financial identifiers, audit-relevant records</td><td>TLS 1.3, SCRAM-SHA-256 or enrollment keys, RBAC, RLS, AES-256-GCM at rest, SDK field-level encryption, hash-chained audit</td></tr>
+            <tr><td><strong>Audit retention</strong></td><td>1 year hot, 7 years archive</td><td>Hash-chained audit segments, Ed25519-signed Merkle checkpoints, anchored in YamOS audit log, shipped to a backup receiver</td></tr>
+            <tr><td><strong>Tenancy</strong></td><td>Multi-tenant shared schema; isolation option for tier-1</td><td><code>tenant_id</code> on every owned row; RLS enforced in planner and executor; per-tenant quotas</td></tr>
+            <tr><td><strong>Scalability</strong></td><td>Grow from 1 TB to tens of TB</td><td>Vertical first, then read replicas, then partitioning; sharding is a later, app-routed step</td></tr>
+            <tr><td><strong>Team &amp; process</strong></td><td>Small team, GitOps, no heroics</td><td>Pure core tested on tree/VM; AOT integration tests on YamOS; everything as code</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-3 mt-24">
+        <div class="card idiom"><h3>What YSBASE is</h3><p>A relational engine with tables, constraints, transactions, indexes, roles, row-level security, TLS, audit, backup/PITR, and physical replication — implemented in Spid3r modules, one binary (host-native on the desktop, AOT on YamOS), no interpreter and no C dependencies.</p></div>
+        <div class="card idiom"><h3>What v1.0 is not</h3><p>Not a drop-in for extension-heavy PostgreSQL. No PL/pgSQL, triggers, stored procedures, extensions, window functions, recursive CTEs, logical replication, parallel query, columnar analytics, automatic failover, or KMS/HSM integration in v1.0.</p></div>
+        <div class="card idiom"><h3>Why Spid3r</h3><p>Memory safety without <code>unsafe</code> or pointer casting, AOT compilation with no JIT warm-up, zero-GC scratch buffers (<code>iobuf</code>, <code>arena_slice</code>), capability sandboxing, and a small trusted computing base that contains no third-party C.</p></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ STAGES -->
+    <section id="stages">
+      <div class="eyebrow">Development strategy</div>
+      <h2>Build it here first, then move it to YamOS</h2>
+      <p class="lede">YSBASE is developed on a normal desktop with Spid3r's host build and a browser-based console, and is ported to YamOS once the engine is complete and proven. The port is a platform-adapter swap, not a rewrite — because every module above the adapter is written against one interface.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:16%">Aspect</th><th style="width:40%">Stage 1 — Desktop (development &amp; first use)</th><th>Stage 2 — YamOS (production)</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Build</strong></td><td><code>spid3r build src/main.matrix --release -o build/ysbase.exe</code> (host triple, e.g. <code>x86_64-pc-windows-msvc</code>)</td><td><code>spid3r build src/main.matrix --target x86_64-unknown-yamos --sysroot … --release -o build/ysbase</code></td></tr>
+            <tr><td><strong>Files</strong></td><td>Spid3r stdlib file natives (sequential open/read/write/seek/fsync) through the platform adapter</td><td>The same adapter backed by YamFS through <code>import "yamos"</code></td></tr>
+            <tr><td><strong>Network &amp; TLS</strong></td><td>Stdlib TCP and TLS natives (<code>tcp_listen</code>, <code>tls_listen</code>, <code>tls_accept</code>)</td><td>YamOS mbedTLS TLS 1.3 bindings; IPv4-only</td></tr>
+            <tr><td><strong>Isolation</strong></td><td>Service account and OS ACLs; console bound to <code>127.0.0.1</code></td><td>YamGraph capabilities, YamPods, cgroup v2 + PSI, YamFilter</td></tr>
+            <tr><td><strong>Audit anchor</strong></td><td>Hash-chained segments + local Ed25519 checkpoints</td><td>Plus the YamOS audit log as the external anchor</td></tr>
+            <tr><td><strong>Packaging</strong></td><td>Plain executable in a folder</td><td><code>ypkg3</code> Ed25519-signed package</td></tr>
+            <tr><td><strong>Console</strong></td><td>YSBASE Console at <code>http://127.0.0.1:8080</code></td><td>The same console, reachable only from the ops network</td></tr>
+            <tr><td><strong>Exit criteria</strong></td><td>Full SQL subset, security core, replication and backup drills pass on the desktop build</td><td>All tests pass on the AOT YamOS build; platform gates measured; signed package; go-live checklist complete</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <span class="label">The portability contract</span>
+        <p>Everything except one module — <code>platform</code> (files, clock, random, TLS, process info) — is pure Spid3r and never imports the OS. Stage 2 implements a second <code>platform</code> adapter for YamOS and re-runs the same test suite. If a module needs an OS call, it goes through the adapter; there is no second path.</p>
+      </div>
+
+      <div class="grid-3 mt-24">
+        <div class="card idiom"><h3>Why desktop first</h3><p>Fast edit–build–test loops, a debugger and profiler on the host, and a browser console you can open on the same machine. YamOS-specific constraints are measured in Stage 2, not simulated in Stage 1.</p></div>
+        <div class="card idiom"><h3>What does not change</h3><p>Storage format, MVCC rules, SQL semantics, the pgwire protocol, the security model, and the audit chain are identical in both stages. Data files written on the desktop remain readable on YamOS.</p></div>
+        <div class="card idiom"><h3>What is honest about Stage 1</h3><p>Desktop TLS and file I/O are the host OS's, not YamOS's. Performance measured on the desktop is a regression baseline — not a claim about YamOS. Production claims wait for Stage 2 measurements.</p></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ PLATFORM -->
+    <section id="platform">
+      <div class="eyebrow">Platform reality</div>
+      <h2>Every decision is anchored to a verified constraint</h2>
+      <p class="lede">Spid3r 1.7.3 and YamOS 1.0.0-LTS are capable but deliberately different from Linux. The table below records what the platform actually provides and what YSBASE does about it — so the design never assumes a feature that is not there. These constraints bind Stage 2 (YamOS); Stage 1 on the desktop uses Spid3r's host stdlib for files, TCP, and TLS behind the same <code>platform</code> adapter.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:15%">Area</th><th style="width:42%">Verified reality</th><th>YSBASE decision</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Language &amp; runtime</strong></td><td>AOT-compiled Spid3r; managed RC + YamGC; no <code>unsafe</code>, no pointer casting, no thread pinning; structured tasks</td><td>One process; one task per connection; one writer task per shard; no shared-memory data races to reason about</td></tr>
+            <tr><td><strong>Integers</strong></td><td><code>int</code> is 64-bit; no <code>u128</code></td><td><code>commit_seq</code>, LSN, block ids, and transaction ids are <code>u64</code>; 256-bit hashes held as <code>bytes</code></td></tr>
+            <tr><td><strong>Buffers</strong></td><td><code>bytes</code> capped at 16,777,216; <code>iobuf</code> / <code>arena_slice</code> for off-heap scratch</td><td>Blocks 1–4 MiB; wire frames ≤ 1 MiB; per-request scratch reset, never retained</td></tr>
+            <tr><td><strong>File I/O</strong></td><td>Stdlib exposes <code>open/read/write/seek/tell/flush/fsync/lock/unlock/close</code>; no positional or direct I/O</td><td>Sequential WAL and block files; bounded in-memory block cache; fsync throughput and latency measured in Phase 0</td></tr>
+            <tr><td><strong>Crypto</strong></td><td>Native <code>crc32</code> (IEEE), SHA-256/512, Ed25519, strong MAC; no Zstd; <code>yamos_aes256_gcm_enc/dec</code> take and return hex strings</td><td>CRC32 per block/record; SHA-256 chains; Ed25519-signed checkpoints; no compression in v1.0; AES-GCM at-rest overhead measured before enabling by default</td></tr>
+            <tr><td><strong>TLS &amp; identity</strong></td><td>YamOS mbedTLS TLS 1.3; the Spid3r server binding <code>yam_pal_tls_srv_init</code> sets <code>VERIFY_NONE</code> and exposes no peer certificate</td><td>Server-auth TLS only; client identity via SCRAM-SHA-256 or 256-bit enrollment keys; mTLS only if a PAL binding exposes peer certs (gate)</td></tr>
+            <tr><td><strong>Network</strong></td><td>IPv4-only; no QUIC; epoll; no io_uring or IOCP</td><td>TCP + TLS carrying pgwire v3; accept loop on epoll; group commit amortises blocking fsync across tasks</td></tr>
+            <tr><td><strong>Memory</strong></td><td>No swap; cgroup v2 + PSI available</td><td>Hard-bounded pools for cache, connections, sorts; admission control; PSI backpressure; no unbounded queues</td></tr>
+            <tr><td><strong>Execution limits</strong></td><td>AOT has no execution budget; no embeddable VM or eval</td><td>Operators enforce row/byte/time budgets; <code>statement_timeout</code> and <code>work_mem</code>; no user code in-process — no PL/pgSQL in v1.0</td></tr>
+            <tr><td><strong>Storage</strong></td><td>YamFS CoW B+tree, NVMe/VirtIO, snapshots, scrub; no multi-disk RAID</td><td>WAL, blocks, and audit segments on one NVMe; YamFS snapshots assist backup staging; capacity planned for 2× working set</td></tr>
+            <tr><td><strong>Keys &amp; backups</strong></td><td>No KMS and no S3 client on YamOS</td><td>Key files (mode 0600, service user, YamGraph-gated) with startup unlock; backups to attached volume plus a remote backup receiver protocol</td></tr>
+            <tr><td><strong>OS security</strong></td><td>YamGraph capabilities, YamFilter, YamPods, cgroup v2 + PSI, YamOS audit log, <code>ypkg3</code> Ed25519 packages</td><td>Unprivileged service user; least-privilege capabilities; signed packages; audit anchored in YamOS audit log</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <span class="label">What not to assume</span>
+        <p>Any design that relies on io_uring, positional/direct I/O, KMS, S3, mTLS peer identity, a 128-bit integer type, or PL/pgSQL is wrong on this platform today. Each one is either replaced above or tracked as an explicit Phase 0 gate.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ ARCHITECTURE -->
+    <section id="architecture">
+      <div class="eyebrow">Architecture</div>
+      <h2>One binary, four internal boundaries</h2>
+      <p class="lede">Protocol, SQL planning, execution/transactions, and storage are separate Spid3r modules. Each boundary validates its input; none trusts the layer above it.</p>
+
+      <div class="card arch-card">
+        <div class="arch-row">
+          <div class="arch-label">Clients<small>standard PostgreSQL drivers</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box client"><strong>YSBASE Console</strong><small>Spid3r HTTP app + pgwire client; phpMyAdmin-style control and query UI.</small></div>
+            <div class="arch-box client"><strong>psql &amp; drivers</strong><small>libpq, psycopg, pgx, JDBC, node-postgres over pgwire v3.</small></div>
+            <div class="arch-box client"><strong>YSBASE SDK</strong><small>Field-level encryption and blind indexes before data reaches the engine.</small></div>
+            <div class="arch-box client"><strong>Backup receiver</strong><small>Append-only target for backups and audit segments.</small></div>
+            <div class="arch-box client"><strong>Monitoring</strong><small>Scrapes the metrics endpoint on the ops network.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Protocol<small>wire layer</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box gateway"><strong>pgwire v3</strong><small>Startup, TLS, simple and extended query, COPY, cancel, terminate.</small></div>
+            <div class="arch-box gateway"><strong>Framing &amp; limits</strong><small>1 MiB frames, length validation before allocation, connection caps.</small></div>
+            <div class="arch-box gateway"><strong>Session task</strong><small>One Spid3r task per connection; per-session timeouts and quotas.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Auth &amp; session<small>identity, context</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box query"><strong>TLS accept</strong><small>YamOS mbedTLS TLS 1.3, server authentication.</small></div>
+            <div class="arch-box query"><strong>SCRAM-SHA-256 / enrollment keys</strong><small>Verifier-only password storage or 256-bit keys hashed at rest.</small></div>
+            <div class="arch-box query"><strong>Session context</strong><small>Role, tenant, <code>statement_timeout</code>, <code>work_mem</code>, request ID.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">SQL front end<small>parse &amp; plan</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box query"><strong>Lexer &amp; parser</strong><small>Spid3r-written SQL parser; AST validated against the catalog.</small></div>
+            <div class="arch-box query"><strong>Planner</strong><small>Logical and physical plans, cost model, RLS predicate injection, plan cache.</small></div>
+            <div class="arch-box query"><strong>Catalog</strong><small>System tables plus <code>pg_catalog</code> and <code>information_schema</code> views.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Executor &amp; txn<small>rows, visibility</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box txn"><strong>Operators</strong><small>Scan, index scan, filter, project, hash join, sort, aggregate, limit, modify.</small></div>
+            <div class="arch-box txn"><strong>Budgets</strong><small>Row, byte, and time limits enforced between batches; deterministic cancellation.</small></div>
+            <div class="arch-box txn"><strong>MVCC</strong><small><code>commit_seq</code> snapshots, visibility rules, write-set conflicts.</small></div>
+            <div class="arch-box txn"><strong>Group commit</strong><small>Batches concurrent commits into one WAL fsync.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Storage engine<small>durable state</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box storage"><strong>WAL</strong><small>Append-only segments, CRC32 per record, LSN u64.</small></div>
+            <div class="arch-box storage"><strong>Blocks</strong><small>Immutable 1–4 MiB, CRC32, optional AES-256-GCM.</small></div>
+            <div class="arch-box storage"><strong>Manifest</strong><small>Dual-slot with generation and CRC32; highest valid slot wins.</small></div>
+            <div class="arch-box storage"><strong>B-tree indexes</strong><small>Composite and unique keys; WAL-logged; stored in blocks.</small></div>
+            <div class="arch-box storage"><strong>Compaction</strong><small>Merges blocks, drops dead versions, bounds space and latency.</small></div>
+            <div class="arch-box storage"><strong>Block cache</strong><small>Bounded LRU; hit ratio is a first-class SLO signal.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Evidence &amp; replication<small>audit, DR</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box client"><strong>Audit chain</strong><small>SHA-256 hash-chained segments; Ed25519 Merkle checkpoints.</small></div>
+            <div class="arch-box client"><strong>YamOS audit anchor</strong><small>Checkpoint roots recorded outside YSBASE's control.</small></div>
+            <div class="arch-box client"><strong>WAL shipping</strong><small>Synchronous standby, asynchronous replicas, fencing epoch.</small></div>
+            <div class="arch-box client"><strong>Backup &amp; PITR</strong><small>Full/incremental block backup, WAL archive, restore and verify.</small></div>
+          </div>
+        </div>
+        <div class="platform-band">
+          <div class="band-title">Platform — YamOS 1.0.0-LTS</div>
+          <div class="platform-chips">
+            <span>YamFS</span><span>NVMe / VirtIO</span><span>epoll</span><span>mbedTLS TLS 1.3</span><span>YamGraph</span><span>YamFilter</span><span>YamPods</span><span>cgroup v2 + PSI</span><span>YamOS audit log</span><span>ypkg3</span>
+          </div>
+        </div>
+      </div>
+
+      <h3>Request path</h3>
+      <div class="flow">
+        <div class="flow-step"><span class="n">1</span><h4>Connect</h4><p>Client opens TCP to the private listener, upgrades to TLS 1.3, and sends the pgwire startup packet with database and user.</p></div>
+        <div class="flow-step"><span class="n">2</span><h4>Authenticate</h4><p>SCRAM-SHA-256 exchange or enrollment key. Session is bound to a role, tenant, and request ID with bounded memory and time.</p></div>
+        <div class="flow-step"><span class="n">3</span><h4>Parse &amp; plan</h4><p>The Spid3r parser builds an AST; the planner resolves catalog names, injects RLS predicates, and chooses a physical plan.</p></div>
+        <div class="flow-step"><span class="n">4</span><h4>Execute</h4><p>Operators pull rows in batches with row/byte/time budgets; reads hit the block cache or immutable blocks.</p></div>
+        <div class="flow-step"><span class="n">5</span><h4>Commit</h4><p>Writes go to the WAL through group commit; visibility begins at the allocated <code>commit_seq</code> once fsync returns.</p></div>
+        <div class="flow-step"><span class="n">6</span><h4>Record</h4><p>Audit events enter the hash chain, metrics and slow-query samples are updated, and the response streams back.</p></div>
+      </div>
+
+      <div class="callout">
+        <span class="label">The trust boundary that matters</span>
+        <p>The SQL layer never touches files; the storage layer never parses SQL; the protocol layer never interprets queries. A malformed frame, plan, or block is rejected before it can allocate unbounded memory or reach disk.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ SQL -->
+    <section id="sql">
+      <div class="eyebrow">Compatibility</div>
+      <h2>SQL and wire protocol: a contract with a version number</h2>
+      <p class="lede">“PostgreSQL-compatible” is meaningless without a matrix. YSBASE v1.0 targets the subset that typical OLTP applications and standard drivers actually use, publishes what is missing, and tests it in CI.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:17%">Area</th><th style="width:45%">In v1.0</th><th>Deferred</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Wire protocol</strong></td><td>pgwire v3: startup, TLS negotiation, simple and extended query, COPY in/out, cancel, terminate</td><td>Pipeline mode, protocol v4</td></tr>
+            <tr><td><strong>Statements</strong></td><td>CREATE/ALTER/DROP TABLE, INDEX, VIEW; INSERT/UPDATE/DELETE with RETURNING; SELECT with WHERE, ORDER BY, LIMIT/OFFSET, INNER/LEFT JOIN, GROUP BY/HAVING, aggregates, non-correlated and basic correlated subqueries, non-recursive CTEs, UNION [ALL]</td><td>Recursive CTEs, window functions, LATERAL, full outer joins</td></tr>
+            <tr><td><strong>Transactions</strong></td><td>BEGIN/COMMIT/ROLLBACK; READ COMMITTED and REPEATABLE READ</td><td>SERIALIZABLE, savepoints, two-phase commit</td></tr>
+            <tr><td><strong>Types</strong></td><td>bool, int2/4/8, numeric, text/varchar, bytea, date, time, timestamp(tz), uuid, jsonb, basic arrays</td><td>Range, network, geometric, enum, domain, composite types</td></tr>
+            <tr><td><strong>Constraints</strong></td><td>PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL, DEFAULT, identity/serial</td><td>Deferrable and exclusion constraints</td></tr>
+            <tr><td><strong>Indexes</strong></td><td>B-tree, single and composite, unique</td><td>GIN, GiST, BRIN, hash, partial and expression indexes</td></tr>
+            <tr><td><strong>Auth</strong></td><td>SCRAM-SHA-256, 256-bit enrollment keys, TLS 1.3 server auth</td><td>mTLS (platform gate), GSSAPI, LDAP, certificates</td></tr>
+            <tr><td><strong>Security</strong></td><td>RBAC roles, schema/table/column privileges, row-level security, masking views</td><td>Security-definer functions, column masking policies</td></tr>
+            <tr><td><strong>Procedural</strong></td><td>Views, prepared statements, built-in functions</td><td>PL/pgSQL, triggers, stored procedures (AOT-registered later), extensions</td></tr>
+            <tr><td><strong>Replication</strong></td><td>Physical WAL shipping: synchronous standby, asynchronous replicas</td><td>Logical replication, publications/subscriptions</td></tr>
+            <tr><td><strong>Tooling</strong></td><td>psql, driver matrix in CI, schema dump/restore for the supported subset</td><td>Full <code>pg_dump</code>/<code>pg_restore</code> parity, logical dump of all object types</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="two-col mt-24">
+        <div>
+          <div class="code-label"><span>What a client sees</span><span>Standard PostgreSQL driver</span></div>
+          <pre><code>$ psql "host=10.0.0.10 port=5432 dbname=core user=app_rw sslmode=verify-full"
+core=&gt; CREATE TABLE billing.invoice (
+  id           uuid PRIMARY KEY DEFAULT uuidv7(),
+  tenant_id    uuid NOT NULL,
+  customer_id  uuid NOT NULL REFERENCES billing.customer(id),
+  total_cents  bigint NOT NULL CHECK (total_cents &gt;= 0),
+  currency     char(3) NOT NULL,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+core=&gt; CREATE INDEX invoice_tenant_created_idx
+         ON billing.invoice (tenant_id, created_at DESC);
+core=&gt; BEGIN;
+core=&gt; SET LOCAL app.tenant_id = '3f2c9a1e-6b7d-4c2a-9f10-2d8e4b6a7c01';
+core=&gt; INSERT INTO billing.invoice (tenant_id, customer_id, total_cents, currency)
+         VALUES (current_setting('app.tenant_id')::uuid, '...', 12900, 'USD')
+         RETURNING id;
+core=&gt; COMMIT;</code></pre>
+        </div>
+        <div>
+          <div class="code-label"><span>Compatibility contract</span><span>Published and tested</span></div>
+          <ul class="check">
+            <li>Every supported statement, type, function, and SQLSTATE error is listed in a versioned compatibility matrix.</li>
+            <li>CI runs the driver matrix — psql, psycopg, pgx, JDBC, node-postgres — against the AOT YamOS build.</li>
+            <li><code>pg_catalog</code> and <code>information_schema</code> views expose enough for drivers and ORMs to introspect schemas.</li>
+            <li>Unsupported syntax fails at parse time with a clear SQLSTATE — never silently misbehaves.</li>
+            <li>Extensions, triggers, and PL/pgSQL are documented as unsupported in v1.0; no “compatible” claim covers them.</li>
+            <li>Upgrade path: each release states the catalog and on-disk format versions it can read and write.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="label">Honest positioning</span>
+        <p>Applications that depend on extensions (pgvector, PostGIS), triggers, PL/pgSQL, or window functions will not run unmodified on YSBASE v1.0. Publish the matrix, test with real drivers, and let the gap list — not marketing — define the compatibility claim.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ STORAGE -->
+    <section id="storage">
+      <div class="eyebrow">Storage</div>
+      <h2>Append-only blocks, group-commit WAL, no VACUUM</h2>
+      <p class="lede">YSBASE does not copy PostgreSQL's heap, shared buffers, and autovacuum. It uses an append-only, block-based design that fits Spid3r's buffer limits and removes bloat and VACUUM as operational risks.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:16%">Layer</th><th style="width:46%">Design</th><th>Why it fits Spid3r / YamOS</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Row versions</strong></td><td>MVCC with <code>commit_seq</code> (u64); each tuple version carries xmin/xmax; updates write a new version; compaction reclaims versions below the oldest snapshot</td><td>No 32-bit transaction-ID wraparound and no autovacuum; readers never block writers</td></tr>
+            <tr><td><strong>Blocks</strong></td><td>Immutable 1–4 MiB, CRC32 per block, written once and replaced by compaction</td><td>Fits the 16 MiB <code>bytes</code> cap; sequential writes; torn-write detection</td></tr>
+            <tr><td><strong>WAL</strong></td><td>Append-only segments; records carry LSN u64, type, payload length, CRC32; group commit batches one fsync across concurrent commits</td><td>Sequential file I/O is exactly what the Spid3r stdlib exposes</td></tr>
+            <tr><td><strong>Memtable</strong></td><td>In-memory ordered writes for the active shard, flushed to a block at a memory threshold</td><td>Bounded memory with no swap; fast commits</td></tr>
+            <tr><td><strong>Manifest</strong></td><td>Dual-slot file with generation and CRC32; on startup the highest valid slot wins</td><td>Atomic metadata switch without needing a rename primitive</td></tr>
+            <tr><td><strong>Indexes</strong></td><td>B-tree stored in blocks, WAL-logged, composite and unique keys, rebuilt from the table on demand</td><td>Predictable index size; no page-lock contention inside a single-writer shard</td></tr>
+            <tr><td><strong>Compaction</strong></td><td>Background task merges blocks, drops dead versions, rewrites affected indexes with an I/O budget</td><td>Bounded space and predictable latency; no stop-the-world VACUUM</td></tr>
+            <tr><td><strong>Checkpoint</strong></td><td>Flush memtable, write manifest generation, truncate WAL before the checkpoint LSN</td><td>Recovery replays only a bounded WAL tail</td></tr>
+            <tr><td><strong>Catalog</strong></td><td>System tables stored in the same engine, exposed through <code>pg_catalog</code> views</td><td>Uniform MVCC, backup, RLS, and audit for metadata</td></tr>
+            <tr><td><strong>Block cache</strong></td><td>Bounded LRU keyed by block id, sized at startup</td><td>Hot working set in RAM; hard cap because YamOS has no swap</td></tr>
+            <tr><td><strong>Encryption</strong></td><td>Optional AES-256-GCM per block and WAL segment through YamOS crypto bindings; <code>key_version</code> in each header</td><td>At-rest protection; CPU and memory overhead of the hex-string API measured in Phase 0</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="two-col mt-24">
+        <div>
+          <div class="code-label"><span>On-disk structures</span><span>Logical layout</span></div>
+          <pre><code>Block header (64 bytes)
+  magic "YSB1" | version u16 | kind u16 | block_id u64
+  generation u64 | first_lsn u64 | last_lsn u64
+  payload_len u32 | crc32 u32 | key_version u16 | reserved
+  [ payload: tuples or B-tree nodes, optionally AES-256-GCM ]
+
+WAL record
+  lsn u64 | commit_seq u64 | type u16 | flags u16
+  payload_len u32 | crc32 u32 | payload...
+
+Manifest slot
+  generation u64 | crc32 u32 | active_blocks[] | next_block_id
+  checkpoint_lsn u64 | fencing_epoch u64 | format_version u16</code></pre>
+        </div>
+        <div>
+          <div class="code-label"><span>Visibility and reclamation</span><span>Simplified rules</span></div>
+          <pre><code># A row version is visible to a snapshot S when:
+xmin &lt;= S.commit_seq  and  (xmax == 0 or xmax &gt; S.commit_seq)
+
+# Commit path:
+1. assign commit_seq
+2. append WAL record (group commit)
+3. fsync returns -> version becomes visible
+
+# Compaction removes a version when:
+xmax != 0 and xmax &lt;= oldest_active_snapshot.commit_seq</code></pre>
+        </div>
+      </div>
+
+      <div class="callout">
+        <span class="label">Why not PostgreSQL's heap</span>
+        <p>PostgreSQL's heap depends on shared buffers, page-level locks, and autovacuum. In Spid3r those become coordination problems that cannot be solved with <code>unsafe</code> atomics. Immutable blocks and a <code>u64</code> visibility comparison remove the problem instead of managing it.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ CONSOLE -->
+    <section id="console">
+      <div class="eyebrow">YSBASE Console</div>
+      <h2>A phpMyAdmin-style web console, written in Spid3r</h2>
+      <p class="lede">YSBASE Console is a separate Spid3r HTTP application that connects to the engine over the PostgreSQL wire protocol — the same path any client uses. It runs beside YSBASE on the desktop today and on the ops network after the YamOS port, with no rewrite.</p>
+
+      <div class="card arch-card">
+        <div class="arch-row">
+          <div class="arch-label">Browser<small>the UI</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box client"><strong>Single-page UI</strong><small>Vanilla HTML/CSS/JS bundled with the binary; no build step, no CDN.</small></div>
+            <div class="arch-box client"><strong>SQL editor &amp; result grid</strong><small>Multi-statement editor, history, paged results, export CSV/JSON.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Console server<small>http.matrix · web.matrix</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box gateway"><strong>Routes &amp; static files</strong><small>Spid3r <code>http.matrix</code> / <code>web.matrix</code>; one task per connection.</small></div>
+            <div class="arch-box gateway"><strong>Session &amp; CSRF</strong><small>HttpOnly, SameSite=Strict cookie; CSRF token per session; login rate limit.</small></div>
+            <div class="arch-box gateway"><strong>JSON API</strong><small><code>/api/query</code>, <code>/api/schema</code>, <code>/api/rows</code>, <code>/api/roles</code>, <code>/api/status</code>, <code>/api/audit</code>.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">Database client<small>db.matrix · pg natives</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box query"><strong>pgwire client</strong><small>Spid3r's own Postgres driver (<code>pg_connect</code>, <code>pg_query</code>, <code>pg_exec</code>, SCRAM-SHA-256).</small></div>
+            <div class="arch-box query"><strong>Per-user role</strong><small>Each console login maps to a YSBASE role; the engine enforces privileges and RLS.</small></div>
+            <div class="arch-box query"><strong>Pool</strong><small><code>db_pool</code> with bounded size; statement timeouts; cancellation.</small></div>
+          </div>
+        </div>
+        <div class="arch-row">
+          <div class="arch-label">YSBASE<small>127.0.0.1:5432</small></div>
+          <div class="arch-boxes">
+            <div class="arch-box storage"><strong>pgwire v3 listener</strong><small>The console is just another PostgreSQL client — dogfooding the protocol.</small></div>
+            <div class="arch-box storage"><strong>Audit</strong><small>Every console statement is attributed to its role and request ID in the audit chain.</small></div>
+          </div>
+        </div>
+      </div>
+
+      <h3>What the console lets you do</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:20%">Area</th><th style="width:46%">Capabilities</th><th>Version</th></tr></thead>
+          <tbody>
+            <tr><td><strong>SQL editor</strong></td><td>Run ad-hoc SQL, multi-statement scripts, history, explain, cancel; result grid with paging and CSV/JSON export</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Schema browser</strong></td><td>Databases, schemas, tables, columns, types, indexes, constraints, views; row counts and table sizes</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Data editor</strong></td><td>Browse with filter/sort, insert/update/delete rows guarded by primary key, run inside a transaction</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Structure editor</strong></td><td>Create/alter tables, add/drop indexes and constraints; generated SQL shown before apply</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Users &amp; roles</strong></td><td>Create roles, grant/revoke schema, table, and column privileges; view membership</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>RLS policies</strong></td><td>List, create, and drop row-level security policies per table; policy tester for a tenant ID</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Status</strong></td><td>Sessions and active queries, WAL and checkpoint stats, replication lag, cache hit ratio, disk usage</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Audit viewer</strong></td><td>Search audit segments by role, table, statement fingerprint, and time; verify chain checkpoints</td><td><span class="pill good">v1</span></td></tr>
+            <tr><td><strong>Backup &amp; restore</strong></td><td>Trigger full/incremental backup, list restores, view PITR window; restore stays CLI-only by design</td><td><span class="pill info">v1.1</span></td></tr>
+            <tr><td><strong>ER diagram</strong></td><td>Generate a relationship diagram from foreign keys</td><td><span class="pill neutral">later</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="two-col mt-24">
+        <div>
+          <div class="code-label"><span>Console wiring — Spid3r modules</span><span>Illustrative sketch</span></div>
+          <pre><code>import "http";
+import "web";
+import "db";
+
+fn main() {
+    let pool = db_pool("postgres://console@127.0.0.1:5432/core",
+                       map("min_size", 1, "max_size", 8)).unwrap();
+    let app = new HttpServer();
+
+    app.get("/", fn(req) { return http_html(200, console_page()); });
+
+    app.post("/api/query", fn(req) {
+        <span class="c">// session + CSRF check, then run under the logged-in role</span>
+        let body = json_parse(req["body"]);
+        let res = pool.query(string(body["sql"]), []).unwrap();
+        return http_json_ok(map("rows", res));
+    });
+
+    app.get("/api/schema", fn(req) { return http_json_ok(introspect(pool)); });
+    app.listen("127.0.0.1:8080");
+    return 0;
+}</code></pre>
+        </div>
+        <div>
+          <div class="code-label"><span>Run it on your desktop</span><span>Stage 1 quick start</span></div>
+          <pre><code><span class="c"># 1. build the engine and the console (host target)</span>
+spid3r build src/main.matrix --release -o build/ysbase.exe
+spid3r build src/console/main.matrix --release -o build/ysbase-console.exe
+
+<span class="c"># 2. start the database</span>
+build\ysbase.exe --data .\data --listen 127.0.0.1:5432
+
+<span class="c"># 3. start the console and open the browser</span>
+build\ysbase-console.exe --listen 127.0.0.1:8080 ^
+  --db postgres://console@127.0.0.1:5432/core
+start http://127.0.0.1:8080</code></pre>
+          <ul class="check mt-16">
+            <li>Console binds to <code>127.0.0.1</code> by default; exposing it on a network requires TLS and an explicit flag.</li>
+            <li>Console has its own admin login; each login maps to a YSBASE role, so the engine — not the UI — decides what is allowed.</li>
+            <li>No arbitrary file access, no shell, no plugin loading: the console can only send SQL over pgwire.</li>
+            <li>Optional desktop window: <code>spid3r gui src/console/main.matrix</code> wraps the same UI in a native webview.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="label">The console is a privileged client — treat it like one</span>
+        <p>Bind it to loopback (or the ops network on YamOS), require login with rate limiting and lockout, use HttpOnly + SameSite=Strict session cookies with CSRF tokens and a strict Content-Security-Policy, never run it as the database owner, and audit every statement it executes. A phpMyAdmin-style tool is convenient precisely because it can do anything the logged-in role can — so the role must be small.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ TOPOLOGY -->
+    <section id="topology">
+      <div class="eyebrow">Topology</div>
+      <h2>Topology and sizing</h2>
+      <p class="lede">Three environments built from the same binaries and the same configuration templates. Staging mirrors production's topology so failover and restore drills test the real paths.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:13%">Environment</th><th style="width:40%">Topology</th><th style="width:20%">Data</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Production</strong></td><td>Primary (16–32 cores, 256–512 GB RAM, NVMe) · synchronous standby on a second host · 1–2 async read replicas · backup receiver · monitoring host · optional witness for lease</td><td>Live sensitive data</td><td>Live traffic, failover, backups, audit</td></tr>
+            <tr><td><strong>Staging</strong></td><td>Same topology at one quarter of the size</td><td>Masked or synthetic subset</td><td>Failover drills, restore drills, upgrade rehearsal, load tests</td></tr>
+            <tr><td><strong>Dev / test</strong></td><td>Single node, ephemeral</td><td>Synthetic only</td><td>Development and CI integration tests</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2 mt-24">
+        <div class="card idiom">
+          <h3>Sizing rules</h3>
+          <ul>
+            <li>Size the primary for 2× expected peak CPU; vertical scaling is a host upgrade and a WAL-based replica rebuild — budget the rebuild time.</li>
+            <li>Keep the hot working set at or below 70% of the block cache budget; the cache is capped at startup because YamOS has no swap.</li>
+            <li>WAL, blocks, and audit segments share one NVMe: leave at least 20% free for WAL and compaction headroom, and alert at 70% and 85%.</li>
+            <li>Connections are capped at admission; per-connection memory × max connections must fit inside the cgroup memory limit.</li>
+            <li>Backup receiver capacity: 1.2× data size plus the WAL retention window.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Replica placement</h3>
+          <ul>
+            <li>Synchronous standby on a separate physical host and power domain — it is the in-region RPO 0 guarantee.</li>
+            <li>Asynchronous replicas for read fan-out and reporting; clients choose them explicitly and accept lag.</li>
+            <li>Third site for regional DR runs asynchronous; promotion is a documented runbook step.</li>
+            <li>Monitoring and backup receiver live on separate hosts and separate credentials; YSBASE has no outbound network path.</li>
+            <li>A witness node (or external lease service) breaks ties when the primary and standby cannot see each other.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="label">Single-NVMe, memory-bounded platform</span>
+        <p>YamOS has no multi-disk RAID, no io_uring, and no swap. Capacity and I/O planning must be single-device and memory-bounded. The Phase 0 gate measures fsync latency, sequential throughput, and working-set fit before hardware is ordered.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ SCALABILITY -->
+    <section id="scalability">
+      <div class="eyebrow">Scalability</div>
+      <h2>Climb the ladder in order</h2>
+      <p class="lede">Each rung costs more hardware, more complexity, or more operational risk. YSBASE v1.0 is a single-writer engine, so the ladder ends at partitioning until sharding is designed and proven.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:5%">#</th><th style="width:20%">Mechanism</th><th style="width:32%">Trigger</th><th>Watch out for</th></tr></thead>
+          <tbody>
+            <tr><td class="num-cell">1</td><td><strong>Plan &amp; index efficiency</strong></td><td>A top query by total time scans a table or lacks a composite index</td><td>Over-indexing slows writes and compaction</td></tr>
+            <tr><td class="num-cell">2</td><td><strong>Vertical scale</strong></td><td>Primary CPU &gt; 70% for 15 minutes at peak</td><td>Host cost; replica rebuild time after resize</td></tr>
+            <tr><td class="num-cell">3</td><td><strong>Read replicas</strong></td><td>Read-heavy traffic, reporting, or read bursts</td><td>Replica lag; stale reads; no parallel query in v1.0</td></tr>
+            <tr><td class="num-cell">4</td><td><strong>Partitioning</strong></td><td>Table &gt; 100–500 GB or retention by time</td><td>Partition count; missing future partitions</td></tr>
+            <tr><td class="num-cell">5</td><td><strong>Client-side caching</strong></td><td>Hot reference data read many times per request</td><td>Invalidation; never cache restricted data unencrypted</td></tr>
+            <tr><td class="num-cell">6</td><td><strong>Sharding (later)</strong></td><td>All three triggers true: primary saturated on the largest host, write volume cannot be batched down, largest table cannot be partitioned further</td><td>Cross-shard queries, routing, rebalancing — not in v1.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2 mt-24">
+        <div class="card idiom">
+          <h3>Partitioning design</h3>
+          <ul>
+            <li>Declarative <code>RANGE</code> (by time) and <code>HASH</code> (by <code>tenant_id</code>) in the catalog; planner prunes partitions.</li>
+            <li>Keep 50–200 partitions per table; each partition has its own B-tree indexes and block set.</li>
+            <li>Dropping a partition removes its files and catalog entry — no row-by-row delete, no compaction debt.</li>
+            <li>Automated future-partition creation with an alert if the next partition is missing.</li>
+            <li>Partition pruning verified with <code>EXPLAIN</code> in CI for the top queries.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Write path &amp; backpressure</h3>
+          <ul>
+            <li>Short transactions; consistent row order to avoid deadlocks; no hot rows — UUIDv7 keys and tenant-sharded counters.</li>
+            <li>Bulk loads through <code>COPY</code> in batches; idempotency keys for client retries.</li>
+            <li><code>statement_timeout</code>, <code>lock_timeout</code>, <code>work_mem</code>, and per-tenant connection and QPS caps.</li>
+            <li>Admission control rejects work early with a clear SQLSTATE instead of collapsing under load.</li>
+            <li>PSI memory and I/O pressure feed the admission controller; no unbounded queues.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ PERFORMANCE -->
+    <section id="performance">
+      <div class="eyebrow">Performance</div>
+      <h2>Where the speed comes from — and where it does not</h2>
+      <p class="lede">YSBASE can be meaningfully faster than PostgreSQL on OLTP point reads and write-heavy transactions. It will be slower on complex analytical queries in v1.0. Claim only what the benchmarks measure.</p>
+
+      <div class="grid-2">
+        <div class="card idiom">
+          <h3>Structural advantages</h3>
+          <ul>
+            <li>AOT-compiled operators: no interpreter, no JIT warm-up, predictable tail latency.</li>
+            <li>Group commit: one fsync amortised across concurrent commits — the dominant cost on NVMe.</li>
+            <li>Append-only WAL and immutable blocks: no in-place page updates, no autovacuum stalls, no bloat cliff.</li>
+            <li>Single-writer shard: no shared-buffer page-latch contention; visibility is a <code>u64</code> comparison.</li>
+            <li>Zero-GC request scratch: <code>iobuf</code> and <code>arena_slice</code> reset per request, so no GC pauses in the hot path.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Where PostgreSQL still wins in v1.0</h3>
+          <ul>
+            <li>Complex planning: many join strategies, window functions, recursive CTEs, parallel query.</li>
+            <li>Analytics and columnar scans; YSBASE v1.0 is row-oriented only.</li>
+            <li>Extensibility: PL/pgSQL, triggers, extensions, custom types, GIN/GiST indexes.</li>
+            <li>Maturity of the optimizer on unusual schemas; YSBASE's cost model is deliberately small.</li>
+            <li>Ecosystem tooling that introspects deep catalog detail.</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Benchmark protocol</h3>
+      <ul class="check">
+        <li>Compare against PostgreSQL 18 on identical hardware: same cores, RAM, NVMe, and durability settings (fsync on).</li>
+        <li>Workloads: pgbench read-only and TPC-B-like; sysbench OLTP point-select and update-index; a mixed 80/20 workload.</li>
+        <li>Dataset at production shape: at least 10× RAM, plus a working-set-fits-RAM case.</li>
+        <li>Report p50, p95, p99, throughput, and error rate — never averages alone.</li>
+        <li>Publish the full configuration and scripts; re-run on every release; treat regressions as release blockers.</li>
+        <li>Target to validate, not to assume: 1.5–3× PostgreSQL on point-read and write-heavy OLTP at equal cores, with lower p99 under memory pressure.</li>
+      </ul>
+    </section>
+
+    <!-- ============================================================ RELIABILITY -->
+    <section id="reliability">
+      <div class="eyebrow">Resilience</div>
+      <h2>Reliability and disaster recovery</h2>
+      <p class="lede">YSBASE runs on self-operated hardware, so reliability is built from WAL, replication, and rehearsed runbooks — not inherited from a cloud control plane.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:26%">Objective</th><th style="width:24%">Target (v1.0)</th><th>How it is proven</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Availability</strong></td><td>99.95% / month</td><td>SLO dashboard and synthetic canary against the primary</td></tr>
+            <tr><td><strong>In-region RPO</strong></td><td>0</td><td>Synchronous standby acknowledges before commit returns; failover drill monthly</td></tr>
+            <tr><td><strong>Async RPO</strong></td><td>≤ 5 min</td><td>Replication lag metric; alert at 60 s, page at 5 min</td></tr>
+            <tr><td><strong>In-region RTO</strong></td><td>≤ 15 min (runbook-assisted)</td><td>Promotion drill under load, timed and recorded</td></tr>
+            <tr><td><strong>Regional RTO</strong></td><td>≤ 60 min</td><td>Quarterly DR game day: promote async replica, validate, fail back</td></tr>
+            <tr><td><strong>Restore</strong></td><td>100% of backups restorable</td><td>Monthly automated restore and validation into an isolated host</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2 mt-24">
+        <div class="card idiom">
+          <h3>High availability design</h3>
+          <ul>
+            <li>Synchronous standby receives WAL and fsyncs before the primary reports commit — RPO 0 in-region.</li>
+            <li>Every write carries a <strong>fencing epoch</strong>: a promoted primary increments it in the manifest; an old primary that sees a higher epoch refuses writes.</li>
+            <li>A witness node or external lease decides when the primary and standby cannot see each other — no two primaries from a network partition.</li>
+            <li>Clients connect through a stable DNS name or proxy; retry with backoff and idempotency keys; no in-memory session state.</li>
+            <li>v1.0 promotion is runbook-assisted; automated failover is v1.1 after the fencing and lease logic has survived a year of drills.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Crash recovery and integrity</h3>
+          <ul>
+            <li>On startup: validate the manifest (highest generation with valid CRC32), load blocks, replay WAL from the checkpoint LSN.</li>
+            <li>CRC32 on every WAL record and block detects torn writes and bit rot before data is served.</li>
+            <li><code>ysbase verify</code> walks blocks, indexes, and the WAL chain and reports mismatches without modifying data.</li>
+            <li>Constraints and foreign keys are enforced by the engine; the application is not the last line of defence.</li>
+            <li>Compaction and checkpoint tasks are crash-safe: a crash mid-task leaves the previous manifest slot valid.</li>
+          </ul>
+        </div>
+      </div>
+
+      <h3>Failure drills — scheduled, recorded, reviewed</h3>
+      <ul class="check">
+        <li>Kill the primary during active writes; verify the standby promotes and no committed transaction is lost.</li>
+        <li>Partition primary and standby on the network; verify the old primary fences itself and the witness prevents split-brain.</li>
+        <li>Fill the NVMe; verify admission control and alerts fire and recovery is clean after space is freed.</li>
+        <li>Corrupt one block deliberately; verify detection by CRC32 and restore of that block from backup.</li>
+        <li>Restore to a point in time and validate row counts and checksums on critical tables.</li>
+        <li>Rotate encryption keys under load; verify no plaintext touches disk and no client errors occur.</li>
+      </ul>
+
+      <div class="callout danger">
+        <span class="label">A backup that has never been restored is a hope, not a backup</span>
+        <p>Schedule monthly automated restores, record the measured RTO, and treat a failed restore drill as a Sev-2 incident. The backup receiver is part of the disaster plan and gets its own drill.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ BACKUP -->
+    <section id="backup">
+      <div class="eyebrow">Backup</div>
+      <h2>Backup, PITR, and tamper resistance</h2>
+      <p class="lede">Backups are a copy of the most sensitive data — same encryption, same access control, plus protection against deletion. YamOS has no S3 client, so the design is explicit about what is local and what needs a receiver.</p>
+
+      <div class="grid-3">
+        <div class="card idiom"><h3>Full + incremental</h3><p>A full backup copies the blocks and manifest at a checkpoint. Incrementals copy blocks created since the last generation. WAL segments are archived continuously, so any point in time can be reconstructed.</p></div>
+        <div class="card idiom"><h3>Backup receiver</h3><p>YSBASE ships backups and audit segments over an authenticated TLS connection to a separate receiver that enforces append-only retention. The receiver is the offsite and WORM boundary YamOS cannot provide alone.</p></div>
+        <div class="card idiom"><h3>Restore as a ritual</h3><p>Monthly automated restore into an isolated host, validation queries, recorded RTO. Quarterly full game day including promotion and failback.</p></div>
+      </div>
+
+      <ul class="check mt-24">
+        <li>Retention: daily backups 35 days, monthly 12 months, yearly 7 years for audit and financial classes.</li>
+        <li>Every backup and WAL segment is encrypted with the same envelope keys as the data; restore requires the key files.</li>
+        <li>Backups and audit segments never share credentials with the primary; the receiver accepts only append operations from the backup role.</li>
+        <li>YamFS CoW snapshots are used for fast local staging before shipping — never as the only copy.</li>
+        <li>Restore verifies CRC32 on every block and replays WAL only to the requested point; a restore that fails verification is not announced as successful.</li>
+        <li>Backup age and last successful restore are monitored; alert if the newest restorable point is older than one hour.</li>
+      </ul>
+    </section>
+
+    <!-- ============================================================ CHANGE -->
+    <section id="change">
+      <div class="eyebrow">Change</div>
+      <h2>Change management: migrations and upgrades</h2>
+      <p class="lede">Schema changes and engine upgrades are the most common self-inflicted outages. Every change is additive first, versioned, and reversible by moving forward.</p>
+
+      <div class="grid-2">
+        <div class="card idiom">
+          <h3>Expand / contract</h3>
+          <ul>
+            <li><strong>Expand</strong> — add the new nullable column, table, or index; old code keeps working.</li>
+            <li><strong>Migrate</strong> — backfill in batches, throttled and resumable; verify counts and checksums.</li>
+            <li><strong>Switch</strong> — deploy code that reads and writes the new shape.</li>
+            <li><strong>Contract</strong> — in a later release, drop the old column or constraint after confirming nothing reads it.</li>
+            <li>v1.0 index builds take a table-level lock: schedule them in change windows; online index build is a v1.1 goal.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Upgrades and format versions</h3>
+          <ul>
+            <li>The catalog and on-disk format carry explicit versions; every release declares which it reads and writes.</li>
+            <li>Upgrade = backup, install the new signed package, start, run <code>ysbase verify</code>; rollback only if the format is unchanged.</li>
+            <li>Rehearse on staging with production-shaped data and a full restore beforehand.</li>
+            <li>Host OS and YamOS upgrades are tested with the same rehearsal; YamOS audit and YamGraph policy changes are reviewed for impact.</li>
+            <li>No DDL outside the migration pipeline; the owner role cannot log in.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="code-label"><span>Safe migration pattern</span><span>YSBASE SQL</span></div>
+      <pre><code><span class="c">-- Expand: additive, short lock</span>
+ALTER TABLE billing.invoice ADD COLUMN IF NOT EXISTS tax_id text;
+
+ALTER TABLE billing.invoice
+  ADD CONSTRAINT invoice_total_nonneg CHECK (total_cents &gt;= 0) NOT VALID;
+ALTER TABLE billing.invoice VALIDATE CONSTRAINT invoice_total_nonneg;
+
+<span class="c">-- Backfill runs in batches from the migration job, throttled and resumable.
+-- Contract (a later release, after no code reads the old column):
+-- ALTER TABLE billing.invoice DROP COLUMN legacy_ref;</span></code></pre>
+    </section>
+
+    <!-- ============================================================ SECURITY -->
+    <section id="security">
+      <div class="eyebrow">Security</div>
+      <h2>Assume each layer fails — make the next one hold</h2>
+      <p class="lede">On a self-operated platform, YSBASE must supply what a cloud would: identity, least privilege, encryption, detection, and recovery. Each layer is independent and produces evidence.</p>
+
+      <div class="flow">
+        <div class="flow-step"><span class="n">1</span><h4>Identity</h4><p>TLS 1.3 server authentication; SCRAM-SHA-256 verifiers or 256-bit enrollment keys; opaque sessions bound to role and tenant; no shared accounts.</p></div>
+        <div class="flow-step"><span class="n">2</span><h4>Authorization</h4><p>RBAC roles, schema/table/column privileges, row-level security enforced in planner and executor; default-deny schemas; owner roles cannot log in.</p></div>
+        <div class="flow-step"><span class="n">3</span><h4>Encryption</h4><p>TLS 1.3 in transit; AES-256-GCM per block and WAL segment at rest; SDK envelope encryption and tokenization for restricted fields; crypto-shredding for erasure.</p></div>
+        <div class="flow-step"><span class="n">4</span><h4>Detection</h4><p>Hash-chained audit segments, Ed25519 Merkle checkpoints anchored in the YamOS audit log; anomaly alerts on bulk reads, privilege changes, and exports.</p></div>
+        <div class="flow-step"><span class="n">5</span><h4>Recovery</h4><p>Tested backups and PITR, key rotation, break-glass procedure, incident runbook with evidence preservation, and crypto-shredding as the final erasure step.</p></div>
+      </div>
+
+      <h3>Twelve security invariants</h3>
+      <ol class="inv-list">
+        <li>No standing production data access for humans — JIT, approved, time-bound.</li>
+        <li>No static database passwords for services: enrollment keys, session tokens, or SCRAM verifiers only.</li>
+        <li>YSBASE listens only on private interfaces and has no outbound network path.</li>
+        <li>Every tenant-owned row is protected by row-level security enforced in the engine.</li>
+        <li>Restricted fields are encrypted by the SDK before insert; block encryption is the second layer, not the first.</li>
+        <li>Keys live apart from data: root-only key files, YamGraph-gated, rotated, and audited.</li>
+        <li>Every privileged action and every restricted read is recorded in a hash-chained audit segment.</li>
+        <li>Deletion is provable: row purge, compaction, and crypto-shredding, with audit evidence.</li>
+        <li>Non-production environments never contain production data.</li>
+        <li>Break-glass access is sealed, two-person, alerted, recorded, and rotated after use.</li>
+        <li>No <code>unsafe</code>, no pointer casting, no <code>extern</code> C calls, no dynamic code in the engine process.</li>
+        <li>Untrusted extensions run out-of-process in a YamPod with cgroup limits and a narrow RPC surface — never in-process.</li>
+      </ol>
+    </section>
+
+    <!-- ============================================================ ACCESS -->
+    <section id="access">
+      <div class="eyebrow">Access control</div>
+      <h2>Identity and least privilege</h2>
+      <p class="lede">Access is granted to roles, never to individuals. Roles map from the identity provider or workload identity; the database owner role cannot log in.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:16%">Principal</th><th style="width:24%">Access path</th><th style="width:16%">Authentication</th><th style="width:13%">Standing rights</th><th>Controls</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Platform DBA</strong></td><td>JIT through recorded OS session to the host</td><td>SSO + MFA + host key</td><td>None</td><td>Ticket and approval; time-bound break-glass role; session recording; alert on activation</td></tr>
+            <tr><td><strong>Application engineer</strong></td><td>Masked read-only views in staging; no direct prod access</td><td>SSO + MFA</td><td>None</td><td>Break-glass request with expiry; all statements tagged and audited</td></tr>
+            <tr><td><strong>Security auditor</strong></td><td>Audit segments and checkpoints only</td><td>SSO + MFA</td><td>Audit read</td><td>Cannot read business data or change configuration</td></tr>
+            <tr><td><strong>Data analyst</strong></td><td>Async read replica, masked views</td><td>SCRAM-SHA-256</td><td>Read-only replica</td><td>No write access; statement timeout and row limits</td></tr>
+            <tr><td><strong>Application service</strong></td><td>Private listener</td><td>SCRAM-SHA-256 or 256-bit enrollment key</td><td>Per-service role</td><td>Own schema only; no DDL; connection cap</td></tr>
+            <tr><td><strong>Migration job</strong></td><td>Private listener, change window</td><td>Enrollment key scoped to owner role</td><td>DDL only</td><td>Owner role is NOLOGIN; job runs as a dedicated login with <code>SET ROLE</code></td></tr>
+            <tr><td><strong>Backup receiver</strong></td><td>Outbound connection to receiver</td><td>Mutual TLS or token; append-only</td><td>Append only</td><td>Separate credential; cannot read or delete</td></tr>
+            <tr><td><strong>Break-glass</strong></td><td>Sealed credential in an offline vault, two-person release</td><td>Hardware key + approval</td><td>Time-bound superuser</td><td>Auto-page security; recording; credential rotated after use</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Role model and tenant isolation</h3>
+      <div class="code-label"><span>Least-privilege roles, default-deny schemas, row-level security</span><span>YSBASE SQL</span></div>
+      <pre><code><span class="c">-- Owners cannot log in. Login roles map from workload identity or the IdP.</span>
+CREATE ROLE app_owner    NOLOGIN;
+CREATE ROLE app_rw       NOLOGIN;
+CREATE ROLE app_ro       NOLOGIN;
+CREATE ROLE analytics_ro NOLOGIN;
+
+REVOKE ALL ON DATABASE core FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA billing TO app_rw, app_ro;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA billing TO app_rw;
+GRANT SELECT ON ALL TABLES IN SCHEMA billing TO app_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA billing GRANT SELECT ON TABLES TO app_ro;
+
+<span class="c">-- Tenant isolation enforced by the engine, not by the application</span>
+ALTER TABLE billing.invoice ENABLE ROW LEVEL SECURITY;
+ALTER TABLE billing.invoice FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON billing.invoice
+  USING      (tenant_id = current_setting('app.tenant_id', true)::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::uuid);
+
+<span class="c">-- Per-request attribution; SET LOCAL resets at transaction end (pool-safe)</span>
+SET LOCAL app.tenant_id  = '3f2c9a1e-6b7d-4c2a-9f10-2d8e4b6a7c01';
+SET LOCAL app.request_id = '01JQ8Z6M4T9K2V7B3C5D8E0F1G';</code></pre>
+
+      <div class="grid-2 mt-24">
+        <div class="card idiom">
+          <h3>How the engine enforces it</h3>
+          <ul>
+            <li>Every statement resolves privileges against the catalog before planning; missing privilege is a SQLSTATE error, not a filtered result.</li>
+            <li>RLS predicates are injected by the planner for every table with a policy, including tables reached through views and subqueries.</li>
+            <li><code>FORCE ROW LEVEL SECURITY</code> applies policies even to table owners.</li>
+            <li>Column privileges are checked at plan time; restricted columns are never granted to general roles.</li>
+            <li>Session context (<code>app.tenant_id</code>) is validated as a UUID and reset at transaction end; a missing value denies all rows.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Access governance</h3>
+          <ul>
+            <li>Quarterly access reviews per dataset owner; evidence exported from the audit chain.</li>
+            <li>Joiner-mover-leaver automated from the IdP; deprovisioning within one hour of termination.</li>
+            <li>Unused-role report monthly; disable after 60 days unused.</li>
+            <li>RLS tests in CI: every tenant-owned table is queried as two tenants and must return zero cross-tenant rows.</li>
+            <li>Separation of duties: DBA cannot grant roles, key custodian cannot read data, auditor cannot change anything.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ ENCRYPTION -->
+    <section id="encryption">
+      <div class="eyebrow">Encryption</div>
+      <h2>Encryption and key management without a cloud KMS</h2>
+      <p class="lede">YamOS has no KMS or HSM service. YSBASE therefore defines its own key hierarchy on protected files and YamGraph capabilities — and is explicit that this is weaker than a managed HSM until a PAL binding exists.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:19%">Data state</th><th style="width:36%">Control</th><th style="width:17%">Standard</th><th>Owner</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Client → YSBASE</strong></td><td>TLS 1.3 via YamOS mbedTLS; server certificate verified; non-TLS connections rejected</td><td>TLS 1.3</td><td>Platform</td></tr>
+            <tr><td><strong>Replication</strong></td><td>WAL shipping over TLS between primary, standby, and replicas</td><td>TLS 1.3</td><td>Platform</td></tr>
+            <tr><td><strong>At rest: blocks, WAL, backups</strong></td><td>AES-256-GCM per block and WAL segment via <code>yamos_aes256_gcm_enc/dec</code>; <code>key_version</code> stored in each header</td><td>AES-256-GCM</td><td>Security</td></tr>
+            <tr><td><strong>Restricted fields</strong></td><td>SDK envelope encryption before insert: per-tenant DEK wrapped by a KEK; AAD binds tenant, column, and row</td><td>AES-256-GCM</td><td>Application team</td></tr>
+            <tr><td><strong>Searchable encrypted fields</strong></td><td>Blind index: HMAC-SHA-256 with a per-tenant key for equality lookups</td><td>HMAC-SHA-256</td><td>Application team</td></tr>
+            <tr><td><strong>Card and national identifiers</strong></td><td>Tokenized at ingestion; only surrogate tokens stored; CVV never stored</td><td>PCI-DSS scope reduction</td><td>Payments team</td></tr>
+            <tr><td><strong>Passwords</strong></td><td>SCRAM-SHA-256 verifiers only; never plaintext or reversible</td><td>RFC 5802 / 7677</td><td>Platform</td></tr>
+            <tr><td><strong>Erasure</strong></td><td>Crypto-shredding: destroy the per-tenant or per-subject DEK so ciphertext is unrecoverable</td><td>—</td><td>Security</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="two-col mt-24">
+        <div>
+          <div class="code-label"><span>Key hierarchy on YamOS</span><span>Key files + YamGraph</span></div>
+          <pre><code>master key file  (mode 0600, ysb service user, YamGraph cap)
+  └─ per-tenant KEK (wrapped in catalog, policy: unwrap only by engine role)
+       └─ per-tenant DEK (cached in engine memory, never written plaintext)
+            └─ block / WAL / backup ciphertext  (AES-256-GCM, key_version in header)
+
+Unlock: passphrase entered at startup by the operator
+        (or key released by a YamOS keyring binding, if available).</code></pre>
+        </div>
+        <div>
+          <div class="code-label"><span>Envelope encryption in the SDK</span><span>Client pseudo-code</span></div>
+          <pre><code>dek = kms_unwrap(wrapped_dek[tenant_id])       <span class="c"># memory only</span>
+ct  = aead_encrypt(dek, plaintext,
+                   aad = tenant_id || column || row_id)
+store(tenant_id, column, row_id, nonce, ct, key_version)
+
+<span class="c"># The engine and the DBA see ciphertext only.
+# Erasure = destroy wrapped_dek[tenant_id] (crypto-shredding).</span></code></pre>
+        </div>
+      </div>
+
+      <div class="grid-2 mt-16">
+        <div class="card idiom">
+          <h3>Key policies</h3>
+          <ul>
+            <li>Key files are owned by the YSBASE service user, mode 0600, and readable only under a YamGraph capability granted at startup.</li>
+            <li>Backups and audit segments are encrypted with the same envelope; the backup receiver never sees plaintext keys.</li>
+            <li>Rotation: create a new <code>key_version</code>, re-encrypt new blocks and WAL with it, rewrite old blocks in the background, then retire the old version.</li>
+            <li>Key deletion requires two-person approval and a waiting period; the audit chain records every use.</li>
+            <li>No KMS in v1.0 is a documented limitation: a PAL binding to an external KMS or PKCS#11 module is a Phase 0 gate, not an assumption.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>What at-rest encryption does not solve</h3>
+          <ul>
+            <li>A compromised application role reads plaintext through normal queries.</li>
+            <li>SQL injection running as the app role sees decrypted values.</li>
+            <li>Logical replication or a superuser session sees table data.</li>
+            <li>Backups are only as safe as the key files that protect them.</li>
+            <li>Field-level encryption in the SDK, least privilege, and audit are what close those gaps — not block encryption alone.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ AUDIT -->
+    <section id="audit">
+      <div class="eyebrow">Auditability</div>
+      <h2>Who did what — proven, not assumed</h2>
+      <p class="lede">Audit must survive compromise of the YSBASE process itself. Events are hash-chained, checkpoint roots are signed, and the roots are anchored outside YSBASE's control.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:18%">Category</th><th style="width:38%">Events</th><th style="width:24%">Source</th><th>Retention</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Authentication</strong></td><td>Login success/failure, SCRAM failures, session issue/expiry, enrollment key use</td><td>Auth module → audit chain</td><td>1 y hot / 7 y archive</td></tr>
+            <tr><td><strong>Authorization changes</strong></td><td><code>GRANT</code>, <code>REVOKE</code>, role create/alter, RLS policy changes</td><td>DDL path → audit chain</td><td>7 y</td></tr>
+            <tr><td><strong>DDL</strong></td><td><code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, index and partition changes</td><td>DDL path → audit chain</td><td>7 y</td></tr>
+            <tr><td><strong>Restricted data access</strong></td><td><code>SELECT</code> and <code>COPY</code> on restricted tables and views; exports</td><td>Executor → audit chain</td><td>7 y</td></tr>
+            <tr><td><strong>Privileged operations</strong></td><td><code>SET ROLE</code>, <code>COPY</code>, session config changes, backup and restore</td><td>Executor and ops → audit chain</td><td>7 y</td></tr>
+            <tr><td><strong>Admin actions</strong></td><td>Promotion, fencing, key rotation, parameter changes, break-glass use</td><td>Ops module + host audit</td><td>7 y</td></tr>
+            <tr><td><strong>Business record changes</strong></td><td>Who changed what on financial and audit-relevant tables</td><td>SDK audit events / change capture</td><td>7 y</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="flow mt-24">
+        <div class="flow-step"><span class="n">1</span><h4>Emit</h4><p>Security-relevant events enter an in-memory audit buffer with role, tenant, session, statement fingerprint, and request ID — never row values.</p></div>
+        <div class="flow-step"><span class="n">2</span><h4>Chain</h4><p>Each segment is hashed with SHA-256 chained to the previous segment; the segment head is appended to the audit file.</p></div>
+        <div class="flow-step"><span class="n">3</span><h4>Seal</h4><p>Every N segments, a Merkle root is signed with Ed25519 and recorded in the YamOS audit log and shipped to the receiver.</p></div>
+        <div class="flow-step"><span class="n">4</span><h4>Ship</h4><p>Segments are sent over TLS to the append-only receiver; a heartbeat gap alerts within minutes.</p></div>
+        <div class="flow-step"><span class="n">5</span><h4>Detect</h4><p>The SIEM correlates audit events with host, network, and identity logs; high-signal rules page on-call.</p></div>
+        <div class="flow-step"><span class="n">6</span><h4>Review</h4><p>Monthly access review, quarterly sampling, annual red-team; evidence exported for SOC 2 / ISO 27001.</p></div>
+      </div>
+
+      <h3>Detection rules that should page someone</h3>
+      <div class="grid-2 mt-16">
+        <ul class="check">
+          <li>Bulk read of a restricted table above baseline or outside business hours.</li>
+          <li>First-time login from a new host or unusual connection pattern.</li>
+          <li>Spike in failed authentication or SCRAM exchanges against one role.</li>
+          <li><code>GRANT</code> to <code>PUBLIC</code>, superuser creation, or role membership change.</li>
+        </ul>
+        <ul class="check">
+          <li>DDL outside the change window or by a role other than the migration login.</li>
+          <li><code>COPY</code> or export of a large dataset; access to backup segments.</li>
+          <li>Break-glass activation, key rotation outside schedule, audit heartbeat missing.</li>
+          <li>Attempts to modify audit files or disable the audit buffer.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ============================================================ DATA HANDLING -->
+    <section id="data-handling">
+      <div class="eyebrow">Data handling</div>
+      <h2>Secure data handling and lifecycle</h2>
+      <p class="lede">Most breaches are data you did not need, copied somewhere you did not control. Classification, minimisation, masking, and retention shrink that surface.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:12%">Class</th><th style="width:22%">Examples</th><th style="width:20%">Access</th><th style="width:22%">Logging / export</th><th>Retention</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Restricted</strong></td><td>National IDs, bank accounts, health data, credentials</td><td>SDK field encryption; column grants; named roles only</td><td>Never logged; exports approved and audited</td><td>Shortest lawful period; crypto-shred on expiry</td></tr>
+            <tr><td><strong>Confidential</strong></td><td>Names, contact details, contracts, invoices</td><td>RLS + role grants; masked views for support</td><td>No values in logs; exports audited</td><td>Per contract and regulation; partition drop</td></tr>
+            <tr><td><strong>Internal</strong></td><td>Operational metrics, product usage, configuration</td><td>Broad read within the company</td><td>Normal logging with request IDs</td><td>Operational window</td></tr>
+            <tr><td><strong>Public</strong></td><td>Published content, reference data</td><td>Open</td><td>No restriction</td><td>As needed</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2 mt-24">
+        <div class="card idiom">
+          <h3>Minimisation and masking</h3>
+          <ul>
+            <li>Schema review asks of every column: is it needed, for how long, and who must see it?</li>
+            <li>No sensitive data in free-text or JSON blobs where it cannot be classified or masked.</li>
+            <li>Masking views for support and analysts; synthetic generation for non-production; production dumps never leave the production boundary.</li>
+            <li>SDK audit events exclude row values by default; error messages never echo data.</li>
+            <li>External tools and AI features receive only masked or aggregated data under a DPA and classification review.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Retention, erasure, legal hold</h3>
+          <ul>
+            <li>Every dataset has an owner, a retention period, and an automated purge job.</li>
+            <li>Bulk purge = drop the partition; targeted erasure = delete by subject index + crypto-shred the DEK.</li>
+            <li>Erasure propagates to backups by expiry plus tombstones; document the backup window in the privacy notice.</li>
+            <li>Legal hold overrides purge and is itself audited and time-limited.</li>
+            <li>Deletion produces an audit record: who, what scope, which policy, when.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <span class="label">Logs are data</span>
+        <p>A single debug line that prints a request body can leak more than a database breach. YSBASE's audit records statement fingerprints, not parameters; application loggers drop restricted fields by default; error responses never echo row contents.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ NETWORK -->
+    <section id="network">
+      <div class="eyebrow">Network</div>
+      <h2>Network and isolation</h2>
+      <p class="lede">YSBASE should be reachable only from application hosts on the private network, and it should reach nothing at all except its standby, replicas, and backup receiver.</p>
+
+      <div class="grid-2">
+        <div class="card idiom">
+          <h3>Network controls</h3>
+          <ul>
+            <li>IPv4-only listener on a private interface; no public address; TLS required before any protocol message.</li>
+            <li>Host firewall and YamFilter rules accept connections only from application and replica hosts.</li>
+            <li>No outbound internet egress from the YSBASE host; the only outbound connections are WAL shipping and the backup receiver.</li>
+            <li>Separate networks for clients, replication, backup, and monitoring; monitoring is scrape-only.</li>
+            <li>Connection caps and per-IP rate limits at accept; slowloris and oversized frames rejected early.</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Host and administrative access</h3>
+          <ul>
+            <li>YSBASE runs as an unprivileged service user with a minimal YamGraph capability set: its data directory, WAL, audit segments, the listener, and the replication port.</li>
+            <li>No SSH keys on the host; administration goes through a recorded session gateway with MFA and approval.</li>
+            <li>Break-glass path is separate, sealed, and alerts security on every use.</li>
+            <li>Host audit and YamOS audit logs are shipped off-host; NTP sync monitored for audit timestamp integrity.</li>
+            <li>Packages are installed only from <code>ypkg3</code> signed repositories; no compiler or package manager on production hosts.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ SDLC -->
+    <section id="sdlc">
+      <div class="eyebrow">Secure SDLC</div>
+      <h2>Secure delivery and compliance</h2>
+      <p class="lede">Security is only as strong as the pipeline that changes the engine. Every change is reviewed, fuzzed, signed, and deployed by automation.</p>
+
+      <div class="grid-2">
+        <div class="card idiom">
+          <h3>Engineering rules</h3>
+          <ul>
+            <li>No <code>unsafe</code>, no pointer casting, no <code>extern</code> C beyond <code>import "yamos"</code>, no <code>dlopen</code>, no kernel profile for database code.</li>
+            <li>Wire frames, SQL parser, plan IR, WAL and block decoders are fuzzed continuously; corpus checked in.</li>
+            <li>Pure core (parser, planner, codecs, visibility rules, budget accounting) tested on tree and VM before the AOT YamOS build.</li>
+            <li>Every dependency is pinned; SBOM generated per release; reproducible build hash compared.</li>
+            <li>Two-person review on storage, auth, crypto, and audit modules (CODEOWNERS).</li>
+          </ul>
+        </div>
+        <div class="card idiom">
+          <h3>Assurance cadence</h3>
+          <ul>
+            <li>Patch SLAs: critical 7 days, high 30 days, medium 90 days; Spid3r and YamOS CVE watch weekly.</li>
+            <li>Annual third-party penetration test; continuous internal red-team scenarios against auth, RLS, and audit.</li>
+            <li>Tabletop incident exercise twice a year, including breach notification.</li>
+            <li>Threat modelling for every new data flow before implementation.</li>
+            <li>Control evidence exported automatically from the audit chain, not assembled by hand.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:22%">Control area</th><th style="width:16%">SOC 2</th><th style="width:20%">ISO 27001</th><th>Evidence produced</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Logical access</strong></td><td>CC6.1–CC6.3</td><td>A.5.15, A.8.2, A.8.3</td><td>Access reviews, role grants, JIT approvals, audit chain</td></tr>
+            <tr><td><strong>Encryption</strong></td><td>CC6.1, CC6.7</td><td>A.8.24</td><td>Key hierarchy docs, rotation records, TLS scan results</td></tr>
+            <tr><td><strong>Monitoring &amp; audit</strong></td><td>CC7.1–CC7.3</td><td>A.8.15, A.8.16</td><td>SIEM rules, alert tickets, signed Merkle checkpoints</td></tr>
+            <tr><td><strong>Change management</strong></td><td>CC8.1</td><td>A.8.32</td><td>PR approvals, pipeline logs, migration history, package signatures</td></tr>
+            <tr><td><strong>Availability &amp; recovery</strong></td><td>A1.2, A1.3</td><td>A.5.29, A.8.13</td><td>Drill records, RTO/RPO measurements, restore reports</td></tr>
+            <tr><td><strong>Incident response</strong></td><td>CC7.4, CC7.5</td><td>A.5.24–A.5.26</td><td>Runbooks, exercise notes, post-incident reviews</td></tr>
+            <tr><td><strong>Data lifecycle</strong></td><td>P4, C1.1</td><td>A.8.10, A.8.12</td><td>Retention schedule, purge jobs, erasure evidence</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================================================ MAINTAINABILITY -->
+    <section id="maintainability">
+      <div class="eyebrow">Maintainability</div>
+      <h2>Module layout, build, and ownership</h2>
+      <p class="lede">The engine is a set of small Spid3r modules with a pure core and a thin platform edge. Anything that can be tested without YamOS is tested without YamOS.</p>
+
+      <div class="two-col">
+        <div>
+          <div class="code-label"><span>Spid3r module layout</span><span>src/</span></div>
+          <pre><code>src/
+├── main.matrix       <span class="c"># entry: config, wiring, accept loop</span>
+├── wire/             <span class="c"># pgwire v3 framing, startup, extended query, COPY</span>
+├── sql/              <span class="c"># lexer, parser, AST, name resolution</span>
+├── plan/             <span class="c"># logical/physical plans, RLS injection, cost model</span>
+├── exec/             <span class="c"># operators with row/byte/time budgets</span>
+├── txn/              <span class="c"># commit_seq, snapshots, visibility, group commit</span>
+├── storage/          <span class="c"># WAL, memtable, blocks, manifest, compaction</span>
+├── index/            <span class="c"># B-tree: composite, unique, WAL-logged</span>
+├── catalog/          <span class="c"># system tables, pg_catalog views</span>
+├── auth/             <span class="c"># TLS accept, SCRAM/keys, sessions, RBAC, RLS context</span>
+├── crypto/           <span class="c"># AES-GCM, SHA-256/HMAC, Ed25519, key files</span>
+├── audit/            <span class="c"># hash chain, Merkle checkpoints, anchor</span>
+├── repl/             <span class="c"># WAL shipping, standby apply, fencing, promotion</span>
+├── backup/           <span class="c"># full/incremental backup, PITR, verify</span>
+└── ops/              <span class="c"># metrics, slow-query log, admin CLI, health</span></code></pre>
+        </div>
+        <div>
+          <div class="code-label"><span>Build and test</span><span>Spid3r toolchain</span></div>
+          <pre><code><span class="c"># Pure core: parser, planner, codecs, visibility, budgets</span>
+spid3r test src/
+
+<span class="c"># AOT build for YamOS</span>
+spid3r build src/main.matrix \
+  --target x86_64-unknown-yamos \
+  --sysroot /path/to/YamOS/build/sysroot \
+  --release -o build/ysbase
+
+<span class="c"># Package and sign</span>
+ypkg3 build ysb base.pkg --sign ysb-release.key</code></pre>
+          <ul class="check mt-16">
+            <li>Pure modules never import <code>yamos</code>; only <code>ops/</code>, <code>auth/</code> (TLS), and <code>storage/</code> adapters do.</li>
+            <li>Format version and catalog version are constants checked at startup; mismatches refuse to open with a clear error.</li>
+            <li><code>ysbase verify</code>, <code>ysbase backup</code>, <code>ysbase restore</code>, <code>ysbase promote</code>, <code>ysbase status</code> are the operator surface.</li>
+            <li>ADRs record storage format, MVCC, fencing, key hierarchy, and SQL subset decisions.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ OBSERVABILITY -->
+    <section id="observability">
+      <div class="eyebrow">Observability</div>
+      <h2>Observability and SLOs</h2>
+      <p class="lede">There is no managed monitoring console. YSBASE exposes a metrics endpoint scraped by a collector on the ops network, plus structured logs and the audit chain.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:18%">Signal</th><th style="width:32%">Source</th><th style="width:22%">Warning</th><th>Page</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Availability</strong></td><td>Synthetic canary + error rate against SLO</td><td>Slow burn (5% budget in 6 h)</td><td>Fast burn (2% budget in 1 h)</td></tr>
+            <tr><td><strong>Latency</strong></td><td>p99 by statement class: point read, write, report</td><td>1.5× target for 10 min</td><td>3× target for 5 min</td></tr>
+            <tr><td><strong>Commit latency</strong></td><td>WAL fsync + group commit histograms</td><td>p99 &gt; 2× baseline for 10 min</td><td>p99 &gt; 5× baseline</td></tr>
+            <tr><td><strong>Saturation</strong></td><td>CPU, memory, PSI, connections, block-cache hit ratio</td><td>CPU &gt; 70% or cache hit &lt; 95% for 15 min</td><td>CPU &gt; 90% or memory pressure critical</td></tr>
+            <tr><td><strong>Storage</strong></td><td>NVMe usage, growth rate, temp files, compaction lag</td><td>70% used or compaction behind &gt; 10 min</td><td>85% used</td></tr>
+            <tr><td><strong>Replication</strong></td><td>Standby ack latency, replica lag (LSN and seconds)</td><td>Lag &gt; 10 s</td><td>Lag &gt; 60 s or standby disconnected</td></tr>
+            <tr><td><strong>Integrity</strong></td><td>CRC32 errors, verify results, audit anchor heartbeat</td><td>Any CRC mismatch</td><td>Any CRC mismatch or audit gap</td></tr>
+            <tr><td><strong>Security</strong></td><td>Auth failures, privilege changes, bulk reads, break-glass</td><td>Rule hit</td><td>Break-glass, bulk read, audit silence</td></tr>
+            <tr><td><strong>Backups</strong></td><td>Last successful backup, WAL archive age, restore job</td><td>Archive age &gt; 1 h</td><td>Backup failed twice</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <ul class="check mt-24">
+        <li>Every alert links to its runbook and dashboard panel; alert thresholds come from SLO history.</li>
+        <li>Slow-query log records statement fingerprint, plan, rows, buffers, and time — never parameter values.</li>
+        <li>Logs include <code>request_id</code>, <code>tenant_id</code>, and <code>role</code>; sessions carry <code>application_name</code>.</li>
+        <li>Metrics are scrape-only on the ops network; YSBASE never pushes to the internet.</li>
+        <li>Quarterly alert review removes noise and updates thresholds.</li>
+      </ul>
+    </section>
+
+    <!-- ============================================================ RUNBOOKS -->
+    <section id="runbooks">
+      <div class="eyebrow">Runbooks</div>
+      <h2>Operational runbooks</h2>
+      <p class="lede">Each runbook is short, numbered, rehearsed, and linked from the alert that triggers it. If an alert has no runbook, it is not ready to page.</p>
+
+      <div class="grid-2 mt-16">
+        <div class="card idiom"><h3>Failover / promotion</h3><ul><li>Confirm primary failure from two signals; stop the old primary or confirm it is unreachable.</li><li>Run <code>ysbase promote</code> on the synchronous standby; it increments the fencing epoch.</li><li>Verify clients reconnect through the stable name; confirm writes succeed and replicas follow the new primary.</li><li>Open an incident record; rebuild the old primary as a standby from backup.</li></ul></div>
+        <div class="card idiom"><h3>Restore / PITR</h3><ul><li>Declare the restore point and get approval from the data owner.</li><li>Restore blocks and manifest into an isolated host; replay WAL to the target timestamp.</li><li>Run <code>ysbase verify</code> and validation queries; compare checksums on critical tables.</li><li>Cut over through the runbook; record the measured RTO.</li></ul></div>
+        <div class="card idiom"><h3>Replica lag</h3><ul><li>Check whether lag is CPU, I/O, network, or a long query on the replica.</li><li>Pin critical reads to the primary while lag exceeds tolerance.</li><li>Cancel the blocking statement on the replica if it is the cause.</li><li>Add a replica or move reporting off it if lag is sustained.</li></ul></div>
+        <div class="card idiom"><h3>Connection / statement storm</h3><ul><li>Identify the source by role and application name.</li><li>Cap that tenant or service at admission; reject new work with a clear SQLSTATE rather than exhausting memory.</li><li>Check for pool leaks or retry loops in the offending client.</li><li>Lower per-connection memory or add application hosts only after the leak is fixed.</li></ul></div>
+        <div class="card idiom"><h3>Storage pressure</h3><ul><li>Confirm it is not runaway WAL retention or compaction falling behind.</li><li>Drop partitions past retention; archive to the backup receiver.</li><li>Check temp files and dead-version ratio; let compaction catch up or raise its I/O budget.</li><li>Forecast growth; plan a host or NVMe upgrade.</li></ul></div>
+        <div class="card idiom"><h3>Slow-statement triage</h3><ul><li>Find the statement in the slow-query log by total time.</li><li>Inspect the plan and buffer reads; check statistics and composite indexes.</li><li>Fix the plan or add an index; test on staging at volume.</li><li>Set a statement timeout for the offending endpoint until fixed.</li></ul></div>
+        <div class="card idiom"><h3>Key rotation</h3><ul><li>Create the new key version; keep the old version for decrypt.</li><li>Re-wrap DEKs and let new blocks and WAL use the new version.</li><li>Rewrite old blocks in the background; verify decrypt on a sample.</li><li>Retire the old version after the grace period with two-person approval.</li></ul></div>
+        <div class="card idiom"><h3>Security incident / break-glass</h3><ul><li>Activate break-glass with two-person approval; start the incident channel.</li><li>Preserve evidence: copy audit segments, checkpoints, host logs, and a filesystem snapshot before changes.</li><li>Contain: revoke sessions, rotate keys and credentials, isolate the host.</li><li>Notify per the breach-notification timeline; post-incident review within 5 days.</li></ul></div>
+      </div>
+    </section>
+
+    <!-- ============================================================ ROLLOUT -->
+    <section id="rollout">
+      <div class="eyebrow">Rollout</div>
+      <h2>Fifty-two weeks: desktop first, YamOS last</h2>
+      <p class="lede">A PostgreSQL-compatible engine in Spid3r is a multi-quarter build. Phases 0–4 happen on your desktop; the YamOS port is Phase 5, once the engine is complete and proven. Each phase ends with an evidence-based gate.</p>
+
+      <div class="phase p0">
+        <div class="phase-num">00<small>Weeks 1–3</small></div>
+        <div>
+          <div class="phase-head"><h3>Desktop foundation &amp; console shell</h3></div>
+          <div class="phase-meta"><span class="pill neutral">Host build</span><span class="pill neutral">platform adapter</span><span class="pill neutral">CI</span><span class="pill neutral">Console shell</span></div>
+          <p class="phase-goal">A buildable engine skeleton and a browser console on the developer machine, with the portability boundary enforced from day one.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>Repo skeleton: pure-core modules plus one <code>platform</code> adapter (files, clock, random, TLS, process info).</li>
+                <li><code>spid3r build src/main.matrix --release -o build/ysbase.exe</code> produces a host-native binary; tests run on tree and VM.</li>
+                <li>CI check that no module outside <code>platform</code> imports OS facilities.</li>
+                <li>YSBASE Console shell: login page, static UI, <code>/api/status</code>, bound to <code>127.0.0.1:8080</code>.</li>
+                <li>ADRs: storage format, SQL subset, portability contract, console API shape.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>Engine binary answers a health check; console loads in a browser and reaches the engine over pgwire; only <code>platform</code> touches the OS.</p></div>
+              <div class="avoid"><h4>Don't build yet</h4><p>Do not start the SQL layer until the adapter boundary is enforced by CI.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p1">
+        <div class="phase-num">01<small>Weeks 4–11</small></div>
+        <div>
+          <div class="phase-head"><h3>Storage core (desktop)</h3></div>
+          <div class="phase-meta"><span class="pill info">WAL</span><span class="pill info">Blocks</span><span class="pill info">Manifest</span><span class="pill info">Recovery</span></div>
+          <p class="phase-goal">A durable, crash-safe key/value substrate with catalog, MVCC, and B-tree indexes — tested on the desktop.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>WAL writer/reader with group commit, CRC32, LSN, and bounded segments.</li>
+                <li>Memtable, immutable blocks, dual-slot manifest, checkpoint, and background compaction.</li>
+                <li>MVCC visibility with <code>commit_seq</code>; oldest-snapshot tracking and dead-version reclamation.</li>
+                <li>B-tree indexes (composite, unique) WAL-logged; <code>ysbase verify</code> tool.</li>
+                <li>Crash-injection harness on the desktop: kill at every WAL/checkpoint/compaction step; no lost commits.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>Zero lost committed transactions across the fault-injection suite; verify detects injected corruption; recovery time bounded by checkpoint interval.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p2">
+        <div class="phase-num">02<small>Weeks 12–19</small></div>
+        <div>
+          <div class="phase-head"><h3>SQL, wire, transactions &amp; Console v1</h3></div>
+          <div class="phase-meta"><span class="pill info">pgwire v3</span><span class="pill info">Parser</span><span class="pill info">Planner</span><span class="pill info">Console v1</span></div>
+          <p class="phase-goal">A working PostgreSQL-speaking database for the published SQL subset, usable through the web console.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>pgwire v3 startup, TLS, simple and extended query, COPY, cancel; driver matrix in CI.</li>
+                <li>Parser, catalog, DDL for tables, indexes, views; <code>pg_catalog</code> and <code>information_schema</code> views.</li>
+                <li>Planner and operators for SELECT, joins, aggregates, subqueries, CTEs, UNION; INSERT/UPDATE/DELETE with RETURNING.</li>
+                <li>Transactions: READ COMMITTED and REPEATABLE READ, conflict detection, budget enforcement and cancellation.</li>
+                <li>Console v1: SQL editor with result grid, schema browser, data editor, structure editor.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>psql, psycopg, pgx, JDBC, node-postgres and the console's own <code>db.matrix</code> client pass the supported-subset suite against the desktop build; a full table workflow runs from the browser.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p3">
+        <div class="phase-num">03<small>Weeks 20–26</small></div>
+        <div>
+          <div class="phase-head"><h3>Security core &amp; Console admin</h3></div>
+          <div class="phase-meta"><span class="pill warn">SCRAM</span><span class="pill warn">RBAC + RLS</span><span class="pill warn">Encryption</span><span class="pill warn">Audit chain</span></div>
+          <p class="phase-goal">Everything the sensitive-data requirement depends on, enforced inside the engine and managed from the console.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>SCRAM-SHA-256 and enrollment-key authentication; session tokens; connection limits.</li>
+                <li>RBAC roles, column privileges, default-deny schemas, RLS policies with planner injection and cross-tenant CI tests.</li>
+                <li>At-rest encryption for blocks and WAL with key hierarchy, rotation, and crypto-shredding; key files protected by adapter ACLs.</li>
+                <li>Hash-chained audit segments and Ed25519 Merkle checkpoints; console audit viewer and checkpoint verification.</li>
+                <li>Console admin: users and roles, grant/revoke, RLS policy editor and tenant tester; CSRF, CSP, session hardening, lockout.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>Cross-tenant tests fail closed; console cannot bypass RLS or privileges; a DBA session cannot read restricted ciphertext; audit tampering is detected by checkpoint verification.</p></div>
+              <div class="avoid"><h4>Don't go live until</h4><p>mTLS is either implemented through a verified binding or explicitly documented as unsupported.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p4">
+        <div class="phase-num">04<small>Weeks 27–34</small></div>
+        <div>
+          <div class="phase-head"><h3>Replication, backup, and recovery (desktop)</h3></div>
+          <div class="phase-meta"><span class="pill good">WAL shipping</span><span class="pill good">Fencing</span><span class="pill good">PITR</span><span class="pill good">Drills</span></div>
+          <p class="phase-goal">Prove the system survives failures — using two local instances or VMs before any YamOS hardware exists.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>Synchronous standby with WAL ack before commit; async replicas with lag reporting.</li>
+                <li>Fencing epoch, witness/lease decision, promotion and failback runbooks.</li>
+                <li>Full/incremental backup, WAL archive, PITR restore, <code>ysbase verify</code>; backup receiver protocol.</li>
+                <li>Failover and restore drills across two desktop instances; measured RTO and RPO recorded.</li>
+                <li>Console status page: sessions, WAL and replication state, lag, cache hit ratio; SLO alerts wired to runbooks.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>In-region failover ≤ 15 min under load with RPO 0; restore ≤ target; DR promotion within 60 min in a drill.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p5">
+        <div class="phase-num">05<small>Weeks 35–42</small></div>
+        <div>
+          <div class="phase-head"><h3>YamOS port &amp; platform gates</h3></div>
+          <div class="phase-meta"><span class="pill warn">YamFS adapter</span><span class="pill warn">TLS binding</span><span class="pill warn">AOT build</span><span class="pill warn">Gates</span></div>
+          <p class="phase-goal">Implement the second <code>platform</code> adapter, compile for YamOS, and measure what the platform actually delivers.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>YamOS adapter: YamFS sequential files, mbedTLS TLS 1.3 bindings, YamGraph capabilities, cgroup/PSI, audit anchor, <code>ypkg3</code> packaging.</li>
+                <li>AOT build: <code>spid3r build src/main.matrix --target x86_64-unknown-yamos --sysroot … --release -o build/ysbase</code>.</li>
+                <li>Full test suite re-run on the AOT YamOS build; desktop vs YamOS parity results published.</li>
+                <li>Platform gates measured: WAL fsync and group commit, TLS handshake throughput, AES-256-GCM hex-API overhead, working-set memory under cgroups.</li>
+                <li>Console deployed on the ops network; console on loopback for local administration.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>Same test results on desktop and YamOS builds with no code change outside <code>platform</code>; all platform gates measured and signed off.</p></div>
+              <div class="avoid"><h4>Don't promise yet</h4><p>No production performance claim before this gate — desktop numbers are a regression baseline only.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="phase p6">
+        <div class="phase-num">06<small>Weeks 43–52</small></div>
+        <div>
+          <div class="phase-head"><h3>Hardening, benchmarks, and GA on YamOS</h3></div>
+          <div class="phase-meta"><span class="pill info">Partitioning</span><span class="pill info">Fuzzing</span><span class="pill info">Pen test</span><span class="pill info">Game day</span></div>
+          <p class="phase-goal">Turn a ported engine into a production platform, with numbers and evidence to back the claims.</p>
+          <div class="phase-cols">
+            <div>
+              <h4>Deliverables</h4>
+              <ul class="check">
+                <li>Range and hash partitioning with pruning, automated partition creation, and drop-partition retention.</li>
+                <li>Benchmark report vs PostgreSQL 18 on target YamOS hardware; regressions tracked per release.</li>
+                <li>Fuzzing of wire, SQL parser, plan IR, WAL, and block decoders; 24-hour runs; penetration test.</li>
+                <li>Full DR game day, key rotation, restore, and break-glass drills on YamOS.</li>
+                <li>Signed <code>ypkg3</code> package, SBOM, reproducible build, runbooks reviewed, go/no-go checklist signed.</li>
+              </ul>
+            </div>
+            <div>
+              <div class="gate"><h4>Exit gate</h4><p>Load test at 2× peak with production-shaped data; 24-hour soak clean; go-live checklist complete and signed by engineering, security, and the data owner.</p></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ CHECKLIST -->
+    <section id="checklist">
+      <div class="eyebrow">Go-live</div>
+      <h2>Go-live readiness checklist</h2>
+      <p class="lede">Every box needs evidence attached — a drill record, a report, a test in CI — not a verbal assurance.</p>
+      <div class="card mt-16">
+        <div class="dod">
+          <label><input type="checkbox"> Platform gates measured and signed off (WAL, TLS, crypto, memory)</label>
+          <label><input type="checkbox"> Failover tested under load; measured RTO recorded; RPO 0 confirmed</label>
+          <label><input type="checkbox"> Fencing and witness prevent split-brain in a partition drill</label>
+          <label><input type="checkbox"> PITR restore verified and timed by someone other than its author</label>
+          <label><input type="checkbox"> Backups encrypted and shipped to the append-only receiver</label>
+          <label><input type="checkbox"> At-rest encryption enabled; rotation tested under load</label>
+          <label><input type="checkbox"> SDK field encryption live for restricted columns; engine sees ciphertext</label>
+          <label><input type="checkbox"> RLS cross-tenant tests run in CI and pass for every tenant-owned table</label>
+          <label><input type="checkbox"> No static database passwords; SCRAM verifiers or enrollment keys only</label>
+          <label><input type="checkbox"> Break-glass access tested: approval, alert, recording, rotation</label>
+          <label><input type="checkbox"> Audit chain verified; checkpoints anchored in YamOS audit log; SIEM rules firing</label>
+          <label><input type="checkbox"> Load test at 2× peak on production-shaped data passed; 24 h soak clean</label>
+          <label><input type="checkbox"> Benchmark report vs PostgreSQL 18 published and reproduced</label>
+          <label><input type="checkbox"> Admission control, statement timeouts, and per-tenant quotas tested</label>
+          <label><input type="checkbox"> Runbooks written, linked from alerts, and rehearsed by on-call</label>
+          <label><input type="checkbox"> Access review completed; leavers and unused roles removed</label>
+          <label><input type="checkbox"> Non-production contains only synthetic or masked data</label>
+          <label><input type="checkbox"> Compatibility matrix and unsupported-feature list published</label>
+          <label><input type="checkbox"> Console bound to loopback / ops network; TLS required off-host</label>
+          <label><input type="checkbox"> Console login, CSRF, CSP, lockout, and role mapping tested</label>
+          <label><input type="checkbox"> Console statements attributed and visible in the audit chain</label>
+          <label><input type="checkbox"> Same test suite passes on desktop and AOT YamOS builds</label>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ DECISIONS -->
+    <section id="decisions">
+      <div class="eyebrow">Decisions</div>
+      <h2>Decisions to confirm</h2>
+      <p class="lede">The design above holds under its assumptions. These are the choices that would change it — confirm them before implementation starts.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th style="width:20%">Decision</th><th style="width:28%">Options</th><th style="width:22%">Default in this design</th><th>What changes if you choose differently</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Compatibility target</strong></td><td>Published SQL subset / broader parity</td><td>pgwire v3 + SQL subset v1.0</td><td>Timeline and team size; broader parity is a multi-year effort</td></tr>
+            <tr><td><strong>v1.0 topology</strong></td><td>Single node / primary + standby / auto-failover</td><td>Primary + sync standby, runbook-assisted failover</td><td>Hardware cost; automation scope; RTO</td></tr>
+            <tr><td><strong>Hardware &amp; site count</strong></td><td>2 hosts / 3 sites + witness</td><td>2 hosts in-region, 1 async DR site, witness</td><td>RPO/RTO, cost, fencing design</td></tr>
+            <tr><td><strong>Encryption default</strong></td><td>Always on / opt-in per table</td><td>Opt-in in v1.0, decided by Phase 0 measurement</td><td>CPU and memory overhead; key-management burden</td></tr>
+            <tr><td><strong>Compliance regime</strong></td><td>SOC 2 / ISO 27001 / PCI-DSS / HIPAA / GDPR / local law</td><td>SOC 2 + ISO 27001 + PII</td><td>Audit retention, field-encryption scope, notification timelines</td></tr>
+            <tr><td><strong>Tenancy model</strong></td><td>Shared schema + RLS / schema-per-tenant / database-per-tenant</td><td>Shared + RLS; dedicated instance for tier-1</td><td>Cost vs isolation strength</td></tr>
+            <tr><td><strong>Backup target</strong></td><td>Attached volume / remote receiver</td><td>Receiver (offsite, append-only)</td><td>Cost; RPO/RTO; whether WORM is credible</td></tr>
+            <tr><td><strong>Procedural &amp; extensions</strong></td><td>None in v1.0 / AOT procedures later / out-of-process YamPods</td><td>None in v1.0</td><td>Migration scope from PostgreSQL; app rework</td></tr>
+            <tr><td><strong>Development order</strong></td><td>Desktop first, then YamOS / YamOS first</td><td>Desktop first (Stage 1), YamOS port in Stage 2</td><td>Iteration speed; when YamOS-specific gates are measured</td></tr>
+            <tr><td><strong>Console scope</strong></td><td>Built-in web console / external tool only</td><td>Built-in YSBASE Console (Spid3r HTTP + pgwire)</td><td>Extra code to build; admin UX; security surface</td></tr>
+            <tr><td><strong>Team &amp; timeline</strong></td><td>4–6 engineers, 12 months</td><td>4–6 engineers, 52 weeks</td><td>Scope cuts or schedule slip; which phases run in parallel</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <span class="label">Next step</span>
+        <p>Confirm the decisions above and this design reduces to a concrete build plan: module ownership, Phase 0 measurement harness, the v1.0 SQL compatibility matrix, hardware bill of materials, and the migration checklist for the first application.</p>
+      </div>
+    </section>
+
+    <!-- ============================================================ SOURCES -->
+    <section id="sources">
+      <div class="eyebrow">References</div>
+      <h2>Sources and standards</h2>
+      <div class="card sources">
+        <ul>
+          <li>Spid3r language and runtime documentation — memory/GC, concurrency, FFI and safety, security, native memory model, YamOS target and sysroot. <span class="source-meta">github.com/needyamin/spid3r (v1.7.3, commit 7bde7a1)</span></li>
+          <li>YamOS documentation — filesystem, memory, scheduler, YamGraph, zero-trust, networking, services, cloud storage, YamPods, ypkg, audit. <span class="source-meta">github.com/needyamin/YamOS (v1.0.0-LTS, commit 9725df9)</span></li>
+          <li>YamOS PAL source — <code>src/os/lib/pal/yam_pal_p9.c</code> (TLS server init) and <code>src/os/apps/mtls_admin.c</code> (mTLS reference).</li>
+          <li>Spid3r standard library — <code>http.matrix</code>, <code>web.matrix</code>, <code>db.matrix</code> (PostgreSQL client), native host builds, and the <code>spid3r gui</code> webview runner. <span class="source-meta">github.com/needyamin/spid3r — docs/GUI.md, docs/NATIVE.md, stdlib/</span></li>
+          <li>PostgreSQL Frontend/Backend Protocol v3 — message formats, startup, extended query, COPY. <span class="source-meta">postgresql.org/docs/current/protocol.html</span></li>
+          <li>PostgreSQL 18 documentation — SQL syntax, MVCC, row-level security, roles, B-tree indexes. <span class="source-meta">postgresql.org/docs/18</span></li>
+          <li>SCRAM-SHA-256 — RFC 5802 and RFC 7677; HMAC-SHA-256 blind indexes.</li>
+          <li>NIST SP 800-53 Rev. 5 — access control, audit and accountability, system and communications protection. <span class="source-meta">csrc.nist.gov</span></li>
+          <li>OWASP ASVS and Cheat Sheet Series — authentication, logging, secrets management. <span class="source-meta">owasp.org</span></li>
+          <li>CIS PostgreSQL Benchmark — hardening baseline for concepts that carry over. <span class="source-meta">cisecurity.org/benchmark/postgresql</span></li>
+        </ul>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>YSBASE · Enterprise reference architecture · Spid3r on YamOS · 24 December 2026</span>
+      <span>Companion: engine comparison and design rationale in the chat record</span>
+    </footer>
+  </main>
+</div>
+
+<script>
+  (function () {
+    var links = Array.prototype.slice.call(document.querySelectorAll('.nav a'));
+    var sections = links.map(function (a) {
+      var id = a.getAttribute('href');
+      return id && id.charAt(0) === '#' ? document.querySelector(id) : null;
+    }).filter(Boolean);
+    if (!sections.length) return;
+    var ticking = false;
+    function update() {
+      ticking = false;
+      var mark = 150;
+      var current = sections[0];
+      for (var i = 0; i < sections.length; i++) {
+        if (sections[i].getBoundingClientRect().top <= mark) current = sections[i];
+      }
+      if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+        current = sections[sections.length - 1];
+      }
+      links.forEach(function (a) {
+        a.classList.toggle('active', a.getAttribute('href') === '#' + current.id);
+      });
+    }
+    function onScroll() {
+      if (!ticking) { ticking = true; window.requestAnimationFrame(update); }
+    }
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    update();
+  })();
+</script>
+</body>
+</html>

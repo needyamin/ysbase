@@ -7,6 +7,7 @@ import "platform/mod" as platform;
 import "sql/error" as sqlerr;
 import "sql/types" as sqltypes;
 import "fastpath/compiler" as fp;
+import "catalog/partition" as part_mod;
 
 public class Session {
     private let _pid: int;
@@ -702,7 +703,7 @@ fn ex_load_source(src_schema: string, src_table: string, alias: string, params, 
         let vm = vr.unwrap();
         return ok(map("cols", vm["cols"], "rows", vm["rows"], "alias", use_alias));
     }
-    // 4. User TableStore (with plan-time RBAC check & RLS USING injection)
+    // 4. User TableStore (with plan-time RBAC check, partition pruning & RLS USING injection)
     let tbl = catalog.get_table(src_table);
     if tbl == null {
         return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + src_table + "' does not exist"));
@@ -710,6 +711,49 @@ fn ex_load_source(src_schema: string, src_table: string, alias: string, params, 
     let now_ms = platform.mono_ms();
     let rls_on = ex_rls_applies(tbl, session, catalog);
     let rows = [];
+    if tbl.is_partitioned() {
+        let sc_list = [];
+        let plist = tbl.partitions();
+        let pi = 0;
+        while pi < len(plist) { sc_list.push(string(plist[pi]["name"])); pi = pi + 1; }
+        if ctes.has("__part_scan:" + src_table.lower()) {
+            sc_list = ctes["__part_scan:" + src_table.lower()];
+        }
+        let p_i = 0;
+        while p_i < len(sc_list) {
+            let child = catalog.get_table(sc_list[p_i]);
+            if child != null {
+                let rc2 = child.row_capacity();
+                let s2 = 0;
+                while s2 < rc2 {
+                    if child.is_alive(s2) and not child.is_expired_at(s2, now_ms) {
+                        let r2 = child.row_at(s2);
+                        if rls_on {
+                            let rr2 = ex_eval_rls_expr(tbl, r2, "SELECT", false, params, catalog, planner, session, budget, ctes);
+                            if rr2.is_err() { return rr2; }
+                            if rr2.unwrap() == true { rows.push(r2); }
+                        } else {
+                            rows.push(r2);
+                        }
+                    }
+                    if (s2 & 63) == 63 {
+                        let br2 = budget.check_batch(len(rows), len(rows) * 128);
+                        if br2.is_err() { return br2; }
+                    }
+                    s2 = s2 + 1;
+                }
+            }
+            p_i = p_i + 1;
+        }
+        let cols_p = [];
+        let tcols_p = tbl.cols();
+        let cip = 0;
+        while cip < len(tcols_p) {
+            cols_p.push(map("name", tcols_p[cip]["name"], "oid", tcols_p[cip]["oid"]));
+            cip = cip + 1;
+        }
+        return ok(map("cols", cols_p, "rows", rows, "alias", use_alias));
+    }
     let rc = tbl.row_capacity();
     let s = 0;
     while s < rc {
@@ -882,7 +926,17 @@ fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) 
             }
         }
         if not pk_hit_done {
-            let ld = ex_load_source(fr["schema"], fr["table"], fr["alias"], params, catalog, planner, session, budget, ctes);
+            let load_ctes = ctes;
+            if fr["schema"] == "" {
+                let ptbl_chk = catalog.get_table(fr["table"]);
+                if ptbl_chk != null and ptbl_chk.is_partitioned() {
+                    let pr_s = part_mod.part_prune(ptbl_chk, stmt["where"], params);
+                    load_ctes = map();
+                    for ck in ctes.keys() { load_ctes.set(ck, ctes[ck]); }
+                    load_ctes.set("__part_scan:" + fr["table"].lower(), pr_s["scanned"]);
+                }
+            }
+            let ld = ex_load_source(fr["schema"], fr["table"], fr["alias"], params, catalog, planner, session, budget, load_ctes);
             if ld.is_err() { return ld; }
             let lm = ld.unwrap();
             src_cols = lm["cols"];
@@ -1490,8 +1544,24 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         return ok(map("cols", [map("name", "QUERY PLAN", "oid", sqltypes.OID_TEXT)], "rows", rows, "tag", "EXPLAIN", "fastpath", false));
     }
     if sk == "create_table" {
+        if stmt.has("partition_of") and stmt["partition_of"] != null {
+            let pr_c = catalog.create_partition(stmt["table"], stmt["partition_of"], stmt["bound"], stmt["mode"], stmt["ttl_ms"], stmt["if_not_exists"]);
+            if pr_c.is_err() { return pr_c; }
+            return ok(map("cols", [], "rows", [], "tag", "CREATE TABLE", "fastpath", false));
+        }
         let cr = catalog.create_table(stmt["table"], stmt["mode"], stmt["ttl_ms"], stmt["cols"], stmt["constraints"], stmt["if_not_exists"]);
         if cr.is_err() { return cr; }
+        let new_t = cr.unwrap();
+        if stmt.has("partition_by") and stmt["partition_by"] != null {
+            let pb = stmt["partition_by"];
+            let pcol = string(pb["col"]).lower();
+            if new_t.col_idx_of(pcol) < 0 {
+                let _dt = catalog.drop_table(stmt["table"], true);
+                return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "partition key column '" + pcol + "' does not exist"));
+            }
+            new_t.set_partition_spec(pb["strategy"], pcol);
+            catalog.bump_schema();
+        }
         return ok(map("cols", [], "rows", [], "tag", "CREATE TABLE", "fastpath", false));
     }
     if sk == "drop_table" {
@@ -1504,6 +1574,9 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         if act == "rename_to" {
             let rr = catalog.rename_table(stmt["table"], stmt["new_name"]);
             if rr.is_err() { return rr; }
+        } else if act == "detach_partition" {
+            let drp = catalog.detach_partition(stmt["table"], stmt["partition"]);
+            if drp.is_err() { return drp; }
         } else {
             let tbl = catalog.get_table(stmt["table"]);
             if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + stmt["table"] + "' does not exist")); }
@@ -1603,7 +1676,21 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                 }
             }
 
-            let val_res = ex_validate_row(tbl, row, -1, catalog, params, planner, session, budget, now_ms);
+            let target_tbl = tbl;
+            if tbl.is_partitioned() {
+                let p_ci = tbl.col_idx_of(tbl.part_col());
+                if p_ci < 0 {
+                    return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "partition key column missing"));
+                }
+                let rt = part_mod.part_route_row(tbl, row[p_ci]);
+                if rt.is_err() { return rt; }
+                let ctbl = catalog.get_table(rt.unwrap());
+                if ctbl == null {
+                    return err(sqlerr.sql_err("23514", "target partition '" + rt.unwrap() + "' missing"));
+                }
+                target_tbl = ctbl;
+            }
+            let val_res = ex_validate_row(target_tbl, row, -1, catalog, params, planner, session, budget, now_ms);
             if val_res.is_ok() and ex_rls_applies(tbl, session, catalog) {
                 let rls_c = ex_eval_rls_expr(tbl, row, "INSERT", true, params, catalog, planner, session, budget, map());
                 if rls_c.is_err() { return rls_c; }
@@ -1619,10 +1706,10 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                         continue;
                     }
                     // ON CONFLICT DO UPDATE
-                    let pk_ci = tbl.pk_col_idx();
-                    let ex_slot = tbl.pk_lookup_any_slot(row[pk_ci], now_ms);
+                    let pk_ci = target_tbl.pk_col_idx();
+                    let ex_slot = target_tbl.pk_lookup_any_slot(row[pk_ci], now_ms);
                     if ex_slot >= 0 {
-                        let old_r = tbl.row_at(ex_slot);
+                        let old_r = target_tbl.row_at(ex_slot);
                         let new_r = [];
                         let ci2 = 0;
                         while ci2 < len(old_r) { new_r.push(old_r[ci2]); ci2 = ci2 + 1; }
@@ -1631,7 +1718,7 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                         let si = 0;
                         while si < len(sets) {
                             let s0 = sets[si];
-                            let tc = tbl.col_idx_of(s0["col"]);
+                            let tc = target_tbl.col_idx_of(s0["col"]);
                             if tc < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + s0["col"] + "' does not exist")); }
                             let ev = ex_eval_expr(s0["expr"], env, params, catalog, planner, session, budget, map());
                             if ev.is_err() { return ev; }
@@ -1641,12 +1728,12 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                             si = si + 1;
                         }
                         if session.in_tx() {
-                            session.push_undo(map("kind", "update", "table", tbl.name(), "slot", ex_slot, "old_row", old_r));
+                            session.push_undo(map("kind", "update", "table", target_tbl.name(), "slot", ex_slot, "old_row", old_r));
                         }
-                        tbl.update_slot(ex_slot, new_r, now_ms);
+                        target_tbl.update_slot(ex_slot, new_r, now_ms);
                         inserted = inserted + 1;
                         if len(stmt["returning"]) > 0 {
-                            let rr = ex_build_returning(stmt["returning"], tbl, new_r, params, catalog, planner, session, budget);
+                            let rr = ex_build_returning(stmt["returning"], target_tbl, new_r, params, catalog, planner, session, budget);
                             if rr.is_err() { return rr; }
                             ret_cols = rr.unwrap()["cols"];
                             ret_rows.push(rr.unwrap()["vals"]);
@@ -1657,13 +1744,13 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                 }
                 return val_res;
             }
-            let slot = tbl.insert_row(row, now_ms);
+            let slot = target_tbl.insert_row(row, now_ms);
             if session.in_tx() {
-                session.push_undo(map("kind", "insert", "table", tbl.name(), "slot", slot));
+                session.push_undo(map("kind", "insert", "table", target_tbl.name(), "slot", slot));
             }
             inserted = inserted + 1;
             if len(stmt["returning"]) > 0 {
-                let rr = ex_build_returning(stmt["returning"], tbl, row, params, catalog, planner, session, budget);
+                let rr = ex_build_returning(stmt["returning"], target_tbl, row, params, catalog, planner, session, budget);
                 if rr.is_err() { return rr; }
                 ret_cols = rr.unwrap()["cols"];
                 ret_rows.push(rr.unwrap()["vals"]);
@@ -1676,14 +1763,28 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         let tbl = catalog.get_table(stmt["table"]);
         if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + stmt["table"] + "' does not exist")); }
         let tcols = tbl.cols();
+        let target_tables = [tbl];
+        if tbl.is_partitioned() {
+            let pr_u = part_mod.part_prune(tbl, stmt["where"], params);
+            target_tables = [];
+            let ui = 0;
+            while ui < len(pr_u["scanned"]) {
+                let ct_u = catalog.get_table(pr_u["scanned"][ui]);
+                if ct_u != null { target_tables.push(ct_u); }
+                ui = ui + 1;
+            }
+        }
         let updated = 0;
         let ret_cols = [];
         let ret_rows = [];
-        let rc = tbl.row_capacity();
+        let ti_u = 0;
+        while ti_u < len(target_tables) {
+        let cur_tbl = target_tables[ti_u];
+        let rc = cur_tbl.row_capacity();
         let s = 0;
         while s < rc {
-            if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
-                let old_r = tbl.row_at(s);
+            if cur_tbl.is_alive(s) and not cur_tbl.is_expired_at(s, now_ms) {
+                let old_r = cur_tbl.row_at(s);
                 let env = ex_make_env_from_row(tbl.name(), tcols, old_r);
                 let hit = true;
                 if stmt["where"] != null {
@@ -1710,7 +1811,7 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                     let si = 0;
                     while si < len(sets) {
                         let s0 = sets[si];
-                        let tc = tbl.col_idx_of(s0["col"]);
+                        let tc = cur_tbl.col_idx_of(s0["col"]);
                         if tc < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + s0["col"] + "' does not exist")); }
                         let ev = ex_eval_expr(s0["expr"], env, params, catalog, planner, session, budget, map());
                         if ev.is_err() { return ev; }
@@ -1719,7 +1820,7 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                         new_r[tc] = cv.unwrap();
                         si = si + 1;
                     }
-                    let vr = ex_validate_row(tbl, new_r, s, catalog, params, planner, session, budget, now_ms);
+                    let vr = ex_validate_row(cur_tbl, new_r, s, catalog, params, planner, session, budget, now_ms);
                     if vr.is_err() { return vr; }
                     if ex_rls_applies(tbl, session, catalog) {
                         let rc_chk = ex_eval_rls_expr(tbl, new_r, "UPDATE", true, params, catalog, planner, session, budget, map());
@@ -1729,12 +1830,12 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                         }
                     }
                     if session.in_tx() {
-                        session.push_undo(map("kind", "update", "table", tbl.name(), "slot", s, "old_row", old_r));
+                        session.push_undo(map("kind", "update", "table", cur_tbl.name(), "slot", s, "old_row", old_r));
                     }
-                    tbl.update_slot(s, new_r, now_ms);
+                    cur_tbl.update_slot(s, new_r, now_ms);
                     updated = updated + 1;
                     if len(stmt["returning"]) > 0 {
-                        let rr = ex_build_returning(stmt["returning"], tbl, new_r, params, catalog, planner, session, budget);
+                        let rr = ex_build_returning(stmt["returning"], cur_tbl, new_r, params, catalog, planner, session, budget);
                         if rr.is_err() { return rr; }
                         ret_cols = rr.unwrap()["cols"];
                         ret_rows.push(rr.unwrap()["vals"]);
@@ -1747,21 +1848,37 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
             }
             s = s + 1;
         }
+        ti_u = ti_u + 1;
+        }
         return ok(map("cols", ret_cols, "rows", ret_rows, "tag", "UPDATE " + string(updated), "fastpath", false));
     }
     if sk == "delete" {
         let tbl = catalog.get_table(stmt["table"]);
         if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + stmt["table"] + "' does not exist")); }
         let tcols = tbl.cols();
+        let target_tables_d = [tbl];
+        if tbl.is_partitioned() {
+            let pr_d = part_mod.part_prune(tbl, stmt["where"], params);
+            target_tables_d = [];
+            let di_p = 0;
+            while di_p < len(pr_d["scanned"]) {
+                let ct_d = catalog.get_table(pr_d["scanned"][di_p]);
+                if ct_d != null { target_tables_d.push(ct_d); }
+                di_p = di_p + 1;
+            }
+        }
         let deleted = 0;
         let ret_cols = [];
         let ret_rows = [];
+        let ti_d = 0;
+        while ti_d < len(target_tables_d) {
+        let cur_d = target_tables_d[ti_d];
         let to_del: list<int> = [];
-        let rc = tbl.row_capacity();
+        let rc = cur_d.row_capacity();
         let s = 0;
         while s < rc {
-            if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
-                let r = tbl.row_at(s);
+            if cur_d.is_alive(s) and not cur_d.is_expired_at(s, now_ms) {
+                let r = cur_d.row_at(s);
                 let env = ex_make_env_from_row(tbl.name(), tcols, r);
                 let hit = true;
                 if stmt["where"] != null {
@@ -1790,19 +1907,21 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         let di = 0;
         while di < len(to_del) {
             let slot = to_del[di];
-            let old_r = tbl.row_at(slot);
+            let old_r = cur_d.row_at(slot);
             if len(stmt["returning"]) > 0 {
-                let rr = ex_build_returning(stmt["returning"], tbl, old_r, params, catalog, planner, session, budget);
+                let rr = ex_build_returning(stmt["returning"], cur_d, old_r, params, catalog, planner, session, budget);
                 if rr.is_err() { return rr; }
                 ret_cols = rr.unwrap()["cols"];
                 ret_rows.push(rr.unwrap()["vals"]);
             }
             if session.in_tx() {
-                session.push_undo(map("kind", "delete", "table", tbl.name(), "old_row", old_r));
+                session.push_undo(map("kind", "delete", "table", cur_d.name(), "old_row", old_r));
             }
-            tbl.delete_slot(slot);
+            cur_d.delete_slot(slot);
             deleted = deleted + 1;
             di = di + 1;
+        }
+        ti_d = ti_d + 1;
         }
         return ok(map("cols", ret_cols, "rows", ret_rows, "tag", "DELETE " + string(deleted), "fastpath", false));
     }

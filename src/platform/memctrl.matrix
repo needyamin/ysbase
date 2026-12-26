@@ -1,0 +1,44 @@
+// src/platform/yamos_memctrl.matrix
+// Cooperative memory-pressure & PSI response policy (Phase 8, p8-t4).
+// Used by Stage 2 YamOS adapter to shrink PageCache and LRU CACHE tables
+// before cgroup OOM kills occur. 100% unit-testable on desktop hosts.
+
+public let PRESSURE_NORMAL = 0;
+public let PRESSURE_WARN = 1;
+public let PRESSURE_HIGH = 2;
+public let PRESSURE_CRITICAL = 3;
+
+public fn memctrl_action_for_level(level: int, psi_mem_some_us: int, psi_io_some_us: int) {
+    let eff_level = level;
+    // Escalate pressure if PSI memory stall exceeds 10 ms or 50 ms
+    if psi_mem_some_us >= 50000 and eff_level < PRESSURE_CRITICAL {
+        eff_level = PRESSURE_CRITICAL;
+    } else if psi_mem_some_us >= 10000 and eff_level < PRESSURE_HIGH {
+        eff_level = PRESSURE_HIGH;
+    }
+    let shrink_pct = 0;
+    let sweep_ttl = false;
+    let force_gc = false;
+    let madvise_drop = false;
+    if eff_level == PRESSURE_WARN {
+        shrink_pct = 25;
+        sweep_ttl = true;
+    } else if eff_level == PRESSURE_HIGH {
+        shrink_pct = 50;
+        sweep_ttl = true;
+        force_gc = true;
+    } else if eff_level >= PRESSURE_CRITICAL {
+        shrink_pct = 75;
+        sweep_ttl = true;
+        force_gc = true;
+        madvise_drop = true;
+    }
+    return map(
+        "effective_level", eff_level,
+        "shrink_pct", shrink_pct,
+        "sweep_ttl", sweep_ttl,
+        "force_gc", force_gc,
+        "madvise_drop", madvise_drop,
+        "psi_io_stall", psi_io_some_us >= 25000
+    );
+}

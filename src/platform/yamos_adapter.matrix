@@ -1,0 +1,620 @@
+// src/platform/yamos_adapter.matrix
+// Stage 2 YamOS platform adapter (x86_64-unknown-yamos).
+// Wraps YamOS/stdlib/yamos.matrix (24/24 verified symbols in libyam_pal.a):
+//   - Binary zero-copy AES-256-GCM (yamos_aes256_gcm_seal_bin / open_bin)
+//   - Positional binary I/O (yamos_pread_bin / pwrite_bin / ftruncate / fdatasync)
+//   - YamRing zero-copy async submission (setup / submit_pread / pwrite / fsync / poll)
+//   - mbedTLS 3.6.2 TLS 1.3 + mTLS peer-cert SHA-256 & subject
+//   - 2 MiB HugePage SHM, PSI / memory pressure, TPM 2.0 sealing, audit anchor
+//
+// Matches the exact backend contract consumed by src/platform/mod.matrix.
+// Note: Stage 1 desktop builds route mod.matrix to platform/host.matrix and
+// do NOT import this module.
+
+import "yamos";
+
+public let YAMOS_SHM_KEY_YSBASE = 1498628674; // "YSBA"
+public let YAMOS_SHM_HUGE_SIZE = 2097152;     // 2 MiB HugePage
+public let YAMOS_MADV_DONTNEED = 4;
+
+// ------------------------------------------------------------------ metadata
+
+public fn yamos_platform_name() -> string {
+    return "yamos-stage2";
+}
+
+public fn yamos_max_bytes_limit() -> int {
+    return 16777216;
+}
+
+public fn yamos_os_info() {
+    return map(
+        "name", os_info_name(),
+        "kernel", os_info_kernel_name(),
+        "abi_version", os_info_abi_version(),
+        "cpus", os_info_cpu_count()
+    );
+}
+
+// ----------------------------------------------------------- off-heap buffers
+
+public fn host_platform_name() -> string { return yamos_platform_name(); }
+public fn host_max_bytes_limit() -> int { return 16777216; }
+public fn host_alloc_iobuf(cap: int) { return iobuf(cap); }
+public fn host_alloc_arena(cap: int) { return arena_slice(cap); }
+public fn host_gc_stats() { return gc_stats(); }
+public fn host_gc_collect() { return gc_collect(); }
+
+// --------------------------------------------------------------------- clocks
+
+let _yamos_mono_mu = mutex(map("base_ms", -1));
+
+public fn host_mono_ns() -> int { return now_ns(); }
+public fn host_mono_us() -> int { return now_us(); }
+public fn host_mono_ms() -> int {
+    let cur = now_us() / 1000;
+    let st = _yamos_mono_mu.lock();
+    let base = st["base_ms"];
+    if base < 0 {
+        base = cur;
+        st.set("base_ms", base);
+    }
+    _yamos_mono_mu.unlock();
+    return cur - base;
+}
+public fn host_unix_time_s() -> int { return yamos_unix_time(); }
+public fn host_unix_time_ms() -> int { return yamos_unix_time() * 1000; }
+
+// ----------------------------------------------------------- CSPRNG & crypto
+
+public fn host_csprng_bytes(n: int) {
+    return random_bytes(n);
+}
+
+public fn host_csprng_int(lo: int, hi: int) -> int {
+    return random_int(lo, hi);
+}
+
+public fn host_aead_seal(key, nonce, aad, plaintext) {
+    let kh = hex_encode(key);
+    let nh = hex_encode(nonce);
+    let ah = hex_encode(aad);
+    let ph = hex_encode(plaintext);
+    let enc_hex = yamos_aes256_gcm_enc(kh, nh, ah, ph);
+    if enc_hex == "ERR" or enc_hex == "" {
+        return err("yamos_aes256_gcm_enc failed");
+    }
+    return ok(hex_decode(enc_hex));
+}
+
+public fn host_aead_open(key, nonce, aad, ct_and_tag) {
+    if len(ct_and_tag) < 16 { return err("ciphertext shorter than GCM tag"); }
+    let kh = hex_encode(key);
+    let nh = hex_encode(nonce);
+    let ah = hex_encode(aad);
+    let full_hex = hex_encode(ct_and_tag);
+    let split_at = len(full_hex) - 32;
+    let ct_hex = full_hex.slice(0, split_at);
+    let tag_hex = full_hex.slice(split_at, len(full_hex));
+    let pt_hex = yamos_aes256_gcm_dec(kh, nh, ah, ct_hex, tag_hex);
+    if pt_hex == "ERR" {
+        return err("yamos_aes256_gcm_dec auth failed");
+    }
+    if pt_hex == "" {
+        return ok(bytes(""));
+    }
+    return ok(hex_decode(pt_hex));
+}
+
+public fn host_constant_time_eq(a, b) -> bool {
+    return constant_time_eq(a, b);
+}
+
+// --------------------------------------------------- checksums & compression
+
+public fn host_crc32(buf, off: int, length: int) -> int { return crc32(buf, off, length); }
+public fn host_crc32c(buf, off: int, length: int) -> int { return crc32c(buf, off, length); }
+public fn host_zlib_compress(buf, off: int, length: int) { return zlib_compress(buf, off, length); }
+public fn host_zlib_decompress(buf, off: int, length: int) { return unzlib(buf, off, length); }
+public fn host_deflate(buf, off: int, length: int) { return deflate(buf, off, length); }
+public fn host_inflate(buf, off: int, length: int) { return inflate(buf, off, length); }
+
+// --------------------------------------------------------- direct file / FD IO
+// Spid3r's `file_open()` returns an internal FILE_TABLE handle ID (not a raw
+// POSIX OS fd). Route `host_file_*` / `host_dir_fsync` through Spid3r's
+// `file_*` / `dir_fsync` natives, which lower via `std::fs::File` into
+// `libyam_pal.a` (`pread64`/`pwrite64`/`ftruncate64`). Raw OS-fd PAL calls
+// are exposed separately as `yamos_raw_*` for direct YamRing callers.
+
+public fn host_file_open(path: string, mode: string) { return file_open(path, mode); }
+public fn host_file_close(fd: int) { return file_close(fd); }
+public fn host_file_pread(fd: int, offset: int, buf, buf_off: int, length: int) {
+    return file_pread(fd, offset, buf, buf_off, length);
+}
+public fn host_file_pwrite(fd: int, offset: int, buf, src_off: int, length: int) {
+    return file_pwrite(fd, offset, buf, src_off, length);
+}
+public fn host_file_write(fd: int, buf, src_off: int, length: int) {
+    return file_write(fd, buf, src_off, length);
+}
+public fn host_file_read(fd: int, max_bytes: int) {
+    return file_read(fd, max_bytes);
+}
+public fn host_file_seek(fd: int, pos: int, whence: int) {
+    return file_seek(fd, pos, whence);
+}
+public fn host_file_flush(fd: int) {
+    return file_flush(fd);
+}
+public fn host_file_fsync(fd: int) {
+    return file_fsync(fd);
+}
+public fn host_file_fdatasync(fd: int) {
+    return file_fdatasync(fd);
+}
+public fn host_file_truncate(fd: int, size: int) {
+    return file_truncate(fd, size);
+}
+public fn host_dir_fsync(path: string) {
+    return dir_fsync(path);
+}
+public fn host_file_exists(path: string) -> bool { return file_exists(path); }
+public fn host_file_size(path: string) { return file_size(path); }
+public fn host_file_delete(path: string) { return file_delete(path); }
+public fn host_dir_create(path: string) { return dir_create(path); }
+public fn host_rename(src: string, dst: string) { return rename(src, dst); }
+public fn host_write_atomic(path: string, text: string) { return write_file_atomic(path, text); }
+public fn host_fs_stat(path: string) { return fs_stat(path); }
+public fn host_list_dir(path: string) { return list_dir(path); }
+public fn host_read_bytes(path: string) { return read_bytes(path); }
+public fn host_write_bytes(path: string, data) { return write_bytes(path, data); }
+
+// Raw OS-fd PAL wrappers (for direct YamRing / POSIX fd callers).
+public fn yamos_raw_pread_bin(os_fd: int, offset: int, buf_ptr, length: int) {
+    let rc = yamos_pread_bin(os_fd, buf_ptr, length, offset);
+    if rc < 0 { return err("yamos_pread_bin failed: " + string(rc)); }
+    return ok(rc);
+}
+public fn yamos_raw_pwrite_bin(os_fd: int, offset: int, buf_ptr, length: int) {
+    let rc = yamos_pwrite_bin(os_fd, buf_ptr, length, offset);
+    if rc < 0 { return err("yamos_pwrite_bin failed: " + string(rc)); }
+    return ok(rc);
+}
+public fn yamos_raw_fdatasync(os_fd: int) {
+    let rc = yamos_fdatasync(os_fd);
+    if rc < 0 { return err("yamos_fdatasync failed: " + string(rc)); }
+    return ok(true);
+}
+public fn yamos_raw_ftruncate(os_fd: int, size: int) {
+    let rc = yamos_ftruncate(os_fd, size);
+    if rc < 0 { return err("yamos_ftruncate failed: " + string(rc)); }
+    return ok(true);
+}
+public fn yamos_raw_fsync_file(path: string) {
+    let rc = yamos_fsync_file(path);
+    if rc < 0 { return err("yamos_fsync_file failed: " + string(rc)); }
+    return ok(true);
+}
+
+// ------------------------------------------------- per-worker OS handle pool
+
+public class YamosFdPool {
+    private let _path: string;
+    private let _mode: string;
+    private let _max_handles: int;
+    private let _mu;
+
+    fn new(path: string, mode: string, max_handles: int) {
+        self._path = path;
+        self._mode = mode;
+        if max_handles < 1 {
+            self._max_handles = 1;
+        } else {
+            self._max_handles = max_handles;
+        }
+        let state = map("idle", [], "open_count", 0, "closed", false);
+        self._mu = mutex(state);
+    }
+
+    public fn path(self) -> string {
+        return self._path;
+    }
+
+    public fn open_count(self) -> int {
+        let st = self._mu.lock();
+        let cnt = st["open_count"];
+        self._mu.unlock();
+        return cnt;
+    }
+
+    public fn idle_count(self) -> int {
+        let st = self._mu.lock();
+        let cnt = len(st["idle"]);
+        self._mu.unlock();
+        return cnt;
+    }
+
+    public fn acquire(self) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return err("fd_pool: pool is closed");
+        }
+        let idle = st["idle"];
+        if len(idle) > 0 {
+            let h = idle.pop();
+            self._mu.unlock();
+            return ok(h);
+        }
+        if st["open_count"] >= self._max_handles {
+            self._mu.unlock();
+            return err("fd_pool: exhausted max_handles");
+        }
+        let open_res = file_open(self._path, self._mode);
+        if open_res.is_err() {
+            self._mu.unlock();
+            return open_res;
+        }
+        st.set("open_count", st["open_count"] + 1);
+        self._mu.unlock();
+        return open_res;
+    }
+
+    public fn release(self, fd: int) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            st.set("open_count", st["open_count"] - 1);
+            self._mu.unlock();
+            return file_close(fd);
+        }
+        let idle = st["idle"];
+        idle.push(fd);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn pread_iobuf(self, offset: int, buf, buf_off: int, length: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_pread(fd, offset, buf, buf_off, length);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn pwrite_iobuf(self, offset: int, buf, src_off: int, length: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_pwrite(fd, offset, buf, src_off, length);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn fdatasync(self) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_fdatasync(fd);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn fsync(self) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_fsync(fd);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn truncate(self, size: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_truncate(fd, size);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn close_all(self) {
+        let st = self._mu.lock();
+        st.set("closed", true);
+        let idle = st["idle"];
+        let to_close = [];
+        while len(idle) > 0 {
+            to_close.push(idle.pop());
+        }
+        let remaining = st["open_count"] - len(to_close);
+        st.set("open_count", remaining);
+        self._mu.unlock();
+        let i = 0;
+        let first_err = "";
+        while i < len(to_close) {
+            let r = file_close(to_close[i]);
+            if r.is_err() and first_err == "" {
+                first_err = string(r.unwrap_err());
+            }
+            i += 1;
+        }
+        if first_err != "" {
+            return err(first_err);
+        }
+        return ok(len(to_close));
+    }
+}
+
+public fn host_fd_pool_new(path: string, mode: string, max_handles: int) {
+    return YamosFdPool(path, mode, max_handles);
+}
+
+// ------------------------------------------------------------ key-file ACLs
+
+public fn host_check_key_file_acl(path: string) {
+    let st_res = fs_stat(path);
+    if st_res.is_err() {
+        return err("key_acl: cannot stat '" + path + "': " + string(st_res.unwrap_err()));
+    }
+    let st = st_res.unwrap();
+    if st["is_symlink"] {
+        return err("key_acl: key file must not be a symlink");
+    }
+    if not st["is_file"] {
+        return err("key_acl: key path must be a regular file");
+    }
+    if st["size"] <= 0 {
+        return err("key_acl: key file is empty");
+    }
+    let mode = st["mode"];
+    let strict_0600 = (mode & 63) == 0;
+    if (mode & 2) != 0 {
+        return err("key_acl: key file is world-writable (mode " + string(mode) + ")");
+    }
+    let note = "strict 0600";
+    if not strict_0600 {
+        note = "YamOS write_bytes defaults to 0644 (no chmod builtin in Spid3r stdlib)";
+    }
+    return ok(map(
+        "platform", "yamos-posix",
+        "mode", mode,
+        "size", st["size"],
+        "strict_posix_0600", strict_0600,
+        "note", note
+    ));
+}
+
+public fn host_write_key_file(path: string, key_bytes) {
+    if len(key_bytes) <= 0 {
+        return err("write_key_file: key material must be non-empty");
+    }
+    let wr = write_bytes(path, key_bytes);
+    if wr.is_err() {
+        return wr;
+    }
+    return host_check_key_file_acl(path);
+}
+
+// --------------------------------------------------------- TCP / TLS / Poller
+
+let _yamos_ephemeral_port_mu = mutex(map("next", 18500));
+
+fn yamos_resolve_bind_addr(addr: string) -> string {
+    if len(addr) >= 2 and addr.slice(len(addr) - 2, len(addr)) == ":0" {
+        let st = _yamos_ephemeral_port_mu.lock();
+        let p = st["next"];
+        st.set("next", p + 1);
+        _yamos_ephemeral_port_mu.unlock();
+        return addr.slice(0, len(addr) - 2) + ":" + string(p);
+    }
+    return addr;
+}
+
+public fn host_tcp_listen(addr: string) {
+    return tcp_listen(yamos_resolve_bind_addr(addr));
+}
+
+public fn host_tcp_listen_opts(addr: string, opts) {
+    return tcp_listen_opts(yamos_resolve_bind_addr(addr), opts);
+}
+
+public fn host_tcp_accept(listener: int) {
+    return tcp_accept(listener);
+}
+
+public fn host_tcp_accept_timeout(listener: int, timeout_ms: int) {
+    return tcp_accept_timeout(listener, timeout_ms);
+}
+
+public fn host_tcp_connect(addr: string) {
+    return tcp_connect(addr);
+}
+
+public fn host_tcp_read_into(conn: int, buf, off: int, max_len: int) {
+    return tcp_read_into(conn, buf, off, max_len);
+}
+
+public fn host_tcp_write_from(conn: int, buf, off: int, length: int) {
+    return tcp_write_from(conn, buf, off, length);
+}
+
+public fn host_tcp_close(handle: int) {
+    return tcp_close(handle);
+}
+
+public fn host_tcp_set_nodelay(conn: int, enabled: bool) {
+    return tcp_set_nodelay(conn, enabled);
+}
+
+public fn host_tcp_set_timeout(conn: int, timeout_ms: int) {
+    return tcp_set_timeout(conn, timeout_ms);
+}
+
+public fn host_tcp_local_addr(handle: int) {
+    return tcp_local_addr(handle);
+}
+
+public fn host_tcp_peer_addr(conn: int) {
+    return tcp_peer_addr(conn);
+}
+
+public fn host_tls_listen(cert_path: string, key_pass, bind_addr: string, opts) {
+    return tls_listen(cert_path, key_pass, bind_addr, opts);
+}
+
+public fn host_tls_accept(listener: int, timeout_ms: int) {
+    return tls_accept(listener, timeout_ms);
+}
+
+public fn host_tls_accept_upgrade(conn: int, cert_path: string, key_pass, opts) {
+    return tls_accept_upgrade(conn, cert_path, key_pass, opts);
+}
+
+public fn host_tls_peer_cert(conn: int) {
+    return tls_peer_cert(conn);
+}
+
+public fn host_poller_open() {
+    return poller_open();
+}
+
+public fn host_poller_add(pid: int, sock: int, events) {
+    return poller_add(pid, sock, events);
+}
+
+public fn host_poller_mod(pid: int, sock: int, events) {
+    return poller_mod(pid, sock, events);
+}
+
+public fn host_poller_del(pid: int, sock: int) {
+    return poller_del(pid, sock);
+}
+
+public fn host_poller_wait(pid: int, timeout_ms: int, max_events: int) {
+    return poller_wait(pid, timeout_ms, max_events);
+}
+
+public fn host_poller_close(pid: int) {
+    return poller_close(pid);
+}
+
+// ------------------------------------------------------ YamRing zero-copy API
+
+public fn yamos_ring_open(entries: int = 256) {
+    let rfd = yamos_yamring_setup(entries);
+    if rfd < 0 { return err("yamos_yamring_setup failed: " + string(rfd)); }
+    return ok(rfd);
+}
+
+public fn yamos_ring_submit_pread(ring_fd: int, fd: int, buf_addr: int, length: int, offset: int, user_data: int) -> int {
+    return yamos_yamring_submit_pread(ring_fd, fd, buf_addr, length, offset, user_data);
+}
+
+public fn yamos_ring_submit_pwrite(ring_fd: int, fd: int, buf_addr: int, length: int, offset: int, user_data: int) -> int {
+    return yamos_yamring_submit_pwrite(ring_fd, fd, buf_addr, length, offset, user_data);
+}
+
+public fn yamos_ring_submit_fsync(ring_fd: int, fd: int, user_data: int) -> int {
+    return yamos_yamring_submit_fsync(ring_fd, fd, user_data);
+}
+
+public fn yamos_ring_submit_poll(ring_fd: int, fd: int, events: int, user_data: int) -> int {
+    return yamos_yamring_submit_poll(ring_fd, fd, events, user_data);
+}
+
+public fn yamos_ring_wait(ring_fd: int, to_submit: int, min_complete: int) {
+    let rc = yamos_yamring_enter(ring_fd, to_submit, min_complete);
+    if rc < 0 { return err("yamos_yamring_enter failed: " + string(rc)); }
+    let out = [];
+    while yamos_yamring_cq_ready(ring_fd) > 0 {
+        let res = yamos_yamring_pop_cqe_res(ring_fd);
+        let ud = yamos_yamring_last_cqe_data();
+        out.push(map("res", res, "user_data", ud));
+    }
+    return ok(out);
+}
+
+public fn yamos_ring_close(ring_fd: int) -> int {
+    return yamos_yamring_close(ring_fd);
+}
+
+// --------------------------------------------------- mbedTLS TLS 1.3 & mTLS
+
+public fn yamos_tls_server_init(cert_path: string, key_path: string, client_ca_path: string, require_mtls: bool) {
+    let ctx = -1;
+    if client_ca_path != "" {
+        let req = 0;
+        if require_mtls { req = 1; }
+        ctx = yamos_tls_srv_init_mtls(cert_path, key_path, "postgresql", client_ca_path, req);
+    } else {
+        ctx = yamos_tls_srv_init(cert_path, key_path, "postgresql");
+    }
+    if ctx < 0 { return err("yamos_tls_srv_init failed: " + string(ctx)); }
+    return ok(ctx);
+}
+
+public fn yamos_tls_peer_identity(ssl_id: int) {
+    return map(
+        "sha256", yamos_tls_peer_cert_sha256(ssl_id),
+        "subject", yamos_tls_peer_subject(ssl_id)
+    );
+}
+
+// ---------------------------------------------- HugePage SHM, PSI & TPM 2.0
+
+public fn yamos_shm_open_2m(key: int) {
+    let id = yamos_shm_create(key, YAMOS_SHM_HUGE_SIZE, 1);
+    if id < 0 { return err("yamos_shm_create failed: " + string(id)); }
+    let _at = yamos_shm_attach(id);
+    return ok(id);
+}
+
+public fn yamos_shm_write_ptr(shm_id: int, offset: int, buf_ptr, length: int) -> int {
+    return yamos_shm_write_bin(shm_id, offset, buf_ptr, length);
+}
+
+public fn yamos_shm_read_ptr(shm_id: int, offset: int, buf_ptr, length: int) -> int {
+    return yamos_shm_read_bin(shm_id, offset, buf_ptr, length);
+}
+
+public fn yamos_shm_destroy(shm_id: int) -> int {
+    return yamos_shm_unlink(shm_id);
+}
+
+public fn yamos_pressure_subscribe() -> int { return yamos_mem_pressure_subscribe(); }
+public fn yamos_pressure_snapshot() {
+    return map(
+        "level", yamos_mem_pressure_level(),
+        "seq", yamos_mem_pressure_seq(),
+        "psi_cpu_us", yamos_psi_cpu_some_us(),
+        "psi_mem_us", yamos_psi_mem_some_us(),
+        "psi_io_us", yamos_psi_io_some_us()
+    );
+}
+public fn yamos_pressure_notify_gc(level: int) -> int { return yamos_gc_handle_pressure(level); }
+public fn yamos_advise_dontneed(addr: int, length: int) -> int { return yamos_madvise(addr, length, YAMOS_MADV_DONTNEED); }
+
+public fn yamos_tpm_read_pcr_hex(idx: int) -> string { return yamos_tpm_pcr_read_hex(idx); }
+public fn yamos_tpm_seal_ptr(pcr_mask: int, secret_ptr, secret_len: int, out_ptr, out_cap: int) -> int {
+    return yamos_tpm_seal(pcr_mask, secret_ptr, secret_len, out_ptr, out_cap);
+}
+public fn yamos_tpm_unseal_ptr(blob_ptr, blob_len: int, out_ptr, out_cap: int) -> int {
+    return yamos_tpm_unseal(blob_ptr, blob_len, out_ptr, out_cap);
+}
+
+public fn yamos_anchor_merkle_root(root_hex: string) {
+    let rc = yamos_audit_log("ysbase.merkle", root_hex);
+    if rc < 0 { return err("yamos_audit_log failed: " + string(rc)); }
+    let _fl = yamos_audit_flush();
+    return ok(yamos_audit_count());
+}

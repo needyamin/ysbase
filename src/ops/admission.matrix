@@ -1,0 +1,143 @@
+// src/ops/admission.matrix
+// Admission control & backpressure shedding (Phase 7, p7-t2).
+// Enforces:
+//   - Global connection cap (SQLSTATE 53300)
+//   - Active query queue depth limit (SQLSTATE 53300)
+//   - Per-tenant QPS rolling 1-second window quota (SQLSTATE 53300)
+//   - Per-tenant memory quota (SQLSTATE 53200)
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+public class AdmissionController {
+    private let _max_conns: int;
+    private let _max_queue_depth: int;
+    private let _tenant_max_qps: int;
+    private let _tenant_max_mem_bytes: int;
+
+    private let _active_conns;
+    private let _active_queries;
+    private let _admitted_queries;
+    private let _rejected_conn_cap;
+    private let _rejected_queue_depth;
+    private let _rejected_tenant_qps;
+    private let _rejected_tenant_mem;
+    private let _tenant_mu;
+
+    fn new(max_conns: int, max_queue_depth: int, tenant_max_qps: int, tenant_max_mem_bytes: int) {
+        self._max_conns = max_conns;
+        self._max_queue_depth = max_queue_depth;
+        self._tenant_max_qps = tenant_max_qps;
+        self._tenant_max_mem_bytes = tenant_max_mem_bytes;
+
+        self._active_conns = atomic_int(0);
+        self._active_queries = atomic_int(0);
+        self._admitted_queries = atomic_int(0);
+        self._rejected_conn_cap = atomic_int(0);
+        self._rejected_queue_depth = atomic_int(0);
+        self._rejected_tenant_qps = atomic_int(0);
+        self._rejected_tenant_mem = atomic_int(0);
+        self._tenant_mu = mutex(map());
+    }
+
+    public fn try_acquire_conn(self) {
+        let cur = self._active_conns.fetch_add(1) + 1;
+        if self._max_conns > 0 and cur > self._max_conns {
+            let _d = self._active_conns.fetch_sub(1);
+            let _r = self._rejected_conn_cap.fetch_add(1);
+            return err(sqlerr.sql_err("53300", "too_many_connections: global connection cap (" + string(self._max_conns) + ") exceeded"));
+        }
+        return ok(true);
+    }
+
+    public fn release_conn(self) {
+        let prev = self._active_conns.fetch_sub(1);
+        if prev <= 0 {
+            self._active_conns.store(0);
+        }
+    }
+
+    public fn try_admit_query(self, tenant_id: string, est_mem_bytes: int) {
+        let aq = self._active_queries.fetch_add(1) + 1;
+        if self._max_queue_depth > 0 and aq > self._max_queue_depth {
+            let _d = self._active_queries.fetch_sub(1);
+            let _r = self._rejected_queue_depth.fetch_add(1);
+            return err(sqlerr.sql_err("53300", "too_many_connections: query queue depth limit (" + string(self._max_queue_depth) + ") exceeded"));
+        }
+
+        let tid = tenant_id.trim().lower();
+        if tid == "" { tid = "__default__"; }
+        let now_s = platform.unix_time_s();
+        let reject_msg = "";
+
+        let tm = self._tenant_mu.lock();
+        let st = null;
+        if tm.has(tid) {
+            st = tm[tid];
+        } else {
+            st = map("win_sec", now_s, "qps", 0, "mem", 0);
+            tm.set(tid, st);
+        }
+        if int(st["win_sec"]) != now_s {
+            st.set("win_sec", now_s);
+            st.set("qps", 0);
+        }
+        let next_qps = int(st["qps"]) + 1;
+        let next_mem = int(st["mem"]) + est_mem_bytes;
+
+        if self._tenant_max_qps > 0 and next_qps > self._tenant_max_qps {
+            reject_msg = sqlerr.sql_err("53300", "too_many_connections: tenant '" + tid + "' QPS quota (" + string(self._tenant_max_qps) + "/s) exceeded");
+            let _rq = self._rejected_tenant_qps.fetch_add(1);
+        } else if self._tenant_max_mem_bytes > 0 and next_mem > self._tenant_max_mem_bytes {
+            reject_msg = sqlerr.sql_err("53200", "out_of_memory: tenant '" + tid + "' memory quota (" + string(self._tenant_max_mem_bytes) + " bytes) exceeded");
+            let _rm = self._rejected_tenant_mem.fetch_add(1);
+        } else {
+            st.set("qps", next_qps);
+            st.set("mem", next_mem);
+        }
+        self._tenant_mu.unlock();
+
+        if reject_msg != "" {
+            let _d2 = self._active_queries.fetch_sub(1);
+            return err(reject_msg);
+        }
+        let _ad = self._admitted_queries.fetch_add(1);
+        return ok(true);
+    }
+
+    public fn release_query(self, tenant_id: string, est_mem_bytes: int) {
+        let prev = self._active_queries.fetch_sub(1);
+        if prev <= 0 { self._active_queries.store(0); }
+
+        let tid = tenant_id.trim().lower();
+        if tid == "" { tid = "__default__"; }
+        let tm = self._tenant_mu.lock();
+        if tm.has(tid) {
+            let st = tm[tid];
+            let nm = int(st["mem"]) - est_mem_bytes;
+            if nm < 0 { nm = 0; }
+            st.set("mem", nm);
+        }
+        self._tenant_mu.unlock();
+    }
+
+    public fn snapshot(self) {
+        return map(
+            "max_conns", self._max_conns,
+            "max_queue_depth", self._max_queue_depth,
+            "tenant_max_qps", self._tenant_max_qps,
+            "tenant_max_mem_bytes", self._tenant_max_mem_bytes,
+            "active_conns", self._active_conns.load(),
+            "active_queries", self._active_queries.load(),
+            "admitted_queries", self._admitted_queries.load(),
+            "rejected_conn_cap", self._rejected_conn_cap.load(),
+            "rejected_queue_depth", self._rejected_queue_depth.load(),
+            "rejected_tenant_qps", self._rejected_tenant_qps.load(),
+            "rejected_tenant_mem", self._rejected_tenant_mem.load()
+        );
+    }
+}
+
+public fn admission_controller_new(max_conns: int, max_queue_depth: int, tenant_max_qps: int, tenant_max_mem_bytes: int) {
+    return AdmissionController(max_conns, max_queue_depth, tenant_max_qps, tenant_max_mem_bytes);
+}

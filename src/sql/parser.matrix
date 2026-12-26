@@ -670,6 +670,107 @@ class Parser {
         let tr = self.parse_table_ref();
         if tr.is_err() { return tr; }
         let tname = tr.unwrap()["table"];
+
+        // Declarative partition child:
+        //   CREATE TABLE [IF NOT EXISTS] child PARTITION OF parent FOR VALUES FROM (lo) TO (hi) [MODE ...] [TTL ...]
+        //   CREATE TABLE [IF NOT EXISTS] child PARTITION OF parent FOR VALUES WITH (MODULUS m, REMAINDER r) [MODE ...] [TTL ...]
+        if self.eat_kw("PARTITION") {
+            let _ok = self.expect_kw("OF");
+            if _ok.is_err() { return _ok; }
+            let ptr = self.parse_table_ref();
+            if ptr.is_err() { return ptr; }
+            let parent_name = ptr.unwrap()["table"];
+            let _fk = self.expect_kw("FOR");
+            if _fk.is_err() { return _fk; }
+            let _vk = self.expect_kw("VALUES");
+            if _vk.is_err() { return _vk; }
+            let bound = null;
+            if self.eat_kw("FROM") {
+                let _lp1 = self.expect_sym("(");
+                if _lp1.is_err() { return _lp1; }
+                let lo_r = self.parse_unary();
+                if lo_r.is_err() { return lo_r; }
+                let _rp1 = self.expect_sym(")");
+                if _rp1.is_err() { return _rp1; }
+                let _tk = self.expect_kw("TO");
+                if _tk.is_err() { return _tk; }
+                let _lp2 = self.expect_sym("(");
+                if _lp2.is_err() { return _lp2; }
+                let hi_r = self.parse_unary();
+                if hi_r.is_err() { return hi_r; }
+                let _rp2 = self.expect_sym(")");
+                if _rp2.is_err() { return _rp2; }
+                let lo_e = lo_r.unwrap();
+                let hi_e = hi_r.unwrap();
+                let lo_v = null;
+                let hi_v = null;
+                if lo_e["node"] == "lit" { lo_v = lo_e["val"]; }
+                else if lo_e["node"] == "unary" and lo_e["op"] == "-" and lo_e["expr"]["node"] == "lit" { lo_v = 0 - lo_e["expr"]["val"]; }
+                if hi_e["node"] == "lit" { hi_v = hi_e["val"]; }
+                else if hi_e["node"] == "unary" and hi_e["op"] == "-" and hi_e["expr"]["node"] == "lit" { hi_v = 0 - hi_e["expr"]["val"]; }
+                if lo_v == null or hi_v == null {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "RANGE partition bounds must be literal values"));
+                }
+                bound = map("strategy", "RANGE", "from", lo_v, "to", hi_v);
+            } else if self.eat_kw("WITH") {
+                let _lp = self.expect_sym("(");
+                if _lp.is_err() { return _lp; }
+                let mod_v = 0;
+                let rem_v = -1;
+                while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                    if self.eat_kw("MODULUS") {
+                        let mt = self.advance();
+                        mod_v = int(mt["val"]);
+                    } else if self.eat_kw("REMAINDER") {
+                        let rt = self.advance();
+                        rem_v = int(rt["val"]);
+                    } else {
+                        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected MODULUS or REMAINDER in HASH partition spec"));
+                    }
+                    if not self.eat_sym(",") { break; }
+                }
+                let _rp = self.expect_sym(")");
+                if _rp.is_err() { return _rp; }
+                if mod_v <= 0 or rem_v < 0 or rem_v >= mod_v {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "invalid HASH partition MODULUS/REMAINDER"));
+                }
+                bound = map("strategy", "HASH", "modulus", mod_v, "remainder", rem_v);
+            } else {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected FROM or WITH after FOR VALUES"));
+            }
+            let p_mode = "";
+            let p_ttl_ms = -1;
+            while self.is_kw("MODE") or self.is_kw("TTL") {
+                if self.eat_kw("MODE") {
+                    let mt2 = self.advance();
+                    p_mode = mt2["val"].upper();
+                } else if self.eat_kw("TTL") {
+                    let amt_t = self.advance();
+                    let amt = int(amt_t["val"]);
+                    let unit = "s";
+                    let nt = self.peek();
+                    if nt["kind"] == "IDENT" or nt["kind"] == "KW" {
+                        let uv = nt["val"].lower();
+                        if uv == "ms" or uv == "s" or uv == "m" or uv == "h" or uv == "d" { unit = self.advance()["val"]; }
+                    }
+                    let tr2 = sqltypes.parse_ttl_ms(amt, unit);
+                    if tr2.is_err() { return tr2; }
+                    p_ttl_ms = tr2.unwrap();
+                }
+            }
+            return ok(map(
+                "stmt", "create_table",
+                "table", tname,
+                "if_not_exists", if_not_exists,
+                "partition_of", parent_name,
+                "bound", bound,
+                "mode", p_mode,
+                "ttl_ms", p_ttl_ms,
+                "cols", [],
+                "constraints", []
+            ));
+        }
+
         let lp = self.expect_sym("(");
         if lp.is_err() { return lp; }
 
@@ -764,11 +865,27 @@ class Parser {
         let rp = self.expect_sym(")");
         if rp.is_err() { return rp; }
 
-        // YSBASE table durability mode & TTL extensions
+        // YSBASE declarative partitioning + durability mode & TTL extensions
         let mode = "STRICT";
         let ttl_ms = 0;
-        while self.is_kw("MODE") or self.is_kw("TTL") {
-            if self.eat_kw("MODE") {
+        let partition_by = null;
+        while self.is_kw("PARTITION") or self.is_kw("MODE") or self.is_kw("TTL") {
+            if self.eat_kw("PARTITION") {
+                let _bk = self.expect_kw("BY");
+                if _bk.is_err() { return _bk; }
+                let st_tok = self.advance();
+                let st_up = string(st_tok["val"]).upper();
+                if st_up != "RANGE" and st_up != "HASH" {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported PARTITION BY strategy '" + st_up + "' (expected RANGE or HASH)"));
+                }
+                let pcols_r = self.parse_ident_list_parens();
+                if pcols_r.is_err() { return pcols_r; }
+                let pcols = pcols_r.unwrap();
+                if len(pcols) != 1 {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "PARTITION BY requires a single key column"));
+                }
+                partition_by = map("strategy", st_up, "col", pcols[0]);
+            } else if self.eat_kw("MODE") {
                 let mt = self.advance();
                 let mv = mt["val"].upper();
                 if mv != "STRICT" and mv != "TURBO" and mv != "CACHE" {
@@ -802,7 +919,8 @@ class Parser {
             "cols", cols,
             "constraints", table_constraints,
             "mode", mode,
-            "ttl_ms", ttl_ms
+            "ttl_ms", ttl_ms,
+            "partition_by", partition_by
         ));
     }
 
@@ -1203,6 +1321,13 @@ class Parser {
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
                 return ok(map("stmt", "alter_table", "table", tname, "action", "drop_column", "col", cnr.unwrap()));
+            }
+            if self.eat_kw("DETACH") {
+                let _pk = self.expect_kw("PARTITION");
+                if _pk.is_err() { return _pk; }
+                let ctr = self.parse_table_ref();
+                if ctr.is_err() { return ctr; }
+                return ok(map("stmt", "alter_table", "table", tname, "action", "detach_partition", "partition", ctr.unwrap()["table"]));
             }
             if self.eat_kw("RENAME") {
                 let _to = self.expect_kw("TO");

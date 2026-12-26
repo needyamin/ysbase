@@ -41,7 +41,8 @@ fn lx_is_keyword(up: string) -> bool {
         "CAST", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "CHARACTER", "DOUBLE", "CURRENT_TIMESTAMP",
         "ROLE", "LOGIN", "NOLOGIN", "PASSWORD", "CONNECTION", "GRANT", "REVOKE", "SCHEMA",
         "USAGE", "PUBLIC", "ENABLE", "DISABLE", "FORCE", "NO", "ROW", "LEVEL", "SECURITY",
-        "POLICY", "FOR", "USING", "PRIVILEGES", "FROM"
+        "POLICY", "FOR", "USING", "PRIVILEGES", "FROM",
+        "PARTITION", "RANGE", "HASH", "OF", "MODULUS", "REMAINDER", "DETACH", "ATTACH"
     ];
     let i = 0;
     while i < len(kws) {

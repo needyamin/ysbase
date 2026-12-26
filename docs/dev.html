@@ -1,0 +1,1155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YSBASE Developer Documentation</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/ysbase-icon.svg">
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --panel: #ffffff;
+      --sidebar: #f0f3f8;
+      --surface: #f8fafc;
+      --hover: #e9eef6;
+      --border: #dfe5ee;
+      --border-sub: #edf1f7;
+      --text: #0f172a;
+      --text-soft: #334155;
+      --muted: #64748b;
+      --accent: #1d4ed8;
+      --accent-bright: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.10);
+      --cyan: #0284c7;
+      --ok: #15803d;
+      --ok-bg: rgba(21, 128, 61, 0.10);
+      --ok-bd: rgba(21, 128, 61, 0.25);
+      --warn: #b45309;
+      --warn-bg: rgba(180, 83, 9, 0.10);
+      --warn-bd: rgba(180, 83, 9, 0.28);
+      --err: #b91c1c;
+      --err-bg: rgba(185, 28, 28, 0.08);
+      --err-bd: rgba(185, 28, 28, 0.26);
+      --code-bg: #0f172a;
+      --code-fg: #e2e8f0;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+      --radius: 10px;
+      --radius-sm: 7px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sidebar-w: 272px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0b0f17;
+        --panel: #121824;
+        --sidebar: #0e131d;
+        --surface: #161d2b;
+        --hover: #1d2638;
+        --border: #232d40;
+        --border-sub: #1c2435;
+        --text: #e6ecf5;
+        --text-soft: #c0cadb;
+        --muted: #8694ab;
+        --accent: #60a5fa;
+        --accent-bright: #4f94f8;
+        --accent-soft: rgba(96, 165, 250, 0.14);
+        --cyan: #38bdf8;
+        --ok: #34d399;
+        --ok-bg: rgba(52, 211, 153, 0.12);
+        --ok-bd: rgba(52, 211, 153, 0.28);
+        --warn: #fbbf24;
+        --warn-bg: rgba(251, 191, 36, 0.12);
+        --warn-bd: rgba(251, 191, 36, 0.28);
+        --err: #f87171;
+        --err-bg: rgba(248, 113, 113, 0.12);
+        --err-bd: rgba(248, 113, 113, 0.28);
+        --code-bg: #090d14;
+        --code-fg: #e2e8f0;
+        --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+        --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+      }
+    }
+
+    :root[data-theme="dark"] {
+      --bg: #0b0f17;
+      --panel: #121824;
+      --sidebar: #0e131d;
+      --surface: #161d2b;
+      --hover: #1d2638;
+      --border: #232d40;
+      --border-sub: #1c2435;
+      --text: #e6ecf5;
+      --text-soft: #c0cadb;
+      --muted: #8694ab;
+      --accent: #60a5fa;
+      --accent-bright: #4f94f8;
+      --accent-soft: rgba(96, 165, 250, 0.14);
+      --cyan: #38bdf8;
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-bd: rgba(52, 211, 153, 0.28);
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
+      --warn-bd: rgba(251, 191, 36, 0.28);
+      --err: #f87171;
+      --err-bg: rgba(248, 113, 113, 0.12);
+      --err-bd: rgba(248, 113, 113, 0.28);
+      --code-bg: #090d14;
+      --code-fg: #e2e8f0;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.62;
+      color: var(--text);
+      background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      border-radius: 5px;
+      color: var(--text);
+    }
+
+    /* Layout */
+    .layout { display: flex; min-height: 100vh; }
+
+    .sidebar {
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: var(--sidebar-w);
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      z-index: 30;
+    }
+    .sb-brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      padding: 16px 16px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sb-brand img { width: 34px; height: 34px; border-radius: 8px; flex-shrink: 0; }
+    .sb-brand-title { font-size: 15px; font-weight: 800; letter-spacing: 0.02em; line-height: 1.15; }
+    .sb-brand-sub { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+
+    .sb-search { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .sb-search input {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .sb-search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+    .sb-nav { flex: 1; overflow-y: auto; padding: 10px 10px 24px; }
+    .nav-group { margin-bottom: 14px; }
+    .nav-group-title {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--muted);
+      padding: 4px 10px;
+    }
+    .nav-link {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      color: var(--text-soft);
+      text-decoration: none;
+      transition: background 120ms ease, color 120ms ease;
+    }
+    .nav-link:hover { background: var(--hover); color: var(--text); text-decoration: none; }
+    .nav-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+    .sb-foot {
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .btn-theme {
+      padding: 4px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .btn-theme:hover { background: var(--hover); }
+
+    /* Main Content */
+    .main {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      min-width: 0;
+      padding: 30px 42px 80px;
+      max-width: 1180px;
+    }
+
+    @media (max-width: 960px) {
+      .sidebar { position: static; width: 100%; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+      .layout { flex-direction: column; }
+      .main { margin-left: 0; padding: 20px 18px 60px; }
+      .sb-nav { max-height: 240px; }
+    }
+
+    /* Hero */
+    .hero {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 30px;
+      box-shadow: var(--shadow-md);
+      margin-bottom: 24px;
+    }
+    .hero-top { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+    .hero-logo { width: 68px; height: 68px; border-radius: 16px; flex-shrink: 0; box-shadow: var(--shadow-sm); }
+    .hero h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -0.025em; }
+    .hero h1 span { color: var(--accent-bright); }
+    .hero-lead { margin: 6px 0 0; color: var(--text-soft); font-size: 15px; max-width: 720px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 16px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-soft);
+    }
+    .badge-ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-bd); }
+    .badge-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-bd); }
+    .badge-accent { color: var(--accent); background: var(--accent-soft); border-color: var(--accent); }
+    .badge-err { color: var(--err); background: var(--err-bg); border-color: var(--err-bd); }
+
+    /* KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px;
+      margin: 20px 0 28px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 15px 16px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi-val { font-family: var(--font-mono); font-size: 21px; font-weight: 800; color: var(--text); margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    /* Sections */
+    section {
+      margin-bottom: 34px;
+      scroll-margin-top: 20px;
+    }
+    h2 {
+      font-size: 21px;
+      font-weight: 750;
+      letter-spacing: -0.015em;
+      margin: 0 0 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    h2 .sec-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    h3 { font-size: 15.5px; font-weight: 700; margin: 18px 0 8px; color: var(--text); }
+    p { margin: 8px 0 12px; color: var(--text-soft); }
+    ul { margin: 6px 0 12px; padding-left: 20px; color: var(--text-soft); }
+    li { margin-bottom: 4px; }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 14px;
+    }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 14px; }
+
+    .callout {
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      padding: 11px 14px;
+      border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+      font-size: 13.5px;
+      margin: 12px 0;
+      color: var(--text);
+    }
+    .callout-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout-ok { border-left-color: var(--ok); background: var(--ok-bg); }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--panel);
+      margin: 10px 0 16px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border-sub);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    td.num, th.num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    tbody tr:hover td { background: var(--surface); }
+
+    /* Code blocks */
+    .code-wrap { position: relative; margin: 10px 0 16px; }
+    pre {
+      margin: 0;
+      padding: 14px 16px;
+      background: var(--code-bg);
+      color: var(--code-fg);
+      border-radius: var(--radius);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    pre code { background: none; border: none; padding: 0; color: inherit; font-size: inherit; }
+    .copy-btn {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      padding: 3px 8px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      border-radius: 5px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      background: rgba(30, 41, 59, 0.85);
+      color: #e2e8f0;
+      cursor: pointer;
+    }
+    .copy-btn:hover { background: #334155; }
+
+    /* Bar Charts */
+    .chart { display: flex; flex-direction: column; gap: 10px; margin: 12px 0; }
+    .bar-row { display: grid; grid-template-columns: 220px 1fr 120px; align-items: center; gap: 12px; font-size: 12.5px; }
+    @media (max-width: 680px) { .bar-row { grid-template-columns: 1fr; gap: 4px; } }
+    .bar-label { font-family: var(--font-mono); font-size: 12px; color: var(--text-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .bar-track { height: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #1d4ed8, #38bdf8); }
+    .bar-fill-ok { background: linear-gradient(90deg, #15803d, #34d399); }
+    .bar-fill-warn { background: linear-gradient(90deg, #b45309, #fbbf24); }
+    .bar-fill-muted { background: linear-gradient(90deg, #475569, #94a3b8); }
+    .bar-val { font-family: var(--font-mono); font-size: 12px; font-weight: 700; text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+
+    /* Diagram */
+    .diagram-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      overflow-x: auto;
+      margin: 12px 0 18px;
+    }
+    .diagram-wrap svg { display: block; width: 100%; min-width: 640px; height: auto; }
+
+    /* Footer */
+    footer {
+      margin-top: 40px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .hidden-nav { display: none !important; }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="sb-brand">
+      <img src="../assets/ysbase-icon.svg" alt="YSBASE logo">
+      <div>
+        <div class="sb-brand-title">YSBASE Docs</div>
+        <div class="sb-brand-sub">v0.1.0-phase7 · Spid3r v1.7.5</div>
+      </div>
+    </div>
+    <div class="sb-search">
+      <input type="text" id="nav-filter" placeholder="Filter documentation...">
+    </div>
+    <nav class="sb-nav" id="sb-nav">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a class="nav-link active" href="#overview">Introduction &amp; KPIs</a>
+        <a class="nav-link" href="#architecture">Architecture &amp; Boundary</a>
+        <a class="nav-link" href="#layout">Repository Layout</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Performance</div>
+        <a class="nav-link" href="#benchmarks">Benchmarks Overview</a>
+        <a class="nav-link" href="#bench-p7">Phase 7 vs PostgreSQL 16</a>
+        <a class="nav-link" href="#winloss">Honest Win / Loss Matrix</a>
+        <a class="nav-link" href="#spikes">Spikes S1–S3 &amp; Soaks</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Database Engine</div>
+        <a class="nav-link" href="#storage">Storage, WAL &amp; Modes</a>
+        <a class="nav-link" href="#sql">SQL v1.0 &amp; Partitioning</a>
+        <a class="nav-link" href="#security">Security, RLS &amp; Crypto</a>
+        <a class="nav-link" href="#ha">HA, Failover &amp; PITR</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Developer Tools</div>
+        <a class="nav-link" href="#console">YSBASE Studio Console</a>
+        <a class="nav-link" href="#cli">CLI Reference &amp; Metrics</a>
+        <a class="nav-link" href="#testing">Testing, Overload &amp; Fuzz</a>
+        <a class="nav-link" href="#roadmap">Roadmap &amp; ADRs</a>
+      </div>
+    </nav>
+    <div class="sb-foot">
+      <span>Offline Docs</span>
+      <button type="button" class="btn-theme" id="theme-btn">Theme: system</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- HERO -->
+    <div class="hero" id="overview">
+      <div class="hero-top">
+        <img class="hero-logo" src="../assets/ysbase-icon.svg" alt="YSBASE logo">
+        <div>
+          <h1>YS<span>BASE</span> Developer Documentation</h1>
+          <p class="hero-lead">Memory-first hybrid relational database engine written in <strong>Spid3r</strong> — combining zero-GC hot cache lookups, shard-per-core MVCC, declarative partitioning, durable group-commit storage, enterprise RLS/encryption, and a native desktop SQL Studio in a single binary.</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span class="badge badge-accent">ysbased 0.1.0-phase7</span>
+        <span class="badge badge-ok">Phases 0–2 &amp; 4–6 Complete</span>
+        <span class="badge badge-warn">Phase 3 &amp; 7 External/24h Gates Open</span>
+        <span class="badge badge-ok">14/14 AOT Tests PASS</span>
+        <span class="badge badge-ok">4/4 Live E2E PASS</span>
+        <span class="badge badge-ok">89 Files · 0 Boundary Violations</span>
+      </div>
+    </div>
+
+    <!-- KPI STRIP -->
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Hot Atomic INCR</div>
+        <div class="kpi-val">1.43M ops/s</div>
+        <div class="kpi-sub">p50 0.4 us · p99 0.4 us</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Hot PK GET (CACHE)</div>
+        <div class="kpi-val">954k ops/s</div>
+        <div class="kpi-sub">p50 0.5 us · p99 1.1 us</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">WAL Group Commit</div>
+        <div class="kpi-val">196k / s</div>
+        <div class="kpi-sub">545.4x vs single fsync</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">FastPath vs Full SQL</div>
+        <div class="kpi-val">49.0x faster</div>
+        <div class="kpi-sub">p50 1.9 us vs 93.8 us</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Server Binary Size</div>
+        <div class="kpi-val">9.12 MiB</div>
+        <div class="kpi-sub">ysbased.exe · 173 ms boot</div>
+      </div>
+    </div>
+
+    <!-- ARCHITECTURE -->
+    <section id="architecture">
+      <h2>Architecture &amp; 3-Repo Boundary <span class="sec-tag">ADR-004</span></h2>
+      <p>YSBASE is 100% self-contained inside its own repository while <strong>Spid3r</strong> remains a general-purpose programming language. Every OS, file, TCP, TLS, poller, compression, clock, and CSPRNG call is isolated behind <code>src/platform/mod.matrix</code>, enforced by <code>tools/check_platform_boundary.py</code> (currently <strong>89 files scanned outside <code>src/platform/</code>, 0 violations</strong>).</p>
+
+      <div class="diagram-wrap">
+        <svg viewBox="0 0 820 340" role="img" aria-label="YSBASE layered architecture">
+          <defs>
+            <linearGradient id="g-blue" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#1d4ed8"/>
+              <stop offset="100%" stop-color="#0284c7"/>
+            </linearGradient>
+          </defs>
+          <!-- Layer 1: Clients & UI -->
+          <rect x="20" y="16" width="240" height="52" rx="9" fill="#1d4ed8" fill-opacity="0.12" stroke="#2563eb" stroke-width="1.5"/>
+          <text x="140" y="38" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">SQL Drivers &amp; Apps</text>
+          <text x="140" y="55" text-anchor="middle" font-size="11" fill="#64748b">pgwire v3 · Spid3r db · psql · pgx</text>
+
+          <rect x="290" y="16" width="240" height="52" rx="9" fill="#0284c7" fill-opacity="0.12" stroke="#0284c7" stroke-width="1.5"/>
+          <text x="410" y="38" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">YSBASE Studio Console</text>
+          <text x="410" y="55" text-anchor="middle" font-size="11" fill="#64748b">Web HTTP/TLS + Desktop IPC (SEC-M2)</text>
+
+          <rect x="560" y="16" width="240" height="52" rx="9" fill="#15803d" fill-opacity="0.12" stroke="#15803d" stroke-width="1.5"/>
+          <text x="680" y="38" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">Ops &amp; Scrape Metrics</text>
+          <text x="680" y="55" text-anchor="middle" font-size="11" fill="#64748b">/metrics · /alerts · /slow-queries</text>
+
+          <!-- Arrows -->
+          <path d="M140 68 V96 M410 68 V96 M680 68 V96" stroke="#64748b" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+          <!-- Layer 2: Wire, Admission, Auth -->
+          <rect x="20" y="96" width="780" height="52" rx="9" fill="none" stroke="#2563eb" stroke-width="1.5"/>
+          <text x="410" y="118" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">pgwire v3 Framing (1 MiB Cap) · Admission Control (53300/53200) · TLS 1.3 · SCRAM-SHA-256 · RBAC</text>
+          <text x="410" y="136" text-anchor="middle" font-size="11" fill="#64748b">src/wire/ · src/ops/ · src/auth/ · src/audit/ (SHA-256 chain + Ed25519 Merkle checkpoints)</text>
+
+          <path d="M410 148 V170" stroke="#64748b" stroke-width="1.5"/>
+
+          <!-- Layer 3: Query & Execution -->
+          <rect x="20" y="170" width="250" height="54" rx="9" fill="#0284c7" fill-opacity="0.10" stroke="#0284c7" stroke-width="1.4"/>
+          <text x="145" y="193" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor">0-Planner FastPath</text>
+          <text x="145" y="211" text-anchor="middle" font-size="11" fill="#64748b">O(1) Prepared PK micro-ops (1.9 us)</text>
+
+          <rect x="285" y="170" width="515" height="54" rx="9" fill="none" stroke="#475569" stroke-width="1.4"/>
+          <text x="542" y="193" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor">SQL Parser → Planner → PartitionPrune → FORCE RLS → Executor</text>
+          <text x="542" y="211" text-anchor="middle" font-size="11" fill="#64748b">src/sql/ · src/catalog/ · src/plan/ · src/exec/ (ArenaSlice budgets)</text>
+
+          <path d="M410 224 V246" stroke="#64748b" stroke-width="1.5"/>
+
+          <!-- Layer 4: Storage & HA -->
+          <rect x="20" y="246" width="186" height="44" rx="8" fill="#15803d" fill-opacity="0.10" stroke="#15803d" stroke-width="1.3"/>
+          <text x="113" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Hot MemTier</text>
+          <text x="113" y="281" text-anchor="middle" font-size="10.5" fill="#64748b">IoBuf · TTL · LRU · Atomics</text>
+
+          <rect x="218" y="246" width="186" height="44" rx="8" fill="none" stroke="#475569" stroke-width="1.3"/>
+          <text x="311" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Indexes &amp; MVCC</text>
+          <text x="311" y="281" text-anchor="middle" font-size="10.5" fill="#64748b">Robin-Hood · B+Tree · 2PC</text>
+
+          <rect x="416" y="246" width="186" height="44" rx="8" fill="none" stroke="#475569" stroke-width="1.3"/>
+          <text x="509" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Storage &amp; Crypto</text>
+          <text x="509" y="281" text-anchor="middle" font-size="10.5" fill="#64748b">WAL · 16K/2M · AES-GCM</text>
+
+          <rect x="614" y="246" width="186" height="44" rx="8" fill="none" stroke="#475569" stroke-width="1.3"/>
+          <text x="707" y="266" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">HA &amp; Backup</text>
+          <text x="707" y="281" text-anchor="middle" font-size="10.5" fill="#64748b">Stream · Fence · PITR</text>
+
+          <!-- Layer 5: Platform Adapter -->
+          <rect x="20" y="300" width="780" height="32" rx="7" fill="url(#g-blue)"/>
+          <text x="410" y="320" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ffffff">src/platform/mod.matrix  —  Stage 1: host.matrix (Desktop / POSIX / Windows)  |  Stage 2: yamos.matrix (YamRing / TPM 2.0)</text>
+        </svg>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>3-Repository Ownership</h3>
+          <ul>
+            <li><strong><code>YSBASE</code></strong> — 100% of the database engine, SQL, storage, HA, backup, Studio Console, docs, and benchmarks.</li>
+            <li><strong><code>spid3r</code></strong> — General-purpose compiler, VM, LLVM AOT, stdlib primitives. Zero YSBASE internals.</li>
+            <li><strong><code>YamOS</code></strong> — Stage 2 kernel/PAL bindings (<code>YamRing</code>, <code>HugePage SHM</code>, <code>TPM 2.0</code>).</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Compiled Binaries (Release)</h3>
+          <ul>
+            <li><code>build/ysbased.exe</code> — <strong>9.12 MiB</strong> (<code>9,560,576</code> B) server + CLI</li>
+            <li><code>build/ysbase-console.exe</code> — <strong>7.20 MiB</strong> (<code>7,550,976</code> B) web console</li>
+            <li><code>build/ysbase-console-desktop.exe</code> — <strong>13.14 MiB</strong> (<code>13,782,777</code> B) single-file WebView2 app with embedded YSBASE icon</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- LAYOUT -->
+    <section id="layout">
+      <h2>Repository Layout</h2>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn">Copy</button>
+<pre><code>assets/                  # Permanent brand logo suite (SVG, PNG 32–512px, multi-size ICO)
+src/
+├── main.matrix          # CLI (version, status, serve, verify, backup, restore, promote, receive)
+├── platform/            # Sole OS/I/O boundary (mod.matrix, host.matrix, yamos.matrix stub)
+├── memtier/             # Flat typed MemTable, ping-pong VarSlab, TTL wheel, LRU, atomics
+├── index/               # Robin-Hood hash index &amp; composite slot-based B+Tree
+├── txn/                 # MVCC manager, sharded engine, 2PC coordinator
+├── storage/             # Group-commit WAL, 16 KiB/2 MiB segments, Bloom, PageCache, MANIFEST, verify
+├── sql/                 # Lexer, parser, types, uuidv7, SQLSTATE errors
+├── catalog/             # TableStore, partitioning (RANGE/HASH + pruning), pg_catalog, ys_* views
+├── fastpath/            # 0-planner prepared PK micro-op compiler &amp; executor
+├── plan/                # Cost-based planner, plan cache, EXPLAIN + PartitionPrune
+├── exec/                # QueryBudget (ArenaSlice/timeouts/work_mem) &amp; batch executor
+├── wire/                # pgwire v3 framing (1 MiB cap, hardened UTF-8) &amp; TCP server
+├── console/             # YSBASE Studio Console (auth, pgclient, server, ui/ui_css/ui_js, desktop)
+├── auth/                # TLS 1.3 policy, SCRAM-SHA-256 (RFC 7677), RBAC
+├── crypto/              # KeyRing (0600 ACL + HKDF), AES-256-GCM, rotation, envelope &amp; blind index
+├── audit/               # SQL fingerprinting, SHA-256 hash chain, Ed25519 Merkle checkpoints
+├── repl/                # WAL streaming (sync/async), WitnessLease fencing_epoch, promote &amp; rebuild
+├── backup/              # Encrypted full/incremental backup, WAL archiver, append-only receiver, PITR
+└── ops/                 # Admission control (53300/53200), Prometheus /metrics, slow-query log, watermarks
+tests/                   # 14 differential/AOT test suites + fuzz_corpus/
+benchmarks/              # Spikes S1–S3, 50M soak, FastPath, Phase 7 vs PG16 &amp; OLTP soak
+docs/                    # dev.html, ADRs (001–004), SQL compatibility matrix, benchmark reports
+tools/                   # Boundary linter, logo generator, E2E suites (Phases 4–7), fuzz/soak runners</code></pre>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS OVERVIEW -->
+    <section id="benchmarks">
+      <h2>Benchmarks Overview <span class="sec-tag">Measured On-Host</span></h2>
+      <p>All numbers below were measured directly on this machine (<strong>Windows 11, 20 logical CPUs, NVMe, Spid3r v1.7.5 LLVM 23 AOT release builds</strong>). Unmeasured targets (such as uncached <code>redis:7-alpine</code>) are explicitly marked rather than fabricated.</p>
+
+      <div class="card">
+        <h3>YSBASE Throughput Highlights (ops/sec)</h3>
+        <div class="chart">
+          <div class="bar-row">
+            <div class="bar-label">Spike S1 · Pure Hash GET</div>
+            <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+            <div class="bar-val">50.6M ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Spike S1 · Hash + IoBuf Slab</div>
+            <div class="bar-track"><div class="bar-fill" style="width:42%"></div></div>
+            <div class="bar-val">6.35M ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 7 · Atomic INCR (CACHE)</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-ok" style="width:30%"></div></div>
+            <div class="bar-val">1.43M ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 7 · PK GET (CACHE)</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-ok" style="width:24%"></div></div>
+            <div class="bar-val">954k ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 3 · FastPath PK</div>
+            <div class="bar-track"><div class="bar-fill" style="width:18%"></div></div>
+            <div class="bar-val">547.5k ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 1 · 50M Soak (4 Shards)</div>
+            <div class="bar-track"><div class="bar-fill" style="width:14%"></div></div>
+            <div class="bar-val">380.8k ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Spike S2 · WAL fsync b256</div>
+            <div class="bar-track"><div class="bar-fill" style="width:10%"></div></div>
+            <div class="bar-val">196.3k / s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 7 · TURBO upsert</div>
+            <div class="bar-track"><div class="bar-fill" style="width:8%"></div></div>
+            <div class="bar-val">130.5k ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">Phase 7 · STRICT_B64 upsert</div>
+            <div class="bar-track"><div class="bar-fill" style="width:5%"></div></div>
+            <div class="bar-val">32.3k ops/s</div>
+          </div>
+        </div>
+        <p style="margin:6px 0 0;font-size:12px;color:var(--muted);">Bar lengths use a visual log-friendly scale to compare across 4 orders of magnitude; exact measured figures are shown on the right.</p>
+      </div>
+    </section>
+
+    <!-- PHASE 7 VS POSTGRES -->
+    <section id="bench-p7">
+      <h2>Phase 7 Benchmarks vs PostgreSQL 16 <span class="sec-tag">PHASE7_BENCHMARK_REPORT.md</span></h2>
+      <p>Generated by <code>python benchmarks/bench_phase7_compare.py</code> comparing native YSBASE (<code>CACHE</code>, <code>TURBO</code>, <code>STRICT</code>, <code>5x_ram_disk</code>, partitioned scan), live <code>ysbase_pgwire</code> TCP, and live Docker <code>postgres:16-alpine</code> (<code>shared_buffers=16MB, fsync=on</code>). Redis 7 was <strong>skipped honestly</strong> because <code>redis:7-alpine</code> is not cached locally.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Engine</th>
+              <th>Workload</th>
+              <th>Mode</th>
+              <th>Dataset</th>
+              <th class="num">Ops</th>
+              <th class="num">ops/s</th>
+              <th class="num">p50 (us)</th>
+              <th class="num">p95 (us)</th>
+              <th class="num">p99 (us)</th>
+              <th class="num">Cold Start (ms)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>ysbase</code></td><td><code>pk_get</code></td><td><code>CACHE</code></td><td>ram</td><td class="num">100,000</td><td class="num"><strong>954,012.8</strong></td><td class="num"><strong>0.5</strong></td><td class="num">0.9</td><td class="num">1.1</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>incr</code></td><td><code>CACHE</code></td><td>ram</td><td class="num">100,000</td><td class="num"><strong>1,433,800.7</strong></td><td class="num"><strong>0.4</strong></td><td class="num">0.4</td><td class="num">0.4</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>upsert</code></td><td><code>TURBO</code></td><td>ram</td><td class="num">2,000</td><td class="num">130,515.1</td><td class="num">5.3</td><td class="num">6.0</td><td class="num">13.6</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>upsert</code></td><td><code>STRICT_B1</code></td><td>ram</td><td class="num">100</td><td class="num"><strong>664.2</strong></td><td class="num">1,362.2</td><td class="num">2,720.1</td><td class="num">4,386.4</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>upsert</code></td><td><code>STRICT_B64</code></td><td>ram</td><td class="num">2,000</td><td class="num"><strong>32,345.7</strong></td><td class="num">26.8</td><td class="num">115.0</td><td class="num">155.3</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>pk_get_cold</code></td><td><code>STRICT</code></td><td>5x_ram_disk</td><td class="num">2,000</td><td class="num">23,472.7</td><td class="num">39.3</td><td class="num">54.5</td><td class="num">71.2</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase</code></td><td><code>partition_pruned_scan</code></td><td><code>STRICT</code></td><td>ram</td><td class="num">200</td><td class="num">1,794.4</td><td class="num">365.2</td><td class="num">516.0</td><td class="num">759.2</td><td class="num">0.1</td></tr>
+            <tr><td><code>ysbase_pgwire</code></td><td><code>pgwire_pk_get</code></td><td><code>CACHE</code></td><td>ram</td><td class="num">1,000</td><td class="num">2,642.4</td><td class="num">328.1</td><td class="num">454.1</td><td class="num">2,761.3</td><td class="num">172.9</td></tr>
+            <tr><td><code>postgres:16-alpine</code></td><td><code>pgbench_select_only</code></td><td><code>PG16_STRICT</code></td><td>ram</td><td class="num">74,202</td><td class="num"><strong>14,840.5</strong></td><td class="num"><strong>67.0</strong></td><td class="num">n/a</td><td class="num">n/a</td><td class="num">2,780.2</td></tr>
+            <tr><td><code>postgres:16-alpine</code></td><td><code>pgbench_tpcb_rw</code></td><td><code>PG16_STRICT_FSYNC</code></td><td>ram</td><td class="num">2,487</td><td class="num">497.5</td><td class="num">2,010.0</td><td class="num">n/a</td><td class="num">n/a</td><td class="num">2,780.2</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Direct Durable Write Comparison (<code>fsync=on</code>, ops/s)</h3>
+        <div class="chart">
+          <div class="bar-row">
+            <div class="bar-label">YSBASE STRICT_B64 (batched)</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-ok" style="width:100%"></div></div>
+            <div class="bar-val">32,346 ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">YSBASE STRICT_B1 (single)</div>
+            <div class="bar-track"><div class="bar-fill" style="width:14%"></div></div>
+            <div class="bar-val">664.2 ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">PostgreSQL 16 pgbench_tpcb_rw</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-muted" style="width:10%"></div></div>
+            <div class="bar-val">497.5 ops/s</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Direct Networked Simple-Query Read Comparison</h3>
+        <div class="chart">
+          <div class="bar-row">
+            <div class="bar-label">PostgreSQL 16 pgbench -S</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-warn" style="width:100%"></div></div>
+            <div class="bar-val">14,840.5 ops/s</div>
+          </div>
+          <div class="bar-row">
+            <div class="bar-label">YSBASE TCP simple-query</div>
+            <div class="bar-track"><div class="bar-fill bar-fill-muted" style="width:18%"></div></div>
+            <div class="bar-val">2,642.4 ops/s</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HONEST WIN LOSS -->
+    <section id="winloss">
+      <h2>Honest Win / Loss Matrix</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Workload Category</th><th>Current Leader</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>In-process hot PK GET &amp; atomic INCR (<code>CACHE</code>)</td><td><span class="badge badge-ok">YSBASE</span></td><td><code>0.4–0.5 us</code> p50, <code>954k–1.43M ops/s</code>, zero GC pauses, zero network hop.</td></tr>
+            <tr><td>Single-binary cold-start &amp; footprint</td><td><span class="badge badge-ok">YSBASE</span></td><td><code>~9.1 MiB</code> standalone binary, <code>172.9 ms</code> live server boot vs <code>2,780 ms</code> Docker PG16.</td></tr>
+            <tr><td>Durable sync / group-commit writes (<code>STRICT</code>)</td><td><span class="badge badge-ok">YSBASE</span></td><td><code>STRICT_B1</code> <code>664.2 ops/s</code> (<code>1.36 ms</code> p50) vs PG16 <code>497.5 ops/s</code> (<code>2.01 ms</code>); <code>STRICT_B64</code> hits <code>32.3k ops/s</code>.</td></tr>
+            <tr><td>Unified <code>CACHE</code> + <code>TURBO</code> + <code>STRICT</code> + <code>FORCE RLS</code></td><td><span class="badge badge-ok">YSBASE</span></td><td>One binary replaces separate Redis + PG stacks for SQL v1.0 workloads.</td></tr>
+            <tr><td>Networked ad-hoc simple-query SQL reads (non-prepared)</td><td><span class="badge badge-warn">PostgreSQL 16</span></td><td><code>14,840.5 ops/s</code> vs YSBASE simple-query TCP <code>2,642.4 ops/s</code>. Use prepared FastPath for low-latency PK reads in YSBASE.</td></tr>
+            <tr><td>Networked KV pipelining, Lua, HyperLogLog, Streams</td><td><span class="badge badge-warn">Redis</span></td><td>Redis remains ahead for mature specialized in-memory data structures over RESP.</td></tr>
+            <tr><td>Complex SQL (windows, recursive CTEs, PostGIS, pgvector)</td><td><span class="badge badge-warn">PostgreSQL 16/18</span></td><td>Mature optimizer, parallel scans, and ecosystem extensions remain unmatched.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SPIKES & SOAKS -->
+    <section id="spikes">
+      <h2>Historical Spikes (S1–S3) &amp; Soak Tests</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Suite</th><th>Configuration</th><th>Measured Result</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Spike S1</strong> (<code>spike_s1_hash.exe</code>)</td><td><code>65,536</code> keys, <code>10M</code> ops</td><td><code>47.4M–50.6M ops/s</code> pure · <code>6.29M–6.35M ops/s</code> + slab (<code>p50 177–185 ns</code>, <code>p99 291–491 ns</code>, <code>0</code> GC pauses)</td></tr>
+            <tr><td><strong>Spike S2</strong> (<code>spike_s2_wal.exe</code>)</td><td><code>160 B</code> WAL + <code>crc32c</code>, batch 1 → 256</td><td><code>file_fsync</code>: <code>360</code> → <strong><code>196,332 commits/s</code> (<code>545.4x</code>)</strong> · <code>file_fdatasync</code>: <code>815</code> → <code>188,871 commits/s</code> (<code>231.7x</code>)</td></tr>
+            <tr><td><strong>Spike S3</strong> (<code>spike_s3_compress.exe</code>)</td><td><code>16 KiB</code> cold pages, RFC 1951 <code>deflate</code></td><td>JSON: <code>204 B</code> (<code>80.3x</code>, <strong><code>663.5 MB/s</code></strong> decomp) · Mixed: <code>3,536 B</code> (<code>4.63x</code>) · Random: <code>SKIP_RAW</code></td></tr>
+            <tr><td><strong>Phase 1 Soak</strong> (<code>soak_phase1_50m.exe</code>)</td><td><code>50M</code> ops, 4 shards, <code>MODE_CACHE</code></td><td><strong><code>380,802 ops/s</code></strong> · <code>4.88M</code> LRU evictions · <code>1,016</code> slab compactions · <strong><code>-0.05 MiB</code> RSS drift</strong> (<code>14.62 MiB</code> peak)</td></tr>
+            <tr><td><strong>Phase 3 FastPath</strong> (<code>bench_phase3_fastpath.exe</code>)</td><td>Same table, full SQL vs prepared FastPath</td><td>Full SQL: <code>10,742 ops/s</code> (<code>p50 93.8 us</code>) · <strong>FastPath: <code>547,511 ops/s</code> (<code>p50 1.9 us</code>)</strong> → <strong><code>49.0x</code> lower p50</strong></td></tr>
+            <tr><td><strong>Phase 7 OLTP Soak</strong> (<code>run_phase7_soak.py</code>)</td><td>15s, partitioned <code>HASH</code> + <code>FORCE RLS</code> + WAL</td><td><strong><code>458,000</code> ops</strong> · <code>rls_leaks=0</code> · <code>crc_errors=0</code> · <code>1,374</code> pages verified · RSS <code>30.64 → 32.17 MiB</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- STORAGE -->
+    <section id="storage">
+      <h2>Storage Engine, Durability Modes &amp; WAL Format <span class="sec-tag">ADR-001 · ADR-002</span></h2>
+      <div class="two-col">
+        <div class="card">
+          <h3>Per-Table Durability Modes</h3>
+          <ul>
+            <li><strong><code>MODE STRICT</code> (default):</strong> Append to WAL + sync <code>fdatasync</code>/<code>fsync</code> (and sync standby ack when replicating) before commit returns. <strong>RPO 0.</strong></li>
+            <li><strong><code>MODE TURBO</code>:</strong> Append to WAL, ack immediately, group-flush on a <code>1–5 ms</code> epoch timer.</li>
+            <li><strong><code>MODE CACHE</code> (<code>UNLOGGED</code>):</strong> RAM-only flat columns + off-heap <code>IoBuf</code> slab + hierarchical TTL wheel + bounded LRU eviction. Zero WAL writes.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Segment &amp; Page Geometry</h3>
+          <ul>
+            <li><strong>Segment file:</strong> <code>2 MiB</code> (<code>2,097,152</code> B) immutable file (8× below Spid3r's <code>16 MiB</code> <code>Bytes</code> cap).</li>
+            <li><strong>Sub-page:</strong> <code>16 KiB</code> (<code>16,384</code> B) with trailing <strong>Castagnoli <code>crc32c</code></strong>.</li>
+            <li><strong>Negative lookups:</strong> Per-segment Bloom filter + RAM fence pointers skip disk I/O completely.</li>
+            <li><strong>Compression:</strong> Raw RFC 1951 <code>deflate</code>; skips automatically when <code>compressed ≥ 0.90 × raw</code>.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn">Copy</button>
+<pre><code>// WAL Record Binary Layout (src/storage/wal.matrix)
+[0..8]       u64  lsn (LE)
+[8..16]      u64  commit_seq (LE)
+[16..20]     u32  record_type (1=PUT, 2=DEL, 3=COMMIT, 4=CHECKPOINT)
+[20..24]     u32  payload_len (LE)
+[24..24+N]   u8[] payload bytes
+[end-4..end] u32  crc32c over preceding bytes (LE)</code></pre>
+      </div>
+      <p><strong>Crash Recovery (Phase 2 Kill-9 Verified):</strong> <code>wal_storm</code>, <code>checkpoint_storm</code>, and <code>compact_storm</code> all recover with <strong><code>0</code> lost <code>STRICT</code> txns</strong> (<code>0–6 ms</code> replay), cold point lookups read exactly <code>1 × 16 KiB</code> page, and 1-bit flips are caught by <code>ysbased verify &lt;data_dir&gt;</code>.</p>
+    </section>
+
+    <!-- SQL & PARTITIONING -->
+    <section id="sql">
+      <h2>SQL v1.0, Declarative Partitioning &amp; Driver Matrix <span class="sec-tag">ADR-003</span></h2>
+      <p>YSBASE speaks PostgreSQL wire protocol <strong>v3</strong> with a strict <strong><code>1 MiB</code> frame cap</strong> validated before allocation, plus hardened UTF-8 decoding in <code>wr_read_cstr</code> (found &amp; fixed by the Phase 7 fuzzer). Unsupported features fail deterministically with <code>SQLSTATE 0A000</code>.</p>
+
+      <div class="code-wrap">
+        <button type="button" class="copy-btn">Copy</button>
+<pre><code>-- Declarative RANGE partitioning (time buckets) + durability mode &amp; TTL
+CREATE TABLE events (id INT8 PRIMARY KEY, ts INT8 NOT NULL, msg TEXT)
+  PARTITION BY RANGE (ts) MODE CACHE TTL 60 s;
+CREATE TABLE events_2026_01 PARTITION OF events FOR VALUES FROM (1000) TO (2000);
+CREATE TABLE events_2026_02 PARTITION OF events FOR VALUES FROM (2000) TO (3000);
+
+EXPLAIN SELECT * FROM events WHERE ts &gt;= 2000 AND ts &lt; 3000;
+-- -&gt; PartitionPrune (RANGE on ts): scanning 1/2 [events_2026_02] (pruned 1: [events_2026_01])
+
+-- Declarative HASH partitioning (multi-tenant) + FORCE RLS
+CREATE TABLE docs (id INT8 PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT)
+  PARTITION BY HASH (tenant_id);
+CREATE TABLE docs_p0 PARTITION OF docs FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+
+-- Retention &amp; inspection
+ALTER TABLE events DETACH PARTITION events_2026_01;
+SELECT * FROM ys_partitions;</code></pre>
+      </div>
+
+      <div class="two-col">
+        <div class="card">
+          <h3>Supported Core Subset</h3>
+          <ul>
+            <li><strong>DDL:</strong> <code>CREATE/ALTER/DROP TABLE</code>, <code>INDEX</code>, <code>VIEW</code>, <code>ROLE</code>, <code>POLICY</code>, <code>PARTITION BY RANGE|HASH</code></li>
+            <li><strong>DML:</strong> <code>SELECT</code>, <code>INSERT ... ON CONFLICT</code>, <code>UPDATE</code>, <code>DELETE</code> (all w/ <code>RETURNING</code>), <code>BEGIN/COMMIT/ROLLBACK</code></li>
+            <li><strong>Relational:</strong> <code>INNER/LEFT/CROSS JOIN</code>, <code>GROUP BY/HAVING</code>, aggregates, <code>ORDER BY</code>, <code>LIMIT/OFFSET</code>, CTEs, <code>UNION [ALL]</code>, subqueries, <code>EXPLAIN</code></li>
+            <li><strong>Introspection:</strong> <code>pg_catalog.*</code>, <code>information_schema.*</code>, <code>ys_{tables,columns,indexes,constraints,partitions,sessions}</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Explicitly Unsupported (<code>SQLSTATE 0A000</code>)</h3>
+          <ul>
+            <li><code>CREATE EXTENSION</code> (<code>PostGIS</code>, <code>pgvector</code>, <code>Timescale</code>)</li>
+            <li><code>CREATE FUNCTION</code> / <code>PROCEDURE</code> / <code>PL/pgSQL</code></li>
+            <li><code>CREATE TRIGGER</code></li>
+            <li><code>WITH RECURSIVE</code></li>
+            <li>Window functions (<code>OVER (...)</code>)</li>
+            <li>Full-text search (<code>tsvector</code>)</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECURITY -->
+    <section id="security">
+      <h2>Enterprise Security, RLS, Encryption &amp; Audit Chain <span class="sec-tag">Phase 5</span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Layer</th><th>Module</th><th>Guarantee / Verified Gate</th></tr></thead>
+          <tbody>
+            <tr><td>Transport</td><td><code>src/auth/tls.matrix</code></td><td>TLS 1.3 policy; rejects plaintext with <code>SQLSTATE 28000</code> unless loopback dev explicitly allowed.</td></tr>
+            <tr><td>Authentication</td><td><code>src/auth/scram.matrix</code></td><td>RFC 5802 / 7677 <code>SCRAM-SHA-256</code> verifier-only storage (<code>28P01</code>), <code>NOLOGIN</code> owners, per-role conn cap (<code>53300</code>).</td></tr>
+            <tr><td>Authorization</td><td><code>src/auth/rbac.matrix</code></td><td>Default-deny <code>PUBLIC</code>, schema/table/column grants enforced at plan time (<code>42501</code>).</td></tr>
+            <tr><td>Multi-Tenant RLS</td><td><code>src/exec/executor.matrix</code></td><td><code>ENABLE/FORCE ROW LEVEL SECURITY</code> across <code>SELECT</code>, <code>FastPath</code>, <code>JOIN</code>, views, subqueries, <code>UPDATE</code>, <code>DELETE</code>, and <strong>partitioned tables</strong> (missing <code>app.tenant_id</code> denies all rows).</td></tr>
+            <tr><td>Encryption at Rest</td><td><code>src/crypto/</code></td><td>AES-256-GCM per-page/WAL encryption w/ <code>key_version</code> header, live rotation (<code>v1→v2→v3</code>), envelope encryption, HMAC blind-index, crypto-shredding.</td></tr>
+            <tr><td>Tamper-Evident Audit</td><td><code>src/audit/chain.matrix</code></td><td>SQL fingerprinting (zero raw parameters), SHA-256 hash chain, Ed25519-signed Merkle checkpoints — <strong>1-byte tamper detected</strong>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- HA & PITR -->
+    <section id="ha">
+      <h2>High Availability, Fencing, Backup &amp; PITR <span class="sec-tag">Phase 6</span></h2>
+      <div class="two-col">
+        <div class="card">
+          <h3>WAL Streaming &amp; Split-Brain Fencing</h3>
+          <ul>
+            <li>TCP/TLS WAL streaming (<code>1 MiB</code> frame cap + CRC32C) using a single-owner loop per socket (working around Spid3r <code>BUG-004</code>).</li>
+            <li>Sync standby ACK barrier guarantees <strong>RPO 0</strong> before <code>STRICT</code> commit returns.</li>
+            <li>Monotonic <code>fencing_epoch</code> in dual-slot <code>MANIFEST</code> + <code>WitnessLease</code> tie-breaker rejects stale writes with <strong><code>57P03 FENCED</code></strong>.</li>
+            <li>Operator-driven <code>ysbased promote</code> achieved <strong><code>rto_ms = 2–6 ms</code></strong> in local failover drills; <code>rebuild_as_standby</code> restores exact checksum match.</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Encrypted Backups, Receiver &amp; PITR</h3>
+          <ul>
+            <li>Full + incremental segment backups &amp; continuous encrypted WAL archiving (<code>WalArchiver</code>).</li>
+            <li>Standalone append-only remote receiver (<code>ysbased receive</code>): non-loopback requires <code>--tls-cert</code>, write-only Bearer token (<code>constant_time_eq</code>), returns <code>201</code> on create, <strong><code>409</code> on overwrite</strong>, <strong><code>403</code> on GET/PUT/DELETE</strong>, <code>400</code> on path traversal.</li>
+            <li><code>ysbased restore --to-lsn / --to-time</code> decrypts AES-256-GCM, verifies SHA-256 + every 16 KiB page/WAL CRC32C, and validates exact table checksums.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONSOLE -->
+    <section id="console">
+      <h2>YSBASE Studio Console &amp; Brand Assets <span class="sec-tag">Phase 4 + Studio UI</span></h2>
+      <p>Communicates strictly over <code>pgwire v3</code> — zero backdoor imports across all <code>9</code> files in <code>src/console/*.matrix</code>. Strictly CSP-compliant (zero CDNs, zero inline <code>&lt;script&gt;</code>, zero inline <code>style=</code> attributes).</p>
+      <ul>
+        <li><strong>Two delivery modes:</strong> Standalone HTTP/TLS server (<code>ysbase-console.exe</code> using <code>fetch()</code>) and single-file WebView2 desktop app (<code>ysbase-console-desktop.exe</code> using <code>window.spid3r.invoke('console_api', ...)</code> IPC to satisfy Spid3r <code>SEC-M2</code> navigation pinning).</li>
+        <li><strong>Sections:</strong> Login / Connection Manager (preset chips, password toggle, theme toggle), <strong>SQL Worksheet</strong> (line-number gutter, formatter, snippets, resizable split, plan/messages sub-tabs, cell inspector modal), <strong>Schema &amp; Data</strong> (table overview, visual Create Table designer, PK-guarded Insert/Edit/Delete), <strong>Security Center</strong> (KPI strip, roles/grants, 3-card tenant isolation tester, audit chain banner), and <strong>Monitor</strong> (progress meters, live <code>pg_stat_activity</code>).</li>
+        <li><strong>Permanent Brand Logo:</strong> Generated by <code>tools/generate_logo.py</code> into <code>assets/</code> (<code>ysbase-icon.svg</code>, <code>ysbase-logo.svg</code>, <code>ysbase-logo-dark.svg</code>, supersampled PNGs <code>32–512</code> px, multi-resolution <code>ysbase.ico</code>) — embedded into <code>spider.toml</code>, Windows PE <code>.exe</code> resources, window/taskbar icon, UI header, and <code>GET /favicon.svg</code>.</li>
+      </ul>
+      <div class="callout">
+        <strong>Default dev Console logins</strong> (override via <code>--admin-pass</code> / <code>--editor-pass</code> / <code>--analyst-pass</code> or <code>YSBASE_CONSOLE_*_PASS</code>):
+        <code>admin</code> / <code>admin</code> (<code>ys_admin</code>) ·
+        <code>editor</code> / <code>editor</code> (<code>ys_editor</code>) ·
+        <code>analyst</code> / <code>analyst</code> (<code>ys_readonly</code>).
+        Owner/superuser logins are blocked with <code>403</code>.
+      </div>
+    </section>
+
+    <!-- CLI & METRICS -->
+    <section id="cli">
+      <h2>CLI Reference &amp; Scrape-Only Metrics <span class="sec-tag">0.1.0-phase7</span></h2>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn">Copy</button>
+<pre><code># Build server, web console, and single-file desktop app (with permanent icon)
+spid3r build src/main.matrix --release -o build/ysbased.exe
+spid3r build src/console/main.matrix --release -o build/ysbase-console.exe
+spid3r bundle src/console/desktop.matrix --target desktop --single-file --icon assets/ysbase.ico --stub &lt;spid3r-gui.exe&gt; -o build/ysbase-console-desktop.exe
+
+# Start database server with Phase 7 admission control &amp; scrape-only Prometheus metrics
+.\build\ysbased.exe serve --listen 127.0.0.1:5432 `
+  --max-conns 512 --max-queue 256 --tenant-qps 1000 --tenant-mem-mb 64 `
+  --metrics-listen 127.0.0.1:9090 --slow-query-ms 100 --disk-cap-mb 1024
+
+# Start Console (web or desktop)
+.\build\ysbase-console.exe --listen 127.0.0.1:8080 --db 127.0.0.1:5432
+.\build\ysbase-console-desktop.exe   # connects to 127.0.0.1:5432 via desktop IPC
+
+# Verify, backup, restore, promote, and run append-only receiver
+.\build\ysbased.exe verify &lt;data_dir&gt;
+.\build\ysbased.exe backup --data-dir &lt;D&gt; --out &lt;B&gt; --key-file &lt;K&gt; [--incremental &lt;BASE&gt;]
+.\build\ysbased.exe restore --backup-dir &lt;B&gt; --backup-id &lt;ID&gt; --to-dir &lt;T&gt; --key-file &lt;K&gt; [--to-lsn N] [--to-time MS]
+.\build\ysbased.exe promote --data-dir &lt;D&gt; --epoch &lt;N&gt;
+.\build\ysbased.exe receive --listen 127.0.0.1:8090 --archive-dir &lt;A&gt; --token &lt;TOK&gt; [--tls-cert P12]</code></pre>
+      </div>
+      <p><strong>Scrape-only ops endpoints</strong> (<code>--metrics-listen</code>): <code>GET /metrics</code> (Prometheus text format), <code>GET /health</code>, <code>GET /alerts</code> (<strong>70% WARN / 85% CRITICAL</strong> watermarks for disk, WAL, compaction), <code>GET /slow-queries</code> (fingerprinted SQL only — zero raw parameters). <code>POST</code>/<code>PUT</code>/<code>DELETE</code> return <code>405 Method Not Allowed</code>; non-loopback binds fail closed without <code>--allow-non-loopback-metrics</code>.</p>
+    </section>
+
+    <!-- TESTING -->
+    <section id="testing">
+      <h2>Testing, Overload Proof &amp; 6-Target Fuzzing</h2>
+      <div class="two-col">
+        <div class="card">
+          <h3>14 / 14 AOT Suites Passing</h3>
+          <ul>
+            <li><code>test_platform_host.exe</code> · <code>test_robin_hood.exe</code></li>
+            <li><code>test_memtier_and_indexes.exe</code> · <code>test_mvcc_and_shards.exe</code></li>
+            <li><code>test_storage_durability.exe</code> · <code>test_storage_verify.exe</code></li>
+            <li><code>test_sql_engine.exe</code> · <code>test_pgwire_db_driver.exe</code></li>
+            <li><code>test_phase5_crypto_audit.exe</code> · <code>test_phase5_security_rls.exe</code></li>
+            <li><code>test_phase6_ha_failover.exe</code> · <code>test_phase6_backup_pitr.exe</code></li>
+            <li><code>test_phase7_partition_ops.exe</code> · <code>test_phase7_fuzz.exe</code></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>4 / 4 Live E2E Suites Passing</h3>
+          <ul>
+            <li><strong>Phase 4 Console E2E:</strong> CSP, auth, lockout, CSRF, role isolation, full CRUD</li>
+            <li><strong>Phase 5 Security E2E:</strong> TLS 1.3, SCRAM, RLS tester, 1-byte audit tamper</li>
+            <li><strong>Phase 6 HA/Backup E2E:</strong> receiver <code>401/201/409/403</code>, traversal block, promote</li>
+            <li><strong>Phase 7 Overload E2E:</strong> 5× burst (<code>80</code> vs cap <code>16</code>) → <strong><code>ok=16, shed_53300=64, other=0</code></strong>, <code>ysbase_shed_conn_cap_total=64</code>, zero secret leak</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout callout-ok">
+        <strong>Real Bug Caught by Fuzzer (Fixed):</strong> Running <code>tests/test_phase7_fuzz.matrix</code> across <code>pgwire</code>, SQL lexer/parser, planner/pruner, WAL decoder, <code>16 KiB</code> page decoder, and Bloom filter caught an uncaught invalid-UTF-8 crash in <code>src/wire/protocol.matrix</code> (<code>wr_read_cstr</code>). Hardened with <code>try/catch</code> returning <code>valid: false</code>, saved regression seed <code>tests/fuzz_corpus/pgwire_bad_utf8.hex</code>, and re-verified <strong>60,000 ops clean</strong>.
+      </div>
+      <div class="code-wrap">
+        <button type="button" class="copy-btn">Copy</button>
+<pre><code># Overnight 24-hour gates (remaining for p7-t6 / p7-g2)
+python tools/run_phase7_fuzz.py --duration-s 86400
+python tools/run_phase7_soak.py --duration-s 86400</code></pre>
+      </div>
+    </section>
+
+    <!-- ROADMAP & ADRS -->
+    <section id="roadmap">
+      <h2>Roadmap &amp; Reference Documents</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Phase</th><th>Scope</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Phase 0</strong></td><td>Bootstrap, <code>src/platform/</code> adapter, boundary linter, spikes S1–S4</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 1</strong></td><td>Zero-GC <code>MemTable</code>/<code>VarSlab</code>, Robin-Hood &amp; B+Tree, TTL/LRU, MVCC, shards, 2PC</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 2</strong></td><td>Group-commit WAL, <code>16 KiB/2 MiB</code> segments, Bloom, <code>PageCache</code>, <code>MANIFEST</code>, verify</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 3</strong></td><td><code>pgwire v3</code>, 0-planner FastPath (<code>49x</code> p50), SQL v1.0, catalog, planner, budgets, <strong>6/6 external drivers PASS (TLS 1.3)</strong></td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 4</strong></td><td>YSBASE Studio Console (web + single-file desktop IPC, zero backdoor)</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 5</strong></td><td>TLS 1.3, SCRAM-SHA-256, RBAC, <code>FORCE RLS</code>, AES-256-GCM rotation, Ed25519 audit</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 6</strong></td><td>WAL streaming, fencing epoch, failover/rebuild, encrypted backup, receiver &amp; PITR</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Phase 7</strong></td><td>Partitioning, backpressure, scrape-only metrics, 6-target fuzz &amp; <a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">3-way YSBASE / Redis 7 / PG16 benchmarks</a></td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
+            <tr><td><strong>Phase 8</strong></td><td>YamOS Stage 2 adapter (<code>yamos_adapter</code>, SHM ring, PSI/memctrl, TPM/audit, <code>sql_wal</code>, <code>build/ysbased.elf</code> 10.18 MB + <code>SEC-B</code>, <code>ypkg3</code>/<code>yamd</code>, <code>pg16d</code> migrator, <a href="benchmarks/PHASE8_YAMOS_QEMU_REPORT.md">15/15 suites + FastPath bench on QEMU</a>)</td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <ul>
+        <li><a href="../implementation_plan.html">Implementation Plan &amp; Checklist</a></li>
+        <li><a href="../README.md">README.md</a></li>
+        <li><a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">Phase 7 Benchmark Report</a></li>
+        <li><a href="SQL_COMPATIBILITY_MATRIX.md">SQL v1.0 Compatibility Matrix</a></li>
+        <li><a href="adr/ADR-001-storage-page-format.md">ADR-001: Storage Page &amp; Segment Format</a> ·
+            <a href="adr/ADR-002-durability-modes.md">ADR-002: Durability Modes &amp; WAL</a> ·
+            <a href="adr/ADR-003-sql-subset-v1.md">ADR-003: SQL Subset v1.0</a> ·
+            <a href="adr/ADR-004-stage2-yamos-pal-gaps.md">ADR-004: Stage 1 vs Stage 2 YamOS Gaps</a></li>
+      </ul>
+    </section>
+
+    <footer>
+      <span>YSBASE Developer Documentation · Built on Spid3r v1.7.5 (LLVM 23 AOT)</span>
+      <span>Zero external CDNs · All benchmark figures measured on-host</span>
+    </footer>
+  </main>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // Theme toggle (system / dark / light)
+  var themeBtn = document.getElementById('theme-btn');
+  var modes = ['system', 'dark', 'light'];
+  function applyTheme(m) {
+    if (m === 'dark' || m === 'light') {
+      document.documentElement.setAttribute('data-theme', m);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    themeBtn.textContent = 'Theme: ' + m;
+    try { localStorage.setItem('ysbase_docs_theme', m); } catch (e) {}
+  }
+  var saved = 'system';
+  try { saved = localStorage.getItem('ysbase_docs_theme') || 'system'; } catch (e) {}
+  applyTheme(saved);
+  themeBtn.addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-theme') || 'system';
+    var next = modes[(modes.indexOf(cur) + 1) % modes.length];
+    applyTheme(next);
+  });
+
+  // Sidebar live search filter
+  var filterIn = document.getElementById('nav-filter');
+  var links = Array.prototype.slice.call(document.querySelectorAll('.nav-link'));
+  var groups = Array.prototype.slice.call(document.querySelectorAll('.nav-group'));
+  filterIn.addEventListener('input', function () {
+    var q = filterIn.value.toLowerCase().trim();
+    groups.forEach(function (g) {
+      var glinks = Array.prototype.slice.call(g.querySelectorAll('.nav-link'));
+      var visible = 0;
+      glinks.forEach(function (a) {
+        var hit = !q || a.textContent.toLowerCase().indexOf(q) >= 0;
+        a.classList.toggle('hidden-nav', !hit);
+        if (hit) visible += 1;
+      });
+      g.classList.toggle('hidden-nav', visible === 0);
+    });
+  });
+
+  // Active nav highlighting on click / scroll
+  var sections = Array.prototype.slice.call(document.querySelectorAll('main section, #overview'));
+  function setActive(id) {
+    links.forEach(function (a) {
+      a.classList.toggle('active', a.getAttribute('href') === '#' + id);
+    });
+  }
+  links.forEach(function (a) {
+    a.addEventListener('click', function () {
+      var href = a.getAttribute('href') || '';
+      if (href.charAt(0) === '#') setActive(href.slice(1));
+    });
+  });
+  window.addEventListener('scroll', function () {
+    var cur = 'overview';
+    var y = window.scrollY + 120;
+    sections.forEach(function (s) {
+      if (s.offsetTop <= y) cur = s.id;
+    });
+    setActive(cur);
+  }, { passive: true });
+
+  // Copy buttons for code blocks
+  Array.prototype.slice.call(document.querySelectorAll('.copy-btn')).forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var pre = btn.parentElement.querySelector('pre');
+      if (!pre) return;
+      var txt = pre.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(function () {
+          btn.textContent = 'Copied';
+          setTimeout(function () { btn.textContent = 'Copy'; }, 1400);
+        });
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>

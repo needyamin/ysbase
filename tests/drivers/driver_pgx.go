@@ -16,7 +16,11 @@ func main() {
 		addr = os.Args[1]
 	}
 	ctx := context.Background()
-	conn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://ysbase:dev@%s/ysbase?sslmode=disable", addr))
+	sslmode := os.Getenv("YSBASE_SSLMODE")
+	if sslmode == "" {
+		sslmode = "disable"
+	}
+	conn, err := pgx.Connect(ctx, fmt.Sprintf("postgres://ysbase:dev@%s/ysbase?sslmode=%s", addr, sslmode))
 	if err != nil {
 		panic(err)
 	}

@@ -1,0 +1,221 @@
+// src/catalog/partition.matrix
+// Declarative RANGE (time/int) and HASH(tenant_id) partitioning helpers (Phase 7, p7-t1).
+// Supports:
+//   - Deterministic non-negative HASH bucketing via crc32c
+//   - Row routing for INSERTs (fail-closed SQLSTATE 23514 if no partition matches)
+//   - Predicate-based partition pruning for EXPLAIN & executor scans
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+public fn part_hash_bucket(val, modulus: int) -> int {
+    if modulus <= 0 { return 0; }
+    let raw = bytes(string(val));
+    let n = len(raw);
+    let buf = platform.alloc_iobuf(n);
+    if n > 0 { buf.copy_from(raw, 0, 0, n); }
+    let h = platform.crc32c(buf, 0, n) & 2147483647;
+    return h % modulus;
+}
+
+public fn part_cmp(a, b) -> int {
+    if a == null and b == null { return 0; }
+    if a == null { return -1; }
+    if b == null { return 1; }
+    let ta = type_of(a);
+    let tb = type_of(b);
+    if (ta == "int" or ta == "float") and (tb == "int" or tb == "float") {
+        let fa = float(a);
+        let fb = float(b);
+        if fa < fb { return -1; }
+        if fa > fb { return 1; }
+        return 0;
+    }
+    let sa = string(a);
+    let sb = string(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+public fn part_bound_desc(meta) -> string {
+    let st = string(meta["strategy"]).upper();
+    if st == "RANGE" {
+        return "FOR VALUES FROM (" + string(meta["from"]) + ") TO (" + string(meta["to"]) + ")";
+    }
+    return "FOR VALUES WITH (MODULUS " + string(meta["modulus"]) + ", REMAINDER " + string(meta["remainder"]) + ")";
+}
+
+public fn part_range_overlaps(a, b) -> bool {
+    // Half-open [from, to) intervals overlap iff a.from < b.to AND b.from < a.to
+    return part_cmp(a["from"], b["to"]) < 0 and part_cmp(b["from"], a["to"]) < 0;
+}
+
+public fn part_matches_value(meta, val) -> bool {
+    let st = string(meta["strategy"]).upper();
+    if st == "RANGE" {
+        return part_cmp(val, meta["from"]) >= 0 and part_cmp(val, meta["to"]) < 0;
+    }
+    if st == "HASH" {
+        let m = int(meta["modulus"]);
+        let r = int(meta["remainder"]);
+        return part_hash_bucket(val, m) == r;
+    }
+    return false;
+}
+
+public fn part_route_row(parent_tbl, val) {
+    let plist = parent_tbl.partitions();
+    let i = 0;
+    while i < len(plist) {
+        let meta = plist[i];
+        if part_matches_value(meta, val) {
+            return ok(string(meta["name"]));
+        }
+        i = i + 1;
+    }
+    return err(sqlerr.sql_err("23514", "no partition of relation '" + parent_tbl.name() + "' found for row"));
+}
+
+fn pr_eval_bound_lit(expr, params) {
+    if expr == null { return null; }
+    let nd = expr["node"];
+    if nd == "lit" { return expr["val"]; }
+    if nd == "param" {
+        let idx = int(expr["index"]) - 1;
+        if idx >= 0 and idx < len(params) { return params[idx]; }
+    }
+    if nd == "unary" and expr["op"] == "-" and expr["expr"]["node"] == "lit" {
+        return 0 - expr["expr"]["val"];
+    }
+    return null;
+}
+
+// Collect simple conjunctive predicates on `col_name` from WHERE AST.
+fn pr_collect_preds(expr, col_name: string, params, state) {
+    if expr == null { return; }
+    let nd = expr["node"];
+    let lc = col_name.lower();
+    if nd == "binop" {
+        let op = string(expr["op"]).upper();
+        if op == "AND" {
+            pr_collect_preds(expr["left"], col_name, params, state);
+            pr_collect_preds(expr["right"], col_name, params, state);
+            return;
+        }
+        if op == "=" or op == ">=" or op == ">" or op == "<=" or op == "<" {
+            let l = expr["left"];
+            let r = expr["right"];
+            let is_col_l = l["node"] == "col" and string(l["name"]).lower() == lc;
+            let is_col_r = r["node"] == "col" and string(r["name"]).lower() == lc;
+            if is_col_l {
+                let v = pr_eval_bound_lit(r, params);
+                if v != null {
+                    state["preds"].push(map("op", op, "val", v));
+                }
+            } else if is_col_r {
+                let v = pr_eval_bound_lit(l, params);
+                if v != null {
+                    let rev = op;
+                    if op == ">" { rev = "<"; }
+                    else if op == ">=" { rev = "<="; }
+                    else if op == "<" { rev = ">"; }
+                    else if op == "<=" { rev = ">="; }
+                    state["preds"].push(map("op", rev, "val", v));
+                }
+            }
+            return;
+        }
+    }
+    if nd == "between" and not expr["neg"] {
+        let target = expr["expr"];
+        if target["node"] == "col" and string(target["name"]).lower() == lc {
+            let lo = pr_eval_bound_lit(expr["low"], params);
+            let hi = pr_eval_bound_lit(expr["high"], params);
+            if lo != null { state["preds"].push(map("op", ">=", "val", lo)); }
+            if hi != null { state["preds"].push(map("op", "<=", "val", hi)); }
+        }
+    }
+}
+
+// Prune child partitions based on WHERE predicates on the partition key column.
+public fn part_prune(parent_tbl, where_expr, params) {
+    let plist = parent_tbl.partitions();
+    let total = len(plist);
+    if total == 0 {
+        return map("scanned", [], "pruned", [], "total", 0);
+    }
+    let st = parent_tbl.part_strategy();
+    let pcol = parent_tbl.part_col();
+    let state = map("preds", []);
+    pr_collect_preds(where_expr, pcol, params, state);
+    let preds = state["preds"];
+
+    if len(preds) == 0 {
+        let all_names = [];
+        let i = 0;
+        while i < total {
+            all_names.push(string(plist[i]["name"]));
+            i = i + 1;
+        }
+        return map("scanned", all_names, "pruned", [], "total", total);
+    }
+
+    let scanned = [];
+    let pruned = [];
+    let i = 0;
+    while i < total {
+        let meta = plist[i];
+        let keep = true;
+        let j = 0;
+        while j < len(preds) {
+            let p = preds[j];
+            let op = p["op"];
+            let val = p["val"];
+            if st == "HASH" {
+                if op == "=" {
+                    if not part_matches_value(meta, val) {
+                        keep = false;
+                        break;
+                    }
+                }
+            } else if st == "RANGE" {
+                let lo = meta["from"];
+                let hi = meta["to"];
+                // Partition covers [lo, hi)
+                if op == "=" {
+                    if part_cmp(val, lo) < 0 or part_cmp(val, hi) >= 0 {
+                        keep = false;
+                        break;
+                    }
+                } else if op == ">=" or op == ">" {
+                    // Any row > val or >= val needs hi > val
+                    if part_cmp(hi, val) <= 0 {
+                        keep = false;
+                        break;
+                    }
+                } else if op == "<" {
+                    // Any row < val needs lo < val
+                    if part_cmp(lo, val) >= 0 {
+                        keep = false;
+                        break;
+                    }
+                } else if op == "<=" {
+                    // Any row <= val needs lo <= val
+                    if part_cmp(lo, val) > 0 {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            j = j + 1;
+        }
+        if keep {
+            scanned.push(string(meta["name"]));
+        } else {
+            pruned.push(string(meta["name"]));
+        }
+        i = i + 1;
+    }
+    return map("scanned", scanned, "pruned", pruned, "total", total);
+}

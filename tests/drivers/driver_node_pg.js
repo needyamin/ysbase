@@ -16,7 +16,8 @@ try {
 
 if (pg) {
   (async () => {
-    const client = new pg.Client({ host, port, user: 'ysbase', database: 'ysbase', ssl: false });
+    const sslOpt = process.env.YSBASE_SSLMODE === 'require' ? { rejectUnauthorized: false } : false;
+    const client = new pg.Client({ host, port, user: 'ysbase', database: 'ysbase', ssl: sslOpt });
     await client.connect();
     await client.query('CREATE TABLE drv_node (id INT8 PRIMARY KEY, name TEXT) MODE CACHE');
     await client.query('INSERT INTO drv_node (id, name) VALUES ($1, $2)', [1, 'node-ok']);

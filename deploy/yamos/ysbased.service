@@ -1,0 +1,13 @@
+# YamOS Stage 2 — YSBASE hybrid relational database daemon (replaces pg16d on :5432)
+# Console & metrics strictly bind loopback; SEC-B Ed25519 runtime pinning enabled.
+name = "ysbased.service"
+type = "service"
+exec = "/bin/ysbased serve --listen 0.0.0.0:5432 --require-tls --auth-scram --metrics-listen 127.0.0.1:9090 --audit-dir /var/lib/ysbase/audit --data-dir /var/lib/ysbase/data"
+after = "network,yamfs,auditd"
+restart = "on-failure"
+backoff_ms = 250
+critical = true
+profile = "ysbase"
+mem_limit_kb = 262144
+cpu_quota_us = 200000
+env_sec_b_require_pin = "1"

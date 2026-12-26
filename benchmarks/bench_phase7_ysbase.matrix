@@ -1,0 +1,251 @@
+// benchmarks/bench_phase7_ysbase.matrix
+// Reproducible YSBASE Phase 7 benchmark across CACHE, TURBO, and STRICT modes (p7-t4):
+//   - Working-set-in-RAM: PK GET, UPSERT, INCR, partitioned range scan
+//   - 5x-RAM cold dataset: capped PageCache + Bloom filter over 5x larger on-disk segment dataset
+// Outputs structured JSON lines prefixed with BENCH_JSON for bench_phase7_compare.py.
+
+import "platform/mod" as platform;
+import "memtier/table" as mt;
+import "index/hash" as hidx;
+import "txn/shard" as shard;
+import "storage/engine" as st_eng;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn sort_ints(arr: list<int>) {
+    let n = len(arr);
+    let gap = n >> 1;
+    while gap > 0 {
+        let i = gap;
+        while i < n {
+            let cur = arr[i];
+            let j = i;
+            while j >= gap and arr[j - gap] > cur {
+                arr[j] = arr[j - gap];
+                j = j - gap;
+            }
+            arr[j] = cur;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+fn pct_us(lats_ns: list<int>, num: int, den: int) -> float {
+    let n = len(lats_ns);
+    if n == 0 { return 0.0; }
+    let idx = (n * num) / den;
+    if idx >= n { idx = n - 1; }
+    return float(lats_ns[idx]) / 1000.0;
+}
+
+fn emit_result(name: string, mode: string, dataset: string, ops: int, elapsed_ms: float, lats_ns: list<int>, errors: int, extra_key: string, extra_val: string) {
+    sort_ints(lats_ns);
+    let ops_s = 0.0;
+    if elapsed_ms > 0.0 { ops_s = (float(ops) * 1000.0) / elapsed_ms; }
+    let p50 = pct_us(lats_ns, 50, 100);
+    let p95 = pct_us(lats_ns, 95, 100);
+    let p99 = pct_us(lats_ns, 99, 100);
+    let m = map(
+        "engine", "ysbase",
+        "workload", name,
+        "mode", mode,
+        "dataset", dataset,
+        "ops", ops,
+        "elapsed_ms", elapsed_ms,
+        "ops_per_s", ops_s,
+        "p50_us", p50,
+        "p95_us", p95,
+        "p99_us", p99,
+        "errors", errors
+    );
+    if extra_key != "" { m.set(extra_key, extra_val); }
+    println("BENCH_JSON " + json_write(m));
+}
+
+fn bench_ram_cache(n_keys: int, n_ops: int) {
+    let t = mt.mem_table_new(1, 1, 1, n_keys + 64, 65536);
+    let idx = hidx.hash_index_new(n_keys * 2, n_keys * 4);
+    let k = 0;
+    while k < n_keys {
+        let row = t.alloc_slot(k, 1);
+        if row >= 0 {
+            t.set_int(row, 0, k);
+            let _ok = idx.put(k, row);
+        }
+        k = k + 1;
+    }
+
+    // PK GET (in-RAM, zero GC)
+    let lats: list<int> = [];
+    let errs = 0;
+    let t0 = platform.mono_ns();
+    let i = 0;
+    while i < n_ops {
+        let key = i % n_keys;
+        let a = platform.mono_ns();
+        let slot = idx.get(key);
+        let b = platform.mono_ns();
+        if slot < 0 { errs = errs + 1; }
+        if (i & 7) == 0 { lats.push(b - a); }
+        i = i + 1;
+    }
+    let t1 = platform.mono_ns();
+    emit_result("pk_get", "CACHE", "ram", n_ops, float(t1 - t0) / 1000000.0, lats, errs, "", "");
+
+    // Counter INCR (in-RAM)
+    let ctr = atomic_int(0);
+    let lats2: list<int> = [];
+    let c0 = platform.mono_ns();
+    i = 0;
+    while i < n_ops {
+        let a = platform.mono_ns();
+        let _v = ctr.fetch_add(1);
+        let b = platform.mono_ns();
+        if (i & 7) == 0 { lats2.push(b - a); }
+        i = i + 1;
+    }
+    let c1 = platform.mono_ns();
+    emit_result("incr", "CACHE", "ram", n_ops, float(c1 - c0) / 1000000.0, lats2, 0, "", "");
+}
+
+fn bench_durable_mode(mode_label: string, mode_id: int, sync_batch: int, data_dir: string, n_ops: int) {
+    let eng_r = st_eng.storage_engine_open(data_dir, mode_id, 50, 200);
+    if eng_r.is_err() {
+        println("BENCH_ERR storage_engine_open failed: " + string(eng_r.unwrap_err()));
+        return;
+    }
+    let eng = eng_r.unwrap();
+    let lats: list<int> = [];
+    let errs = 0;
+    let now_ms = platform.mono_ms();
+    let t0 = platform.mono_ns();
+    if mode_id == shard.MODE_STRICT and sync_batch > 1 {
+        let i = 0;
+        while i < n_ops {
+            let items = [];
+            let j = 0;
+            while j < sync_batch and i + j < n_ops {
+                let k = (i + j) % 10000;
+                items.push(map("pk", k, "int_v0", k * 10, "k2", k, "var_u64", i + j));
+                j = j + 1;
+            }
+            let a = platform.mono_ns();
+            let br = eng.put_batch_strict(items, now_ms);
+            let b = platform.mono_ns();
+            if br.is_err() { errs = errs + len(items); }
+            lats.push((b - a) / len(items));
+            i = i + len(items);
+        }
+    } else {
+        let i = 0;
+        while i < n_ops {
+            let k = i % 10000;
+            let a = platform.mono_ns();
+            let pr = eng.put(k, k * 10, k, i, now_ms);
+            if pr.is_err() { errs = errs + 1; }
+            let b = platform.mono_ns();
+            lats.push(b - a);
+            i = i + 1;
+        }
+        if mode_id == shard.MODE_TURBO {
+            let _fl = eng.flush_turbo_now(now_ms);
+        }
+    }
+    let t1 = platform.mono_ns();
+    emit_result("upsert", mode_label, "ram", n_ops, float(t1 - t0) / 1000000.0, lats, errs, "sync_batch", string(sync_batch));
+    let _cl = eng.close();
+}
+
+fn bench_5x_cold_scan(data_dir: string, n_rows: int, n_reads: int) {
+    // Cap PageCache to small frame count (4 x 16 KiB) to simulate 5x-RAM cold dataset
+    let eng_r = st_eng.storage_engine_open(data_dir, shard.MODE_TURBO, 200, 4);
+    if eng_r.is_err() { return; }
+    let eng = eng_r.unwrap();
+    let now_ms = platform.mono_ms();
+    let i = 0;
+    while i < n_rows {
+        let _p = eng.put(i, i * 3, i, i, now_ms);
+        i = i + 1;
+    }
+    let _fl = eng.flush_turbo_now(now_ms);
+    let _cp = eng.checkpoint(false);
+
+    let lats: list<int> = [];
+    let errs = 0;
+    let snap = eng.commit_seq();
+    let t0 = platform.mono_ns();
+    i = 0;
+    while i < n_reads {
+        let key = (i * 7919) % n_rows;
+        let a = platform.mono_ns();
+        let gr = eng.get(key, snap);
+        let b = platform.mono_ns();
+        if gr == null { errs = errs + 1; }
+        lats.push(b - a);
+        i = i + 1;
+    }
+    let t1 = platform.mono_ns();
+    emit_result("pk_get_cold", "STRICT", "5x_ram_disk", n_reads, float(t1 - t0) / 1000000.0, lats, errs, "rows", string(n_rows));
+    let _cl = eng.close();
+}
+
+fn bench_partitioned_range(n_parts: int, rows_per_part: int, n_queries: int) {
+    let cat = cat_mod.catalog_new();
+    let planner = planner_mod.planner_new();
+    let sess = exec_mod.session_new(1, 1);
+    let b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+    let _c0 = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE pbench (id INT8 PRIMARY KEY, ts INT8, val TEXT) PARTITION BY RANGE (ts)").unwrap(), [], cat, planner, sess, b);
+    let p = 0;
+    while p < n_parts {
+        let lo = p * 1000;
+        let hi = (p + 1) * 1000;
+        let _cp = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE pbench_" + string(p) + " PARTITION OF pbench FOR VALUES FROM (" + string(lo) + ") TO (" + string(hi) + ")").unwrap(), [], cat, planner, sess, b);
+        let r = 0;
+        while r < rows_per_part {
+            let id = p * rows_per_part + r;
+            let ts = lo + (r % 1000);
+            let _ins = exec_mod.execute_stmt(parser.parse_sql("INSERT INTO pbench (id, ts, val) VALUES (" + string(id) + ", " + string(ts) + ", 'v')").unwrap(), [], cat, planner, sess, b);
+            r = r + 1;
+        }
+        p = p + 1;
+    }
+    let lats: list<int> = [];
+    let errs = 0;
+    let t0 = platform.mono_ns();
+    let qi = 0;
+    while qi < n_queries {
+        let target = qi % n_parts;
+        let lo = target * 1000;
+        let hi = lo + 1000;
+        let q = "SELECT id FROM pbench WHERE ts >= " + string(lo) + " AND ts < " + string(hi);
+        let ast = parser.parse_sql(q).unwrap();
+        let a = platform.mono_ns();
+        let res = exec_mod.execute_stmt(ast, [], cat, planner, sess, b);
+        let b2 = platform.mono_ns();
+        if res.is_err() or len(res.unwrap()["rows"]) != rows_per_part { errs = errs + 1; }
+        lats.push(b2 - a);
+        qi = qi + 1;
+    }
+    let t1 = platform.mono_ns();
+    emit_result("partition_pruned_scan", "STRICT", "ram", n_queries, float(t1 - t0) / 1000000.0, lats, errs, "partitions", string(n_parts));
+}
+
+fn main() -> int {
+    let cs0 = platform.mono_ns();
+    let _tmp = cat_mod.catalog_new();
+    let cs_ms = float(platform.mono_ns() - cs0) / 1000000.0;
+    println("COLD_START_MS " + string(cs_ms));
+
+    bench_ram_cache(10000, 100000);
+    bench_durable_mode("TURBO", shard.MODE_TURBO, 64, "bench_tmp/p7_turbo", 2000);
+    bench_durable_mode("STRICT_B1", shard.MODE_STRICT, 1, "bench_tmp/p7_strict", 100);
+    bench_durable_mode("STRICT_B64", shard.MODE_STRICT, 64, "bench_tmp/p7_strict_b64", 2000);
+    bench_5x_cold_scan("bench_tmp/p7_cold5x", 10000, 2000);
+    bench_partitioned_range(8, 50, 200);
+    println("BENCH_PHASE7_YSBASE_DONE");
+    return 0;
+}

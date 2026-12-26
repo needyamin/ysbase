@@ -11,6 +11,7 @@ import "sql/error" as sqlerr;
 import "sql/types" as sqltypes;
 import "auth/rbac" as rbac_mod;
 import "audit/chain" as audit_mod;
+import "catalog/partition" as part_mod;
 
 public let TMODE_STRICT = "STRICT";
 public let TMODE_TURBO = "TURBO";
@@ -42,6 +43,11 @@ public class TableStore {
     private let _rls_enabled: bool;
     private let _rls_forced: bool;
     private let _policies;
+    private let _part_strategy: string;
+    private let _part_col: string;
+    private let _partitions;
+    private let _parent_table: string;
+    private let _part_data_file: string;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -125,7 +131,42 @@ public class TableStore {
         self._rls_enabled = false;
         self._rls_forced = false;
         self._policies = [];
+        self._part_strategy = "";
+        self._part_col = "";
+        self._partitions = [];
+        self._parent_table = "";
+        self._part_data_file = "";
     }
+
+    public fn is_partitioned(self) -> bool { return self._part_strategy != ""; }
+    public fn part_strategy(self) -> string { return self._part_strategy; }
+    public fn part_col(self) -> string { return self._part_col; }
+    public fn partitions(self) { return self._partitions; }
+    public fn set_partition_spec(self, strategy: string, col_name: string) {
+        self._part_strategy = strategy.upper();
+        self._part_col = col_name.lower();
+    }
+    public fn add_partition_meta(self, meta) { self._partitions.push(meta); }
+    public fn remove_partition_meta(self, child_name: string) -> bool {
+        let lc = child_name.lower();
+        let out = [];
+        let found = false;
+        let i = 0;
+        while i < len(self._partitions) {
+            if string(self._partitions[i]["name"]).lower() == lc {
+                found = true;
+            } else {
+                out.push(self._partitions[i]);
+            }
+            i = i + 1;
+        }
+        self._partitions = out;
+        return found;
+    }
+    public fn parent_table(self) -> string { return self._parent_table; }
+    public fn set_parent_table(self, p: string) { self._parent_table = p.lower(); }
+    public fn part_data_file(self) -> string { return self._part_data_file; }
+    public fn set_part_data_file(self, path: string) { self._part_data_file = path; }
 
     public fn rls_enabled(self) -> bool { return self._rls_enabled; }
     public fn set_rls_enabled(self, v: bool) { self._rls_enabled = v; }
@@ -699,18 +740,141 @@ public class Catalog {
             if if_exists { return ok(false); }
             return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + name + "' does not exist"));
         }
+        let target = self._tables[lc];
+        // Unlink backing partition file in O(1) if present
+        if target.part_data_file() != "" {
+            if platform.file_exists(target.part_data_file()) {
+                let _df = platform.file_delete(target.part_data_file());
+            }
+        }
+        // If child partition, detach from parent registry
+        let par_name = target.parent_table();
+        if par_name != "" and self._tables.has(par_name) {
+            let _rm = self._tables[par_name].remove_partition_meta(lc);
+        }
+        // If partitioned parent, collect and unlink all child partitions too
+        let drop_set = map(lc, true);
+        if target.is_partitioned() {
+            let plist = target.partitions();
+            let pi = 0;
+            while pi < len(plist) {
+                let cn = string(plist[pi]["name"]).lower();
+                drop_set.set(cn, true);
+                if self._tables.has(cn) {
+                    let ctbl = self._tables[cn];
+                    if ctbl.part_data_file() != "" and platform.file_exists(ctbl.part_data_file()) {
+                        let _df2 = platform.file_delete(ctbl.part_data_file());
+                    }
+                }
+                pi = pi + 1;
+            }
+        }
         let nt = map();
         for k in self._tables.keys() {
-            if k != lc { nt.set(k, self._tables[k]); }
+            if not drop_set.has(k) { nt.set(k, self._tables[k]); }
         }
         self._tables = nt;
         let ni = map();
         for k in self._indexes.keys() {
-            if self._indexes[k] != lc { ni.set(k, self._indexes[k]); }
+            if not drop_set.has(self._indexes[k]) { ni.set(k, self._indexes[k]); }
         }
         self._indexes = ni;
         self.bump_schema();
         return ok(true);
+    }
+
+    public fn create_partition(self, child_name: string, parent_name: string, bound, mode: string, ttl_ms: int, if_not_exists: bool) {
+        let clc = child_name.lower();
+        let plc = parent_name.lower();
+        if self._tables.has(clc) {
+            if if_not_exists { return ok(self._tables[clc]); }
+            return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "relation '" + child_name + "' already exists"));
+        }
+        let parent = self.get_table(plc);
+        if parent == null {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "parent table '" + parent_name + "' does not exist"));
+        }
+        if not parent.is_partitioned() {
+            return err(sqlerr.sql_err("42809", "table '" + parent_name + "' is not partitioned"));
+        }
+        let b_st = string(bound["strategy"]).upper();
+        if b_st != parent.part_strategy() {
+            return err(sqlerr.sql_err("42P17", "partition strategy '" + b_st + "' does not match parent strategy '" + parent.part_strategy() + "'"));
+        }
+        // Validate non-overlapping bounds
+        let existing = parent.partitions();
+        let i = 0;
+        while i < len(existing) {
+            let ex = existing[i];
+            if b_st == "RANGE" {
+                if part_mod.part_cmp(bound["from"], bound["to"]) >= 0 {
+                    return err(sqlerr.sql_err("42P17", "RANGE partition lower bound must be less than upper bound"));
+                }
+                if part_mod.part_range_overlaps(ex, bound) {
+                    return err(sqlerr.sql_err("42P17", "partition '" + child_name + "' would overlap existing partition '" + string(ex["name"]) + "'"));
+                }
+            } else if b_st == "HASH" {
+                if int(ex["modulus"]) == int(bound["modulus"]) and int(ex["remainder"]) == int(bound["remainder"]) {
+                    return err(sqlerr.sql_err("42P17", "HASH partition remainder already covered by '" + string(ex["name"]) + "'"));
+                }
+            }
+            i = i + 1;
+        }
+        // Clone column definitions from parent
+        let ccols = [];
+        let pcols = parent.cols();
+        let ci = 0;
+        while ci < len(pcols) {
+            let pc = pcols[ci];
+            ccols.push(map(
+                "name", pc["name"], "oid", pc["oid"], "is_pk", pc["is_pk"],
+                "is_unique", pc["is_unique"], "not_null", pc["not_null"],
+                "default_expr", pc["default_expr"], "check_expr", pc["check_expr"],
+                "fk_ref", pc["fk_ref"]
+            ));
+            ci = ci + 1;
+        }
+        let use_mode = mode;
+        if use_mode == "" { use_mode = parent.mode(); }
+        let use_ttl = ttl_ms;
+        if use_ttl < 0 { use_ttl = parent.ttl_ms(); }
+        let cr = self.create_table(clc, use_mode, use_ttl, ccols, [], false);
+        if cr.is_err() { return cr; }
+        let child = cr.unwrap();
+        child.set_parent_table(plc);
+        let meta = map("name", clc, "strategy", b_st);
+        if b_st == "RANGE" {
+            meta.set("from", bound["from"]);
+            meta.set("to", bound["to"]);
+        } else {
+            meta.set("modulus", int(bound["modulus"]));
+            meta.set("remainder", int(bound["remainder"]));
+        }
+        parent.add_partition_meta(meta);
+        self.bump_schema();
+        return ok(child);
+    }
+
+    public fn detach_partition(self, parent_name: string, child_name: string) {
+        let parent = self.get_table(parent_name);
+        if parent == null {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + parent_name + "' does not exist"));
+        }
+        let removed = parent.remove_partition_meta(child_name);
+        if not removed {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "partition '" + child_name + "' is not attached to '" + parent_name + "'"));
+        }
+        let child = self.get_table(child_name);
+        if child != null {
+            child.set_parent_table("");
+        }
+        self.bump_schema();
+        return ok(true);
+    }
+
+    // Instant O(1) file-drop retention helper (deletes backing file without row scan)
+    public fn drop_partition_instant(self, child_name: string) {
+        return self.drop_table(child_name, false);
     }
 
     public fn rename_table(self, old_name: string, new_name: string) {
@@ -823,6 +987,34 @@ public class Catalog {
             for k in self._tables.keys() {
                 let t = self._tables[k];
                 rows.push(["public", t.name(), "ysbase", t.mode(), t.ttl_ms()]);
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_partitions" {
+            let cols = [
+                map("name", "parent_table", "oid", sqltypes.OID_TEXT),
+                map("name", "partition_name", "oid", sqltypes.OID_TEXT),
+                map("name", "strategy", "oid", sqltypes.OID_TEXT),
+                map("name", "part_col", "oid", sqltypes.OID_TEXT),
+                map("name", "bound_desc", "oid", sqltypes.OID_TEXT),
+                map("name", "live_rows", "oid", sqltypes.OID_INT8)
+            ];
+            let rows = [];
+            for pk in self._tables.keys() {
+                let pt = self._tables[pk];
+                if pt.is_partitioned() {
+                    let plist = pt.partitions();
+                    let pi = 0;
+                    while pi < len(plist) {
+                        let meta = plist[pi];
+                        let cname = string(meta["name"]);
+                        let ctbl = self.get_table(cname);
+                        let lrows = 0;
+                        if ctbl != null { lrows = ctbl.live_count(); }
+                        rows.push([pt.name(), cname, pt.part_strategy(), pt.part_col(), part_mod.part_bound_desc(meta), lrows]);
+                        pi = pi + 1;
+                    }
+                }
             }
             return ok(map("cols", cols, "rows", rows));
         }

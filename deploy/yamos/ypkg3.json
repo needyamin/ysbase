@@ -1,0 +1,25 @@
+{
+  "name": "ysbased",
+  "version": "0.1.0-phase8",
+  "target": "x86_64-unknown-yamos",
+  "binary": "/bin/ysbased",
+  "service_unit": "/etc/yamd/units/ysbased.service",
+  "replaces": ["pg16d"],
+  "sec_b_runtime_pin": true,
+  "signature_algorithm": "ed25519",
+  "capabilities_drop": ["CAP_RAW_IO", "CAP_SYS_ADMIN", "CAP_NET_RAW"],
+  "data_dirs": [
+    "/var/lib/ysbase/data",
+    "/var/lib/ysbase/audit",
+    "/etc/ysbase"
+  ],
+  "ports": {
+    "pgwire_tls": 5432,
+    "metrics_loopback": "127.0.0.1:9090",
+    "console_loopback": "127.0.0.1:8080"
+  },
+  "rollback": {
+    "previous_service": "pg16d.service",
+    "strategy": "stop ysbased, verify checksum manifest, re-enable pg16d on :5432"
+  }
+}

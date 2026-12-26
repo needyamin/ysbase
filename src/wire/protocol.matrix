@@ -302,15 +302,23 @@ public fn wr_read_msg(conn: int) {
     return ok(map("tag", tag, "len", body_len, "buf", body));
 }
 
-// Extracts a null-terminated UTF-8 string starting at off; returns map("str", ..., "next", ...).
+// Extracts a null-terminated UTF-8 string starting at off; returns map("str", ..., "next", ..., "valid", bool).
+// Hardened against invalid UTF-8 sequences discovered by Phase 7 fuzzer (never panics on raw wire bytes).
 public fn wr_read_cstr(buf, off: int, total_len: int) {
     let end_p = off;
     while end_p < total_len and buf.get(end_p) != 0 {
         end_p = end_p + 1;
     }
     let s = "";
+    let valid = true;
     if end_p > off {
-        s = buf.slice(off, end_p - off).to_bytes().utf8();
+        try {
+            s = buf.slice(off, end_p - off).to_bytes().utf8();
+        } catch (e) {
+            let _e = e;
+            s = "";
+            valid = false;
+        }
     }
-    return map("str", s, "next", end_p + 1);
+    return map("str", s, "next", end_p + 1, "valid", valid);
 }

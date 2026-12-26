@@ -3,6 +3,7 @@
 // PK / secondary index vs SeqScan selection, join order hint, and EXPLAIN formatting.
 
 import "fastpath/compiler" as fp;
+import "catalog/partition" as part_mod;
 
 fn pl_extract_eq_col(where_expr, cname: string) {
     if where_expr == null or where_expr["node"] != "binop" or where_expr["op"] != "=" {
@@ -70,6 +71,15 @@ public class Planner {
                         plan.set("rls_enforced", true);
                         plan.set("rls_note", "RLS Policy (" + mode_s + ") on " + tname);
                     }
+                    if tbl.is_partitioned() {
+                        let pr = part_mod.part_prune(tbl, stmt["where"], []);
+                        plan.set("partitioned", true);
+                        plan.set("part_strategy", tbl.part_strategy());
+                        plan.set("part_col", tbl.part_col());
+                        plan.set("partitions_scanned", pr["scanned"]);
+                        plan.set("partitions_pruned", pr["pruned"]);
+                        plan.set("partitions_total", pr["total"]);
+                    }
                     let est = tbl.live_count();
                     plan.set("table", tname);
                     plan.set("est_rows", est);
@@ -132,6 +142,16 @@ public class Planner {
             }
         } else if sk == "insert" or sk == "update" or sk == "delete" {
             plan.set("table", stmt["table"]);
+            let mtbl = catalog.get_table(stmt["table"]);
+            if mtbl != null and mtbl.is_partitioned() and (sk == "update" or sk == "delete") {
+                let prm = part_mod.part_prune(mtbl, stmt["where"], []);
+                plan.set("partitioned", true);
+                plan.set("part_strategy", mtbl.part_strategy());
+                plan.set("part_col", mtbl.part_col());
+                plan.set("partitions_scanned", prm["scanned"]);
+                plan.set("partitions_pruned", prm["pruned"]);
+                plan.set("partitions_total", prm["total"]);
+            }
             if fplan != null {
                 plan.set("scan", "FastPathPK");
                 plan.set("cost", 0.5);
@@ -162,6 +182,12 @@ public class Planner {
         }
         if plan.has("rls_enforced") and plan["rls_enforced"] {
             lines.push("  -> " + string(plan["rls_note"]));
+        }
+        if plan.has("partitioned") and plan["partitioned"] {
+            let sc = plan["partitions_scanned"];
+            let prn = plan["partitions_pruned"];
+            let tot = plan["partitions_total"];
+            lines.push("  -> PartitionPrune (" + string(plan["part_strategy"]) + " on " + string(plan["part_col"]) + "): scanning " + string(len(sc)) + "/" + string(tot) + " [" + sc.join(", ") + "] (pruned " + string(len(prn)) + ": [" + prn.join(", ") + "])");
         }
         lines.push("  -> FastPath Eligible: " + fp_flag);
         return lines;

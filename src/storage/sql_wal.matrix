@@ -1,0 +1,209 @@
+// src/storage/sql_wal.matrix
+// Append-only CRC32C-protected SQL write-ahead log for `ysbased serve --data-dir <DIR>`.
+// Persists durable DDL and DML for STRICT/TURBO tables across restarts while skipping
+// CACHE (UNLOGGED) tables. Zero direct OS calls — routes strictly through platform/mod.
+//
+// Binary record format (little-endian):
+//   [0..4]      u32 magic 0x59535351 ("YSSQ")
+//   [4..12]     u64 lsn
+//   [12..16]    u32 sql_len (<= 1,048,576)
+//   [16..16+N]  UTF-8 SQL statement bytes
+//   [16+N..20+N] u32 crc32c over [0..16+N]
+
+import "platform/mod" as platform;
+
+public let SQL_WAL_MAGIC = 1498633041; // 0x59535351 ("YSSQ")
+public let SQL_WAL_HDR = 16;
+public let SQL_WAL_TRL = 4;
+public let SQL_WAL_MAX_LEN = 1048576;
+
+public fn sql_wal_path(data_dir: string) -> string {
+    return data_dir + "/sql.wal";
+}
+
+public class SqlWal {
+    private let _path: string;
+    private let _mu;
+
+    fn new(path: string, fd: int, next_lsn: int, file_off: int, total_records: int, truncated_tail: bool, replayed_sqls) {
+        self._path = path;
+        self._mu = mutex(map(
+            "fd", fd,
+            "next_lsn", next_lsn,
+            "file_off", file_off,
+            "records", total_records,
+            "truncated_tail", truncated_tail,
+            "replayed", replayed_sqls,
+            "closed", false
+        ));
+    }
+
+    public fn path(self) -> string { return self._path; }
+
+    public fn take_replayed(self) {
+        let st = self._mu.lock();
+        let out = st["replayed"];
+        st.set("replayed", []);
+        self._mu.unlock();
+        return out;
+    }
+
+    public fn stats(self) {
+        let st = self._mu.lock();
+        let m = map(
+            "records", st["records"],
+            "bytes", st["file_off"],
+            "last_lsn", st["next_lsn"] - 1,
+            "truncated_tail", st["truncated_tail"]
+        );
+        self._mu.unlock();
+        return m;
+    }
+
+    public fn append(self, sql_text: string, sync_fsync: bool) {
+        let sb = bytes(sql_text);
+        let slen = len(sb);
+        if slen == 0 { return ok(0); }
+        if slen > SQL_WAL_MAX_LEN {
+            return err("sql_wal: statement exceeds 1 MiB limit");
+        }
+        let rec_len = SQL_WAL_HDR + slen + SQL_WAL_TRL;
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return err("sql_wal: log is closed");
+        }
+        let fd = st["fd"];
+        let lsn = st["next_lsn"];
+        let off = st["file_off"];
+        let buf = platform.alloc_iobuf(rec_len);
+        buf.write_u32_le(0, SQL_WAL_MAGIC);
+        buf.write_u64_le(4, lsn);
+        buf.write_u32_le(12, slen);
+        buf.copy_from(sb, 0, SQL_WAL_HDR, slen);
+        let body_len = SQL_WAL_HDR + slen;
+        let crc = platform.crc32c(buf, 0, body_len);
+        buf.write_u32_le(body_len, crc);
+        let wr = platform.file_pwrite(fd, off, buf, 0, rec_len);
+        if wr.is_err() {
+            self._mu.unlock();
+            return wr;
+        }
+        if sync_fsync {
+            let sr = platform.file_fdatasync(fd);
+            if sr.is_err() {
+                self._mu.unlock();
+                return sr;
+            }
+        }
+        st.set("next_lsn", lsn + 1);
+        st.set("file_off", off + rec_len);
+        st.set("records", st["records"] + 1);
+        self._mu.unlock();
+        return ok(lsn);
+    }
+
+    public fn close(self) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return ok(true);
+        }
+        st.set("closed", true);
+        let fd = st["fd"];
+        self._mu.unlock();
+        let _fl = platform.file_fdatasync(fd);
+        return platform.file_close(fd);
+    }
+}
+
+public fn sql_wal_open(data_dir: string) {
+    if not platform.file_exists(data_dir) {
+        let mk = platform.dir_create(data_dir);
+        if mk.is_err() { return mk; }
+    }
+    let wpath = sql_wal_path(data_dir);
+    let existed = platform.file_exists(wpath);
+    let mode = "w+";
+    if existed { mode = "r+"; }
+    let fr = platform.file_open(wpath, mode);
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+
+    let sz = 0;
+    if existed {
+        let sr = platform.file_size(wpath);
+        if sr.is_err() {
+            let _c = platform.file_close(fd);
+            return sr;
+        }
+        sz = sr.unwrap();
+    }
+
+    let replayed = [];
+    let pos = 0;
+    let last_lsn = 0;
+    let count = 0;
+    let truncated = false;
+    let hdr = platform.alloc_iobuf(SQL_WAL_HDR);
+
+    while pos + SQL_WAL_HDR <= sz {
+        let hr = platform.file_pread(fd, pos, hdr, 0, SQL_WAL_HDR);
+        if hr.is_err() or hr.unwrap() != SQL_WAL_HDR {
+            truncated = true;
+            break;
+        }
+        let magic = hdr.read_u32_le(0);
+        let lsn = hdr.read_u64_le(4);
+        let slen = hdr.read_u32_le(12);
+        if magic != SQL_WAL_MAGIC or slen <= 0 or slen > SQL_WAL_MAX_LEN {
+            truncated = true;
+            break;
+        }
+        let rec_len = SQL_WAL_HDR + slen + SQL_WAL_TRL;
+        if pos + rec_len > sz {
+            truncated = true;
+            break;
+        }
+        let rec = platform.alloc_iobuf(rec_len);
+        let rr = platform.file_pread(fd, pos, rec, 0, rec_len);
+        if rr.is_err() or rr.unwrap() != rec_len {
+            truncated = true;
+            break;
+        }
+        let body_len = SQL_WAL_HDR + slen;
+        let expected_crc = rec.read_u32_le(body_len);
+        let actual_crc = platform.crc32c(rec, 0, body_len);
+        if actual_crc != expected_crc {
+            truncated = true;
+            break;
+        }
+        let sql_str = "";
+        let ok_utf8 = true;
+        try {
+            sql_str = rec.slice(SQL_WAL_HDR, slen).to_bytes().utf8();
+        } catch _e {
+            ok_utf8 = false;
+        }
+        if not ok_utf8 {
+            truncated = true;
+            break;
+        }
+        replayed.push(sql_str);
+        last_lsn = lsn;
+        count = count + 1;
+        pos = pos + rec_len;
+    }
+
+    if pos < sz {
+        truncated = true;
+        let tr = platform.file_truncate(fd, pos);
+        if tr.is_err() {
+            let _c = platform.file_close(fd);
+            return tr;
+        }
+        let _sy = platform.file_fdatasync(fd);
+    }
+
+    return ok(SqlWal(wpath, fd, last_lsn + 1, pos, count, truncated, replayed));
+}

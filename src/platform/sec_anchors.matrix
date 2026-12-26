@@ -1,0 +1,45 @@
+// src/platform/yamos_security.matrix
+// YamOS Stage 2 security anchor policies (Phase 8, p8-t5):
+//   - TPM 2.0 PCR-sealed master-key policy (PCR 0, 2, 7 mask)
+//   - External Merkle root anchor record for /var/log/audit.yamlog
+//   - Minimal YamGraph capability drop mask
+//   - YamFilter ingress rules (allow :5432 TCP with rate limit, drop Console/metrics off-loopback)
+
+public let TPM_PCR_BOOT_MASK = 133; // bits 0, 2, 7 (1 + 4 + 128)
+public let CAP_RAW_IO = 1;
+public let CAP_SYS_ADMIN = 2;
+public let CAP_NET_RAW = 4;
+
+public fn tpm_seal_policy(pcr_mask: int, key_version: int) {
+    let mask = pcr_mask;
+    if mask <= 0 { mask = TPM_PCR_BOOT_MASK; }
+    return map(
+        "pcr_mask", mask,
+        "key_version", key_version,
+        "backend", "tpm2-pcr-seal",
+        "fallback_allowed", false
+    );
+}
+
+public fn audit_anchor_entry(checkpoint_id: int, merkle_root_hex: string, seq_end: int) {
+    return map(
+        "category", "ysbase.merkle",
+        "target", "/var/log/audit.yamlog",
+        "checkpoint_id", checkpoint_id,
+        "seq_end", seq_end,
+        "payload", "cp=" + string(checkpoint_id) + " seq=" + string(seq_end) + " root=" + merkle_root_hex
+    );
+}
+
+public fn yamgraph_minimal_drop_mask() -> int {
+    // Drop raw I/O, sys_admin, and raw packet sockets after startup bind.
+    return CAP_RAW_IO | CAP_SYS_ADMIN | CAP_NET_RAW;
+}
+
+public fn yamfilter_default_rules(pg_port: int, rate_pps: int, burst: int) {
+    return [
+        map("action", "allow", "dir", "in", "proto", "tcp", "dst_port", pg_port, "rate_pps", rate_pps, "burst", burst, "scope", "service"),
+        map("action", "deny", "dir", "in", "proto", "tcp", "dst_port", 8080, "rate_pps", 0, "burst", 0, "scope", "non-loopback-console"),
+        map("action", "deny", "dir", "in", "proto", "tcp", "dst_port", 9090, "rate_pps", 0, "burst", 0, "scope", "non-loopback-metrics")
+    ];
+}

@@ -30,10 +30,17 @@ def send_msg(sock: socket.socket, tag: bytes, body: bytes) -> None:
     sock.sendall(tag + struct.pack(">I", 4 + len(body)) + body)
 
 
-def startup(sock: socket.socket) -> tuple[int, int]:
-    # SSLRequest -> expect 'N'
+def startup(sock: socket.socket) -> tuple[socket.socket, int, int]:
+    import ssl
+    # SSLRequest -> accept 'N' (plaintext loopback) or 'S' (real TLS upgrade)
     sock.sendall(struct.pack(">II", 8, 80877103))
-    assert read_exact(sock, 1) == b"N", "expected N for SSLRequest"
+    reply = read_exact(sock, 1)
+    assert reply in (b"N", b"S"), f"unexpected SSLRequest reply: {reply!r}"
+    if reply == b"S":
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(sock, server_hostname="localhost")
     body = struct.pack(">I", 196608) + b"user\0ysbase\0database\0ysbase\0\0"
     sock.sendall(struct.pack(">I", 4 + len(body)) + body)
     pid, secret = 0, 0
@@ -42,7 +49,7 @@ def startup(sock: socket.socket) -> tuple[int, int]:
         if tag == b"K":
             pid, secret = struct.unpack(">II", payload)
         elif tag == b"Z":
-            return pid, secret
+            return sock, pid, secret
 
 
 def simple_query(sock: socket.socket, sql: str) -> tuple[list[list[str | None]], str, str | None]:
@@ -79,7 +86,7 @@ def simple_query(sock: socket.socket, sql: str) -> tuple[list[list[str | None]],
 def test_raw_pgwire(host: str, port: int) -> None:
     s = socket.create_connection((host, port), timeout=5)
     try:
-        pid, secret = startup(s)
+        s, pid, secret = startup(s)
         assert pid > 0 and secret > 0
 
         # 1. DDL + multi-statement Simple Query
@@ -156,7 +163,7 @@ def test_raw_pgwire(host: str, port: int) -> None:
     # 6. Oversized frame (> 1 MiB) MUST be rejected with 08P01 before allocation!
     s2 = socket.create_connection((host, port), timeout=5)
     try:
-        startup(s2)
+        s2, _, _ = startup(s2)
         s2.sendall(b"Q" + struct.pack(">I", 2 * 1024 * 1024))
         t, p = read_msg(s2)
         assert t == b"E" and b"08P01" in p, f"expected 08P01 on oversized frame, got {t!r} {p!r}"
@@ -174,12 +181,14 @@ def test_raw_pgwire(host: str, port: int) -> None:
 
 
 def test_psycopg(host: str, port: int) -> None:
+    import os
     try:
         import psycopg  # type: ignore
     except ImportError:
         print("DRIVER_PSYCOPG_SKIP (not installed)")
         return
-    with psycopg.connect(f"host={host} port={port} user=ysbase dbname=ysbase sslmode=disable") as conn:
+    sslmode = os.environ.get("YSBASE_SSLMODE", "disable")
+    with psycopg.connect(f"host={host} port={port} user=ysbase dbname=ysbase sslmode={sslmode}") as conn:
         with conn.cursor() as cur:
             cur.execute("CREATE TABLE drv_psy (id INT8 PRIMARY KEY, v TEXT) MODE CACHE")
             cur.execute("INSERT INTO drv_psy (id, v) VALUES (%s, %s)", (1, "ok"))

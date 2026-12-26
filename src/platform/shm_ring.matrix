@@ -1,0 +1,125 @@
+// src/platform/yamos_shm.matrix
+// Zero-copy 2 MiB HugePage SHM local IPC ring framing (Phase 8, p8-t3).
+// Portable IoBuf-backed implementation allows full differential testing on desktop
+// hosts while sharing the exact binary wire layout used on YamOS HugePage SHM.
+//
+// Header layout (24 bytes LE):
+//   [0..4]   u32 magic      (0x5953484D = "YSHM")
+//   [4..8]   u32 capacity   (data region bytes = total - 24)
+//   [8..12]  u32 head       (write cursor in data region)
+//   [12..16] u32 tail       (read cursor in data region)
+//   [16..20] u32 msg_count  (live messages in ring)
+//   [20..24] u32 seq        (monotonic frame sequence)
+// Frame layout:
+//   [0..4]   u32 payload_len
+//   [4..8]   u32 crc32c(payload)
+//   [8..8+N] u8[] payload
+
+import "platform/mod" as platform;
+
+public let SHM_IPC_MAGIC = 1498628173; // 0x5953484D "YSHM"
+public let SHM_HDR_SIZE = 24;
+public let SHM_FRAME_HDR = 8;
+public let SHM_HUGE_2M = 2097152;
+public let SHM_MAX_FRAME = 1048576;
+
+public class ShmRingIpc {
+    private let _buf;
+    private let _cap: int;
+    private let _head: int;
+    private let _tail: int;
+    private let _count: int;
+    private let _seq: int;
+
+    fn new(total_bytes: int) {
+        let sz = total_bytes;
+        if sz < 64 { sz = 64; }
+        self._buf = platform.alloc_iobuf(sz);
+        self._cap = sz - SHM_HDR_SIZE;
+        self._head = 0;
+        self._tail = 0;
+        self._count = 0;
+        self._seq = 0;
+        self._sync_hdr();
+    }
+
+    fn _sync_hdr(self) {
+        self._buf.write_u32_le(0, SHM_IPC_MAGIC);
+        self._buf.write_u32_le(4, self._cap);
+        self._buf.write_u32_le(8, self._head);
+        self._buf.write_u32_le(12, self._tail);
+        self._buf.write_u32_le(16, self._count);
+        self._buf.write_u32_le(20, self._seq);
+    }
+
+    public fn magic(self) -> int { return self._buf.read_u32_le(0); }
+    public fn capacity(self) -> int { return self._cap; }
+    public fn count(self) -> int { return self._count; }
+    public fn seq(self) -> int { return self._seq; }
+    public fn raw_buf(self) { return self._buf; }
+
+    public fn send(self, payload) {
+        let n = len(payload);
+        if n > SHM_MAX_FRAME {
+            return err("SHM frame exceeds 1 MiB cap");
+        }
+        let need = SHM_FRAME_HDR + n;
+        if need > self._cap {
+            return err("SHM frame larger than ring capacity");
+        }
+        // Simple linear wrap when remaining tail space is insufficient
+        if self._head + need > self._cap {
+            self._head = 0;
+        }
+        let off = SHM_HDR_SIZE + self._head;
+        let pbuf = platform.alloc_iobuf(n);
+        if n > 0 { pbuf.copy_from(payload, 0, 0, n); }
+        let crc = platform.crc32c(pbuf, 0, n);
+
+        self._buf.write_u32_le(off, n);
+        self._buf.write_u32_le(off + 4, crc);
+        if n > 0 {
+            self._buf.copy_from(payload, 0, off + SHM_FRAME_HDR, n);
+        }
+        self._head = self._head + need;
+        self._count = self._count + 1;
+        self._seq = self._seq + 1;
+        self._sync_hdr();
+        return ok(self._seq);
+    }
+
+    public fn recv(self) {
+        if self._count <= 0 {
+            return ok(null);
+        }
+        if self._tail + SHM_FRAME_HDR > self._cap {
+            self._tail = 0;
+        }
+        let off = SHM_HDR_SIZE + self._tail;
+        let n = self._buf.read_u32_le(off);
+        if n > SHM_MAX_FRAME or (self._tail + SHM_FRAME_HDR + n) > self._cap {
+            self._tail = 0;
+            off = SHM_HDR_SIZE;
+            n = self._buf.read_u32_le(off);
+        }
+        let stored_crc = self._buf.read_u32_le(off + 4);
+        let data = bytes("");
+        let calc_crc = 0;
+        if n > 0 {
+            let s = self._buf.slice(off + SHM_FRAME_HDR, n);
+            calc_crc = platform.crc32c(s, 0, n);
+            data = s.to_bytes();
+        }
+        if calc_crc != stored_crc {
+            return err("SHM IPC frame CRC32C mismatch");
+        }
+        self._tail = self._tail + SHM_FRAME_HDR + n;
+        self._count = self._count - 1;
+        self._sync_hdr();
+        return ok(data);
+    }
+}
+
+public fn shm_ring_new(total_bytes: int) {
+    return ShmRingIpc(total_bytes);
+}

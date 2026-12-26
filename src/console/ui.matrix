@@ -370,7 +370,7 @@ fn html_footer_and_modals() -> string {
         "      </div>",
         "      <div class=\"sb-group\">",
         "        <span id=\"sb-msg\" class=\"sb-item\">Ready</span>",
-        "        <span class=\"sb-item\">YSBASE v0.1.0-phase6</span>",
+        "        <span class=\"sb-item\">YSBASE v0.1.0-phase8</span>",
         "      </div>",
         "    </footer>",
         "  </div>",

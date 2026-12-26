@@ -183,7 +183,8 @@ fn test_tcp_iobuf_and_poller() {
 }
 
 fn main() -> int {
-    assert_eq(platform.platform_name(), "host-stage1");
+    let pn = platform.platform_name();
+    assert(pn == "host-stage1" or pn == "yamos-stage2", "unexpected platform: " + pn);
     assert_eq(platform.max_bytes_limit(), 16777216);
     test_clocks_and_csprng();
     test_checksums_and_compression();

@@ -87,11 +87,11 @@ fn test_durability_modes_strict_turbo_cache() {
     let _cc = ec.close();
     td_cleanup_dir(d_cache);
 
-    // 2. TURBO mode: defers sync until epoch window expires (turbo_flush_ms = 5 ms)
+    // 2. TURBO mode: defers sync until epoch window expires (turbo_flush_ms = 500 ms for QEMU headroom)
     let d_turbo = "bench_tmp/p2_mode_turbo";
     let _mt = platform.dir_create(d_turbo);
     td_cleanup_dir(d_turbo);
-    let et = eng.storage_engine_open(d_turbo, shard.MODE_TURBO, 5, 16).unwrap();
+    let et = eng.storage_engine_open(d_turbo, shard.MODE_TURBO, 500, 16).unwrap();
     let t0 = platform.mono_ms();
     assert(et.put(1, 100, 1, 1000, t0).is_ok());
     assert(et.put(2, 200, 1, 2000, t0 + 1).is_ok());

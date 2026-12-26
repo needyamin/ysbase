@@ -5,7 +5,9 @@ import java.sql.*;
 public class DriverJdbc {
     public static void main(String[] args) throws Exception {
         String addr = args.length > 0 ? args[0] : "127.0.0.1:5432";
-        String url = "jdbc:postgresql://" + addr + "/ysbase?sslmode=disable";
+        String sslmode = System.getenv("YSBASE_SSLMODE");
+        if (sslmode == null || sslmode.isEmpty()) sslmode = "disable";
+        String url = "jdbc:postgresql://" + addr + "/ysbase?sslmode=" + sslmode;
         try (Connection conn = DriverManager.getConnection(url, "ysbase", "dev");
              Statement st = conn.createStatement()) {
             st.execute("CREATE TABLE drv_jdbc (id INT8 PRIMARY KEY, name TEXT) MODE CACHE");

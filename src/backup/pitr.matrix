@@ -1,0 +1,201 @@
+// src/backup/pitr.matrix
+// Isolated Point-in-Time Recovery (PITR) restore (Phase 6, p6-t6).
+// Resolves full + incremental backup chain, decrypts AES-256-GCM files,
+// verifies SHA-256 + every 16 KiB segment page CRC32C + strict WAL CRC32C,
+// replays archived encrypted WAL batches up to target_lsn or target_ts_ms,
+// and returns exact restored row count & SHA-256 table checksum.
+
+import "platform/mod" as platform;
+import "storage/manifest" as mf;
+import "storage/segment" as seg;
+import "storage/wal" as wal;
+import "storage/verify" as verifier;
+import "storage/engine" as engine_mod;
+import "txn/shard" as shard;
+import "crypto/page_enc" as pe;
+import "backup/backup" as bk;
+
+fn pi_resolve_chain(backup_dir: string, backup_id: string) {
+    let chain = [];
+    let cur = backup_id;
+    let guard = 0;
+    while cur != "" and guard < 64 {
+        let mpath = bk.backup_manifest_path(backup_dir, cur);
+        if not platform.file_exists(mpath) {
+            return err("backup manifest missing: " + cur);
+        }
+        let mr = platform.read_bytes(mpath);
+        if mr.is_err() { return mr; }
+        let man = json_parse(mr.unwrap().utf8());
+        chain.push(man);
+        cur = string(man["base_id"]);
+        guard = guard + 1;
+    }
+    // Reverse so full base backup comes FIRST, then newest incremental LAST.
+    let ordered = [];
+    let i = len(chain) - 1;
+    while i >= 0 {
+        ordered.push(chain[i]);
+        i = i - 1;
+    }
+    return ok(ordered);
+}
+
+public fn restore_pitr(backup_dir: string, backup_id: string, archive_dir: string, target_dir: string, keyring, target_lsn: int, target_ts_ms: int) {
+    let cr = pi_resolve_chain(backup_dir, backup_id);
+    if cr.is_err() { return cr; }
+    let chain = cr.unwrap();
+    if len(chain) == 0 {
+        return err("empty backup chain");
+    }
+
+    // Prepare clean isolated target directory
+    let _mk = platform.dir_create(target_dir);
+    let old_ls = platform.list_dir(target_dir);
+    if old_ls.is_ok() {
+        let old_f = old_ls.unwrap();
+        let oi = 0;
+        while oi < len(old_f) {
+            let _d = platform.file_delete(target_dir + "/" + string(old_f[oi]));
+            oi = oi + 1;
+        }
+    }
+
+    // 1. Decrypt & verify every file in chain (base -> incremental -> newest)
+    let latest_man = chain[len(chain) - 1];
+    let ci = 0;
+    while ci < len(chain) {
+        let bman = chain[ci];
+        let bdir = backup_dir + "/" + string(bman["backup_id"]);
+        let files = bman["files"];
+        let fi = 0;
+        while fi < len(files) {
+            let f = files[fi];
+            let fpath = bdir + "/" + string(f["name"]);
+            let rr = platform.read_bytes(fpath);
+            if rr.is_err() { return err("missing backup file: " + string(f["name"])); }
+            let enc_blob = rr.unwrap();
+            if sha256(enc_blob) != string(f["sha256"]) {
+                return err("backup SHA-256 mismatch (tampered): " + string(f["name"]));
+            }
+            let dec_r = null;
+            let fk = string(f["kind"]);
+            if fk == "manifest" {
+                dec_r = pe.decrypt_page(keyring, 999900, 0, enc_blob);
+            } else if fk == "segment" {
+                dec_r = pe.decrypt_page(keyring, 999901, int(f["seg_id"]), enc_blob);
+            } else if fk == "wal" {
+                dec_r = pe.decrypt_wal_frame(keyring, int(f["seg_id"]), enc_blob);
+            }
+            if dec_r == null or dec_r.is_err() {
+                return err("backup decrypt failed for '" + string(f["name"]) + "': " + string(dec_r.unwrap_err()));
+            }
+            let pt = dec_r.unwrap()["plaintext"];
+            let out_path = target_dir + "/" + string(f["orig"]);
+            let wr = platform.write_bytes(out_path, pt);
+            if wr.is_err() { return wr; }
+            fi = fi + 1;
+        }
+        ci = ci + 1;
+    }
+    let _df = platform.dir_fsync(target_dir);
+
+    // 2. Verify restored base directory (manifest, every 16 KiB segment page CRC32C, base WAL CRC32C)
+    let vr = verifier.verify_data_dir(target_dir);
+    if not vr["ok"] {
+        return err("restored base failed CRC32C verification: " + vr["errors"].join("; "));
+    }
+
+    // 3. Open restored engine and replay archived encrypted WAL batches up to target_lsn / target_ts_ms
+    let er = engine_mod.storage_engine_open(target_dir, shard.MODE_STRICT, 2, 64);
+    if er.is_err() { return er; }
+    let eng = er.unwrap();
+    let max_lsn = eng.wal_synced_lsn();
+    let replayed_arch = 0;
+
+    if archive_dir != "" {
+        let idx_path = archive_dir + "/archive_index.jsonl";
+        if platform.file_exists(idx_path) {
+            let ir = platform.read_bytes(idx_path);
+            if ir.is_ok() {
+                let lines = ir.unwrap().utf8().split("\n");
+                let li = 0;
+                while li < len(lines) {
+                    let ln = lines[li].trim();
+                    if ln == "" { li = li + 1; continue; }
+                    let meta = json_parse(ln);
+                    let wpath = archive_dir + "/" + string(meta["file"]);
+                    let wr = platform.read_bytes(wpath);
+                    if wr.is_err() {
+                        let _cl = eng.close();
+                        return err("missing archived WAL: " + string(meta["file"]));
+                    }
+                    let blob = wr.unwrap();
+                    if sha256(blob) != string(meta["sha256"]) {
+                        let _cl = eng.close();
+                        return err("archived WAL SHA-256 mismatch: " + string(meta["file"]));
+                    }
+                    let dec = pe.decrypt_wal_frame(keyring, int(meta["seq"]), blob);
+                    if dec.is_err() {
+                        let _cl = eng.close();
+                        return err("archived WAL decrypt failed: " + string(meta["file"]));
+                    }
+                    let recs = json_parse(dec.unwrap()["plaintext"].utf8());
+                    let ri = 0;
+                    while ri < len(recs) {
+                        let rec = recs[ri];
+                        let rlsn = int(rec["lsn"]);
+                        let rts = int(rec["ts_ms"]);
+                        if target_lsn > 0 and rlsn > target_lsn {
+                            ri = ri + 1;
+                            continue;
+                        }
+                        if target_ts_ms > 0 and rts > target_ts_ms {
+                            ri = ri + 1;
+                            continue;
+                        }
+                        if rlsn > max_lsn {
+                            let ar = eng.apply_replicated_wal(
+                                int(rec["rec_type"]),
+                                rlsn,
+                                int(rec["commit_seq"]),
+                                int(rec["pk"]),
+                                int(rec["int_v0"]),
+                                int(rec["k2"]),
+                                int(rec["var_u64"]),
+                                platform.mono_ms()
+                            );
+                            if ar.is_err() {
+                                let _cl = eng.close();
+                                return ar;
+                            }
+                            max_lsn = rlsn;
+                            replayed_arch = replayed_arch + 1;
+                        }
+                        ri = ri + 1;
+                    }
+                    li = li + 1;
+                }
+            }
+        }
+    }
+
+    let csum = eng.compute_table_checksum();
+    let _cl = eng.close();
+
+    // 4. Final read-only integrity check after PITR replay
+    let post_vr = verifier.verify_data_dir(target_dir);
+    if not post_vr["ok"] {
+        return err("post-PITR verify failed: " + post_vr["errors"].join("; "));
+    }
+
+    return ok(map(
+        "ok", true,
+        "backup_id", latest_man["backup_id"],
+        "restored_lsn", max_lsn,
+        "replayed_archived", replayed_arch,
+        "row_count", csum["row_count"],
+        "checksum", csum["checksum"],
+        "verify_ok", post_vr["ok"]
+    ));
+}

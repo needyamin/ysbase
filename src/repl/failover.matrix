@@ -1,0 +1,113 @@
+// src/repl/failover.matrix
+// Runbook-assisted explicit promotion & old-primary rebuild-as-standby (Phase 6, p6-t3).
+// Never performs silent auto-failover; verifies data integrity before promotion
+// and durably bumps fencing_epoch in dual-slot MANIFEST.
+
+import "platform/mod" as platform;
+import "storage/manifest" as mf;
+import "storage/verify" as verifier;
+
+fn fo_copy_file(src: string, dst: string) {
+    let rr = platform.read_bytes(src);
+    if rr.is_err() { return rr; }
+    let wr = platform.write_bytes(dst, rr.unwrap());
+    return wr;
+}
+
+public fn promote_standby(data_dir: string, new_epoch: int, witness, new_leader_id: string) {
+    let t0 = platform.mono_ms();
+    // 1. Refuse to promote corrupt storage
+    let vr = verifier.verify_data_dir(data_dir);
+    if not vr["ok"] {
+        return err("promote refused: data_dir failed verification (" + vr["errors"].join("; ") + ")");
+    }
+    // 2. Load current manifest
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() { return ml; }
+    let cur = ml.unwrap()["active"];
+    let cur_ep = int(cur["fencing_epoch"]);
+
+    // 3. Coordinate epoch with witness if attached
+    let target_ep = new_epoch;
+    if witness != null {
+        let wr = witness.promote_leader(new_leader_id, 30000, platform.mono_ms());
+        if wr.is_err() { return wr; }
+        target_ep = int(wr.unwrap()["epoch"]);
+    }
+    if target_ep <= cur_ep {
+        return err("promote refused: new_epoch (" + string(target_ep) + ") must exceed current fencing_epoch (" + string(cur_ep) + ")");
+    }
+
+    // 4. Durably write MANIFEST at new fencing_epoch
+    let next_state = mf.manifest_make_state(
+        int(cur["generation"]) + 1,
+        int(cur["checkpoint_lsn"]),
+        target_ep,
+        int(cur["commit_seq"]),
+        int(cur["wal_seq"]),
+        int(cur["next_seg_id"]),
+        cur["active_seg_ids"]
+    );
+    let mw = mf.manifest_write(data_dir, next_state);
+    if mw.is_err() { return mw; }
+    let rto_ms = platform.mono_ms() - t0;
+    return ok(map(
+        "ok", true,
+        "leader_id", new_leader_id,
+        "old_epoch", cur_ep,
+        "new_epoch", target_ep,
+        "rto_ms", rto_ms
+    ));
+}
+
+public fn rebuild_as_standby(old_primary_dir: string, new_primary_dir: string, new_epoch: int) {
+    let vr = verifier.verify_data_dir(new_primary_dir);
+    if not vr["ok"] {
+        return err("rebuild refused: new_primary_dir failed verification");
+    }
+    let _mk = platform.dir_create(old_primary_dir);
+    // Remove stale files from old primary dir
+    let old_ls = platform.list_dir(old_primary_dir);
+    if old_ls.is_ok() {
+        let files = old_ls.unwrap();
+        let i = 0;
+        while i < len(files) {
+            let _d = platform.file_delete(old_primary_dir + "/" + string(files[i]));
+            i = i + 1;
+        }
+    }
+    // Copy every file from new_primary_dir into old_primary_dir
+    let src_ls = platform.list_dir(new_primary_dir);
+    if src_ls.is_err() { return src_ls; }
+    let sfiles = src_ls.unwrap();
+    let si = 0;
+    while si < len(sfiles) {
+        let name = string(sfiles[si]);
+        let cp = fo_copy_file(new_primary_dir + "/" + name, old_primary_dir + "/" + name);
+        if cp.is_err() { return cp; }
+        si = si + 1;
+    }
+    // Ensure manifest carries >= new_epoch
+    let ml = mf.manifest_load(old_primary_dir);
+    if ml.is_err() { return ml; }
+    let cur = ml.unwrap()["active"];
+    if int(cur["fencing_epoch"]) < new_epoch {
+        let st = mf.manifest_make_state(
+            int(cur["generation"]) + 1,
+            int(cur["checkpoint_lsn"]),
+            new_epoch,
+            int(cur["commit_seq"]),
+            int(cur["wal_seq"]),
+            int(cur["next_seg_id"]),
+            cur["active_seg_ids"]
+        );
+        let mw = mf.manifest_write(old_primary_dir, st);
+        if mw.is_err() { return mw; }
+    }
+    let _df = platform.dir_fsync(old_primary_dir);
+    let post = verifier.verify_data_dir(old_primary_dir);
+    if not post["ok"] {
+        return err("rebuilt standby failed verification: " + post["errors"].join("; "));
+    }
+    return ok(map("ok", true, "fencing_epoch", new_epoch, "files_copied", len(sfiles)));
+}

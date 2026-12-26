@@ -224,7 +224,7 @@ def run_suite() -> int:
             base_url,
             "POST",
             "/api/auth/login",
-            {"username": "analyst", "password": "ysbase-analyst-dev"},
+            {"username": "analyst", "password": "analyst"},
         )
         assert st_l2 == 429, f"expected 429 while locked out, got {st_l2}"
         print("[OK] Login rate limiting & temporary lockout verified (429 + Retry-After)")
@@ -234,7 +234,7 @@ def run_suite() -> int:
             base_url,
             "POST",
             "/api/auth/login",
-            {"username": "admin", "password": "ysbase-admin-dev"},
+            {"username": "admin", "password": "admin"},
         )
         assert st_a == 200, f"admin login failed: {st_a} {d_a}"
         assert d_a["role"] == "ys_admin"
@@ -444,7 +444,7 @@ def run_suite() -> int:
 
         # 7. Cross-role isolation: editor (ys_editor) & analyst (ys_readonly)
         st_e, _, sc_e, d_e = req(
-            base_url, "POST", "/api/auth/login", {"username": "editor", "password": "ysbase-editor-dev"}
+            base_url, "POST", "/api/auth/login", {"username": "editor", "password": "editor"}
         )
         assert st_e == 200 and d_e["role"] == "ys_editor"
         ed_cookie, _ = extract_cookie(sc_e, "ysbase_sid")
@@ -460,7 +460,7 @@ def run_suite() -> int:
         # Wait for analyst lockout to expire
         time.sleep(2.2)
         st_r, _, sc_r, d_r = req(
-            base_url, "POST", "/api/auth/login", {"username": "analyst", "password": "ysbase-analyst-dev"}
+            base_url, "POST", "/api/auth/login", {"username": "analyst", "password": "analyst"}
         )
         assert st_r == 200 and d_r["role"] == "ys_readonly", f"analyst post-lockout login failed: {st_r} {d_r}"
         an_cookie, _ = extract_cookie(sc_r, "ysbase_sid")

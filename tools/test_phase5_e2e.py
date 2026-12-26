@@ -208,7 +208,7 @@ def main() -> int:
         base_url = wait_line(p_con, "YSBASE_CONSOLE_LISTENING ").split(" ", 1)[1].strip()
         drain_pipe(p_con.stdout)
 
-        st, sc, d = http_req(base_url, "POST", "/api/auth/login", {"username": "admin", "password": "ysbase-admin-dev"})
+        st, sc, d = http_req(base_url, "POST", "/api/auth/login", {"username": "admin", "password": "admin"})
         assert st == 200
         ck = sc[0].split(";", 1)[0]
         hdrs = {"Cookie": ck, "X-CSRF-Token": d["csrf_token"]}

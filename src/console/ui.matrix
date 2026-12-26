@@ -3,17 +3,8 @@
 // Strict CSP compliance: zero inline <script>, zero inline <style>, zero external URLs.
 // Monochrome layout with automatic prefers-color-scheme: dark support.
 
-public fn index_html() -> string {
+public fn body_html() -> string {
     let lines = [
-        "<!DOCTYPE html>",
-        "<html lang=\"en\">",
-        "<head>",
-        "  <meta charset=\"utf-8\">",
-        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
-        "  <title>YSBASE Console</title>",
-        "  <link rel=\"stylesheet\" href=\"/assets/app.css\">",
-        "</head>",
-        "<body>",
         "  <div id=\"login-view\" class=\"auth-wrap\">",
         "    <div class=\"auth-card\">",
         "      <h1>YSBASE Console</h1>",
@@ -170,13 +161,29 @@ public fn index_html() -> string {
         "        <button type=\"button\" id=\"modal-apply-btn\" class=\"btn-primary\">Apply SQL</button>",
         "      </div>",
         "    </div>",
-        "  </div>",
-        "",
+        "  </div>"
+    ];
+    return lines.join("\n");
+}
+
+public fn index_html() -> string {
+    let head = [
+        "<!DOCTYPE html>",
+        "<html lang=\"en\">",
+        "<head>",
+        "  <meta charset=\"utf-8\">",
+        "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "  <title>YSBASE Console</title>",
+        "  <link rel=\"stylesheet\" href=\"/assets/app.css\">",
+        "</head>",
+        "<body>"
+    ];
+    let tail = [
         "  <script src=\"/assets/app.js\"></script>",
         "</body>",
         "</html>"
     ];
-    return lines.join("\n");
+    return head.join("\n") + "\n" + body_html() + "\n" + tail.join("\n");
 }
 
 public fn app_css() -> string {
@@ -273,6 +280,17 @@ public fn app_js() -> string {
         "    return n;",
         "  }",
         "  function api(method, url, body) {",
+        "    if (window.spid3r && typeof window.spid3r.invoke === 'function') {",
+        "      return window.spid3r.invoke('console_api', {",
+        "        method: method,",
+        "        url: url,",
+        "        body: body !== undefined ? JSON.stringify(body) : '',",
+        "        csrf: state.csrf || ''",
+        "      }).then(function (r) {",
+        "        if (r && r.status === 401 && url !== '/api/auth/login') { showLogin(); }",
+        "        return r || { status: 500, ok: false, data: { error: 'empty IPC response' } };",
+        "      });",
+        "    }",
         "    var opts = { method: method, headers: {}, credentials: 'same-origin' };",
         "    if (method !== 'GET' && method !== 'HEAD' && state.csrf) { opts.headers['X-CSRF-Token'] = state.csrf; }",
         "    if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }",

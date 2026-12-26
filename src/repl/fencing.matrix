@@ -1,0 +1,119 @@
+// src/repl/fencing.matrix
+// Monotonic fencing_epoch & witness/lease tie-breaker (Phase 6, p6-t2).
+// Prevents split-brain writes from partitioned or stale primaries.
+
+public class WitnessLease {
+    private let _mu;
+
+    fn new(initial_leader: string, initial_epoch: int, lease_until_ms: int) {
+        let ep = initial_epoch;
+        if ep < 1 { ep = 1; }
+        let state = map(
+            "leader_id", initial_leader,
+            "fencing_epoch", ep,
+            "lease_until_ms", lease_until_ms,
+            "partitioned", map()
+        );
+        self._mu = mutex(state);
+    }
+
+    public fn current_epoch(self) -> int {
+        let st = self._mu.lock();
+        let ep = int(st["fencing_epoch"]);
+        self._mu.unlock();
+        return ep;
+    }
+
+    public fn leader_id(self) -> string {
+        let st = self._mu.lock();
+        let ld = string(st["leader_id"]);
+        self._mu.unlock();
+        return ld;
+    }
+
+    public fn partition_node(self, node_id: string, is_partitioned: bool) {
+        let st = self._mu.lock();
+        st["partitioned"].set(node_id, is_partitioned);
+        self._mu.unlock();
+    }
+
+    public fn is_partitioned(self, node_id: string) -> bool {
+        let st = self._mu.lock();
+        let p = st["partitioned"];
+        let out = false;
+        if p.has(node_id) {
+            out = bool(p[node_id]);
+        }
+        self._mu.unlock();
+        return out;
+    }
+
+    public fn acquire_or_renew(self, node_id: string, epoch: int, ttl_ms: int, now_ms: int) {
+        let st = self._mu.lock();
+        let part = st["partitioned"];
+        if part.has(node_id) and part[node_id] == true {
+            self._mu.unlock();
+            return err("57P03: FENCED — node '" + node_id + "' is partitioned from witness");
+        }
+        let cur_ep = int(st["fencing_epoch"]);
+        let cur_ld = string(st["leader_id"]);
+        let until = int(st["lease_until_ms"]);
+        if epoch < cur_ep {
+            self._mu.unlock();
+            return err("57P03: FENCED — stale fencing_epoch " + string(epoch) + " < " + string(cur_ep));
+        }
+        if cur_ld != "" and cur_ld != node_id and until > now_ms {
+            self._mu.unlock();
+            return err("57P03: FENCED — active lease held by '" + cur_ld + "'");
+        }
+        let new_until = now_ms + ttl_ms;
+        st.set("leader_id", node_id);
+        st.set("fencing_epoch", epoch);
+        st.set("lease_until_ms", new_until);
+        self._mu.unlock();
+        return ok(map("leader", node_id, "epoch", epoch, "lease_until_ms", new_until));
+    }
+
+    public fn promote_leader(self, new_leader_id: string, ttl_ms: int, now_ms: int) {
+        let st = self._mu.lock();
+        let part = st["partitioned"];
+        if part.has(new_leader_id) and part[new_leader_id] == true {
+            self._mu.unlock();
+            return err("57P03: cannot promote partitioned node '" + new_leader_id + "'");
+        }
+        let next_ep = int(st["fencing_epoch"]) + 1;
+        let new_until = now_ms + ttl_ms;
+        st.set("leader_id", new_leader_id);
+        st.set("fencing_epoch", next_ep);
+        st.set("lease_until_ms", new_until);
+        self._mu.unlock();
+        return ok(map("leader", new_leader_id, "epoch", next_ep, "lease_until_ms", new_until));
+    }
+
+    public fn check_write_lease(self, node_id: string, epoch: int, now_ms: int) {
+        let st = self._mu.lock();
+        let part = st["partitioned"];
+        if part.has(node_id) and part[node_id] == true {
+            self._mu.unlock();
+            return err("57P03: FENCED — node '" + node_id + "' is partitioned from witness");
+        }
+        let cur_ep = int(st["fencing_epoch"]);
+        let cur_ld = string(st["leader_id"]);
+        let until = int(st["lease_until_ms"]);
+        self._mu.unlock();
+        if epoch != cur_ep {
+            return err("57P03: FENCED — stale fencing_epoch " + string(epoch) + " (current=" + string(cur_ep) + ")");
+        }
+        if cur_ld != node_id {
+            return err("57P03: FENCED — node '" + node_id + "' is not current leader ('" + cur_ld + "')");
+        }
+        if until <= now_ms {
+            return err("57P03: FENCED — witness lease expired for '" + node_id + "'");
+        }
+        return ok(true);
+    }
+}
+
+public fn witness_lease_new(initial_leader: string, initial_epoch: int, lease_until_ms: int) {
+    return WitnessLease(initial_leader, initial_epoch, lease_until_ms);
+}

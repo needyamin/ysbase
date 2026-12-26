@@ -2,5 +2,5 @@
 // YSBASE WAL streaming, sync standby ack, async replicas, fencing epoch (Phase 6).
 
 public fn module_info() {
-    return map("module", "repl", "phase", 6, "status", "stub");
+    return map("module", "repl", "phase", 6, "status", "ready");
 }

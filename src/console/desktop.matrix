@@ -1,23 +1,65 @@
 // src/console/desktop.matrix
-// Optional native desktop wrapper for YSBASE Console via `spid3r gui` / `spid3r bundle`.
-// Starts the loopback console server inside the same process and navigates the
-// embedded webview to http://127.0.0.1:<port>/.
-// Under `spid3r gui --dry-run` (which arms --sandbox), falls back gracefully
-// to loading the bundled UI HTML so dry-run verification succeeds cleanly.
+// Native desktop wrapper for YSBASE Console via `spid3r gui` / `spid3r bundle`.
+// Renders the bundled UI directly inside the WebView2 document and bridges API
+// calls over `window.spid3r.invoke('console_api', ...)` (`gui_ipc_handle`),
+// avoiding blocked external/loopback navigations under SEC-M2 while still
+// communicating with ysbased strictly over pgwire v3.
 
 import "console/server" as csrv;
 import "console/ui" as ui;
 
+fn parse_cookie_val(raw_val: string, current_cookie: string) -> string {
+    let low = raw_val.lower();
+    if not low.starts_with("ysbase_sid=") {
+        return current_cookie;
+    }
+    let semi = raw_val.index_of(";");
+    let pair = raw_val;
+    if semi >= 0 {
+        pair = raw_val.slice(0, semi);
+    }
+    pair = pair.trim();
+    if low.contains("max-age=0") or pair == "ysbase_sid=" {
+        return "";
+    }
+    return pair;
+}
+
+fn extract_session_cookie(res, current_cookie: string) -> string {
+    if res == null or type_of(res) != "map" or not res.has("headers") {
+        return current_cookie;
+    }
+    let h = res["headers"];
+    let out = current_cookie;
+    if type_of(h) == "map" {
+        for k in h.keys() {
+            if string(k).lower() == "set-cookie" {
+                out = parse_cookie_val(string(h[k]), out);
+            }
+        }
+    } else if type_of(h) == "list" {
+        let i = 0;
+        while i < len(h) {
+            let entry = h[i];
+            if type_of(entry) == "map" and entry.has("name") and entry.has("value") {
+                if string(entry["name"]).lower() == "set-cookie" {
+                    out = parse_cookie_val(string(entry["value"]), out);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
 fn main() -> int {
     let argv = args();
     let db_addr = "127.0.0.1:5432";
-    let listen_addr = "127.0.0.1:0";
     let i = 0;
     while i < len(argv) {
         if argv[i] == "--db" and i + 1 < len(argv) {
-            db_addr = argv[i + 1]; i = i + 2;
-        } else if argv[i] == "--listen" and i + 1 < len(argv) {
-            listen_addr = argv[i + 1]; i = i + 2;
+            db_addr = argv[i + 1];
+            i = i + 2;
         } else {
             i = i + 1;
         }
@@ -28,43 +70,89 @@ fn main() -> int {
     gui_min_size(960, 640);
     gui_theme("system");
 
-    let br = csrv.bind_console_server(map(
-        "listen_addr", listen_addr,
-        "db_addr", db_addr,
-        "tls_cert", "",
-        "tls_pass", "",
-        "admin_pass", "ysbase-admin-dev",
-        "editor_pass", "ysbase-editor-dev",
-        "analyst_pass", "ysbase-analyst-dev",
-        "max_attempts", 5,
-        "lockout_ms", 60000
-    ));
-
-    if br.is_err() {
-        // Under --dry-run / --sandbox where tcp_listen is denied, still verify UI bootstrap.
-        gui_set_html(ui.index_html());
-        gui_on("ready", fn(ev, payload) {
-            let _e = ev;
-            let _p = payload;
-            gui_eval("console.log('YSBASE Console desktop dry-run ready');");
-        });
-        return 0;
+    let app = null;
+    try {
+        app = csrv.build_console_app(map(
+            "db_addr", db_addr,
+            "is_tls", false,
+            "admin_pass", "admin",
+            "editor_pass", "editor",
+            "analyst_pass", "analyst",
+            "max_attempts", 5,
+            "lockout_ms", 60000
+        ));
+    } catch (e) {
+        // Under --dry-run / --sandbox where CSPRNG or policies may deny init.
+        let _err = e;
+        app = null;
     }
 
-    let info = br.unwrap();
-    let srv = info["server"];
-    let url = "http://" + info["addr"] + "/";
+    let cookie_box = [""];
 
-    let _bg = spawn fn() {
-        let _r = srv.serve(-1);
-        return 0;
-    };
-
-    gui_set_html("<!DOCTYPE html><html><body><p>Starting YSBASE Console...</p></body></html>");
-    gui_on("ready", fn(ev, payload) {
-        let _e = ev;
-        let _p = payload;
-        gui_eval("window.location.replace('" + url + "');");
+    gui_ipc_handle("console_api", fn(arg) {
+        if app == null {
+            return map("status", 503, "ok", false, "data", map("error", "console backend unavailable in sandbox mode"));
+        }
+        let method = "GET";
+        let raw_url = "/";
+        let body_str = "";
+        let csrf = "";
+        if type_of(arg) == "map" {
+            if arg.has("method") and arg["method"] != null { method = string(arg["method"]).upper(); }
+            if arg.has("url") and arg["url"] != null { raw_url = string(arg["url"]); }
+            if arg.has("body") and arg["body"] != null { body_str = string(arg["body"]); }
+            if arg.has("csrf") and arg["csrf"] != null { csrf = string(arg["csrf"]); }
+        }
+        let path = raw_url;
+        let raw_query = "";
+        let qpos = raw_url.index_of("?");
+        if qpos >= 0 {
+            path = raw_url.slice(0, qpos);
+            raw_query = raw_url.slice(qpos + 1, len(raw_url));
+        }
+        let headers = map(
+            "host", "127.0.0.1",
+            "origin", "http://127.0.0.1"
+        );
+        if cookie_box[0] != "" {
+            headers["cookie"] = cookie_box[0];
+        }
+        if csrf != "" {
+            headers["x-csrf-token"] = csrf;
+        }
+        if body_str != "" {
+            headers["content-type"] = "application/json";
+        }
+        let req = map(
+            "method", method,
+            "path", path,
+            "raw_query", raw_query,
+            "headers", headers,
+            "body", body_str,
+            "remote", "127.0.0.1:0"
+        );
+        let res = app.handle(req);
+        cookie_box[0] = extract_session_cookie(res, cookie_box[0]);
+        let status = 200;
+        let body_text = "";
+        if type_of(res) == "map" {
+            if res.has("status") and res["status"] != null { status = int(res["status"]); }
+            if res.has("body") and res["body"] != null { body_text = string(res["body"]); }
+        }
+        let data = map();
+        if body_text.trim() != "" {
+            try {
+                data = json_parse(body_text);
+            } catch (e) {
+                let _pe = e;
+                data = map("error", body_text);
+            }
+        }
+        return map("status", status, "ok", status >= 200 and status < 300, "data", data);
     });
+
+    gui_set_html(ui.body_html());
+    gui_eval("document.body.style.margin='0';document.body.style.padding='0';var __st=document.createElement('style');__st.textContent=" + json_stringify(ui.app_css()) + ";document.head.appendChild(__st);");
+    gui_eval(ui.app_js());
     return 0;
 }

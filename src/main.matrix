@@ -7,9 +7,14 @@ import "storage/verify" as verifier;
 import "wire/server" as pgwire;
 import "auth/tls" as tls_mod;
 import "audit/chain" as audit_mod;
+import "crypto/keystore" as ks_mod;
+import "repl/failover" as failover_mod;
+import "backup/backup" as backup_mod;
+import "backup/pitr" as pitr_mod;
+import "backup/receiver" as receiver_mod;
 
 fn ysbase_version() -> string {
-    return "0.1.0-phase5";
+    return "0.1.0-phase6";
 }
 
 fn print_help() {
@@ -23,9 +28,10 @@ fn print_help() {
     println("    status                               Print runtime status, limits, and GC counters");
     println("    serve [--listen 127.0.0.1:5432]      Start pgwire v3 SQL server");
     println("    verify <data_dir>                    Read-only scan of MANIFEST, segments, Bloom & WAL");
-    println("    backup                               Create full/incremental backup (scheduled: Phase 6)");
-    println("    restore                              Point-in-time restore (scheduled: Phase 6)");
-    println("    promote                              Promote standby with fencing epoch (scheduled: Phase 6)");
+    println("    backup --data-dir D --out B --key-file K [--id ID] [--incremental BASE]");
+    println("    restore --backup-dir B --backup-id ID --to-dir T --key-file K [--archive-dir A] [--to-lsn N] [--to-time MS]");
+    println("    promote --data-dir D --epoch N");
+    println("    receive --listen ADDR --archive-dir A --token TOK [--tls-cert P12] [--tls-pass P]");
     println("    help                                 Show this help message");
 }
 
@@ -37,7 +43,7 @@ fn print_status() {
     let gs = platform.gc_stats();
     println("ysbased status");
     println("  version:         " + ysbase_version());
-    println("  phase:           5 (TLS 1.3 + SCRAM-SHA-256 + RBAC + FORCE RLS + AES-GCM + Audit)");
+    println("  phase:           6 (HA WAL streaming + Fencing + Encrypted Backup + Receiver + PITR)");
     println("  platform:        " + platform.platform_name());
     println("  max_bytes_limit: " + string(platform.max_bytes_limit()));
     println("  mono_ns:         " + string(platform.mono_ns()));
@@ -179,9 +185,135 @@ fn main() -> int {
     if cmd == "serve" {
         return run_serve(argv);
     }
-    if cmd == "backup" or cmd == "restore" or cmd == "promote" {
-        println("ysbased " + cmd + ": not yet implemented in Phase 3 (scheduled for Phase 6)");
-        return 1;
+    if cmd == "backup" {
+        let data_dir = "";
+        let out_dir = "";
+        let key_file = "";
+        let backup_id = "bk_" + string(platform.unix_time_s());
+        let base_id = "";
+        let i = 1;
+        while i < len(argv) {
+            if argv[i] == "--data-dir" and i + 1 < len(argv) { data_dir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--out" and i + 1 < len(argv) { out_dir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--key-file" and i + 1 < len(argv) { key_file = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--id" and i + 1 < len(argv) { backup_id = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--incremental" and i + 1 < len(argv) { base_id = argv[i + 1]; i = i + 2; }
+            else { i = i + 1; }
+        }
+        if data_dir == "" or out_dir == "" or key_file == "" {
+            println("ysbased backup: requires --data-dir, --out, and --key-file");
+            return 2;
+        }
+        let kr = null;
+        if platform.file_exists(key_file) { kr = ks_mod.keyring_from_file(key_file); }
+        else { kr = ks_mod.keyring_create_file(key_file); }
+        if kr.is_err() {
+            println("ysbased backup: key error: " + string(kr.unwrap_err()));
+            return 1;
+        }
+        let res = null;
+        if base_id != "" {
+            res = backup_mod.backup_incremental(data_dir, out_dir, backup_id, base_id, kr.unwrap());
+        } else {
+            res = backup_mod.backup_full(data_dir, out_dir, backup_id, kr.unwrap());
+        }
+        if res.is_err() {
+            println("ysbased backup: " + string(res.unwrap_err()));
+            return 1;
+        }
+        let bm = res.unwrap();
+        println("YSBASE_BACKUP_OK id=" + string(bm["backup_id"]) + " kind=" + string(bm["kind"]) + " files=" + string(len(bm["files"])));
+        return 0;
+    }
+    if cmd == "restore" {
+        let bdir = "";
+        let bid = "";
+        let adir = "";
+        let tdir = "";
+        let key_file = "";
+        let to_lsn = 0;
+        let to_time = 0;
+        let i = 1;
+        while i < len(argv) {
+            if argv[i] == "--backup-dir" and i + 1 < len(argv) { bdir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--backup-id" and i + 1 < len(argv) { bid = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--archive-dir" and i + 1 < len(argv) { adir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--to-dir" and i + 1 < len(argv) { tdir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--key-file" and i + 1 < len(argv) { key_file = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--to-lsn" and i + 1 < len(argv) { to_lsn = int(argv[i + 1]); i = i + 2; }
+            else if argv[i] == "--to-time" and i + 1 < len(argv) { to_time = int(argv[i + 1]); i = i + 2; }
+            else { i = i + 1; }
+        }
+        if bdir == "" or bid == "" or tdir == "" or key_file == "" {
+            println("ysbased restore: requires --backup-dir, --backup-id, --to-dir, and --key-file");
+            return 2;
+        }
+        let kr = ks_mod.keyring_from_file(key_file);
+        if kr.is_err() {
+            println("ysbased restore: key error: " + string(kr.unwrap_err()));
+            return 1;
+        }
+        let rr = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr.unwrap(), to_lsn, to_time);
+        if rr.is_err() {
+            println("ysbased restore: " + string(rr.unwrap_err()));
+            return 1;
+        }
+        let r = rr.unwrap();
+        println("YSBASE_RESTORE_OK rows=" + string(r["row_count"]) + " checksum=" + string(r["checksum"]) + " lsn=" + string(r["restored_lsn"]));
+        return 0;
+    }
+    if cmd == "promote" {
+        let data_dir = "";
+        let epoch = 0;
+        let i = 1;
+        while i < len(argv) {
+            if argv[i] == "--data-dir" and i + 1 < len(argv) { data_dir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--epoch" and i + 1 < len(argv) { epoch = int(argv[i + 1]); i = i + 2; }
+            else { i = i + 1; }
+        }
+        if data_dir == "" or epoch <= 0 {
+            println("ysbased promote: requires --data-dir and --epoch <n>");
+            return 2;
+        }
+        let pr = failover_mod.promote_standby(data_dir, epoch, null, "promoted");
+        if pr.is_err() {
+            println("ysbased promote: " + string(pr.unwrap_err()));
+            return 1;
+        }
+        let pm = pr.unwrap();
+        println("YSBASE_PROMOTE_OK old_epoch=" + string(pm["old_epoch"]) + " new_epoch=" + string(pm["new_epoch"]) + " rto_ms=" + string(pm["rto_ms"]));
+        return 0;
+    }
+    if cmd == "receive" {
+        let listen_addr = "127.0.0.1:8090";
+        let adir = "";
+        let token = "";
+        let tls_cert = "";
+        let tls_pass = "";
+        let i = 1;
+        while i < len(argv) {
+            if argv[i] == "--listen" and i + 1 < len(argv) { listen_addr = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--archive-dir" and i + 1 < len(argv) { adir = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--token" and i + 1 < len(argv) { token = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--tls-cert" and i + 1 < len(argv) { tls_cert = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--tls-pass" and i + 1 < len(argv) { tls_pass = argv[i + 1]; i = i + 2; }
+            else { i = i + 1; }
+        }
+        if adir == "" or token == "" {
+            println("ysbased receive: requires --archive-dir and --token");
+            return 2;
+        }
+        let br = receiver_mod.bind_receiver_server(listen_addr, adir, token, tls_cert, tls_pass);
+        if br.is_err() {
+            println("ysbased receive: " + string(br.unwrap_err()));
+            return 2;
+        }
+        let info = br.unwrap();
+        let scheme = "http";
+        if info["is_tls"] { scheme = "https"; }
+        println("YSBASE_RECEIVER_LISTENING " + scheme + "://" + info["addr"]);
+        let _sc = info["server"].serve(-1);
+        return 0;
     }
     println("ysbased: unknown command '" + cmd + "' (try 'ysbased help')");
     return 2;

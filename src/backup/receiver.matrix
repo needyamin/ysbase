@@ -1,0 +1,173 @@
+// src/backup/receiver.matrix
+// Standalone append-only remote backup & audit segment receiver (Phase 6, p6-t5).
+// Separate TLS/token write-only credential:
+//   - POST /v1/archive/backup/:name  -> 201 Created (or 409 Conflict if exists!)
+//   - POST /v1/archive/audit/:name   -> 201 Created (or 409 Conflict if exists!)
+//   - GET  /v1/archive/*             -> 403 Forbidden (cannot read existing archives)
+//   - PUT / DELETE /v1/archive/*     -> 403 Forbidden (cannot overwrite or delete)
+
+import "http" as http;
+import "web" as web;
+import "platform/mod" as platform;
+
+fn rx_is_loopback(addr: string) -> bool {
+    let a = addr.trim().lower();
+    if a.starts_with("127.0.0.1:") or a.starts_with("localhost:") or a.starts_with("[::1]:") {
+        return true;
+    }
+    return a == "127.0.0.1" or a == "localhost" or a == "::1";
+}
+
+fn rx_safe_name(name: string) -> bool {
+    let n = len(name);
+    if n == 0 or n > 128 { return false; }
+    if name.contains("..") or name.contains("/") or name.contains("\\") { return false; }
+    let raw = bytes(name);
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(raw, 0, 0, n);
+    let i = 0;
+    while i < n {
+        let c = buf.get(i);
+        let ok_c = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46;
+        if not ok_c { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rx_header_ci(req, lower_name: string) -> string {
+    if not req.has("headers") or type_of(req["headers"]) != "map" { return ""; }
+    let h = req["headers"];
+    for k in h.keys() {
+        if string(k).lower() == lower_name {
+            return string(h[k]).trim();
+        }
+    }
+    return "";
+}
+
+fn rx_check_token(req, expected_token: string) -> bool {
+    if expected_token == "" { return false; }
+    let auth_h = rx_header_ci(req, "authorization");
+    if not auth_h.starts_with("Bearer ") {
+        return false;
+    }
+    let got = auth_h.slice(7, len(auth_h)).trim();
+    if len(got) != len(expected_token) {
+        return false;
+    }
+    return platform.constant_time_eq(bytes(got), bytes(expected_token));
+}
+
+public fn build_receiver_app(archive_dir: string, auth_token: string) {
+    let _mk0 = platform.dir_create(archive_dir);
+    let _mk1 = platform.dir_create(archive_dir + "/backup");
+    let _mk2 = platform.dir_create(archive_dir + "/audit");
+
+    let app = web.web_app();
+
+    app.get("/health", fn(req) {
+        let _r = req;
+        return web.json_response(200, map("ok", true, "service", "ysbase-receiver", "mode", "append-only"));
+    });
+
+    let handle_append = fn(kind: string, req) {
+        if not rx_check_token(req, auth_token) {
+            return web.json_response(401, map("error", "unauthorized: valid write-only Bearer token required"));
+        }
+        let name = "";
+        if req.has("params") and req["params"].has("name") {
+            name = string(req["params"]["name"]).trim();
+        }
+        if not rx_safe_name(name) {
+            return web.json_response(400, map("error", "invalid archive filename"));
+        }
+        let target_dir = archive_dir + "/" + kind;
+        let target_path = target_dir + "/" + name;
+        // Strict append-only invariant: NEVER overwrite existing archive!
+        if platform.file_exists(target_path) {
+            return web.json_response(409, map("error", "append-only receiver: overwrite forbidden for '" + name + "'"));
+        }
+        let payload = bytes("");
+        if req.has("body") and req["body"] != null {
+            if type_of(req["body"]) == "bytes" {
+                payload = req["body"];
+            } else {
+                payload = bytes(string(req["body"]));
+            }
+        }
+        let wr = platform.write_bytes(target_path, payload);
+        if wr.is_err() {
+            return web.json_response(500, map("error", "write failed: " + string(wr.unwrap_err())));
+        }
+        let _df = platform.dir_fsync(target_dir);
+        return web.json_response(201, map("ok", true, "kind", kind, "name", name, "size", len(payload), "sha256", sha256(payload)));
+    };
+
+    app.post("/v1/archive/backup/:name", fn(req) {
+        return handle_append("backup", req);
+    });
+    app.post("/v1/archive/audit/:name", fn(req) {
+        return handle_append("audit", req);
+    });
+    // Reject traversal / multi-segment / unknown POST targets under /v1/archive/*
+    app.post("/v1/archive/*", fn(req) {
+        if not rx_check_token(req, auth_token) {
+            return web.json_response(401, map("error", "unauthorized: valid write-only Bearer token required"));
+        }
+        return web.json_response(400, map("error", "invalid archive path"));
+    });
+
+    // Explicitly deny read, overwrite, and delete operations on existing archives!
+    app.get("/v1/archive/*", fn(req) {
+        let _r = req;
+        return web.json_response(403, map("error", "write-only receiver: reading existing archives is forbidden"));
+    });
+    app.put("/v1/archive/*", fn(req) {
+        let _r = req;
+        return web.json_response(403, map("error", "append-only receiver: overwrite forbidden"));
+    });
+    app.delete("/v1/archive/*", fn(req) {
+        let _r = req;
+        return web.json_response(403, map("error", "append-only receiver: delete forbidden"));
+    });
+
+    return app;
+}
+
+public fn bind_receiver_server(listen_addr: string, archive_dir: string, auth_token: string, tls_cert: string, tls_pass: string) {
+    let is_tls = tls_cert != "";
+    if not rx_is_loopback(listen_addr) and not is_tls {
+        return err("refusing to bind non-loopback receiver '" + listen_addr + "' without --tls-cert <pkcs12_path>");
+    }
+    if auth_token == "" {
+        return err("receiver requires non-empty --token");
+    }
+    let app = build_receiver_app(archive_dir, auth_token);
+    let srv = new http.HttpServer();
+    srv.logging = false;
+    srv.opts.set("reactor", false);
+    srv.opts.set("access_log", false);
+    let handler = fn(req) {
+        return app.handle(req);
+    };
+    srv.route("*", "/", handler);
+    srv.route("*", "/*", handler);
+    let real_addr = "";
+    try {
+        if is_tls {
+            real_addr = srv.bind_tls(tls_cert, tls_pass, listen_addr);
+        } else {
+            real_addr = srv.bind(listen_addr);
+        }
+    } catch (e) {
+        return err("failed to bind receiver on '" + listen_addr + "': " + string(e));
+    }
+    return ok(map("server", srv, "addr", real_addr, "is_tls", is_tls));
+}
+
+public fn push_to_receiver(base_url: string, token: string, kind: string, name: string, payload_bytes) {
+    let url = base_url + "/v1/archive/" + kind + "/" + name;
+    let hdrs = map("Authorization", "Bearer " + token, "Content-Type", "application/octet-stream");
+    return http.http_fetch("POST", url, hdrs, payload_bytes);
+}

@@ -38,9 +38,9 @@ fn main() -> int {
     let db_addr = "127.0.0.1:5432";
     let tls_cert = "";
     let tls_pass = "";
-    let admin_pass = env_or("YSBASE_CONSOLE_ADMIN_PASS", "ysbase-admin-dev");
-    let editor_pass = env_or("YSBASE_CONSOLE_EDITOR_PASS", "ysbase-editor-dev");
-    let analyst_pass = env_or("YSBASE_CONSOLE_ANALYST_PASS", "ysbase-analyst-dev");
+    let admin_pass = env_or("YSBASE_CONSOLE_ADMIN_PASS", "admin");
+    let editor_pass = env_or("YSBASE_CONSOLE_EDITOR_PASS", "editor");
+    let analyst_pass = env_or("YSBASE_CONSOLE_ANALYST_PASS", "analyst");
     let max_attempts = 5;
     let lockout_ms = 60000;
 

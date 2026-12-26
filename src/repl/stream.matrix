@@ -1,0 +1,520 @@
+// src/repl/stream.matrix
+// WAL streaming replication over TCP / TLS (Phase 6, p6-t1).
+// Strict 1 MiB frame cap validated before allocation + CRC32C on every WAL frame.
+// Single-owner socket loop per replica (uses outbox queue + poller readability
+// so reads & writes never collide on a single TCP stream mutex — see spid3r BUG-004).
+// Supports:
+//   - Synchronous standby ack barrier (RPO 0 before STRICT commit returns)
+//   - Asynchronous read replicas with live lag metrics (LSN + ms + seconds)
+//   - Auth token check (constant_time_eq) & deterministic partition simulation
+
+import "platform/mod" as platform;
+
+public let REPL_MAX_FRAME = 1048576; // 1 MiB cap (< 16 MiB bytes limit)
+
+fn rp_write_frame(conn: int, payload_json: string) {
+    let pb = bytes(payload_json);
+    let plen = len(pb);
+    if plen > REPL_MAX_FRAME {
+        return err("repl frame exceeds 1 MiB cap");
+    }
+    let total = 8 + plen;
+    let buf = platform.alloc_iobuf(total);
+    buf.write_u32_be(0, plen);
+    if plen > 0 {
+        buf.copy_from(pb, 0, 4, plen);
+    }
+    let crc = platform.crc32c(buf, 4, plen);
+    buf.write_u32_be(4 + plen, crc);
+    let sent = 0;
+    while sent < total {
+        let wr = platform.tcp_write_from(conn, buf, sent, total - sent);
+        if wr.is_err() { return wr; }
+        let n = wr.unwrap();
+        if n <= 0 { return err("repl_write_closed"); }
+        sent = sent + n;
+    }
+    return ok(sent);
+}
+
+fn rp_read_exact(conn: int, buf, off: int, need: int) {
+    let got = 0;
+    while got < need {
+        let rr = platform.tcp_read_into(conn, buf, off + got, need - got);
+        if rr.is_err() { return rr; }
+        let n = rr.unwrap();
+        if n <= 0 { return err("EOF"); }
+        got = got + n;
+    }
+    return ok(got);
+}
+
+fn rp_read_frame(conn: int) {
+    let hdr = platform.alloc_iobuf(4);
+    let hr = rp_read_exact(conn, hdr, 0, 4);
+    if hr.is_err() { return hr; }
+    let plen = hdr.read_u32_be(0);
+    if plen <= 0 or plen > REPL_MAX_FRAME {
+        return err("invalid repl frame length: " + string(plen));
+    }
+    let buf = platform.alloc_iobuf(plen + 4);
+    let br = rp_read_exact(conn, buf, 0, plen + 4);
+    if br.is_err() { return br; }
+    let stored = buf.read_u32_be(plen);
+    let calc = platform.crc32c(buf, 0, plen);
+    if stored != calc {
+        return err("repl frame CRC32C mismatch");
+    }
+    let txt = buf.slice(0, plen).to_bytes().utf8();
+    try {
+        return ok(json_parse(txt));
+    } catch (e) {
+        return err("invalid repl JSON: " + string(e));
+    }
+}
+
+public class ReplPrimary {
+    private let _auth_token: string;
+    private let _listener: int;
+    private let _addr: string;
+    private let _running;
+    private let _replicas_mu;
+    private let _primary_lsn;
+    private let _fencing_epoch;
+    private let _sync_timeout_ms: int;
+
+    fn new(auth_token: string, initial_epoch: int, sync_timeout_ms: int) {
+        self._auth_token = auth_token;
+        self._listener = -1;
+        self._addr = "";
+        self._running = atomic_int(0);
+        self._replicas_mu = mutex(map());
+        self._primary_lsn = atomic_int(0);
+        self._fencing_epoch = atomic_int(initial_epoch);
+        let to = sync_timeout_ms;
+        if to < 100 { to = 5000; }
+        self._sync_timeout_ms = to;
+    }
+
+    public fn addr(self) -> string { return self._addr; }
+    public fn primary_lsn(self) -> int { return self._primary_lsn.load(); }
+    public fn set_fencing_epoch(self, ep: int) { self._fencing_epoch.store(ep); }
+
+    public fn listen(self, bind_addr: string, tls_cert: string, tls_pass: string) {
+        let lr = null;
+        if tls_cert != "" {
+            lr = platform.tls_listen(tls_cert, tls_pass, bind_addr, map("min_protocol", "1.3"));
+        } else {
+            lr = platform.tcp_listen_opts(bind_addr, map("backlog", 32));
+        }
+        if lr.is_err() { return lr; }
+        self._listener = lr.unwrap();
+        let ar = platform.tcp_local_addr(self._listener);
+        if ar.is_ok() { self._addr = ar.unwrap(); }
+        else { self._addr = bind_addr; }
+        self._running.store(1);
+        return ok(self._addr);
+    }
+
+    public fn serve_forever(self) {
+        while self._running.load() == 1 {
+            let cr = platform.tcp_accept_timeout(self._listener, 50);
+            if cr == null {
+                continue;
+            }
+            if cr.is_err() {
+                continue;
+            }
+            let conn = cr.unwrap();
+            if conn == null {
+                continue;
+            }
+            let _t = spawn fn() {
+                self._handle_replica(conn);
+                return 0;
+            };
+        }
+        return ok(true);
+    }
+
+    fn _handle_replica(self, conn: int) {
+        let _nd = platform.tcp_set_nodelay(conn, true);
+        let _to = platform.tcp_set_timeout(conn, 2000);
+        let hr = rp_read_frame(conn);
+        if hr.is_err() {
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+        let hello = hr.unwrap();
+        if string(hello["type"]) != "REPL_HELLO" {
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+        let got_tok = string(hello["token"]);
+        if self._auth_token != "" and (len(got_tok) != len(self._auth_token) or not platform.constant_time_eq(bytes(got_tok), bytes(self._auth_token))) {
+            let _e = rp_write_frame(conn, json_write(map("type", "REPL_ERR", "msg", "unauthorized")));
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+        let rid = string(hello["replica_id"]);
+        let mode = string(hello["mode"]).lower();
+        if mode != "sync" { mode = "async"; }
+        let start_lsn = int(hello["start_lsn"]);
+
+        // Send welcome BEFORE marking connected so no outbox race occurs.
+        let wr_w = rp_write_frame(conn, json_write(map("type", "REPL_WELCOME", "epoch", self._fencing_epoch.load())));
+        if wr_w.is_err() {
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+
+        let rm = self._replicas_mu.lock();
+        rm.set(rid, map(
+            "replica_id", rid,
+            "mode", mode,
+            "outbox", [],
+            "sent_lsn", start_lsn,
+            "ack_lsn", start_lsn,
+            "last_ack_ms", platform.unix_time_ms(),
+            "partitioned", false,
+            "connected", true
+        ));
+        self._replicas_mu.unlock();
+
+        // Single-owner loop: drains outbox writes AND reads ACK frames ONLY when poller reports readable.
+        let pr = platform.poller_open();
+        let pid = -1;
+        if pr.is_ok() {
+            pid = pr.unwrap();
+            let _ad = platform.poller_add(pid, conn, "r");
+        }
+
+        let alive = true;
+        while alive and self._running.load() == 1 {
+            // 1. Drain pending outbox frames and send them synchronously from THIS owner task
+            let batch = [];
+            let rm_out = self._replicas_mu.lock();
+            if rm_out.has(rid) {
+                let e = rm_out[rid];
+                if e["connected"] == false {
+                    alive = false;
+                } else {
+                    let ob = e["outbox"];
+                    if len(ob) > 0 {
+                        batch = ob;
+                        e.set("outbox", []);
+                    }
+                }
+            } else {
+                alive = false;
+            }
+            self._replicas_mu.unlock();
+
+            if not alive { break; }
+
+            let bi = 0;
+            while bi < len(batch) {
+                let item = batch[bi];
+                let wres = rp_write_frame(conn, item["json"]);
+                if wres.is_err() {
+                    alive = false;
+                    break;
+                }
+                let rm_s = self._replicas_mu.lock();
+                if rm_s.has(rid) {
+                    let lsn = int(item["lsn"]);
+                    if lsn > int(rm_s[rid]["sent_lsn"]) {
+                        rm_s[rid].set("sent_lsn", lsn);
+                    }
+                }
+                self._replicas_mu.unlock();
+                bi = bi + 1;
+            }
+            if not alive { break; }
+
+            // 2. Poll readability (short 2ms wait so outbox drains with low latency)
+            let readable = false;
+            if pid >= 0 {
+                let evr = platform.poller_wait(pid, 2, 1);
+                if evr.is_ok() and len(evr.unwrap()) > 0 {
+                    readable = true;
+                }
+            } else {
+                sleep_ms(1);
+            }
+            if readable {
+                let mr = rp_read_frame(conn);
+                if mr.is_err() {
+                    let em = string(mr.unwrap_err()).lower();
+                    if not (em.contains("timed out") or em.contains("would block") or em.contains("10060")) {
+                        break;
+                    }
+                } else {
+                    let msg = mr.unwrap();
+                    if string(msg["type"]) == "REPL_ACK" {
+                        let ack_lsn = int(msg["ack_lsn"]);
+                        let rm2 = self._replicas_mu.lock();
+                        if rm2.has(rid) {
+                            let e = rm2[rid];
+                            if ack_lsn > int(e["ack_lsn"]) {
+                                e.set("ack_lsn", ack_lsn);
+                            }
+                            e.set("last_ack_ms", platform.unix_time_ms());
+                        }
+                        self._replicas_mu.unlock();
+                    }
+                }
+            }
+        }
+
+        if pid >= 0 {
+            let _dl = platform.poller_del(pid, conn);
+            let _pc = platform.poller_close(pid);
+        }
+        let rm3 = self._replicas_mu.lock();
+        if rm3.has(rid) {
+            rm3[rid].set("connected", false);
+        }
+        self._replicas_mu.unlock();
+        let _cl = platform.tcp_close(conn);
+    }
+
+    public fn set_partitioned(self, replica_id: string, is_part: bool) {
+        let rm = self._replicas_mu.lock();
+        if rm.has(replica_id) {
+            rm[replica_id].set("partitioned", is_part);
+        }
+        self._replicas_mu.unlock();
+    }
+
+    public fn connected_count(self) -> int {
+        let c = 0;
+        let rm = self._replicas_mu.lock();
+        for k in rm.keys() {
+            if rm[k]["connected"] == true {
+                c = c + 1;
+            }
+        }
+        self._replicas_mu.unlock();
+        return c;
+    }
+
+    // Ships a committed WAL record via each replica's outbox queue.
+    // For any connected non-partitioned SYNC standby, blocks until ack_lsn >= lsn (RPO 0).
+    public fn ship_record(self, rec) {
+        let lsn = int(rec["lsn"]);
+        if lsn > self._primary_lsn.load() {
+            self._primary_lsn.store(lsn);
+        }
+        let frame_json = json_write(map(
+            "type", "REPL_WAL",
+            "epoch", self._fencing_epoch.load(),
+            "lsn", lsn,
+            "commit_seq", int(rec["commit_seq"]),
+            "rec_type", int(rec["rec_type"]),
+            "pk", int(rec["pk"]),
+            "int_v0", int(rec["int_v0"]),
+            "k2", int(rec["k2"]),
+            "var_u64", int(rec["var_u64"]),
+            "ts_ms", platform.unix_time_ms()
+        ));
+
+        let sync_ids = [];
+        let rm = self._replicas_mu.lock();
+        for k in rm.keys() {
+            let e = rm[k];
+            if e["connected"] == true and e["partitioned"] == false {
+                let ob = e["outbox"];
+                ob.push(map("lsn", lsn, "json", frame_json));
+                if string(e["mode"]) == "sync" {
+                    sync_ids.push(string(e["replica_id"]));
+                }
+            }
+        }
+        self._replicas_mu.unlock();
+
+        // Wait for synchronous standby ACK (RPO 0 barrier)
+        if len(sync_ids) > 0 {
+            let deadline = platform.mono_ms() + self._sync_timeout_ms;
+            while true {
+                let all_acked = true;
+                let rm3 = self._replicas_mu.lock();
+                let si = 0;
+                while si < len(sync_ids) {
+                    let sid = sync_ids[si];
+                    if rm3.has(sid) {
+                        let e = rm3[sid];
+                        if e["connected"] == true and e["partitioned"] == false and int(e["ack_lsn"]) < lsn {
+                            all_acked = false;
+                            break;
+                        }
+                    }
+                    si = si + 1;
+                }
+                self._replicas_mu.unlock();
+                if all_acked { break; }
+                if platform.mono_ms() >= deadline {
+                    return err("sync standby ACK timeout waiting for LSN " + string(lsn));
+                }
+                sleep_ms(1);
+            }
+        }
+        return ok(true);
+    }
+
+    public fn lag_metrics(self) {
+        let plsn = self._primary_lsn.load();
+        let now_ms = platform.unix_time_ms();
+        let out = [];
+        let rm = self._replicas_mu.lock();
+        for k in rm.keys() {
+            let e = rm[k];
+            let al = int(e["ack_lsn"]);
+            let lag_lsn = plsn - al;
+            if lag_lsn < 0 { lag_lsn = 0; }
+            let lag_ms = 0;
+            if lag_lsn > 0 {
+                lag_ms = now_ms - int(e["last_ack_ms"]);
+                if lag_ms < 0 { lag_ms = 0; }
+            }
+            out.push(map(
+                "replica_id", e["replica_id"],
+                "mode", e["mode"],
+                "primary_lsn", plsn,
+                "sent_lsn", e["sent_lsn"],
+                "ack_lsn", al,
+                "lag_lsn", lag_lsn,
+                "lag_ms", lag_ms,
+                "lag_s", float(lag_ms) / 1000.0,
+                "partitioned", e["partitioned"],
+                "connected", e["connected"]
+            ));
+        }
+        self._replicas_mu.unlock();
+        return out;
+    }
+
+    public fn stop(self) {
+        self._running.store(0);
+        if self._listener >= 0 {
+            let _lc = platform.tcp_close(self._listener);
+            self._listener = -1;
+        }
+    }
+}
+
+public fn repl_primary_new(auth_token: string, initial_epoch: int, sync_timeout_ms: int) {
+    return ReplPrimary(auth_token, initial_epoch, sync_timeout_ms);
+}
+
+public class ReplStandby {
+    private let _replica_id: string;
+    private let _mode: string;
+    private let _auth_token: string;
+    private let _engine;
+    private let _conn: int;
+    private let _running;
+    private let _last_applied_lsn;
+    private let _engine_mu;
+
+    fn new(replica_id: string, mode: string, auth_token: string, engine) {
+        self._replica_id = replica_id;
+        self._mode = mode;
+        self._auth_token = auth_token;
+        self._engine = engine;
+        self._conn = -1;
+        self._running = atomic_int(0);
+        self._last_applied_lsn = atomic_int(0);
+        self._engine_mu = mutex(true);
+    }
+
+    public fn last_applied_lsn(self) -> int { return self._last_applied_lsn.load(); }
+
+    public fn connect(self, primary_addr: string) {
+        let cr = platform.tcp_connect(primary_addr);
+        if cr.is_err() { return cr; }
+        let conn = cr.unwrap();
+        let _nd = platform.tcp_set_nodelay(conn, true);
+        let _to = platform.tcp_set_timeout(conn, 500);
+        let hr = rp_write_frame(conn, json_write(map(
+            "type", "REPL_HELLO",
+            "replica_id", self._replica_id,
+            "mode", self._mode,
+            "token", self._auth_token,
+            "start_lsn", self._engine.wal_synced_lsn()
+        )));
+        if hr.is_err() {
+            let _c = platform.tcp_close(conn);
+            return hr;
+        }
+        let wr = rp_read_frame(conn);
+        if wr.is_err() {
+            let _c = platform.tcp_close(conn);
+            return wr;
+        }
+        let welcome = wr.unwrap();
+        if string(welcome["type"]) != "REPL_WELCOME" {
+            let _c = platform.tcp_close(conn);
+            return err("repl handshake rejected: " + string(welcome["msg"]));
+        }
+        self._conn = conn;
+        self._running.store(1);
+        return ok(true);
+    }
+
+    public fn run_loop(self) {
+        while self._running.load() == 1 {
+            let mr = rp_read_frame(self._conn);
+            if mr.is_err() {
+                if self._running.load() == 0 { break; }
+                let em = string(mr.unwrap_err()).lower();
+                if em.contains("timed out") or em.contains("would block") or em.contains("10060") {
+                    continue;
+                }
+                break;
+            }
+            let msg = mr.unwrap();
+            if string(msg["type"]) == "REPL_WAL" {
+                let ep = int(msg["epoch"]);
+                if ep < self._engine.fencing_epoch() {
+                    continue;
+                }
+                let lsn = int(msg["lsn"]);
+                self._engine_mu.lock();
+                let ar = self._engine.apply_replicated_wal(
+                    int(msg["rec_type"]),
+                    lsn,
+                    int(msg["commit_seq"]),
+                    int(msg["pk"]),
+                    int(msg["int_v0"]),
+                    int(msg["k2"]),
+                    int(msg["var_u64"]),
+                    platform.mono_ms()
+                );
+                self._engine_mu.unlock();
+                if ar.is_ok() {
+                    self._last_applied_lsn.store(lsn);
+                    let _ack = rp_write_frame(self._conn, json_write(map(
+                        "type", "REPL_ACK",
+                        "replica_id", self._replica_id,
+                        "ack_lsn", lsn,
+                        "ts_ms", platform.unix_time_ms()
+                    )));
+                }
+            }
+        }
+        if self._conn >= 0 {
+            let _c = platform.tcp_close(self._conn);
+            self._conn = -1;
+        }
+        return ok(true);
+    }
+
+    public fn stop(self) {
+        self._running.store(0);
+    }
+}
+
+public fn repl_standby_new(replica_id: string, mode: string, auth_token: string, engine) {
+    return ReplStandby(replica_id, mode, auth_token, engine);
+}

@@ -1,0 +1,261 @@
+// src/backup/backup.matrix
+// Encrypted full + incremental segment backups and continuous WAL archiver (Phase 6, p6-t4).
+// Uses AES-256-GCM (src/crypto/page_enc.matrix) with key_version headers + SHA-256 digests.
+
+import "platform/mod" as platform;
+import "storage/manifest" as mf;
+import "storage/segment" as seg;
+import "storage/wal" as wal;
+import "storage/verify" as verifier;
+import "crypto/page_enc" as pe;
+
+fn bk_encrypt_blob(keyring, tag_id: int, slot_id: int, raw_bytes) {
+    return pe.encrypt_page(keyring, tag_id, slot_id, raw_bytes);
+}
+
+fn bk_file_list_contains(xs, val: int) -> bool {
+    let i = 0;
+    while i < len(xs) {
+        if int(xs[i]) == val { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn backup_manifest_path(backup_dir: string, backup_id: string) -> string {
+    return backup_dir + "/" + backup_id + "/backup_manifest.json";
+}
+
+public fn backup_full(data_dir: string, backup_dir: string, backup_id: string, keyring) {
+    let vr = verifier.verify_data_dir(data_dir);
+    if not vr["ok"] {
+        return err("backup refused: source data_dir corrupt (" + vr["errors"].join("; ") + ")");
+    }
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() { return ml; }
+    let mstate = ml.unwrap()["active"];
+
+    let _mk1 = platform.dir_create(backup_dir);
+    let bdir = backup_dir + "/" + backup_id;
+    let _mk2 = platform.dir_create(bdir);
+
+    let files = [];
+
+    // 1. Encrypt MANIFEST
+    let mr = platform.read_bytes(mf.manifest_path(data_dir));
+    if mr.is_err() { return mr; }
+    let menc = bk_encrypt_blob(keyring, 999900, 0, mr.unwrap());
+    if menc.is_err() { return menc; }
+    let mb = menc.unwrap();
+    let mw = platform.write_bytes(bdir + "/MANIFEST.enc", mb);
+    if mw.is_err() { return mw; }
+    files.push(map("name", "MANIFEST.enc", "orig", "MANIFEST", "kind", "manifest", "seg_id", 0, "sha256", sha256(mb), "size", len(mb)));
+
+    // 2. Encrypt every active segment
+    let seg_ids = mstate["active_seg_ids"];
+    let i = 0;
+    while i < len(seg_ids) {
+        let sid = int(seg_ids[i]);
+        let sname = seg.segment_filename(sid);
+        let sr = platform.read_bytes(data_dir + "/" + sname);
+        if sr.is_err() { return sr; }
+        let senc = bk_encrypt_blob(keyring, 999901, sid, sr.unwrap());
+        if senc.is_err() { return senc; }
+        let sb = senc.unwrap();
+        let ename = sname + ".enc";
+        let sw = platform.write_bytes(bdir + "/" + ename, sb);
+        if sw.is_err() { return sw; }
+        files.push(map("name", ename, "orig", sname, "kind", "segment", "seg_id", sid, "sha256", sha256(sb), "size", len(sb)));
+        i = i + 1;
+    }
+
+    // 3. Encrypt active WAL file (if present)
+    let wseq = int(mstate["wal_seq"]);
+    let wname = wal.wal_filename(wseq);
+    let wpath = data_dir + "/" + wname;
+    if platform.file_exists(wpath) {
+        let wr = platform.read_bytes(wpath);
+        if wr.is_err() { return wr; }
+        let wenc = pe.encrypt_wal_frame(keyring, wseq, wr.unwrap());
+        if wenc.is_err() { return wenc; }
+        let wb = wenc.unwrap();
+        let ewname = wname + ".enc";
+        let ww = platform.write_bytes(bdir + "/" + ewname, wb);
+        if ww.is_err() { return ww; }
+        files.push(map("name", ewname, "orig", wname, "kind", "wal", "seg_id", wseq, "sha256", sha256(wb), "size", len(wb)));
+    }
+
+    let bman = map(
+        "backup_id", backup_id,
+        "kind", "full",
+        "base_id", "",
+        "checkpoint_lsn", int(mstate["checkpoint_lsn"]),
+        "commit_seq", int(mstate["commit_seq"]),
+        "fencing_epoch", int(mstate["fencing_epoch"]),
+        "wal_seq", wseq,
+        "active_seg_ids", seg_ids,
+        "key_version", keyring.active_version(),
+        "ts_ms", platform.unix_time_ms(),
+        "files", files
+    );
+    let _wm = platform.write_atomic(backup_manifest_path(backup_dir, backup_id), json_write(bman));
+    let _df = platform.dir_fsync(bdir);
+    return ok(bman);
+}
+
+public fn backup_incremental(data_dir: string, backup_dir: string, backup_id: string, base_backup_id: string, keyring) {
+    let vr = verifier.verify_data_dir(data_dir);
+    if not vr["ok"] {
+        return err("incremental backup refused: source data_dir corrupt");
+    }
+    let bm_path = backup_manifest_path(backup_dir, base_backup_id);
+    if not platform.file_exists(bm_path) {
+        return err("base backup manifest missing: " + base_backup_id);
+    }
+    let bmr = platform.read_bytes(bm_path);
+    if bmr.is_err() { return bmr; }
+    let base_man = json_parse(bmr.unwrap().utf8());
+    let base_segs = base_man["active_seg_ids"];
+
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() { return ml; }
+    let mstate = ml.unwrap()["active"];
+
+    let bdir = backup_dir + "/" + backup_id;
+    let _mk = platform.dir_create(bdir);
+    let files = [];
+
+    // Always capture fresh encrypted MANIFEST
+    let mr = platform.read_bytes(mf.manifest_path(data_dir));
+    if mr.is_err() { return mr; }
+    let menc = bk_encrypt_blob(keyring, 999900, 0, mr.unwrap());
+    if menc.is_err() { return menc; }
+    let mb = menc.unwrap();
+    let _mw = platform.write_bytes(bdir + "/MANIFEST.enc", mb);
+    files.push(map("name", "MANIFEST.enc", "orig", "MANIFEST", "kind", "manifest", "seg_id", 0, "sha256", sha256(mb), "size", len(mb)));
+
+    // Encrypt ONLY new segments not already in base_backup_id
+    let seg_ids = mstate["active_seg_ids"];
+    let new_segs_copied = 0;
+    let i = 0;
+    while i < len(seg_ids) {
+        let sid = int(seg_ids[i]);
+        if not bk_file_list_contains(base_segs, sid) {
+            let sname = seg.segment_filename(sid);
+            let sr = platform.read_bytes(data_dir + "/" + sname);
+            if sr.is_err() { return sr; }
+            let senc = bk_encrypt_blob(keyring, 999901, sid, sr.unwrap());
+            if senc.is_err() { return senc; }
+            let sb = senc.unwrap();
+            let ename = sname + ".enc";
+            let _sw = platform.write_bytes(bdir + "/" + ename, sb);
+            files.push(map("name", ename, "orig", sname, "kind", "segment", "seg_id", sid, "sha256", sha256(sb), "size", len(sb)));
+            new_segs_copied = new_segs_copied + 1;
+        }
+        i = i + 1;
+    }
+
+    // Encrypt active WAL
+    let wseq = int(mstate["wal_seq"]);
+    let wname = wal.wal_filename(wseq);
+    let wpath = data_dir + "/" + wname;
+    if platform.file_exists(wpath) {
+        let wr = platform.read_bytes(wpath);
+        if wr.is_err() { return wr; }
+        let wenc = pe.encrypt_wal_frame(keyring, wseq, wr.unwrap());
+        if wenc.is_err() { return wenc; }
+        let wb = wenc.unwrap();
+        let ewname = wname + ".enc";
+        let _ww = platform.write_bytes(bdir + "/" + ewname, wb);
+        files.push(map("name", ewname, "orig", wname, "kind", "wal", "seg_id", wseq, "sha256", sha256(wb), "size", len(wb)));
+    }
+
+    let bman = map(
+        "backup_id", backup_id,
+        "kind", "incremental",
+        "base_id", base_backup_id,
+        "checkpoint_lsn", int(mstate["checkpoint_lsn"]),
+        "commit_seq", int(mstate["commit_seq"]),
+        "fencing_epoch", int(mstate["fencing_epoch"]),
+        "wal_seq", wseq,
+        "active_seg_ids", seg_ids,
+        "new_segs_copied", new_segs_copied,
+        "key_version", keyring.active_version(),
+        "ts_ms", platform.unix_time_ms(),
+        "files", files
+    );
+    let _wm = platform.write_atomic(backup_manifest_path(backup_dir, backup_id), json_write(bman));
+    let _df = platform.dir_fsync(bdir);
+    return ok(bman);
+}
+
+// Continuous encrypted WAL archiver supporting exact LSN & timestamp PITR cutoffs.
+public class WalArchiver {
+    private let _archive_dir: string;
+    private let _keyring;
+    private let _next_seq;
+    private let _mu;
+
+    fn new(archive_dir: string, keyring) {
+        let _mk = platform.dir_create(archive_dir);
+        self._archive_dir = archive_dir;
+        self._keyring = keyring;
+        self._next_seq = atomic_int(1);
+        self._mu = mutex(true);
+    }
+
+    public fn archive_dir(self) -> string { return self._archive_dir; }
+
+    public fn archive_wal_records(self, records) {
+        if len(records) == 0 {
+            return ok(null);
+        }
+        let seq = self._next_seq.fetch_add(1);
+        let first_lsn = int(records[0]["lsn"]);
+        let last_lsn = int(records[len(records) - 1]["lsn"]);
+        let first_ts = int(records[0]["ts_ms"]);
+        let last_ts = int(records[len(records) - 1]["ts_ms"]);
+
+        let pt = bytes(json_write(records));
+        let enc_r = pe.encrypt_wal_frame(self._keyring, seq, pt);
+        if enc_r.is_err() { return enc_r; }
+        let blob = enc_r.unwrap();
+        let fname = "wal_arch_" + string(seq) + ".enc";
+        let fpath = self._archive_dir + "/" + fname;
+
+        self._mu.lock();
+        let wr = platform.write_bytes(fpath, blob);
+        if wr.is_err() {
+            self._mu.unlock();
+            return wr;
+        }
+        let idx_entry = map(
+            "seq", seq,
+            "file", fname,
+            "first_lsn", first_lsn,
+            "last_lsn", last_lsn,
+            "first_ts_ms", first_ts,
+            "last_ts_ms", last_ts,
+            "sha256", sha256(blob),
+            "key_version", pe.peek_key_version(blob)
+        );
+        let idx_path = self._archive_dir + "/archive_index.jsonl";
+        let fr = platform.file_open(idx_path, "a+");
+        if fr.is_ok() {
+            let fd = fr.unwrap();
+            let lb = bytes(json_write(idx_entry) + "\n");
+            let buf = platform.alloc_iobuf(len(lb));
+            buf.copy_from(lb, 0, 0, len(lb));
+            let _fw = platform.file_write(fd, buf, 0, len(lb));
+            let _ds = platform.file_fdatasync(fd);
+            let _cl = platform.file_close(fd);
+        }
+        let _df = platform.dir_fsync(self._archive_dir);
+        self._mu.unlock();
+        return ok(idx_entry);
+    }
+}
+
+public fn wal_archiver_new(archive_dir: string, keyring) {
+    return WalArchiver(archive_dir, keyring);
+}

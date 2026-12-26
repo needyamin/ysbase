@@ -40,6 +40,11 @@ public class StorageEngine {
     private let _replayed_records: int;
     private let _truncated_tail: bool;
     private let _wal_writes: int;
+    private let _fencing_epoch: int;
+    private let _witness;
+    private let _node_id: string;
+    private let _read_only: bool;
+    private let _repl_hook;
 
     fn new(data_dir: string, mode: int, turbo_flush_ms: int, page_cache_frames: int, wal_writer, mstate, readers, dirty_rows, hot_index, commit_seq: int, replay_ms: int, replayed_n: int, was_trunc: bool) {
         self._data_dir = data_dir;
@@ -57,6 +62,159 @@ public class StorageEngine {
         self._replayed_records = replayed_n;
         self._truncated_tail = was_trunc;
         self._wal_writes = 0;
+        self._fencing_epoch = int(mstate["fencing_epoch"]);
+        self._witness = null;
+        self._node_id = "";
+        self._read_only = false;
+        self._repl_hook = null;
+    }
+
+    public fn fencing_epoch(self) -> int { return self._fencing_epoch; }
+    public fn is_read_only(self) -> bool { return self._read_only; }
+    public fn set_read_only(self, v: bool) { self._read_only = v; }
+    public fn attach_fencing(self, node_id: string, witness) {
+        self._node_id = node_id;
+        self._witness = witness;
+    }
+    public fn set_repl_hook(self, hook) { self._repl_hook = hook; }
+
+    public fn bump_fencing_epoch(self, new_epoch: int) {
+        if new_epoch <= self._fencing_epoch {
+            return err("57P03: new fencing_epoch must exceed " + string(self._fencing_epoch));
+        }
+        let next_mstate = mf.manifest_make_state(
+            int(self._manifest_state["generation"]) + 1,
+            int(self._manifest_state["checkpoint_lsn"]),
+            new_epoch,
+            self._commit_seq,
+            int(self._manifest_state["wal_seq"]),
+            int(self._manifest_state["next_seg_id"]),
+            self._manifest_state["active_seg_ids"]
+        );
+        let mw = mf.manifest_write(self._data_dir, next_mstate);
+        if mw.is_err() { return mw; }
+        self._manifest_state = next_mstate;
+        self._fencing_epoch = new_epoch;
+        return ok(new_epoch);
+    }
+
+    fn _check_writable(self, now_ms: int) {
+        if self._read_only {
+            return err("25006: read-only standby cannot accept direct writes");
+        }
+        if self._witness != null {
+            return self._witness.check_write_lease(self._node_id, self._fencing_epoch, now_ms);
+        }
+        return ok(true);
+    }
+
+    // Standby replication & PITR applier (bypasses direct-write read_only guard).
+    public fn apply_replicated_wal(self, rec_type: int, lsn: int, cseq: int, pk: int, int_v0: int, k2: int, var_u64: int, now_ms: int) {
+        if rec_type == wal.WAL_PUT {
+            let _l1 = self._wal.append_put(cseq, pk, int_v0, k2, var_u64);
+            let _l2 = self._wal.append_commit(cseq, self._tx_id);
+            let sr = self._wal.flush_and_sync_at(false, now_ms);
+            if sr.is_err() { return sr; }
+            self._wal_writes = self._wal_writes + 2;
+            let row = map("pk", pk, "xmin", cseq, "xmax", 0, "int_v0", int_v0, "k2", k2, "var_u64", var_u64);
+            self._apply_hot_row(row);
+        } else if rec_type == wal.WAL_DELETE {
+            let _l1 = self._wal.append_delete(cseq, pk);
+            let _l2 = self._wal.append_commit(cseq, self._tx_id);
+            let sr = self._wal.flush_and_sync_at(false, now_ms);
+            if sr.is_err() { return sr; }
+            self._wal_writes = self._wal_writes + 2;
+            let key = string(pk);
+            if self._hot_index.has(key) {
+                let prev = self._hot_index[key];
+                if prev["xmax"] == 0 { prev.set("xmax", cseq); }
+            }
+            let tomb = map("pk", pk, "xmin", cseq, "xmax", cseq, "int_v0", 0, "k2", 0, "var_u64", 0);
+            self._dirty_rows.push(tomb);
+            self._hot_index.set(key, tomb);
+        }
+        if cseq > self._commit_seq { self._commit_seq = cseq; }
+        self._tx_id = self._tx_id + 1;
+        return ok(lsn);
+    }
+
+    public fn all_live_rows_sorted(self) {
+        let best_by_pk = map();
+        let pbuf = platform.alloc_iobuf(seg.SEG_PAGE_SIZE);
+        // 1. Scan immutable segments oldest-to-newest
+        let si = 0;
+        while si < len(self._readers) {
+            let rd = self._readers[si];
+            let pcount = rd.page_count();
+            let p = 0;
+            while p < pcount {
+                let pr = rd.read_page(p, null, pbuf);
+                if pr.is_ok() {
+                    let rc = pbuf.read_u32_le(8);
+                    let ri = 0;
+                    while ri < rc {
+                        let base = seg.SEG_PAGE_HDR_SIZE + ri * seg.SEG_ROW_SIZE;
+                        let rpk = pbuf.read_i64_le(base);
+                        let rxn = pbuf.read_i64_le(base + 8);
+                        let rxx = pbuf.read_i64_le(base + 16);
+                        let pk_s = string(rpk);
+                        let prev = null;
+                        if best_by_pk.has(pk_s) { prev = best_by_pk[pk_s]; }
+                        if prev == null or rxn >= int(prev["xmin"]) {
+                            best_by_pk.set(pk_s, map(
+                                "pk", rpk, "xmin", rxn, "xmax", rxx,
+                                "int_v0", pbuf.read_i64_le(base + 24),
+                                "k2", pbuf.read_i64_le(base + 32),
+                                "var_u64", pbuf.read_i64_le(base + 40)
+                            ));
+                        }
+                        ri = ri + 1;
+                    }
+                }
+                p = p + 1;
+            }
+            si = si + 1;
+        }
+        // 2. Overlay hot index entries (always newer)
+        for pk_s in self._hot_index.keys() {
+            let hr = self._hot_index[pk_s];
+            best_by_pk.set(pk_s, hr);
+        }
+        // 3. Collect live (non-tombstone) rows and sort by pk ASC
+        let out = [];
+        for pk_s in best_by_pk.keys() {
+            let r = best_by_pk[pk_s];
+            if int(r["xmin"]) != int(r["xmax"]) and int(r["xmax"]) == 0 {
+                out.push(r);
+            }
+        }
+        let n = len(out);
+        let i = 0;
+        while i < n {
+            let j = i + 1;
+            while j < n {
+                if int(out[j]["pk"]) < int(out[i]["pk"]) {
+                    let tmp = out[i];
+                    out[i] = out[j];
+                    out[j] = tmp;
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public fn compute_table_checksum(self) {
+        let rows = self.all_live_rows_sorted();
+        let parts = [];
+        let i = 0;
+        while i < len(rows) {
+            let r = rows[i];
+            parts.push(string(r["pk"]) + ":" + string(r["int_v0"]) + ":" + string(r["k2"]) + ":" + string(r["var_u64"]));
+            i = i + 1;
+        }
+        return map("row_count", len(rows), "checksum", sha256(parts.join("|")));
     }
 
     public fn data_dir(self) -> string { return self._data_dir; }
@@ -154,6 +312,8 @@ public class StorageEngine {
     }
 
     public fn put(self, pk: int, int_v0: int, k2: int, var_u64: int, now_ms: int) {
+        let wchk = self._check_writable(now_ms);
+        if wchk.is_err() { return wchk; }
         let cseq = self._commit_seq + 1;
         let tx = self._tx_id;
         let lsn = 0;
@@ -166,6 +326,14 @@ public class StorageEngine {
                 let sr = self._wal.flush_and_sync_at(false, now_ms);
                 if sr.is_err() {
                     return sr;
+                }
+                if self._repl_hook != null {
+                    let hk = self._repl_hook;
+                    let rh = hk(map(
+                        "lsn", lsn, "commit_seq", cseq, "rec_type", wal.WAL_PUT,
+                        "pk", pk, "int_v0", int_v0, "k2", k2, "var_u64", var_u64
+                    ));
+                    if rh.is_err() { return rh; }
                 }
             } else {
                 let fr = self.flush_turbo_if_due(now_ms);
@@ -192,6 +360,8 @@ public class StorageEngine {
     // Group-commits a batch of puts under a single WAL fdatasync (STRICT RPO 0).
     // Each item is map("pk", ..., "int_v0", ..., "k2", ..., "var_u64", ...).
     public fn put_batch_strict(self, items, now_ms: int) {
+        let wchk = self._check_writable(now_ms);
+        if wchk.is_err() { return wchk; }
         if len(items) == 0 {
             return ok(self._wal.synced_lsn());
         }
@@ -232,6 +402,8 @@ public class StorageEngine {
     }
 
     public fn delete(self, pk: int, now_ms: int) {
+        let wchk = self._check_writable(now_ms);
+        if wchk.is_err() { return wchk; }
         let cseq = self._commit_seq + 1;
         let tx = self._tx_id;
         let lsn = 0;
@@ -244,6 +416,14 @@ public class StorageEngine {
                 let sr = self._wal.flush_and_sync_at(false, now_ms);
                 if sr.is_err() {
                     return sr;
+                }
+                if self._repl_hook != null {
+                    let hk = self._repl_hook;
+                    let rh = hk(map(
+                        "lsn", lsn, "commit_seq", cseq, "rec_type", wal.WAL_DELETE,
+                        "pk", pk, "int_v0", 0, "k2", 0, "var_u64", 0
+                    ));
+                    if rh.is_err() { return rh; }
                 }
             } else {
                 let fr = self.flush_turbo_if_due(now_ms);

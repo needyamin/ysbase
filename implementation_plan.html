@@ -671,21 +671,21 @@
     <!-- PHASE 6 -->
     <div class="phase">
       <div class="phase-header">
-        <input type="checkbox" class="phase-cb" id="phase-6" data-phase="6">
+        <input type="checkbox" class="phase-cb" id="phase-6" data-phase="6" checked>
         <label for="phase-6">
           <h3><span class="tag">[P1]</span> Phase 6 — High Availability, WAL Shipping, Fencing, Backup &amp; PITR</h3>
           <p class="phase-goal">Prove RPO 0 in-region durability, split-brain safety, encrypted offsite backups, and tested point-in-time recovery.</p>
         </label>
       </div>
       <ul class="phase-list">
-        <li><input type="checkbox" class="task-cb" id="p6-t1" data-phase="6"><label for="p6-t1"><span class="tag">[P1]</span> Implement <code>src/repl/</code>: TLS-encrypted WAL streaming from primary to synchronous standby (ack before <code>STRICT</code> commit returns) and asynchronous read replicas with lag metrics (LSN + seconds).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-t2" data-phase="6"><label for="p6-t2"><span class="tag">[P1]</span> Implement monotonic <code>fencing_epoch</code> in manifest + write path plus witness/lease tie-breaker so a partitioned old primary refuses stale writes immediately.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-t3" data-phase="6"><label for="p6-t3"><span class="tag">[P1]</span> Implement runbook-assisted <code>ysbase promote</code>, replica catch-up, and old-primary rebuild-as-standby flow (no silent auto-failover until drills mature).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-t4" data-phase="6"><label for="p6-t4"><span class="tag">[P1]</span> Implement <code>src/backup/</code>: full + incremental segment backups from checkpoint manifest and continuous encrypted WAL archiving.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-t5" data-phase="6"><label for="p6-t5"><span class="tag">[P1]</span> Implement standalone append-only remote backup receiver (separate TLS credential, cannot read/delete existing archives, receives both encrypted backups and audit segments).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-t6" data-phase="6"><label for="p6-t6"><span class="tag">[P1]</span> Implement PITR restore (<code>ysbase restore --to-time / --to-lsn</code>) verifying CRC32 on every page/WAL record and running automated table checksum validation.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-g1" data-phase="6"><label for="p6-g1"><span class="tag">[GATE]</span> Two-instance failover &amp; network-partition drill under active writes passes with <strong>RPO 0</strong>, measured in-region RTO &le; 15 min, and zero split-brain writes.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p6-g2" data-phase="6"><label for="p6-g2"><span class="tag">[GATE]</span> Clean isolated PITR restore recovers exact row counts and checksums from full + incremental + archived WAL; receiver rejects delete/overwrite attempts.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t1" data-phase="6" checked><label for="p6-t1"><span class="tag">[P1]</span> Implement <code>src/repl/</code>: TLS-encrypted WAL streaming from primary to synchronous standby (ack before <code>STRICT</code> commit returns) and asynchronous read replicas with lag metrics (LSN + seconds).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t2" data-phase="6" checked><label for="p6-t2"><span class="tag">[P1]</span> Implement monotonic <code>fencing_epoch</code> in manifest + write path plus witness/lease tie-breaker so a partitioned old primary refuses stale writes immediately.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t3" data-phase="6" checked><label for="p6-t3"><span class="tag">[P1]</span> Implement runbook-assisted <code>ysbase promote</code>, replica catch-up, and old-primary rebuild-as-standby flow (no silent auto-failover until drills mature).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t4" data-phase="6" checked><label for="p6-t4"><span class="tag">[P1]</span> Implement <code>src/backup/</code>: full + incremental segment backups from checkpoint manifest and continuous encrypted WAL archiving.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t5" data-phase="6" checked><label for="p6-t5"><span class="tag">[P1]</span> Implement standalone append-only remote backup receiver (separate TLS credential, cannot read/delete existing archives, receives both encrypted backups and audit segments).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t6" data-phase="6" checked><label for="p6-t6"><span class="tag">[P1]</span> Implement PITR restore (<code>ysbase restore --to-time / --to-lsn</code>) verifying CRC32 on every page/WAL record and running automated table checksum validation.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-g1" data-phase="6" checked><label for="p6-g1"><span class="tag">[GATE]</span> Two-instance failover &amp; network-partition drill under active writes passes with <strong>RPO 0</strong>, measured in-region RTO &le; 15 min, and zero split-brain writes.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-g2" data-phase="6" checked><label for="p6-g2"><span class="tag">[GATE]</span> Clean isolated PITR restore recovers exact row counts and checksums from full + incremental + archived WAL; receiver rejects delete/overwrite attempts.</label></li>
       </ul>
     </div>
 

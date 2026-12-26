@@ -1,4 +1,4 @@
-# YSBASE Phase 7 Benchmark Report
+# YSBASE Benchmark Report (vs Redis 7 & PostgreSQL 16)
 
 - **Host OS:** `Windows-11-10.0.26300-SP0`
 - **Python:** `3.15.0`

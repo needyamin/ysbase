@@ -1,6 +1,6 @@
 # ADR-003: SQL Subset v1.0 & Driver Compatibility Contract
 
-- **Status:** Accepted (Phase 0 design freeze; enforced in Phase 3)
+- **Status:** Accepted (design freeze; enforced in SQL & `pgwire` layer)
 - **Date:** 2026-12-26
 
 ## Context
@@ -16,7 +16,7 @@ Partial emulation of obscure PostgreSQL `pg_catalog` views or extensions creates
 - **Relational Ops:** `INNER / LEFT JOIN`, `GROUP BY / HAVING`, aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`), `ORDER BY`, `LIMIT / OFFSET`, non-recursive CTEs (`WITH`), `UNION [ALL]`, basic subqueries, `EXPLAIN`.
 - **Types:** `bool`, `int2`, `int4`, `int8`, `numeric`, `text`, `varchar`, `bytea`, `date`, `time`, `timestamp`, `timestamptz`, `uuid` (`uuidv7()`), `jsonb`, basic 1D arrays.
 - **Constraints:** `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `CHECK`, `NOT NULL`, `DEFAULT`.
-- **Security (Phase 5):** `ENABLE / FORCE ROW LEVEL SECURITY`, `SET LOCAL app.tenant_id`, RBAC roles/grants.
+- **Security:** `ENABLE / FORCE ROW LEVEL SECURITY`, `SET LOCAL app.tenant_id`, RBAC roles/grants.
 - **Introspection:** Engine-backed catalog tables plus minimal tested `pg_catalog` and `information_schema` views.
 
 ### 2. Explicitly Out of Scope (v1.0)
@@ -26,7 +26,7 @@ Unsupported constructs MUST fail deterministically at parse/plan time with an ex
 - Window functions (`OVER (...)`), recursive CTEs (`WITH RECURSIVE`), full-text `tsvector`
 - Arbitrary cross-schema ORM auto-migrations outside the tested matrix
 
-### 3. Supported v1.0 Driver Matrix (CI Gate in Phase 3)
+### 3. Supported v1.0 Driver Matrix (CI Gate)
 1. Spid3r `db.matrix`
 2. `psql`
 3. `psycopg` (Python)
@@ -34,7 +34,7 @@ Unsupported constructs MUST fail deterministically at parse/plan time with an ex
 5. `node-postgres` (`pg`)
 6. PostgreSQL JDBC
 
-## Evidence (Hot-Tier Feasibility — Phase 0 Spike S1, `build/spike_s1_hash.exe`)
+## Evidence (Hot-Tier Feasibility — Spike S1, `build/spike_s1_hash.exe`)
 Across 3 trials (`65,536` keys, `131,072` cap, 50% load, `10,000,000` ops, `--release`):
 - Pure unboxed `list<int>` Robin-Hood lookup: **`47.4M–50.6M ops/s`** (`19–21 ns/op`).
 - Full Robin-Hood lookup + off-heap `IoBuf` slab `read_u64_le`: **`6.29M–6.35M ops/s`** (`157–159 ns/op`).
@@ -42,5 +42,5 @@ Across 3 trials (`65,536` keys, `131,072` cap, 50% load, `10,000,000` ops, `--re
 - GC audit: **`minor_delta = 0`, `full_delta = 0`, `live_cells_delta = 0`, `max_stw_us = 0`**.
 
 ## Consequences
-- The 0-planner fast-path easily exceeds the `200k ops/s` Phase 0 gate by **>31x** in-process with zero GC churn.
+- The 0-planner fast-path easily exceeds the `200k ops/s` feasibility gate by **>31x** in-process with zero GC churn.
 - Drivers in the 6-driver matrix get predictable behavior; unsupported SQL fails loudly rather than silently producing wrong results.

@@ -111,7 +111,7 @@ src/
 ├── backup/              # Encrypted full/incremental backup, WAL archiver, append-only receiver, PITR
 ├── ops/                 # Admission control (53300/53200), Prometheus metrics, slow-query log, watermarks
 tests/                   # Differential suites (tree / vm / AOT) + 6-target fuzz corpus
-benchmarks/              # Phase 0 spikes (S1–S3), Phase 1 50M soak, Phase 7 vs PG16/Redis & OLTP soak
+benchmarks/              # Micro-benchmark spikes (S1–S3), 50M soak, vs PG16/Redis & OLTP soak
 docs/adr/                # Architecture decision records (ADR-001 through ADR-004)
 tools/                   # Boundary linter & external RSS soak monitor
 ```
@@ -120,32 +120,32 @@ tools/                   # Boundary linter & external RSS soak monitor
 
 ## Progress & Measured Benchmarks
 
-**Status:** Phases **0–6** complete and gated (**6/6 live external drivers PASS over TLS 1.3 / loopback**) · Phase **7** (3-way **YSBASE + Redis 7 + PG16** benchmark report published; `p7-t6`/`p7-g2` await literal 24h runs) · Phase **8** (`p8-t1`–`p8-t8`, `p8-g1` verified — `build/ysbased.elf` 10.18 MB w/ `sql_wal` + `tls1.3`, **15/15** test suites + FastPath bench verified on booted YamOS QEMU; `p8-g2` awaits literal 24h soak / bare-metal NVMe / YamWeb mbedTLS load) (see [implementation_plan.html](implementation_plan.html), [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md) & [PHASE8_YAMOS_QEMU_REPORT.md](docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)).
+**Status:** Core engine, SQL v1.0 (**6/6 live external drivers PASS over TLS 1.3 / loopback**), `--data-dir` CRC32C SQL WAL persistence, YSBASE Studio Console, enterprise security/RLS/audit, HA replication & PITR, partitioning & backpressure, 3-way **YSBASE + Redis 7 + PostgreSQL 16** benchmarks, and Stage-2 YamOS integration (`build/ysbased.elf` 10.18 MB w/ `SEC-B`, **15/15** test suites + FastPath bench on booted YamOS QEMU) are verified. Literal 24-hour wall-clock soak/fuzz runs, bare-metal NVMe benchmarks, and YamWeb mbedTLS `hostfwd` load testing remain open (see [implementation_plan.html](implementation_plan.html), [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md) & [PHASE8_YAMOS_QEMU_REPORT.md](docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)).
 
 | Suite | Key Measured Result |
 | :--- | :--- |
 | **Spike S1** — Robin-Hood + `IoBuf` (`10M` ops) | `47.4M–50.6M ops/s` pure · `6.29M–6.35M ops/s` + slab (`p50 177–185 ns`, `p99 291–491 ns`, `0` GC pauses) |
 | **Spike S2** — Group-commit WAL (`160 B` + `crc32c`) | `file_fsync`: `360` (`b1`) → **`196,332 commits/s`** (`b256`, **`545.4x`**) · `crc_verify=OK` |
 | **Spike S3** — Cold-page `deflate` (`16 KiB` pages) | JSON: `204 B` (`80.3x`, **`663.5 MB/s`** decomp) · Random: `SKIP_RAW` · `1 MiB` chunks (`< 16 MiB` limit) |
-| **Phase 1 Soak** — `50M` ops (`4` shards, `MODE_CACHE`) | **`380,802 ops/s`** · `4.88M` LRU evictions · `1,016` slab compactions · `0` GC pauses · **`-0.05 MiB` RSS drift** (`14.62 MiB` peak) |
-| **Phase 2 Kill-9 Crash & Verify** | `wal_storm`, `checkpoint_storm`, `compact_storm`: **`0` lost `STRICT` txns** (`0–6 ms` replay) · cold lookup = exact **`1 × 16 KiB`** page · bit-flips caught by `ysbased verify` |
-| **Phase 3 FastPath vs Full SQL** | Full SQL: `10,742 ops/s` (`p50 93.8 us`) · **FastPath: `547,511 ops/s` (`p50 1.9 us`)** → **`49.0x` lower p50, `51.0x` higher throughput** |
-| **Phase 4 Console E2E** | Zero backdoor imports (`9` files) · strict CSP (`unsafe-inline` denied, zero CDN/inline styles) · `HttpOnly; SameSite=Strict` + CSRF + `429` lockout · non-loopback TLS guard · `ys_readonly`/`ys_editor`/`ys_admin` isolation · desktop IPC Studio workbench (gutter, formatter, snippets, visual table designer, Security & Monitor dashboards) → **`PASS`** |
-| **Phase 5 Security, RLS, Crypto & Audit** | TLS 1.3 (`28000`) · RFC 7677 `SCRAM-SHA-256` (`28P01`) · `NOLOGIN` owner + conn cap (`53300`) · `PUBLIC` default-deny + column grants (`42501`) · **zero cross-tenant RLS leaks** (SELECT/FastPath/JOIN/view/subquery/UPDATE/DELETE/unset) · live AES-256-GCM key rotation (`v1→v2→v3`) · crypto-shred · **1-byte audit tamper caught** by Ed25519 Merkle → **`PASS`** |
-| **Phase 6 HA Failover, Backup & PITR** | Live TCP WAL streaming (sync ACK **RPO 0**, async lag) · partition drill + `promote` (**`rto_ms 3–6 ms`**, **`57P03 FENCED`**, 0 split-brain) · rebuild-as-standby exact checksum · encrypted full + inc + WAL archive + PITR (`--to-lsn`/`--to-time`) · 1-byte tamper rejected · append-only receiver (`401`/`201`/`409`/`403`) → **`PASS`** |
-| **Phase 7 Partitioning, Overload, Fuzz & Bench** | `RANGE`/`HASH` + `EXPLAIN` pruning + instant file-drop + `FORCE RLS` · 5× burst (`80` vs cap `16`): **`ok=16, shed_53300=64, other=0`** · `/metrics` scrape-only (`405` on write) · 6-target fuzz (`60,000` ops, caught & fixed `wr_read_cstr` UTF-8 crash) · 15s OLTP soak (`458k` ops, `0` RLS leaks, `0` CRC errors) · embedded `CACHE` **`954k–1.43M ops/s`** (`0.4–0.5 us` p50), `STRICT_B64` **`32.3k ops/s`** vs PG16 `pgbench_tpcb_rw` `497.5 ops/s` (see [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md)) → **`PASS`** *(24h soak/fuzz pending)* |
+| **In-Memory 50M Soak** (`4` shards, `MODE_CACHE`) | **`380,802 ops/s`** · `4.88M` LRU evictions · `1,016` slab compactions · `0` GC pauses · **`-0.05 MiB` RSS drift** (`14.62 MiB` peak) |
+| **Kill-9 Crash Recovery & Verify** | `wal_storm`, `checkpoint_storm`, `compact_storm`: **`0` lost `STRICT` txns** (`0–6 ms` replay) · cold lookup = exact **`1 × 16 KiB`** page · bit-flips caught by `ysbased verify` |
+| **FastPath vs Full SQL** | Full SQL: `10,742 ops/s` (`p50 93.8 us`) · **FastPath: `547,511 ops/s` (`p50 1.9 us`)** → **`49.0x` lower p50, `51.0x` higher throughput** |
+| **Console E2E** | Zero backdoor imports (`9` files) · strict CSP (`unsafe-inline` denied, zero CDN/inline styles) · `HttpOnly; SameSite=Strict` + CSRF + `429` lockout · non-loopback TLS guard · `ys_readonly`/`ys_editor`/`ys_admin` isolation · desktop IPC Studio workbench (gutter, formatter, snippets, visual table designer, Security & Monitor dashboards) → **`PASS`** |
+| **Security, RLS, Crypto & Audit** | TLS 1.3 (`28000`) · RFC 7677 `SCRAM-SHA-256` (`28P01`) · `NOLOGIN` owner + conn cap (`53300`) · `PUBLIC` default-deny + column grants (`42501`) · **zero cross-tenant RLS leaks** (SELECT/FastPath/JOIN/view/subquery/UPDATE/DELETE/unset) · live AES-256-GCM key rotation (`v1→v2→v3`) · crypto-shred · **1-byte audit tamper caught** by Ed25519 Merkle → **`PASS`** |
+| **HA Failover, Backup & PITR** | Live TCP WAL streaming (sync ACK **RPO 0**, async lag) · partition drill + `promote` (**`rto_ms 3–6 ms`**, **`57P03 FENCED`**, 0 split-brain) · rebuild-as-standby exact checksum · encrypted full + inc + WAL archive + PITR (`--to-lsn`/`--to-time`) · 1-byte tamper rejected · append-only receiver (`401`/`201`/`409`/`403`) → **`PASS`** |
+| **Partitioning, Overload, Fuzz & Bench** | `RANGE`/`HASH` + `EXPLAIN` pruning + instant file-drop + `FORCE RLS` · 5× burst (`80` vs cap `16`): **`ok=16, shed_53300=64, other=0`** · `/metrics` scrape-only (`405` on write) · 6-target fuzz (`60,000` ops, caught & fixed `wr_read_cstr` UTF-8 crash) · 15s OLTP soak (`458k` ops, `0` RLS leaks, `0` CRC errors) · embedded `CACHE` **`1.20M–1.63M ops/s`** (`0.3–0.4 us` p50), `STRICT_B64` **`40.9k ops/s`** vs PG16 `pgbench_tpcb_rw` `529.8 ops/s` vs Redis 7 `AOF_SYNC` `299.0 ops/s` (see [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md)) → **`PASS`** *(24h soak/fuzz pending)* |
 
-### Roadmap
+### Capabilities
 
-- [x] **Phase 0** — Bootstrap, `src/platform/` adapter, boundary linter, spikes S1–S4
-- [x] **Phase 1** — Zero-GC `MemTable`/`VarSlab`, Robin-Hood & B+Tree indexes, TTL/LRU/atomics, MVCC, shards, 2PC
-- [x] **Phase 2** — Group-commit WAL, `16 KiB` / `2 MiB` paged segments, Bloom filters, `PageCache`, `MANIFEST`, crash recovery & `ysbased verify`
-- [~] **Phase 3** — `pgwire v3`, 0-planner FastPath (`49x` p50), SQL v1.0, Catalog, Planner & Budgets *(external drivers `psql`/`psycopg`/`pgx`/`pg`/JDBC pending install)*
-- [x] **Phase 4** — YSBASE Studio Console (`ysbase-console.exe` + `ysbase-console-desktop.exe`, strictly over `pgwire v3` + desktop IPC)
-- [x] **Phase 5** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, AES-256-GCM rotation, Ed25519 audit chain
-- [x] **Phase 6** — WAL streaming, fencing epoch, failover/rebuild, encrypted backups, append-only receiver & PITR
-- [~] **Phase 7** — Partitioning, backpressure, scrape-only metrics, 6-target fuzz & 3-way benchmarks (**YSBASE + Redis 7 + PostgreSQL 16** live in [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md)) *(literal 24h soak/fuzz pending)*
-- [~] **Phase 8** — YamOS Stage 2 adapter (`yamos_adapter`, `shm_ring`, `memctrl`, `sec_anchors`, `sql_wal` `--data-dir` durability, `build/ysbased.elf` 10.18 MB + `SEC-B` Ed25519 pinning, dual-signed `ysbased.ypkg`, `yamd`/`ypkg3`, `pg16d` migrator, **[15/15 suites + FastPath bench on booted YamOS QEMU](docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)**; *`p8-g2` 24h soak / bare-metal NVMe / YamWeb mbedTLS load pending*)
+- [x] **Portability & Spikes** — `src/platform/` adapter, boundary linter, and feasibility spikes (S1–S4)
+- [x] **Hot Tier & MVCC** — Zero-GC `MemTable`/`VarSlab`, Robin-Hood & B+Tree indexes, TTL/LRU/atomics, MVCC, shards, 2PC
+- [x] **Durable Storage** — Group-commit WAL, `sql_wal` `--data-dir` durability, `16 KiB` / `2 MiB` paged segments, Bloom filters, `PageCache`, `MANIFEST`, crash recovery & `ysbased verify`
+- [x] **SQL & `pgwire v3`** — 0-planner FastPath (`49x` p50), SQL v1.0, Catalog, Planner, Budgets, **6/6 live external drivers PASS over TLS 1.3**
+- [x] **Studio Console** — `ysbase-console.exe` + `ysbase-console-desktop.exe` (strictly over `pgwire v3` + desktop IPC)
+- [x] **Enterprise Security** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, AES-256-GCM rotation, Ed25519 audit chain
+- [x] **HA & Recovery** — WAL streaming, fencing epoch, failover/rebuild, encrypted backups, append-only receiver & PITR
+- [~] **Scale & Benchmarks** — Partitioning, backpressure, scrape-only metrics, 6-target fuzz & 3-way benchmarks (**YSBASE + Redis 7 + PostgreSQL 16** live in [PHASE7_BENCHMARK_REPORT.md](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md)) *(literal 24h soak/fuzz pending)*
+- [~] **YamOS Stage 2** — `yamos_adapter`, `shm_ring`, `memctrl`, `sec_anchors`, `sql_wal`, `build/ysbased.elf` 10.18 MB + `SEC-B` Ed25519 pinning, dual-signed `ysbased.ypkg`, `yamd`/`ypkg3`, `pg16d` migrator, **[15/15 suites + FastPath bench on booted YamOS QEMU](docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)** *(24h soak / bare-metal NVMe / YamWeb mbedTLS load pending)*
 
 ---
 
@@ -153,7 +153,7 @@ tools/                   # Boundary linter & external RSS soak monitor
 
 - [Developer Documentation](docs/dev.html) — Full offline portal (architecture, benchmarks, SQL, security, CLI & roadmap)
 - [Implementation Plan](implementation_plan.html) — Interactive checklist-driven plan and audit
-- [Benchmark Report (Phase 7)](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md) — YSBASE vs PostgreSQL 16 numbers & honest win/loss matrix
+- [Benchmark Report](docs/benchmarks/PHASE7_BENCHMARK_REPORT.md) — YSBASE vs Redis 7 vs PostgreSQL 16 numbers & honest win/loss matrix
 - [ADR-001](docs/adr/ADR-001-storage-page-format.md) — Storage page & segment format (`16 KiB` / `2 MiB`)
 - [ADR-002](docs/adr/ADR-002-durability-modes.md) — Durability modes (`STRICT` / `TURBO` / `CACHE`) & WAL group commit
 - [ADR-003](docs/adr/ADR-003-sql-subset-v1.md) — SQL subset v1.0 & driver compatibility contract

@@ -1,4 +1,4 @@
-# YSBASE Phase 8 — Live YamOS QEMU Stage 2 Report
+# YSBASE — Live YamOS QEMU Stage 2 Report
 
 - **Result:** `26 / 27` checks passed in `322.29s`
 - **Target:** `x86_64-unknown-yamos` (`yamkernel.iso`, `q35`, `Haswell`, `-smp 4 -m 1024M`)

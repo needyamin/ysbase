@@ -1,6 +1,6 @@
 # ADR-001: Storage Page & Segment Format (`16 KiB` / `2 MiB`)
 
-- **Status:** Accepted (Phase 0 Spike S3 verified)
+- **Status:** Accepted (Spike S3 verified)
 - **Date:** 2026-12-26
 
 ## Context
@@ -14,7 +14,7 @@ Spid3r enforces a hard `16,777,216` byte (`16 MiB`) cap on individual `Bytes` va
 5. **Skip-Compression Threshold:** Store a page uncompressed (`SKIP_RAW`) whenever `compressed_len >= 0.90 * raw_len`.
 6. **Wire Chunk Cap:** Cap `pgwire` frames and streaming chunks at `1 MiB` (`1,048,576` bytes), keeping peak `Bytes` allocations 16x below the `16 MiB` limit.
 
-## Evidence (Phase 0 Spike S3 — `build/spike_s3_compress.exe`)
+## Evidence (Spike S3 — `build/spike_s3_compress.exe`)
 | Workload (`16 KiB` page) | `zlib` size / ratio | `zlib` comp / decomp | `deflate` size / ratio | `deflate` comp / decomp | Policy |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | A: Structured JSON rows | `210 B` (`78.0x`) | `77.5` / `285.5 MB/s` | `204 B` (`80.3x`) | `88.2` / `663.5 MB/s` | `COMPRESS` |

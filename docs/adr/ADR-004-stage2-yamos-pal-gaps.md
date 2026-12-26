@@ -1,6 +1,6 @@
 # ADR-004: Stage 1 Portable Primitives vs Stage 2 YamOS PAL Gaps
 
-- **Status:** Accepted (Phase 0 verified against live Spid3r v1.7.5)
+- **Status:** Accepted (verified against live Spid3r v1.7.5)
 - **Date:** 2026-12-26
 
 ## Context
@@ -19,7 +19,7 @@ No changes to `spid3r` core are required for Stage 1:
 - **Networking / TLS / Event Loop:** `tcp_listen_opts`, `tcp_read_into`, `tcp_write_from`, `tls_listen`, `tls_accept`, `tls_accept_upgrade`, `tls_peer_cert`, `poller_{open,add,mod,del,wait,close}`.
 - **Concurrency:** `spawn`, `mutex`, `rwlock`, `atomic_int`.
 
-### Exact Stage 2 Gaps (Isolated to `src/platform/yamos.matrix` / `YamOS` Repo — Phase 8)
+### Exact Stage 2 Gaps (Isolated to `src/platform/yamos_adapter.matrix` / `YamOS` Repo)
 All of these belong in `YamOS` (`YamOS/stdlib/yamos.matrix` or `libyam_pal.a`) and `src/platform/yamos.matrix`, **NOT** in `spid3r` core:
 1. **Binary `IoBuf` AES-256-GCM PAL:** Current `yamos_aes256_gcm_enc/dec` uses hex strings (2x RAM + CPU encode/decode). Add binary `IoBuf` entrypoints before enabling default TDE on YamOS.
 2. **Binary `IoBuf` positional `pread`/`pwrite` PAL:** Current `yamos_fd_read_hex`/`write_hex` allocates hex strings. Replace with zero-copy `IoBuf` positional I/O.
@@ -35,5 +35,5 @@ All of these belong in `YamOS` (`YamOS/stdlib/yamos.matrix` or `libyam_pal.a`) a
 - **Standalone AOT External Deps:** `build/ysbased.exe` links only standard OS system DLLs (`KERNEL32.dll`, `WS2_32.dll`, `bcrypt.dll`, etc. — verified in Step 7).
 
 ## Consequences
-- Zero engine code outside `src/platform/` changes when porting from desktop to YamOS in Phase 8.
+- Zero engine code outside `src/platform/` changes when porting from desktop to YamOS.
 - Spid3r core remains 100% general-purpose and cross-platform.

@@ -435,7 +435,7 @@
       <img src="../assets/ysbase-icon.svg" alt="YSBASE logo">
       <div>
         <div class="sb-brand-title">YSBASE Docs</div>
-        <div class="sb-brand-sub">v0.1.0-phase7 · Spid3r v1.7.5</div>
+        <div class="sb-brand-sub">v0.1.0 · Spid3r v1.7.5</div>
       </div>
     </div>
     <div class="sb-search">
@@ -451,7 +451,7 @@
       <div class="nav-group">
         <div class="nav-group-title">Performance</div>
         <a class="nav-link" href="#benchmarks">Benchmarks Overview</a>
-        <a class="nav-link" href="#bench-p7">Phase 7 vs PostgreSQL 16</a>
+        <a class="nav-link" href="#bench-p7">vs Redis 7 &amp; PostgreSQL 16</a>
         <a class="nav-link" href="#winloss">Honest Win / Loss Matrix</a>
         <a class="nav-link" href="#spikes">Spikes S1–S3 &amp; Soaks</a>
       </div>
@@ -467,7 +467,7 @@
         <a class="nav-link" href="#console">YSBASE Studio Console</a>
         <a class="nav-link" href="#cli">CLI Reference &amp; Metrics</a>
         <a class="nav-link" href="#testing">Testing, Overload &amp; Fuzz</a>
-        <a class="nav-link" href="#roadmap">Roadmap &amp; ADRs</a>
+        <a class="nav-link" href="#roadmap">Capabilities &amp; ADRs</a>
       </div>
     </nav>
     <div class="sb-foot">
@@ -487,9 +487,9 @@
         </div>
       </div>
       <div class="badges">
-        <span class="badge badge-accent">ysbased 0.1.0-phase7</span>
-        <span class="badge badge-ok">Phases 0–2 &amp; 4–6 Complete</span>
-        <span class="badge badge-warn">Phase 3 &amp; 7 External/24h Gates Open</span>
+        <span class="badge badge-accent">ysbased 0.1.0</span>
+        <span class="badge badge-ok">Core Engine &amp; 6/6 Drivers PASS</span>
+        <span class="badge badge-warn">24h Soak Gate Open</span>
         <span class="badge badge-ok">14/14 AOT Tests PASS</span>
         <span class="badge badge-ok">4/4 Live E2E PASS</span>
         <span class="badge badge-ok">89 Files · 0 Boundary Violations</span>
@@ -642,9 +642,9 @@ src/
 ├── backup/              # Encrypted full/incremental backup, WAL archiver, append-only receiver, PITR
 └── ops/                 # Admission control (53300/53200), Prometheus /metrics, slow-query log, watermarks
 tests/                   # 14 differential/AOT test suites + fuzz_corpus/
-benchmarks/              # Spikes S1–S3, 50M soak, FastPath, Phase 7 vs PG16 &amp; OLTP soak
+benchmarks/              # Spikes S1–S3, 50M soak, FastPath, vs Redis 7 / PG16 &amp; OLTP soak
 docs/                    # dev.html, ADRs (001–004), SQL compatibility matrix, benchmark reports
-tools/                   # Boundary linter, logo generator, E2E suites (Phases 4–7), fuzz/soak runners</code></pre>
+tools/                   # Boundary linter, logo generator, E2E suites, fuzz/soak runners</code></pre>
       </div>
     </section>
 
@@ -667,22 +667,22 @@ tools/                   # Boundary linter, logo generator, E2E suites (Phases 4
             <div class="bar-val">6.35M ops/s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 7 · Atomic INCR (CACHE)</div>
+            <div class="bar-label">Atomic INCR (CACHE)</div>
             <div class="bar-track"><div class="bar-fill bar-fill-ok" style="width:30%"></div></div>
             <div class="bar-val">1.43M ops/s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 7 · PK GET (CACHE)</div>
+            <div class="bar-label">PK GET (CACHE)</div>
             <div class="bar-track"><div class="bar-fill bar-fill-ok" style="width:24%"></div></div>
             <div class="bar-val">954k ops/s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 3 · FastPath PK</div>
+            <div class="bar-label">FastPath PK</div>
             <div class="bar-track"><div class="bar-fill" style="width:18%"></div></div>
             <div class="bar-val">547.5k ops/s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 1 · 50M Soak (4 Shards)</div>
+            <div class="bar-label">50M Soak (4 Shards)</div>
             <div class="bar-track"><div class="bar-fill" style="width:14%"></div></div>
             <div class="bar-val">380.8k ops/s</div>
           </div>
@@ -692,12 +692,12 @@ tools/                   # Boundary linter, logo generator, E2E suites (Phases 4
             <div class="bar-val">196.3k / s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 7 · TURBO upsert</div>
+            <div class="bar-label">TURBO upsert</div>
             <div class="bar-track"><div class="bar-fill" style="width:8%"></div></div>
             <div class="bar-val">130.5k ops/s</div>
           </div>
           <div class="bar-row">
-            <div class="bar-label">Phase 7 · STRICT_B64 upsert</div>
+            <div class="bar-label">STRICT_B64 upsert</div>
             <div class="bar-track"><div class="bar-fill" style="width:5%"></div></div>
             <div class="bar-val">32.3k ops/s</div>
           </div>
@@ -706,10 +706,10 @@ tools/                   # Boundary linter, logo generator, E2E suites (Phases 4
       </div>
     </section>
 
-    <!-- PHASE 7 VS POSTGRES -->
+    <!-- BENCHMARKS VS REDIS & POSTGRES -->
     <section id="bench-p7">
-      <h2>Phase 7 Benchmarks vs PostgreSQL 16 <span class="sec-tag">PHASE7_BENCHMARK_REPORT.md</span></h2>
-      <p>Generated by <code>python benchmarks/bench_phase7_compare.py</code> comparing native YSBASE (<code>CACHE</code>, <code>TURBO</code>, <code>STRICT</code>, <code>5x_ram_disk</code>, partitioned scan), live <code>ysbase_pgwire</code> TCP, and live Docker <code>postgres:16-alpine</code> (<code>shared_buffers=16MB, fsync=on</code>). Redis 7 was <strong>skipped honestly</strong> because <code>redis:7-alpine</code> is not cached locally.</p>
+      <h2>Benchmarks vs Redis 7 &amp; PostgreSQL 16 <span class="sec-tag">PHASE7_BENCHMARK_REPORT.md</span></h2>
+      <p>Generated by <code>python benchmarks/bench_phase7_compare.py</code> comparing native YSBASE (<code>CACHE</code>, <code>TURBO</code>, <code>STRICT</code>, <code>5x_ram_disk</code>, partitioned scan), live <code>ysbase_pgwire</code> TCP, live Docker <code>postgres:16-alpine</code> (<code>shared_buffers=16MB, fsync=on</code>), and live Docker <code>redis:7-alpine</code>. See <a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">PHASE7_BENCHMARK_REPORT.md</a> for the latest 3-way run.</p>
 
       <div class="table-wrap">
         <table>
@@ -813,9 +813,9 @@ tools/                   # Boundary linter, logo generator, E2E suites (Phases 4
             <tr><td><strong>Spike S1</strong> (<code>spike_s1_hash.exe</code>)</td><td><code>65,536</code> keys, <code>10M</code> ops</td><td><code>47.4M–50.6M ops/s</code> pure · <code>6.29M–6.35M ops/s</code> + slab (<code>p50 177–185 ns</code>, <code>p99 291–491 ns</code>, <code>0</code> GC pauses)</td></tr>
             <tr><td><strong>Spike S2</strong> (<code>spike_s2_wal.exe</code>)</td><td><code>160 B</code> WAL + <code>crc32c</code>, batch 1 → 256</td><td><code>file_fsync</code>: <code>360</code> → <strong><code>196,332 commits/s</code> (<code>545.4x</code>)</strong> · <code>file_fdatasync</code>: <code>815</code> → <code>188,871 commits/s</code> (<code>231.7x</code>)</td></tr>
             <tr><td><strong>Spike S3</strong> (<code>spike_s3_compress.exe</code>)</td><td><code>16 KiB</code> cold pages, RFC 1951 <code>deflate</code></td><td>JSON: <code>204 B</code> (<code>80.3x</code>, <strong><code>663.5 MB/s</code></strong> decomp) · Mixed: <code>3,536 B</code> (<code>4.63x</code>) · Random: <code>SKIP_RAW</code></td></tr>
-            <tr><td><strong>Phase 1 Soak</strong> (<code>soak_phase1_50m.exe</code>)</td><td><code>50M</code> ops, 4 shards, <code>MODE_CACHE</code></td><td><strong><code>380,802 ops/s</code></strong> · <code>4.88M</code> LRU evictions · <code>1,016</code> slab compactions · <strong><code>-0.05 MiB</code> RSS drift</strong> (<code>14.62 MiB</code> peak)</td></tr>
-            <tr><td><strong>Phase 3 FastPath</strong> (<code>bench_phase3_fastpath.exe</code>)</td><td>Same table, full SQL vs prepared FastPath</td><td>Full SQL: <code>10,742 ops/s</code> (<code>p50 93.8 us</code>) · <strong>FastPath: <code>547,511 ops/s</code> (<code>p50 1.9 us</code>)</strong> → <strong><code>49.0x</code> lower p50</strong></td></tr>
-            <tr><td><strong>Phase 7 OLTP Soak</strong> (<code>run_phase7_soak.py</code>)</td><td>15s, partitioned <code>HASH</code> + <code>FORCE RLS</code> + WAL</td><td><strong><code>458,000</code> ops</strong> · <code>rls_leaks=0</code> · <code>crc_errors=0</code> · <code>1,374</code> pages verified · RSS <code>30.64 → 32.17 MiB</code></td></tr>
+            <tr><td><strong>In-Memory 50M Soak</strong> (<code>soak_phase1_50m.exe</code>)</td><td><code>50M</code> ops, 4 shards, <code>MODE_CACHE</code></td><td><strong><code>380,802 ops/s</code></strong> · <code>4.88M</code> LRU evictions · <code>1,016</code> slab compactions · <strong><code>-0.05 MiB</code> RSS drift</strong> (<code>14.62 MiB</code> peak)</td></tr>
+            <tr><td><strong>FastPath PK</strong> (<code>bench_phase3_fastpath.exe</code>)</td><td>Same table, full SQL vs prepared FastPath</td><td>Full SQL: <code>10,742 ops/s</code> (<code>p50 93.8 us</code>) · <strong>FastPath: <code>547,511 ops/s</code> (<code>p50 1.9 us</code>)</strong> → <strong><code>49.0x</code> lower p50</strong></td></tr>
+            <tr><td><strong>OLTP Soak</strong> (<code>run_phase7_soak.py</code>)</td><td>15s, partitioned <code>HASH</code> + <code>FORCE RLS</code> + WAL</td><td><strong><code>458,000</code> ops</strong> · <code>rls_leaks=0</code> · <code>crc_errors=0</code> · <code>1,374</code> pages verified · RSS <code>30.64 → 32.17 MiB</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -853,13 +853,13 @@ tools/                   # Boundary linter, logo generator, E2E suites (Phases 4
 [24..24+N]   u8[] payload bytes
 [end-4..end] u32  crc32c over preceding bytes (LE)</code></pre>
       </div>
-      <p><strong>Crash Recovery (Phase 2 Kill-9 Verified):</strong> <code>wal_storm</code>, <code>checkpoint_storm</code>, and <code>compact_storm</code> all recover with <strong><code>0</code> lost <code>STRICT</code> txns</strong> (<code>0–6 ms</code> replay), cold point lookups read exactly <code>1 × 16 KiB</code> page, and 1-bit flips are caught by <code>ysbased verify &lt;data_dir&gt;</code>.</p>
+      <p><strong>Crash Recovery (Kill-9 Verified):</strong> <code>wal_storm</code>, <code>checkpoint_storm</code>, and <code>compact_storm</code> all recover with <strong><code>0</code> lost <code>STRICT</code> txns</strong> (<code>0–6 ms</code> replay), cold point lookups read exactly <code>1 × 16 KiB</code> page, and 1-bit flips are caught by <code>ysbased verify &lt;data_dir&gt;</code>.</p>
     </section>
 
     <!-- SQL & PARTITIONING -->
     <section id="sql">
       <h2>SQL v1.0, Declarative Partitioning &amp; Driver Matrix <span class="sec-tag">ADR-003</span></h2>
-      <p>YSBASE speaks PostgreSQL wire protocol <strong>v3</strong> with a strict <strong><code>1 MiB</code> frame cap</strong> validated before allocation, plus hardened UTF-8 decoding in <code>wr_read_cstr</code> (found &amp; fixed by the Phase 7 fuzzer). Unsupported features fail deterministically with <code>SQLSTATE 0A000</code>.</p>
+      <p>YSBASE speaks PostgreSQL wire protocol <strong>v3</strong> with a strict <strong><code>1 MiB</code> frame cap</strong> validated before allocation, plus hardened UTF-8 decoding in <code>wr_read_cstr</code> (found &amp; fixed by the 6-target fuzzer). Unsupported features fail deterministically with <code>SQLSTATE 0A000</code>.</p>
 
       <div class="code-wrap">
         <button type="button" class="copy-btn">Copy</button>
@@ -908,7 +908,7 @@ SELECT * FROM ys_partitions;</code></pre>
 
     <!-- SECURITY -->
     <section id="security">
-      <h2>Enterprise Security, RLS, Encryption &amp; Audit Chain <span class="sec-tag">Phase 5</span></h2>
+      <h2>Enterprise Security, RLS, Encryption &amp; Audit Chain <span class="sec-tag">TLS 1.3 · RLS · AES-GCM</span></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Layer</th><th>Module</th><th>Guarantee / Verified Gate</th></tr></thead>
@@ -926,7 +926,7 @@ SELECT * FROM ys_partitions;</code></pre>
 
     <!-- HA & PITR -->
     <section id="ha">
-      <h2>High Availability, Fencing, Backup &amp; PITR <span class="sec-tag">Phase 6</span></h2>
+      <h2>High Availability, Fencing, Backup &amp; PITR <span class="sec-tag">WAL · Fencing · PITR</span></h2>
       <div class="two-col">
         <div class="card">
           <h3>WAL Streaming &amp; Split-Brain Fencing</h3>
@@ -950,7 +950,7 @@ SELECT * FROM ys_partitions;</code></pre>
 
     <!-- CONSOLE -->
     <section id="console">
-      <h2>YSBASE Studio Console &amp; Brand Assets <span class="sec-tag">Phase 4 + Studio UI</span></h2>
+      <h2>YSBASE Studio Console &amp; Brand Assets <span class="sec-tag">Studio UI</span></h2>
       <p>Communicates strictly over <code>pgwire v3</code> — zero backdoor imports across all <code>9</code> files in <code>src/console/*.matrix</code>. Strictly CSP-compliant (zero CDNs, zero inline <code>&lt;script&gt;</code>, zero inline <code>style=</code> attributes).</p>
       <ul>
         <li><strong>Two delivery modes:</strong> Standalone HTTP/TLS server (<code>ysbase-console.exe</code> using <code>fetch()</code>) and single-file WebView2 desktop app (<code>ysbase-console-desktop.exe</code> using <code>window.spid3r.invoke('console_api', ...)</code> IPC to satisfy Spid3r <code>SEC-M2</code> navigation pinning).</li>
@@ -968,7 +968,7 @@ SELECT * FROM ys_partitions;</code></pre>
 
     <!-- CLI & METRICS -->
     <section id="cli">
-      <h2>CLI Reference &amp; Scrape-Only Metrics <span class="sec-tag">0.1.0-phase7</span></h2>
+      <h2>CLI Reference &amp; Scrape-Only Metrics <span class="sec-tag">ysbased CLI</span></h2>
       <div class="code-wrap">
         <button type="button" class="copy-btn">Copy</button>
 <pre><code># Build server, web console, and single-file desktop app (with permanent icon)
@@ -976,7 +976,7 @@ spid3r build src/main.matrix --release -o build/ysbased.exe
 spid3r build src/console/main.matrix --release -o build/ysbase-console.exe
 spid3r bundle src/console/desktop.matrix --target desktop --single-file --icon assets/ysbase.ico --stub &lt;spid3r-gui.exe&gt; -o build/ysbase-console-desktop.exe
 
-# Start database server with Phase 7 admission control &amp; scrape-only Prometheus metrics
+# Start database server with admission control &amp; scrape-only Prometheus metrics
 .\build\ysbased.exe serve --listen 127.0.0.1:5432 `
   --max-conns 512 --max-queue 256 --tenant-qps 1000 --tenant-mem-mb 64 `
   --metrics-listen 127.0.0.1:9090 --slow-query-ms 100 --disk-cap-mb 1024
@@ -1014,10 +1014,10 @@ spid3r bundle src/console/desktop.matrix --target desktop --single-file --icon a
         <div class="card">
           <h3>4 / 4 Live E2E Suites Passing</h3>
           <ul>
-            <li><strong>Phase 4 Console E2E:</strong> CSP, auth, lockout, CSRF, role isolation, full CRUD</li>
-            <li><strong>Phase 5 Security E2E:</strong> TLS 1.3, SCRAM, RLS tester, 1-byte audit tamper</li>
-            <li><strong>Phase 6 HA/Backup E2E:</strong> receiver <code>401/201/409/403</code>, traversal block, promote</li>
-            <li><strong>Phase 7 Overload E2E:</strong> 5× burst (<code>80</code> vs cap <code>16</code>) → <strong><code>ok=16, shed_53300=64, other=0</code></strong>, <code>ysbase_shed_conn_cap_total=64</code>, zero secret leak</li>
+            <li><strong>Console E2E:</strong> CSP, auth, lockout, CSRF, role isolation, full CRUD</li>
+            <li><strong>Security E2E:</strong> TLS 1.3, SCRAM, RLS tester, 1-byte audit tamper</li>
+            <li><strong>HA/Backup E2E:</strong> receiver <code>401/201/409/403</code>, traversal block, promote</li>
+            <li><strong>Overload E2E:</strong> 5× burst (<code>80</code> vs cap <code>16</code>) → <strong><code>ok=16, shed_53300=64, other=0</code></strong>, <code>ysbase_shed_conn_cap_total=64</code>, zero secret leak</li>
           </ul>
         </div>
       </div>
@@ -1026,35 +1026,35 @@ spid3r bundle src/console/desktop.matrix --target desktop --single-file --icon a
       </div>
       <div class="code-wrap">
         <button type="button" class="copy-btn">Copy</button>
-<pre><code># Overnight 24-hour gates (remaining for p7-t6 / p7-g2)
+<pre><code># Overnight 24-hour soak &amp; fuzz gates
 python tools/run_phase7_fuzz.py --duration-s 86400
 python tools/run_phase7_soak.py --duration-s 86400</code></pre>
       </div>
     </section>
 
-    <!-- ROADMAP & ADRS -->
+    <!-- CAPABILITIES & ADRS -->
     <section id="roadmap">
-      <h2>Roadmap &amp; Reference Documents</h2>
+      <h2>Capabilities &amp; Reference Documents</h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Phase</th><th>Scope</th><th>Status</th></tr></thead>
+          <thead><tr><th>Capability</th><th>Scope</th><th>Status</th></tr></thead>
           <tbody>
-            <tr><td><strong>Phase 0</strong></td><td>Bootstrap, <code>src/platform/</code> adapter, boundary linter, spikes S1–S4</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 1</strong></td><td>Zero-GC <code>MemTable</code>/<code>VarSlab</code>, Robin-Hood &amp; B+Tree, TTL/LRU, MVCC, shards, 2PC</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 2</strong></td><td>Group-commit WAL, <code>16 KiB/2 MiB</code> segments, Bloom, <code>PageCache</code>, <code>MANIFEST</code>, verify</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 3</strong></td><td><code>pgwire v3</code>, 0-planner FastPath (<code>49x</code> p50), SQL v1.0, catalog, planner, budgets, <strong>6/6 external drivers PASS (TLS 1.3)</strong></td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 4</strong></td><td>YSBASE Studio Console (web + single-file desktop IPC, zero backdoor)</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 5</strong></td><td>TLS 1.3, SCRAM-SHA-256, RBAC, <code>FORCE RLS</code>, AES-256-GCM rotation, Ed25519 audit</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 6</strong></td><td>WAL streaming, fencing epoch, failover/rebuild, encrypted backup, receiver &amp; PITR</td><td><span class="badge badge-ok">DONE</span></td></tr>
-            <tr><td><strong>Phase 7</strong></td><td>Partitioning, backpressure, scrape-only metrics, 6-target fuzz &amp; <a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">3-way YSBASE / Redis 7 / PG16 benchmarks</a></td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
-            <tr><td><strong>Phase 8</strong></td><td>YamOS Stage 2 adapter (<code>yamos_adapter</code>, SHM ring, PSI/memctrl, TPM/audit, <code>sql_wal</code>, <code>build/ysbased.elf</code> 10.18 MB + <code>SEC-B</code>, <code>ypkg3</code>/<code>yamd</code>, <code>pg16d</code> migrator, <a href="benchmarks/PHASE8_YAMOS_QEMU_REPORT.md">15/15 suites + FastPath bench on QEMU</a>)</td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
+            <tr><td><strong>Portability &amp; Spikes</strong></td><td>Bootstrap, <code>src/platform/</code> adapter, boundary linter, spikes S1–S4</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Hot Tier &amp; MVCC</strong></td><td>Zero-GC <code>MemTable</code>/<code>VarSlab</code>, Robin-Hood &amp; B+Tree, TTL/LRU, MVCC, shards, 2PC</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Durable Storage</strong></td><td>Group-commit WAL, <code>16 KiB/2 MiB</code> segments, Bloom, <code>PageCache</code>, <code>MANIFEST</code>, verify</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>SQL &amp; pgwire v3</strong></td><td><code>pgwire v3</code>, 0-planner FastPath (<code>49x</code> p50), SQL v1.0, catalog, planner, budgets, <strong>6/6 external drivers PASS (TLS 1.3)</strong></td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Studio Console</strong></td><td>YSBASE Studio Console (web + single-file desktop IPC, zero backdoor)</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Enterprise Security</strong></td><td>TLS 1.3, SCRAM-SHA-256, RBAC, <code>FORCE RLS</code>, AES-256-GCM rotation, Ed25519 audit</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>HA &amp; Recovery</strong></td><td>WAL streaming, fencing epoch, failover/rebuild, encrypted backup, receiver &amp; PITR</td><td><span class="badge badge-ok">DONE</span></td></tr>
+            <tr><td><strong>Scale &amp; Benchmarks</strong></td><td>Partitioning, backpressure, scrape-only metrics, 6-target fuzz &amp; <a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">3-way YSBASE / Redis 7 / PG16 benchmarks</a></td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
+            <tr><td><strong>YamOS Stage 2</strong></td><td>YamOS Stage 2 adapter (<code>yamos_adapter</code>, SHM ring, PSI/memctrl, TPM/audit, <code>sql_wal</code>, <code>build/ysbased.elf</code> 10.18 MB + <code>SEC-B</code>, <code>ypkg3</code>/<code>yamd</code>, <code>pg16d</code> migrator, <a href="benchmarks/PHASE8_YAMOS_QEMU_REPORT.md">15/15 suites + FastPath bench on QEMU</a>)</td><td><span class="badge badge-warn">24H GATE OPEN</span></td></tr>
           </tbody>
         </table>
       </div>
       <ul>
         <li><a href="../implementation_plan.html">Implementation Plan &amp; Checklist</a></li>
         <li><a href="../README.md">README.md</a></li>
-        <li><a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">Phase 7 Benchmark Report</a></li>
+        <li><a href="benchmarks/PHASE7_BENCHMARK_REPORT.md">Benchmark Report (YSBASE / Redis 7 / PG16)</a></li>
         <li><a href="SQL_COMPATIBILITY_MATRIX.md">SQL v1.0 Compatibility Matrix</a></li>
         <li><a href="adr/ADR-001-storage-page-format.md">ADR-001: Storage Page &amp; Segment Format</a> ·
             <a href="adr/ADR-002-durability-modes.md">ADR-002: Durability Modes &amp; WAL</a> ·

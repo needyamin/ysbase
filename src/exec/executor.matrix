@@ -1,0 +1,1448 @@
+// src/exec/executor.matrix
+// ArenaSlice-budgeted SQL executor supporting DDL, DML, constraints,
+// INNER/LEFT JOIN, GROUP BY/HAVING, aggregates, ORDER BY, LIMIT/OFFSET,
+// non-recursive CTEs, UNION [ALL], subqueries, views, EXPLAIN & BEGIN/COMMIT/ROLLBACK.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "sql/types" as sqltypes;
+import "fastpath/compiler" as fp;
+
+public class Session {
+    private let _pid: int;
+    private let _secret: int;
+    private let _in_tx: bool;
+    private let _tx_iso: string;
+    private let _undo;
+    private let _vars;
+    private let _cancel_flag;
+
+    fn new(pid: int, secret: int) {
+        self._pid = pid;
+        self._secret = secret;
+        self._in_tx = false;
+        self._tx_iso = "READ COMMITTED";
+        self._undo = [];
+        self._vars = map(
+            "statement_timeout", "30000",
+            "lock_timeout", "5000",
+            "work_mem", "4194304",
+            "server_version", "16.0 (YSBASE 0.1.0)",
+            "client_encoding", "UTF8",
+            "standard_conforming_strings", "on",
+            "DateStyle", "ISO, MDY",
+            "integer_datetimes", "on"
+        );
+        self._cancel_flag = atomic_int(0);
+    }
+
+    public fn pid(self) -> int { return self._pid; }
+    public fn secret(self) -> int { return self._secret; }
+    public fn in_tx(self) -> bool { return self._in_tx; }
+    public fn set_in_tx(self, v: bool) { self._in_tx = v; }
+    public fn tx_iso(self) -> string { return self._tx_iso; }
+    public fn set_tx_iso(self, iso: string) { self._tx_iso = iso; }
+    public fn undo_list(self) { return self._undo; }
+    public fn clear_undo(self) { self._undo = []; }
+    public fn push_undo(self, rec) { self._undo.push(rec); }
+    public fn cancel_flag(self) { return self._cancel_flag; }
+    public fn set_var(self, k: string, v: string) { self._vars.set(k.lower(), v); }
+    public fn get_var(self, k: string) -> string {
+        let lk = k.lower();
+        if self._vars.has(lk) { return string(self._vars[lk]); }
+        return "";
+    }
+    public fn stmt_timeout_ms(self) -> int {
+        try { return int(self.get_var("statement_timeout")); } catch (e) { let _e = e; return 30000; }
+    }
+    public fn lock_timeout_ms(self) -> int {
+        try { return int(self.get_var("lock_timeout")); } catch (e) { let _e = e; return 5000; }
+    }
+    public fn work_mem_bytes(self) -> int {
+        try { return int(self.get_var("work_mem")); } catch (e) { let _e = e; return 4194304; }
+    }
+    public fn tx_status_byte(self) -> string {
+        if self._in_tx { return "T"; }
+        return "I";
+    }
+}
+
+public fn session_new(pid: int, secret: int) {
+    return Session(pid, secret);
+}
+
+fn ex_like_match(val_s: string, pat: string) -> bool {
+    // Simple SQL LIKE matcher supporting '%' and '_'
+    let vb = bytes(val_s);
+    let pb = bytes(pat);
+    let vi = 0;
+    let pi = 0;
+    let star_pi = -1;
+    let star_vi = 0;
+    while vi < len(vb) {
+        if pi < len(pb) and (pb[pi] == 95 or pb[pi] == vb[vi]) {
+            vi = vi + 1;
+            pi = pi + 1;
+        } else if pi < len(pb) and pb[pi] == 37 {
+            star_pi = pi;
+            star_vi = vi;
+            pi = pi + 1;
+        } else if star_pi >= 0 {
+            pi = star_pi + 1;
+            star_vi = star_vi + 1;
+            vi = star_vi;
+        } else {
+            return false;
+        }
+    }
+    while pi < len(pb) and pb[pi] == 37 {
+        pi = pi + 1;
+    }
+    return pi == len(pb);
+}
+
+fn ex_cmp_vals(a, b) -> int {
+    if a == null and b == null { return 0; }
+    if a == null { return -1; }
+    if b == null { return 1; }
+    let ta = type_of(a);
+    let tb = type_of(b);
+    if (ta == "int" or ta == "float") and (tb == "int" or tb == "float") {
+        let fa = float(a);
+        let fb = float(b);
+        if fa < fb { return -1; }
+        if fa > fb { return 1; }
+        return 0;
+    }
+    if ta == "bool" and tb == "bool" {
+        if a == b { return 0; }
+        if a { return 1; }
+        return -1;
+    }
+    let sa = string(a);
+    let sb = string(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+fn ex_lookup_col(row_env, tbl_name: string, cname: string) {
+    let lc = cname.lower();
+    if tbl_name != "" {
+        let qk = tbl_name.lower() + "." + lc;
+        if row_env.has(qk) { return ok(row_env[qk]); }
+    }
+    if row_env.has(lc) {
+        return ok(row_env[lc]);
+    }
+    // Check suffix match if unqualified
+    let suf = "." + lc;
+    for k in row_env.keys() {
+        if k.ends_with(suf) {
+            return ok(row_env[k]);
+        }
+    }
+    return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cname + "' does not exist"));
+}
+
+fn ex_eval_func(name: string, vals, params, catalog, planner, session, budget, ctes) {
+    let _p = params;
+    let _c = catalog;
+    let _pl = planner;
+    let _s = session;
+    let _b = budget;
+    let _ct = ctes;
+    if name == "uuidv7" { return ok(sqltypes.uuidv7()); }
+    if name == "current_timestamp" or name == "now" { return ok(string(platform.unix_time_s())); }
+    if name == "version" { return ok("PostgreSQL 16.0 (YSBASE 0.1.0)"); }
+    if name == "current_database" { return ok("ysbase"); }
+    if name == "current_schema" { return ok("public"); }
+    if name == "current_user" { return ok("ysbase"); }
+    if name == "lower" and len(vals) == 1 {
+        if vals[0] == null { return ok(null); }
+        return ok(string(vals[0]).lower());
+    }
+    if name == "upper" and len(vals) == 1 {
+        if vals[0] == null { return ok(null); }
+        return ok(string(vals[0]).upper());
+    }
+    if name == "length" and len(vals) == 1 {
+        if vals[0] == null { return ok(null); }
+        return ok(len(string(vals[0])));
+    }
+    if name == "coalesce" {
+        let i = 0;
+        while i < len(vals) {
+            if vals[i] != null { return ok(vals[i]); }
+            i = i + 1;
+        }
+        return ok(null);
+    }
+    if name == "abs" and len(vals) == 1 {
+        if vals[0] == null { return ok(null); }
+        if type_of(vals[0]) == "int" {
+            if vals[0] < 0 { return ok(0 - vals[0]); }
+            return ok(vals[0]);
+        }
+        let fv = float(vals[0]);
+        if fv < 0.0 { return ok(0.0 - fv); }
+        return ok(fv);
+    }
+    return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "function '" + name + "' is not supported in YSBASE v1.0"));
+}
+
+fn ex_eval_expr(expr, row_env, params, catalog, planner, session, budget, ctes) {
+    if expr == null { return ok(null); }
+    let nd = expr["node"];
+    if nd == "lit" { return ok(expr["val"]); }
+    if nd == "param" {
+        let idx = expr["index"] - 1;
+        if idx < 0 or idx >= len(params) {
+            return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "missing parameter $" + string(expr["index"])));
+        }
+        return ok(params[idx]);
+    }
+    if nd == "col" {
+        return ex_lookup_col(row_env, expr["table"], expr["name"]);
+    }
+    if nd == "neg" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let v = vr.unwrap();
+        if v == null { return ok(null); }
+        if type_of(v) == "int" { return ok(0 - v); }
+        return ok(0.0 - float(v));
+    }
+    if nd == "not" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let v = vr.unwrap();
+        if v == null { return ok(null); }
+        return ok(not bool(v));
+    }
+    if nd == "is_null" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let is_n = vr.unwrap() == null;
+        if expr["negated"] { return ok(not is_n); }
+        return ok(is_n);
+    }
+    if nd == "cast" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        return sqltypes.coerce_value(vr.unwrap(), expr["oid"]);
+    }
+    if nd == "binop" {
+        let op = expr["op"];
+        if op == "AND" {
+            let lr = ex_eval_expr(expr["left"], row_env, params, catalog, planner, session, budget, ctes);
+            if lr.is_err() { return lr; }
+            if lr.unwrap() == false { return ok(false); }
+            let rr = ex_eval_expr(expr["right"], row_env, params, catalog, planner, session, budget, ctes);
+            if rr.is_err() { return rr; }
+            if lr.unwrap() == null or rr.unwrap() == null {
+                if rr.unwrap() == false { return ok(false); }
+                return ok(null);
+            }
+            return ok(bool(lr.unwrap()) and bool(rr.unwrap()));
+        }
+        if op == "OR" {
+            let lr = ex_eval_expr(expr["left"], row_env, params, catalog, planner, session, budget, ctes);
+            if lr.is_err() { return lr; }
+            if lr.unwrap() == true { return ok(true); }
+            let rr = ex_eval_expr(expr["right"], row_env, params, catalog, planner, session, budget, ctes);
+            if rr.is_err() { return rr; }
+            if rr.unwrap() == true { return ok(true); }
+            if lr.unwrap() == null or rr.unwrap() == null { return ok(null); }
+            return ok(false);
+        }
+        let lr = ex_eval_expr(expr["left"], row_env, params, catalog, planner, session, budget, ctes);
+        if lr.is_err() { return lr; }
+        let rr = ex_eval_expr(expr["right"], row_env, params, catalog, planner, session, budget, ctes);
+        if rr.is_err() { return rr; }
+        let lv = lr.unwrap();
+        let rv = rr.unwrap();
+        if lv == null or rv == null { return ok(null); }
+        if op == "=" { return ok(ex_cmp_vals(lv, rv) == 0); }
+        if op == "!=" { return ok(ex_cmp_vals(lv, rv) != 0); }
+        if op == "<" { return ok(ex_cmp_vals(lv, rv) < 0); }
+        if op == "<=" { return ok(ex_cmp_vals(lv, rv) <= 0); }
+        if op == ">" { return ok(ex_cmp_vals(lv, rv) > 0); }
+        if op == ">=" { return ok(ex_cmp_vals(lv, rv) >= 0); }
+        if op == "||" { return ok(string(lv) + string(rv)); }
+        let both_int = type_of(lv) == "int" and type_of(rv) == "int";
+        if op == "+" {
+            if both_int { return ok(lv + rv); }
+            return ok(float(lv) + float(rv));
+        }
+        if op == "-" {
+            if both_int { return ok(lv - rv); }
+            return ok(float(lv) - float(rv));
+        }
+        if op == "*" {
+            if both_int { return ok(lv * rv); }
+            return ok(float(lv) * float(rv));
+        }
+        if op == "/" {
+            if float(rv) == 0.0 {
+                return err(sqlerr.sql_err(sqlerr.ERR_DIV_ZERO, "division by zero"));
+            }
+            if both_int { return ok(lv / rv); }
+            return ok(float(lv) / float(rv));
+        }
+        if op == "%" {
+            if int(rv) == 0 {
+                return err(sqlerr.sql_err(sqlerr.ERR_DIV_ZERO, "division by zero"));
+            }
+            return ok(int(lv) % int(rv));
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported operator '" + op + "'"));
+    }
+    if nd == "like" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let pr = ex_eval_expr(expr["pattern"], row_env, params, catalog, planner, session, budget, ctes);
+        if pr.is_err() { return pr; }
+        if vr.unwrap() == null or pr.unwrap() == null { return ok(null); }
+        let m = ex_like_match(string(vr.unwrap()), string(pr.unwrap()));
+        if expr["negated"] { return ok(not m); }
+        return ok(m);
+    }
+    if nd == "between" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let lor = ex_eval_expr(expr["low"], row_env, params, catalog, planner, session, budget, ctes);
+        if lor.is_err() { return lor; }
+        let hir = ex_eval_expr(expr["high"], row_env, params, catalog, planner, session, budget, ctes);
+        if hir.is_err() { return hir; }
+        let v = vr.unwrap();
+        let lo = lor.unwrap();
+        let hi = hir.unwrap();
+        if v == null or lo == null or hi == null { return ok(null); }
+        let inside = ex_cmp_vals(v, lo) >= 0 and ex_cmp_vals(v, hi) <= 0;
+        if expr["negated"] { return ok(not inside); }
+        return ok(inside);
+    }
+    if nd == "in_list" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let v = vr.unwrap();
+        let items = expr["items"];
+        let found = false;
+        let i = 0;
+        while i < len(items) {
+            let ir = ex_eval_expr(items[i], row_env, params, catalog, planner, session, budget, ctes);
+            if ir.is_err() { return ir; }
+            if v != null and ir.unwrap() != null and ex_cmp_vals(v, ir.unwrap()) == 0 {
+                found = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if expr["negated"] { return ok(not found); }
+        return ok(found);
+    }
+    if nd == "in_subquery" {
+        let vr = ex_eval_expr(expr["expr"], row_env, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let sr = ex_exec_select(expr["subquery"], params, catalog, planner, session, budget, ctes);
+        if sr.is_err() { return sr; }
+        let srows = sr.unwrap()["rows"];
+        let v = vr.unwrap();
+        let found = false;
+        let i = 0;
+        while i < len(srows) {
+            if len(srows[i]) > 0 and v != null and srows[i][0] != null and ex_cmp_vals(v, srows[i][0]) == 0 {
+                found = true;
+                break;
+            }
+            i = i + 1;
+        }
+        if expr["negated"] { return ok(not found); }
+        return ok(found);
+    }
+    if nd == "exists" {
+        let sr = ex_exec_select(expr["subquery"], params, catalog, planner, session, budget, ctes);
+        if sr.is_err() { return sr; }
+        return ok(len(sr.unwrap()["rows"]) > 0);
+    }
+    if nd == "scalar_subquery" {
+        let sr = ex_exec_select(expr["subquery"], params, catalog, planner, session, budget, ctes);
+        if sr.is_err() { return sr; }
+        let srows = sr.unwrap()["rows"];
+        if len(srows) == 0 or len(srows[0]) == 0 { return ok(null); }
+        return ok(srows[0][0]);
+    }
+    if nd == "case" {
+        let ws = expr["whens"];
+        let i = 0;
+        while i < len(ws) {
+            let cr = ex_eval_expr(ws[i]["cond"], row_env, params, catalog, planner, session, budget, ctes);
+            if cr.is_err() { return cr; }
+            if cr.unwrap() == true {
+                return ex_eval_expr(ws[i]["then"], row_env, params, catalog, planner, session, budget, ctes);
+            }
+            i = i + 1;
+        }
+        if expr["else_expr"] != null {
+            return ex_eval_expr(expr["else_expr"], row_env, params, catalog, planner, session, budget, ctes);
+        }
+        return ok(null);
+    }
+    if nd == "call" {
+        let vals = [];
+        let fargs = expr["args"];
+        let i = 0;
+        while i < len(fargs) {
+            let ar = ex_eval_expr(fargs[i], row_env, params, catalog, planner, session, budget, ctes);
+            if ar.is_err() { return ar; }
+            vals.push(ar.unwrap());
+            i = i + 1;
+        }
+        return ex_eval_func(expr["name"], vals, params, catalog, planner, session, budget, ctes);
+    }
+    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "cannot evaluate expression node '" + nd + "'"));
+}
+
+fn ex_is_agg_name(name: string) -> bool {
+    return name == "count" or name == "sum" or name == "avg" or name == "min" or name == "max";
+}
+
+fn ex_expr_has_agg(expr) -> bool {
+    if expr == null { return false; }
+    let nd = expr["node"];
+    if nd == "call" and ex_is_agg_name(expr["name"]) { return true; }
+    if nd == "binop" { return ex_expr_has_agg(expr["left"]) or ex_expr_has_agg(expr["right"]); }
+    if nd == "neg" or nd == "not" or nd == "cast" { return ex_expr_has_agg(expr["expr"]); }
+    return false;
+}
+
+fn ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes) {
+    let fname = expr["name"];
+    let fargs = expr["args"];
+    if fname == "count" {
+        if len(fargs) == 0 or fargs[0]["node"] == "star" {
+            return ok(len(group_envs));
+        }
+        let cnt = 0;
+        let i = 0;
+        while i < len(group_envs) {
+            let vr = ex_eval_expr(fargs[0], group_envs[i], params, catalog, planner, session, budget, ctes);
+            if vr.is_err() { return vr; }
+            if vr.unwrap() != null { cnt = cnt + 1; }
+            i = i + 1;
+        }
+        return ok(cnt);
+    }
+    if len(fargs) != 1 {
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, fname + "() requires 1 argument"));
+    }
+    let has_val = false;
+    let sum_f = 0.0;
+    let cnt = 0;
+    let best = null;
+    let i = 0;
+    while i < len(group_envs) {
+        let vr = ex_eval_expr(fargs[0], group_envs[i], params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let v = vr.unwrap();
+        if v != null {
+            if fname == "sum" or fname == "avg" {
+                sum_f = sum_f + float(v);
+                cnt = cnt + 1;
+                has_val = true;
+            } else if fname == "min" {
+                if (not has_val) or ex_cmp_vals(v, best) < 0 {
+                    best = v;
+                    has_val = true;
+                }
+            } else if fname == "max" {
+                if (not has_val) or ex_cmp_vals(v, best) > 0 {
+                    best = v;
+                    has_val = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if not has_val { return ok(null); }
+    if fname == "sum" {
+        if int(sum_f) == sum_f { return ok(int(sum_f)); }
+        return ok(sum_f);
+    }
+    if fname == "avg" { return ok(sum_f / float(cnt)); }
+    return ok(best);
+}
+
+fn ex_eval_proj_with_agg(expr, group_envs, params, catalog, planner, session, budget, ctes) {
+    if expr["node"] == "call" and ex_is_agg_name(expr["name"]) {
+        return ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes);
+    }
+    if expr["node"] == "binop" and ex_expr_has_agg(expr) {
+        let lr = ex_eval_proj_with_agg(expr["left"], group_envs, params, catalog, planner, session, budget, ctes);
+        if lr.is_err() { return lr; }
+        let rr = ex_eval_proj_with_agg(expr["right"], group_envs, params, catalog, planner, session, budget, ctes);
+        if rr.is_err() { return rr; }
+        let lv = lr.unwrap();
+        let rv = rr.unwrap();
+        let op = expr["op"];
+        if op == "=" { return ok(ex_cmp_vals(lv, rv) == 0); }
+        if op == "!=" { return ok(ex_cmp_vals(lv, rv) != 0); }
+        if op == "<" { return ok(ex_cmp_vals(lv, rv) < 0); }
+        if op == "<=" { return ok(ex_cmp_vals(lv, rv) <= 0); }
+        if op == ">" { return ok(ex_cmp_vals(lv, rv) > 0); }
+        if op == ">=" { return ok(ex_cmp_vals(lv, rv) >= 0); }
+        if op == "+" { return ok(float(lv) + float(rv)); }
+        if op == "-" { return ok(float(lv) - float(rv)); }
+        if op == "*" { return ok(float(lv) * float(rv)); }
+        if op == "/" { return ok(float(lv) / float(rv)); }
+    }
+    if len(group_envs) == 0 {
+        return ex_eval_expr(expr, map(), params, catalog, planner, session, budget, ctes);
+    }
+    return ex_eval_expr(expr, group_envs[0], params, catalog, planner, session, budget, ctes);
+}
+
+fn ex_make_env_from_row(alias: string, cols, row) {
+    let env = map();
+    let i = 0;
+    while i < len(cols) {
+        let cn = cols[i]["name"];
+        let v = row[i];
+        env.set(cn, v);
+        if alias != "" {
+            env.set(alias + "." + cn, v);
+        }
+        i = i + 1;
+    }
+    return env;
+}
+
+fn ex_merge_envs(left_env, right_env) {
+    let out = map();
+    for k in left_env.keys() { out.set(k, left_env[k]); }
+    for k in right_env.keys() { out.set(k, right_env[k]); }
+    return out;
+}
+
+fn ex_load_source(src_schema: string, src_table: string, alias: string, params, catalog, planner, session, budget, ctes) {
+    let use_alias = alias;
+    if use_alias == "" { use_alias = src_table; }
+
+    // 1. CTE lookup
+    if src_schema == "" and ctes.has(src_table) {
+        let cres = ctes[src_table];
+        return ok(map("cols", cres["cols"], "rows", cres["rows"], "alias", use_alias));
+    }
+    // 2. System tables (pg_catalog.*, information_schema.*, ys_*)
+    let sys_r = catalog.query_system_table(src_schema, src_table);
+    if sys_r.is_err() { return sys_r; }
+    let sys_val = sys_r.unwrap();
+    if sys_val != null {
+        return ok(map("cols", sys_val["cols"], "rows", sys_val["rows"], "alias", use_alias));
+    }
+    // 3. Views
+    let vq = catalog.get_view(src_table);
+    if src_schema == "" and vq != null {
+        let vr = ex_exec_select(vq, params, catalog, planner, session, budget, ctes);
+        if vr.is_err() { return vr; }
+        let vm = vr.unwrap();
+        return ok(map("cols", vm["cols"], "rows", vm["rows"], "alias", use_alias));
+    }
+    // 4. User TableStore
+    let tbl = catalog.get_table(src_table);
+    if tbl == null {
+        return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + src_table + "' does not exist"));
+    }
+    let now_ms = platform.mono_ms();
+    let rows = [];
+    let rc = tbl.row_capacity();
+    let s = 0;
+    while s < rc {
+        if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
+            rows.push(tbl.row_at(s));
+        }
+        if (s & 63) == 63 {
+            let br = budget.check_batch(len(rows), len(rows) * 128);
+            if br.is_err() { return br; }
+        }
+        s = s + 1;
+    }
+    let cols = [];
+    let tcols = tbl.cols();
+    let ci = 0;
+    while ci < len(tcols) {
+        cols.push(map("name", tcols[ci]["name"], "oid", tcols[ci]["oid"]));
+        ci = ci + 1;
+    }
+    return ok(map("cols", cols, "rows", rows, "alias", use_alias));
+}
+
+fn ex_sort_rows_by(rows, order_by) {
+    let n = len(rows);
+    let gap = n >> 1;
+    while gap > 0 {
+        let i = gap;
+        while i < n {
+            let cur = rows[i];
+            let j = i;
+            while j >= gap {
+                let prev = rows[j - gap];
+                let swap = false;
+                let oi = 0;
+                while oi < len(order_by) {
+                    let c = ex_cmp_vals(prev["keys"][oi], cur["keys"][oi]);
+                    if c != 0 {
+                        if order_by[oi]["desc"] {
+                            swap = c < 0;
+                        } else {
+                            swap = c > 0;
+                        }
+                        break;
+                    }
+                    oi = oi + 1;
+                }
+                if not swap { break; }
+                rows[j] = prev;
+                j = j - gap;
+            }
+            rows[j] = cur;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) {
+    let ctes = map();
+    for k in parent_ctes.keys() { ctes.set(k, parent_ctes[k]); }
+    let s_ctes = stmt["ctes"];
+    let ci = 0;
+    while ci < len(s_ctes) {
+        let cte = s_ctes[ci];
+        let cr = ex_exec_select(cte["query"], params, catalog, planner, session, budget, ctes);
+        if cr.is_err() { return cr; }
+        ctes.set(cte["name"], cr.unwrap());
+        ci = ci + 1;
+    }
+
+    if stmt["stmt"] == "union" {
+        let lr = ex_exec_select(stmt["left"], params, catalog, planner, session, budget, ctes);
+        if lr.is_err() { return lr; }
+        let rr = ex_exec_select(stmt["right"], params, catalog, planner, session, budget, ctes);
+        if rr.is_err() { return rr; }
+        let lm = lr.unwrap();
+        let rm = rr.unwrap();
+        let out_rows = [];
+        let seen = map();
+        let is_all = stmt["all"];
+        let i = 0;
+        while i < len(lm["rows"]) {
+            let r = lm["rows"][i];
+            if is_all {
+                out_rows.push(r);
+            } else {
+                let key = json_stringify(r);
+                if not seen.has(key) { seen.set(key, true); out_rows.push(r); }
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(rm["rows"]) {
+            let r = rm["rows"][i];
+            if is_all {
+                out_rows.push(r);
+            } else {
+                let key = json_stringify(r);
+                if not seen.has(key) { seen.set(key, true); out_rows.push(r); }
+            }
+            i = i + 1;
+        }
+        return ok(map("cols", lm["cols"], "rows", out_rows, "tag", "SELECT " + string(len(out_rows)), "fastpath", false));
+    }
+
+    // Build initial row environments from FROM clause
+    let fr = stmt["from"];
+    let envs = [];
+    let src_cols = [];
+    if fr == null {
+        envs.push(map());
+    } else if fr["kind"] == "subquery" {
+        let sr = ex_exec_select(fr["query"], params, catalog, planner, session, budget, ctes);
+        if sr.is_err() { return sr; }
+        let sm = sr.unwrap();
+        src_cols = sm["cols"];
+        let i = 0;
+        while i < len(sm["rows"]) {
+            envs.push(ex_make_env_from_row(fr["alias"], src_cols, sm["rows"][i]));
+            i = i + 1;
+        }
+    } else {
+        // Check PK index fast-scan inside executor when WHERE pk = val and no joins
+        let pk_hit_done = false;
+        if len(stmt["joins"]) == 0 and fr["schema"] == "" {
+            let tbl = catalog.get_table(fr["table"]);
+            if tbl != null and tbl.pk_is_int() and stmt["where"] != null and stmt["where"]["node"] == "binop" and stmt["where"]["op"] == "=" {
+                let pk_name = tbl.cols()[tbl.pk_col_idx()]["name"];
+                let wl = stmt["where"]["left"];
+                let wr = stmt["where"]["right"];
+                let val_expr = null;
+                if wl["node"] == "col" and wl["name"] == pk_name { val_expr = wr; }
+                else if wr["node"] == "col" and wr["name"] == pk_name { val_expr = wl; }
+                if val_expr != null {
+                    let vr = ex_eval_expr(val_expr, map(), params, catalog, planner, session, budget, ctes);
+                    if vr.is_ok() and vr.unwrap() != null {
+                        let tcols = tbl.cols();
+                        let ci2 = 0;
+                        while ci2 < len(tcols) {
+                            src_cols.push(map("name", tcols[ci2]["name"], "oid", tcols[ci2]["oid"]));
+                            ci2 = ci2 + 1;
+                        }
+                        let slot = tbl.pk_lookup_slot(int(vr.unwrap()), platform.mono_ms());
+                        if slot >= 0 {
+                            let use_al = fr["alias"];
+                            if use_al == "" { use_al = fr["table"]; }
+                            envs.push(ex_make_env_from_row(use_al, src_cols, tbl.row_at(slot)));
+                        }
+                        pk_hit_done = true;
+                    }
+                }
+            }
+        }
+        if not pk_hit_done {
+            let ld = ex_load_source(fr["schema"], fr["table"], fr["alias"], params, catalog, planner, session, budget, ctes);
+            if ld.is_err() { return ld; }
+            let lm = ld.unwrap();
+            src_cols = lm["cols"];
+            let i = 0;
+            while i < len(lm["rows"]) {
+                envs.push(ex_make_env_from_row(lm["alias"], src_cols, lm["rows"][i]));
+                i = i + 1;
+            }
+        }
+    }
+
+    // Apply JOINs
+    let joins = stmt["joins"];
+    let ji = 0;
+    while ji < len(joins) {
+        let j = joins[ji];
+        let jld = ex_load_source(j["schema"], j["table"], j["alias"], params, catalog, planner, session, budget, ctes);
+        if jld.is_err() { return jld; }
+        let jm = jld.unwrap();
+        let jcols = jm["cols"];
+        let jrows = jm["rows"];
+        let null_right = map();
+        let nc = 0;
+        while nc < len(jcols) {
+            null_right.set(jm["alias"] + "." + jcols[nc]["name"], null);
+            null_right.set(jcols[nc]["name"], null);
+            nc = nc + 1;
+        }
+        let next_envs = [];
+        let li = 0;
+        while li < len(envs) {
+            let matched = false;
+            let ri = 0;
+            while ri < len(jrows) {
+                let renv = ex_make_env_from_row(jm["alias"], jcols, jrows[ri]);
+                let combined = ex_merge_envs(envs[li], renv);
+                let ok_join = true;
+                if j["on"] != null {
+                    let onr = ex_eval_expr(j["on"], combined, params, catalog, planner, session, budget, ctes);
+                    if onr.is_err() { return onr; }
+                    ok_join = (onr.unwrap() == true);
+                }
+                if ok_join {
+                    next_envs.push(combined);
+                    matched = true;
+                }
+                ri = ri + 1;
+            }
+            if not matched and j["kind"] == "LEFT" {
+                next_envs.push(ex_merge_envs(envs[li], null_right));
+            }
+            let br = budget.check_batch(len(next_envs), len(next_envs) * 128);
+            if br.is_err() { return br; }
+            li = li + 1;
+        }
+        let ac = 0;
+        while ac < len(jcols) {
+            src_cols.push(jcols[ac]);
+            ac = ac + 1;
+        }
+        envs = next_envs;
+        ji = ji + 1;
+    }
+
+    // Apply WHERE filter
+    let wexpr = stmt["where"];
+    if wexpr != null {
+        let filtered = [];
+        let i = 0;
+        while i < len(envs) {
+            let wr = ex_eval_expr(wexpr, envs[i], params, catalog, planner, session, budget, ctes);
+            if wr.is_err() { return wr; }
+            if wr.unwrap() == true {
+                filtered.push(envs[i]);
+            }
+            if (i & 63) == 63 {
+                let br = budget.check_batch(i, len(filtered) * 128);
+                if br.is_err() { return br; }
+            }
+            i = i + 1;
+        }
+        envs = filtered;
+    }
+
+    // Determine if aggregation / GROUP BY applies
+    let projs = stmt["projections"];
+    let gby = stmt["group_by"];
+    let has_agg = len(gby) > 0;
+    if not has_agg {
+        let pi = 0;
+        while pi < len(projs) {
+            if ex_expr_has_agg(projs[pi]["expr"]) {
+                has_agg = true;
+                break;
+            }
+            pi = pi + 1;
+        }
+    }
+
+    // Expand column descriptions once
+    let out_cols = [];
+    let out_rows = [];
+    if has_agg {
+        let groups_map = map();
+        let group_keys: list<string> = [];
+        if len(gby) == 0 {
+            group_keys.push("__ALL__");
+            groups_map.set("__ALL__", envs);
+        } else {
+            let ei = 0;
+            while ei < len(envs) {
+                let kp = [];
+                let gi = 0;
+                while gi < len(gby) {
+                    let gr = ex_eval_expr(gby[gi], envs[ei], params, catalog, planner, session, budget, ctes);
+                    if gr.is_err() { return gr; }
+                    kp.push(string(gr.unwrap()));
+                    gi = gi + 1;
+                }
+                let gk = kp.join("\u001f");
+                if not groups_map.has(gk) {
+                    groups_map.set(gk, [envs[ei]]);
+                    group_keys.push(gk);
+                } else {
+                    let gl = groups_map[gk];
+                    gl.push(envs[ei]);
+                }
+                ei = ei + 1;
+            }
+        }
+        // Output column metadata
+        let pi = 0;
+        while pi < len(projs) {
+            let p = projs[pi];
+            let cn = p["alias"];
+            if cn == "" {
+                if p["expr"]["node"] == "col" { cn = p["expr"]["name"]; }
+                else if p["expr"]["node"] == "call" { cn = p["expr"]["name"]; }
+                else { cn = "col_" + string(pi + 1); }
+            }
+            out_cols.push(map("name", cn, "oid", sqltypes.OID_TEXT));
+            pi = pi + 1;
+        }
+        let gki = 0;
+        while gki < len(group_keys) {
+            let genvs = groups_map[group_keys[gki]];
+            if stmt["having"] != null {
+                let hr = ex_eval_proj_with_agg(stmt["having"], genvs, params, catalog, planner, session, budget, ctes);
+                if hr.is_err() { return hr; }
+                if hr.unwrap() != true {
+                    gki = gki + 1;
+                    continue;
+                }
+            }
+            let rvals = [];
+            pi = 0;
+            while pi < len(projs) {
+                let vr = ex_eval_proj_with_agg(projs[pi]["expr"], genvs, params, catalog, planner, session, budget, ctes);
+                if vr.is_err() { return vr; }
+                rvals.push(vr.unwrap());
+                pi = pi + 1;
+            }
+            out_rows.push(rvals);
+            gki = gki + 1;
+        }
+    } else {
+        // Non-aggregate projection
+        let expanded_exprs = [];
+        let pi = 0;
+        while pi < len(projs) {
+            let p = projs[pi];
+            let pe = p["expr"];
+            if pe["node"] == "star" {
+                let sc = 0;
+                while sc < len(src_cols) {
+                    let cname = src_cols[sc]["name"];
+                    out_cols.push(src_cols[sc]);
+                    expanded_exprs.push(map("node", "col", "table", pe["table"], "name", cname));
+                    sc = sc + 1;
+                }
+            } else {
+                let cn = p["alias"];
+                if cn == "" {
+                    if pe["node"] == "col" { cn = pe["name"]; }
+                    else if pe["node"] == "call" { cn = pe["name"]; }
+                    else { cn = "?column?"; }
+                }
+                let oid = sqltypes.OID_TEXT;
+                if pe["node"] == "lit" and type_of(pe["val"]) == "int" { oid = sqltypes.OID_INT8; }
+                else if pe["node"] == "lit" and type_of(pe["val"]) == "bool" { oid = sqltypes.OID_BOOL; }
+                else if pe["node"] == "cast" { oid = pe["oid"]; }
+                else if pe["node"] == "col" {
+                    let sc = 0;
+                    while sc < len(src_cols) {
+                        if src_cols[sc]["name"] == pe["name"] { oid = src_cols[sc]["oid"]; break; }
+                        sc = sc + 1;
+                    }
+                }
+                out_cols.push(map("name", cn, "oid", oid));
+                expanded_exprs.push(pe);
+            }
+            pi = pi + 1;
+        }
+
+        let order_by = stmt["order_by"];
+        let sortable = [];
+        let ei = 0;
+        while ei < len(envs) {
+            let rvals = [];
+            let xi = 0;
+            while xi < len(expanded_exprs) {
+                let vr = ex_eval_expr(expanded_exprs[xi], envs[ei], params, catalog, planner, session, budget, ctes);
+                if vr.is_err() { return vr; }
+                rvals.push(vr.unwrap());
+                xi = xi + 1;
+            }
+            if len(order_by) > 0 {
+                let okeys = [];
+                let oi = 0;
+                while oi < len(order_by) {
+                    let kr = ex_eval_expr(order_by[oi]["expr"], envs[ei], params, catalog, planner, session, budget, ctes);
+                    if kr.is_err() { return kr; }
+                    okeys.push(kr.unwrap());
+                    oi = oi + 1;
+                }
+                sortable.push(map("row", rvals, "keys", okeys));
+            } else {
+                out_rows.push(rvals);
+            }
+            if (ei & 63) == 63 {
+                let br = budget.check_batch(ei, ei * 128);
+                if br.is_err() { return br; }
+            }
+            ei = ei + 1;
+        }
+        if len(order_by) > 0 {
+            ex_sort_rows_by(sortable, order_by);
+            let si = 0;
+            while si < len(sortable) {
+                out_rows.push(sortable[si]["row"]);
+                si = si + 1;
+            }
+        }
+    }
+
+    // DISTINCT
+    if stmt["distinct"] {
+        let dedup = [];
+        let seen = map();
+        let di = 0;
+        while di < len(out_rows) {
+            let k = json_stringify(out_rows[di]);
+            if not seen.has(k) {
+                seen.set(k, true);
+                dedup.push(out_rows[di]);
+            }
+            di = di + 1;
+        }
+        out_rows = dedup;
+    }
+
+    // ORDER BY for aggregate queries
+    if has_agg and len(stmt["order_by"]) > 0 {
+        let order_by = stmt["order_by"];
+        let sortable = [];
+        let ri = 0;
+        while ri < len(out_rows) {
+            let renv = ex_make_env_from_row("", out_cols, out_rows[ri]);
+            let okeys = [];
+            let oi = 0;
+            while oi < len(order_by) {
+                let kr = ex_eval_expr(order_by[oi]["expr"], renv, params, catalog, planner, session, budget, ctes);
+                if kr.is_err() { return kr; }
+                okeys.push(kr.unwrap());
+                oi = oi + 1;
+            }
+            sortable.push(map("row", out_rows[ri], "keys", okeys));
+            ri = ri + 1;
+        }
+        ex_sort_rows_by(sortable, order_by);
+        out_rows = [];
+        let si = 0;
+        while si < len(sortable) {
+            out_rows.push(sortable[si]["row"]);
+            si = si + 1;
+        }
+    }
+
+    // OFFSET / LIMIT
+    let start_idx = 0;
+    if stmt["offset"] != null {
+        let or2 = ex_eval_expr(stmt["offset"], map(), params, catalog, planner, session, budget, ctes);
+        if or2.is_err() { return or2; }
+        start_idx = int(or2.unwrap());
+        if start_idx < 0 { start_idx = 0; }
+    }
+    let end_idx = len(out_rows);
+    if stmt["limit"] != null {
+        let lr2 = ex_eval_expr(stmt["limit"], map(), params, catalog, planner, session, budget, ctes);
+        if lr2.is_err() { return lr2; }
+        let lim = int(lr2.unwrap());
+        if lim < 0 { lim = 0; }
+        if start_idx + lim < end_idx {
+            end_idx = start_idx + lim;
+        }
+    }
+    if start_idx > 0 or end_idx < len(out_rows) {
+        let sliced = [];
+        let si = start_idx;
+        while si < end_idx {
+            sliced.push(out_rows[si]);
+            si = si + 1;
+        }
+        out_rows = sliced;
+    }
+
+    return ok(map("cols", out_cols, "rows", out_rows, "tag", "SELECT " + string(len(out_rows)), "fastpath", false));
+}
+
+fn ex_validate_row(tbl, row, ignore_slot: int, catalog, params, planner, session, budget, now_ms: int) {
+    let cols = tbl.cols();
+    let i = 0;
+    while i < len(cols) {
+        let c = cols[i];
+        if c["not_null"] and row[i] == null {
+            return err(sqlerr.sql_err(sqlerr.ERR_NOT_NULL, "null value in column '" + c["name"] + "' violates not-null constraint"));
+        }
+        i = i + 1;
+    }
+    let uq = tbl.check_unique_for_row(row, ignore_slot, now_ms);
+    if uq.is_err() { return uq; }
+
+    // Foreign key checks
+    let fks = tbl.fks();
+    let fi = 0;
+    while fi < len(fks) {
+        let fk = fks[fi];
+        let ci = tbl.col_idx_of(fk["col"]);
+        let val = row[ci];
+        if val != null {
+            let ref_tbl = catalog.get_table(fk["ref_table"]);
+            if ref_tbl == null or not ref_tbl.has_value_in_col(fk["ref_col"], val, now_ms) {
+                return err(sqlerr.sql_err(sqlerr.ERR_FK, "foreign key constraint violation on '" + fk["col"] + "' referencing '" + fk["ref_table"] + "'"));
+            }
+        }
+        fi = fi + 1;
+    }
+
+    // CHECK constraints
+    let checks = tbl.checks();
+    if len(checks) > 0 {
+        let env = ex_make_env_from_row(tbl.name(), cols, row);
+        let chi = 0;
+        while chi < len(checks) {
+            let cr = ex_eval_expr(checks[chi], env, params, catalog, planner, session, budget, map());
+            if cr.is_err() { return cr; }
+            if cr.unwrap() == false {
+                return err(sqlerr.sql_err(sqlerr.ERR_CHECK, "new row violates check constraint on '" + tbl.name() + "'"));
+            }
+            chi = chi + 1;
+        }
+    }
+    return ok(true);
+}
+
+fn ex_build_returning(ret_items, tbl, row, params, catalog, planner, session, budget) {
+    let out_cols = [];
+    let out_vals = [];
+    let cols = tbl.cols();
+    let env = ex_make_env_from_row(tbl.name(), cols, row);
+    let i = 0;
+    while i < len(ret_items) {
+        let it = ret_items[i];
+        let ex = it["expr"];
+        if ex["node"] == "star" {
+            let ci = 0;
+            while ci < len(cols) {
+                out_cols.push(map("name", cols[ci]["name"], "oid", cols[ci]["oid"]));
+                out_vals.push(row[ci]);
+                ci = ci + 1;
+            }
+        } else {
+            let cn = it["alias"];
+            if cn == "" {
+                if ex["node"] == "col" { cn = ex["name"]; }
+                else { cn = "?column?"; }
+            }
+            let vr = ex_eval_expr(ex, env, params, catalog, planner, session, budget, map());
+            if vr.is_err() { return vr; }
+            out_cols.push(map("name", cn, "oid", sqltypes.OID_TEXT));
+            out_vals.push(vr.unwrap());
+        }
+        i = i + 1;
+    }
+    return ok(map("cols", out_cols, "vals", out_vals));
+}
+
+public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
+    if stmt == null {
+        return ok(map("cols", [], "rows", [], "tag", "", "fastpath", false));
+    }
+    let sk = stmt["stmt"];
+    let now_ms = platform.mono_ms();
+
+    if sk == "begin" {
+        session.set_in_tx(true);
+        session.set_tx_iso(stmt["isolation"]);
+        session.clear_undo();
+        return ok(map("cols", [], "rows", [], "tag", "BEGIN", "fastpath", false));
+    }
+    if sk == "commit" {
+        session.set_in_tx(false);
+        session.clear_undo();
+        return ok(map("cols", [], "rows", [], "tag", "COMMIT", "fastpath", false));
+    }
+    if sk == "rollback" {
+        let ul = session.undo_list();
+        let i = len(ul) - 1;
+        while i >= 0 {
+            let u = ul[i];
+            let tbl = catalog.get_table(u["table"]);
+            if tbl != null {
+                if u["kind"] == "insert" {
+                    tbl.delete_slot(u["slot"]);
+                } else if u["kind"] == "update" {
+                    tbl.update_slot(u["slot"], u["old_row"], now_ms);
+                } else if u["kind"] == "delete" {
+                    let _s = tbl.insert_row(u["old_row"], now_ms);
+                }
+            }
+            i = i - 1;
+        }
+        session.set_in_tx(false);
+        session.clear_undo();
+        return ok(map("cols", [], "rows", [], "tag", "ROLLBACK", "fastpath", false));
+    }
+    if sk == "set" {
+        session.set_var(stmt["name"], stmt["value"]);
+        return ok(map("cols", [], "rows", [], "tag", "SET", "fastpath", false));
+    }
+    if sk == "show" {
+        let v = session.get_var(stmt["name"]);
+        return ok(map("cols", [map("name", stmt["name"], "oid", sqltypes.OID_TEXT)], "rows", [[v]], "tag", "SHOW", "fastpath", false));
+    }
+    if sk == "explain" {
+        let pr = planner.plan_stmt("", stmt["inner"], catalog);
+        if pr.is_err() { return pr; }
+        let lines = planner.format_explain(pr.unwrap());
+        let rows = [];
+        let i = 0;
+        while i < len(lines) { rows.push([lines[i]]); i = i + 1; }
+        return ok(map("cols", [map("name", "QUERY PLAN", "oid", sqltypes.OID_TEXT)], "rows", rows, "tag", "EXPLAIN", "fastpath", false));
+    }
+    if sk == "create_table" {
+        let cr = catalog.create_table(stmt["table"], stmt["mode"], stmt["ttl_ms"], stmt["cols"], stmt["constraints"], stmt["if_not_exists"]);
+        if cr.is_err() { return cr; }
+        return ok(map("cols", [], "rows", [], "tag", "CREATE TABLE", "fastpath", false));
+    }
+    if sk == "drop_table" {
+        let dr = catalog.drop_table(stmt["table"], stmt["if_exists"]);
+        if dr.is_err() { return dr; }
+        return ok(map("cols", [], "rows", [], "tag", "DROP TABLE", "fastpath", false));
+    }
+    if sk == "alter_table" {
+        let act = stmt["action"];
+        if act == "rename_to" {
+            let rr = catalog.rename_table(stmt["table"], stmt["new_name"]);
+            if rr.is_err() { return rr; }
+        } else {
+            let tbl = catalog.get_table(stmt["table"]);
+            if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + stmt["table"] + "' does not exist")); }
+            if act == "add_column" {
+                let ar = tbl.add_column(stmt["col"], stmt["oid"]);
+                if ar.is_err() { return ar; }
+            } else if act == "drop_column" {
+                let dr = tbl.drop_column(stmt["col"]);
+                if dr.is_err() { return dr; }
+            }
+            catalog.bump_schema();
+        }
+        return ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
+    }
+    if sk == "create_index" {
+        let ir = catalog.create_index(stmt["index"], stmt["table"], stmt["cols"], stmt["unique"], stmt["if_not_exists"]);
+        if ir.is_err() { return ir; }
+        return ok(map("cols", [], "rows", [], "tag", "CREATE INDEX", "fastpath", false));
+    }
+    if sk == "drop_index" {
+        let dr = catalog.drop_index(stmt["index"], stmt["if_exists"]);
+        if dr.is_err() { return dr; }
+        return ok(map("cols", [], "rows", [], "tag", "DROP INDEX", "fastpath", false));
+    }
+    if sk == "create_view" {
+        let vr = catalog.create_view(stmt["view"], stmt["query"], stmt["or_replace"]);
+        if vr.is_err() { return vr; }
+        return ok(map("cols", [], "rows", [], "tag", "CREATE VIEW", "fastpath", false));
+    }
+    if sk == "drop_view" {
+        let dr = catalog.drop_view(stmt["view"], stmt["if_exists"]);
+        if dr.is_err() { return dr; }
+        return ok(map("cols", [], "rows", [], "tag", "DROP VIEW", "fastpath", false));
+    }
+    if sk == "select" or sk == "union" {
+        return ex_exec_select(stmt, params, catalog, planner, session, budget, map());
+    }
+    if sk == "insert" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + stmt["table"] + "' does not exist")); }
+        let tcols = tbl.cols();
+        let in_cols = stmt["cols"];
+        let vrows = stmt["rows"];
+        let oc = stmt["on_conflict"];
+        let inserted = 0;
+        let ret_cols = [];
+        let ret_rows = [];
+
+        let ri = 0;
+        while ri < len(vrows) {
+            let row = [];
+            let ci = 0;
+            while ci < len(tcols) {
+                let def_v = null;
+                if tcols[ci]["default_expr"] != null {
+                    let dr = ex_eval_expr(tcols[ci]["default_expr"], map(), params, catalog, planner, session, budget, map());
+                    if dr.is_err() { return dr; }
+                    def_v = dr.unwrap();
+                }
+                row.push(def_v);
+                ci = ci + 1;
+            }
+            let raw_vals = vrows[ri];
+            if len(in_cols) > 0 {
+                if len(in_cols) != len(raw_vals) {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "INSERT column count does not match VALUES count"));
+                }
+                let j = 0;
+                while j < len(in_cols) {
+                    let col_i = tbl.col_idx_of(in_cols[j]);
+                    if col_i < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + in_cols[j] + "' does not exist")); }
+                    let vr = ex_eval_expr(raw_vals[j], map(), params, catalog, planner, session, budget, map());
+                    if vr.is_err() { return vr; }
+                    let cv = sqltypes.coerce_value(vr.unwrap(), tcols[col_i]["oid"]);
+                    if cv.is_err() { return cv; }
+                    row[col_i] = cv.unwrap();
+                    j = j + 1;
+                }
+            } else {
+                let j = 0;
+                while j < len(raw_vals) and j < len(tcols) {
+                    let vr = ex_eval_expr(raw_vals[j], map(), params, catalog, planner, session, budget, map());
+                    if vr.is_err() { return vr; }
+                    let cv = sqltypes.coerce_value(vr.unwrap(), tcols[j]["oid"]);
+                    if cv.is_err() { return cv; }
+                    row[j] = cv.unwrap();
+                    j = j + 1;
+                }
+            }
+
+            let val_res = ex_validate_row(tbl, row, -1, catalog, params, planner, session, budget, now_ms);
+            if val_res.is_err() {
+                let pe = sqlerr.parse_sql_err(string(val_res.unwrap_err()));
+                if pe["code"] == sqlerr.ERR_UNIQUE and oc != null {
+                    if oc["action"] == "nothing" {
+                        ri = ri + 1;
+                        continue;
+                    }
+                    // ON CONFLICT DO UPDATE
+                    let pk_ci = tbl.pk_col_idx();
+                    let ex_slot = tbl.pk_lookup_any_slot(row[pk_ci], now_ms);
+                    if ex_slot >= 0 {
+                        let old_r = tbl.row_at(ex_slot);
+                        let new_r = [];
+                        let ci2 = 0;
+                        while ci2 < len(old_r) { new_r.push(old_r[ci2]); ci2 = ci2 + 1; }
+                        let env = ex_make_env_from_row(tbl.name(), tcols, old_r);
+                        let sets = oc["sets"];
+                        let si = 0;
+                        while si < len(sets) {
+                            let s0 = sets[si];
+                            let tc = tbl.col_idx_of(s0["col"]);
+                            if tc < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + s0["col"] + "' does not exist")); }
+                            let ev = ex_eval_expr(s0["expr"], env, params, catalog, planner, session, budget, map());
+                            if ev.is_err() { return ev; }
+                            let cv = sqltypes.coerce_value(ev.unwrap(), tcols[tc]["oid"]);
+                            if cv.is_err() { return cv; }
+                            new_r[tc] = cv.unwrap();
+                            si = si + 1;
+                        }
+                        if session.in_tx() {
+                            session.push_undo(map("kind", "update", "table", tbl.name(), "slot", ex_slot, "old_row", old_r));
+                        }
+                        tbl.update_slot(ex_slot, new_r, now_ms);
+                        inserted = inserted + 1;
+                        if len(stmt["returning"]) > 0 {
+                            let rr = ex_build_returning(stmt["returning"], tbl, new_r, params, catalog, planner, session, budget);
+                            if rr.is_err() { return rr; }
+                            ret_cols = rr.unwrap()["cols"];
+                            ret_rows.push(rr.unwrap()["vals"]);
+                        }
+                        ri = ri + 1;
+                        continue;
+                    }
+                }
+                return val_res;
+            }
+            let slot = tbl.insert_row(row, now_ms);
+            if session.in_tx() {
+                session.push_undo(map("kind", "insert", "table", tbl.name(), "slot", slot));
+            }
+            inserted = inserted + 1;
+            if len(stmt["returning"]) > 0 {
+                let rr = ex_build_returning(stmt["returning"], tbl, row, params, catalog, planner, session, budget);
+                if rr.is_err() { return rr; }
+                ret_cols = rr.unwrap()["cols"];
+                ret_rows.push(rr.unwrap()["vals"]);
+            }
+            ri = ri + 1;
+        }
+        return ok(map("cols", ret_cols, "rows", ret_rows, "tag", "INSERT 0 " + string(inserted), "fastpath", false));
+    }
+    if sk == "update" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + stmt["table"] + "' does not exist")); }
+        let tcols = tbl.cols();
+        let updated = 0;
+        let ret_cols = [];
+        let ret_rows = [];
+        let rc = tbl.row_capacity();
+        let s = 0;
+        while s < rc {
+            if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
+                let old_r = tbl.row_at(s);
+                let env = ex_make_env_from_row(tbl.name(), tcols, old_r);
+                let hit = true;
+                if stmt["where"] != null {
+                    let wr = ex_eval_expr(stmt["where"], env, params, catalog, planner, session, budget, map());
+                    if wr.is_err() { return wr; }
+                    hit = (wr.unwrap() == true);
+                }
+                if hit {
+                    let new_r = [];
+                    let ci = 0;
+                    while ci < len(old_r) { new_r.push(old_r[ci]); ci = ci + 1; }
+                    let sets = stmt["sets"];
+                    let si = 0;
+                    while si < len(sets) {
+                        let s0 = sets[si];
+                        let tc = tbl.col_idx_of(s0["col"]);
+                        if tc < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + s0["col"] + "' does not exist")); }
+                        let ev = ex_eval_expr(s0["expr"], env, params, catalog, planner, session, budget, map());
+                        if ev.is_err() { return ev; }
+                        let cv = sqltypes.coerce_value(ev.unwrap(), tcols[tc]["oid"]);
+                        if cv.is_err() { return cv; }
+                        new_r[tc] = cv.unwrap();
+                        si = si + 1;
+                    }
+                    let vr = ex_validate_row(tbl, new_r, s, catalog, params, planner, session, budget, now_ms);
+                    if vr.is_err() { return vr; }
+                    if session.in_tx() {
+                        session.push_undo(map("kind", "update", "table", tbl.name(), "slot", s, "old_row", old_r));
+                    }
+                    tbl.update_slot(s, new_r, now_ms);
+                    updated = updated + 1;
+                    if len(stmt["returning"]) > 0 {
+                        let rr = ex_build_returning(stmt["returning"], tbl, new_r, params, catalog, planner, session, budget);
+                        if rr.is_err() { return rr; }
+                        ret_cols = rr.unwrap()["cols"];
+                        ret_rows.push(rr.unwrap()["vals"]);
+                    }
+                }
+            }
+            if (s & 63) == 63 {
+                let br = budget.check_batch(s, updated * 128);
+                if br.is_err() { return br; }
+            }
+            s = s + 1;
+        }
+        return ok(map("cols", ret_cols, "rows", ret_rows, "tag", "UPDATE " + string(updated), "fastpath", false));
+    }
+    if sk == "delete" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + stmt["table"] + "' does not exist")); }
+        let tcols = tbl.cols();
+        let deleted = 0;
+        let ret_cols = [];
+        let ret_rows = [];
+        let to_del: list<int> = [];
+        let rc = tbl.row_capacity();
+        let s = 0;
+        while s < rc {
+            if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
+                let r = tbl.row_at(s);
+                let env = ex_make_env_from_row(tbl.name(), tcols, r);
+                let hit = true;
+                if stmt["where"] != null {
+                    let wr = ex_eval_expr(stmt["where"], env, params, catalog, planner, session, budget, map());
+                    if wr.is_err() { return wr; }
+                    hit = (wr.unwrap() == true);
+                }
+                if hit {
+                    to_del.push(s);
+                }
+            }
+            if (s & 63) == 63 {
+                let br = budget.check_batch(s, len(to_del) * 64);
+                if br.is_err() { return br; }
+            }
+            s = s + 1;
+        }
+        let di = 0;
+        while di < len(to_del) {
+            let slot = to_del[di];
+            let old_r = tbl.row_at(slot);
+            if len(stmt["returning"]) > 0 {
+                let rr = ex_build_returning(stmt["returning"], tbl, old_r, params, catalog, planner, session, budget);
+                if rr.is_err() { return rr; }
+                ret_cols = rr.unwrap()["cols"];
+                ret_rows.push(rr.unwrap()["vals"]);
+            }
+            if session.in_tx() {
+                session.push_undo(map("kind", "delete", "table", tbl.name(), "old_row", old_r));
+            }
+            tbl.delete_slot(slot);
+            deleted = deleted + 1;
+            di = di + 1;
+        }
+        return ok(map("cols", ret_cols, "rows", ret_rows, "tag", "DELETE " + string(deleted), "fastpath", false));
+    }
+    return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "statement '" + sk + "' not handled by executor"));
+}
+
+// Re-export FastPath direct check for server convenience.
+public fn try_fastpath_exec(fplan, params) {
+    return fp.execute_fastpath(fplan, params, platform.mono_ms());
+}

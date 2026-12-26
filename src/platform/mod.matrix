@@ -185,6 +185,10 @@ public fn fs_stat(path: string) {
     return backend.host_fs_stat(path);
 }
 
+public fn list_dir(path: string) {
+    return backend.host_list_dir(path);
+}
+
 // ------------------------------------------------------------ key-file ACLs
 
 public fn check_key_file_acl(path: string) {

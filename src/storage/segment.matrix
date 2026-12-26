@@ -1,0 +1,582 @@
+// src/storage/segment.matrix
+// 2 MiB immutable segments subdivided into 16 KiB CRC32C pages with optional
+// RFC 1951 deflate cold-page compression (SKIP_RAW when >= 90%), trailer page
+// index with in-memory fence pointers, per-segment Bloom filter, and 64B footer.
+
+import "platform/mod" as platform;
+import "storage/bloom" as bloom;
+
+public let SEG_PAGE_SIZE = 16384; // 16 KiB
+public let SEG_MAX_SIZE = 2097152; // 2 MiB
+public let SEG_MAX_PAGES = 120; // leaves headroom inside 2 MiB for trailer + Bloom + footer
+public let SEG_PAGE_HDR_SIZE = 16;
+public let SEG_ROW_SIZE = 48;
+public let SEG_MAX_ROWS_PER_PAGE = 340; // 16 + 340*48 + 4 = 16,340 <= 16,384
+public let SEG_TRAILER_ENTRY_SIZE = 32;
+public let SEG_FOOTER_SIZE = 64;
+
+public let SEG_MAGIC_PAGE = 1498632263; // 0x59535047 ("YSPG")
+public let SEG_MAGIC_COMP = 1498632259; // 0x59535043 ("YSPC")
+public let SEG_MAGIC_FOOT = 1498633031; // 0x59535347 ("YSSG")
+public let SEG_VERSION = 1;
+
+public let PAGE_FLAG_RAW = 0;
+public let PAGE_FLAG_DEFLATE = 1;
+public let ROW_FLAG_DELETED = 1;
+
+public fn segment_filename(seg_id: int) -> string {
+    return "seg_" + string(seg_id) + ".seg";
+}
+
+// Sort rows ascending by (pk ASC, xmin DESC) using shell sort.
+public fn seg_sort_rows(rows) {
+    let n = len(rows);
+    let gap = n >> 1;
+    while gap > 0 {
+        let i = gap;
+        while i < n {
+            let tmp = rows[i];
+            let tk = tmp["pk"];
+            let tx = tmp["xmin"];
+            let j = i;
+            while j >= gap {
+                let prev = rows[j - gap];
+                let pk_p = prev["pk"];
+                let xm_p = prev["xmin"];
+                let move_right = false;
+                if pk_p > tk {
+                    move_right = true;
+                } else if pk_p == tk and xm_p < tx {
+                    move_right = true;
+                }
+                if not move_right {
+                    break;
+                }
+                rows[j] = prev;
+                j = j - gap;
+            }
+            rows[j] = tmp;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+public fn segment_write(path: string, seg_id: int, rows, compress_cold: bool) {
+    let nrows = len(rows);
+    if nrows <= 0 {
+        return err("segment_empty_rows");
+    }
+    seg_sort_rows(rows);
+
+    let max_rows_seg = SEG_MAX_PAGES * SEG_MAX_ROWS_PER_PAGE;
+    if nrows > max_rows_seg {
+        return err("segment_exceeds_max_pages");
+    }
+
+    let fr = platform.file_open(path, "w+");
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+
+    let raw_page = platform.alloc_iobuf(SEG_PAGE_SIZE);
+    let comp_buf = platform.alloc_iobuf(SEG_PAGE_SIZE + 64);
+    let bf = bloom.bloom_new(nrows, 10);
+
+    let min_pks: list<int> = [];
+    let max_pks: list<int> = [];
+    let page_offs: list<int> = [];
+    let page_lens: list<int> = [];
+    let page_flags: list<int> = [];
+
+    let file_off = 0;
+    let page_idx = 0;
+    let r_pos = 0;
+    let seg_min_pk = rows[0]["pk"];
+
+    while r_pos < nrows {
+        let count = SEG_MAX_ROWS_PER_PAGE;
+        if nrows - r_pos < count {
+            count = nrows - r_pos;
+        }
+        raw_page.fill(0, 0, SEG_PAGE_SIZE);
+        raw_page.write_u32_le(0, SEG_MAGIC_PAGE);
+        raw_page.write_u32_le(4, page_idx);
+        raw_page.write_u32_le(8, count);
+        raw_page.write_u32_le(12, PAGE_FLAG_RAW);
+
+        let p_min = rows[r_pos]["pk"];
+        let p_max = rows[r_pos + count - 1]["pk"];
+        let i = 0;
+        while i < count {
+            let row = rows[r_pos + i];
+            let rpk = row["pk"];
+            bf.add(rpk);
+            let base = SEG_PAGE_HDR_SIZE + i * SEG_ROW_SIZE;
+            raw_page.write_i64_le(base, rpk);
+            raw_page.write_i64_le(base + 8, row["xmin"]);
+            raw_page.write_i64_le(base + 16, row["xmax"]);
+            raw_page.write_i64_le(base + 24, row["int_v0"]);
+            raw_page.write_i64_le(base + 32, row["k2"]);
+            raw_page.write_i64_le(base + 40, row["var_u64"]);
+            i = i + 1;
+        }
+        let pcrc = platform.crc32c(raw_page, 0, SEG_PAGE_SIZE - 4);
+        raw_page.write_u32_le(SEG_PAGE_SIZE - 4, pcrc);
+
+        let stored_len = SEG_PAGE_SIZE;
+        let stored_flag = PAGE_FLAG_RAW;
+        let write_buf = raw_page;
+
+        if compress_cold {
+            let cbytes = platform.deflate(raw_page, 0, SEG_PAGE_SIZE);
+            let clen = len(cbytes);
+            // ADR-001: skip compression if compressed >= 90% of raw (14,745 B)
+            if 12 + clen + 4 < 14745 {
+                comp_buf.write_u32_le(0, SEG_MAGIC_COMP);
+                comp_buf.write_u32_le(4, SEG_PAGE_SIZE);
+                comp_buf.write_u32_le(8, clen);
+                comp_buf.copy_from(cbytes, 0, 12, clen);
+                let ccrc = platform.crc32c(comp_buf, 0, 12 + clen);
+                comp_buf.write_u32_le(12 + clen, ccrc);
+                stored_len = 12 + clen + 4;
+                stored_flag = PAGE_FLAG_DEFLATE;
+                write_buf = comp_buf;
+            }
+        }
+
+        let wr = platform.file_pwrite(fd, file_off, write_buf, 0, stored_len);
+        if wr.is_err() or wr.unwrap() != stored_len {
+            let _c = platform.file_close(fd);
+            return err("segment_page_write_failed");
+        }
+        min_pks.push(p_min);
+        max_pks.push(p_max);
+        page_offs.push(file_off);
+        page_lens.push(stored_len);
+        page_flags.push(stored_flag);
+
+        file_off = file_off + stored_len;
+        r_pos = r_pos + count;
+        page_idx = page_idx + 1;
+    }
+
+    // Write trailer page index + CRC32C
+    let page_count = page_idx;
+    let trailer_off = file_off;
+    let trailer_body = page_count * SEG_TRAILER_ENTRY_SIZE;
+    let trailer_len = trailer_body + 4;
+    let tbuf = platform.alloc_iobuf(trailer_len);
+    let p = 0;
+    while p < page_count {
+        let base = p * SEG_TRAILER_ENTRY_SIZE;
+        tbuf.write_i64_le(base, min_pks[p]);
+        tbuf.write_i64_le(base + 8, max_pks[p]);
+        tbuf.write_i64_le(base + 16, page_offs[p]);
+        tbuf.write_u32_le(base + 24, page_lens[p]);
+        tbuf.write_u32_le(base + 28, page_flags[p]);
+        p = p + 1;
+    }
+    let tcrc = platform.crc32c(tbuf, 0, trailer_body);
+    tbuf.write_u32_le(trailer_body, tcrc);
+    let twr = platform.file_pwrite(fd, trailer_off, tbuf, 0, trailer_len);
+    if twr.is_err() or twr.unwrap() != trailer_len {
+        let _c = platform.file_close(fd);
+        return err("segment_trailer_write_failed");
+    }
+    file_off = file_off + trailer_len;
+
+    // Write Bloom filter + CRC32C
+    let bloom_off = file_off;
+    let bloom_len = bf.serialized_len();
+    let bbuf = platform.alloc_iobuf(bloom_len);
+    let _bw = bf.serialize_into(bbuf, 0);
+    let bwr = platform.file_pwrite(fd, bloom_off, bbuf, 0, bloom_len);
+    if bwr.is_err() or bwr.unwrap() != bloom_len {
+        let _c = platform.file_close(fd);
+        return err("segment_bloom_write_failed");
+    }
+    file_off = file_off + bloom_len;
+
+    // Enforce <= 2 MiB segment invariant (ADR-001)
+    let total_size = file_off + SEG_FOOTER_SIZE;
+    if total_size > SEG_MAX_SIZE {
+        let _c = platform.file_close(fd);
+        return err("segment_exceeds_2mib");
+    }
+
+    // Write 64-byte footer
+    let fbuf = platform.alloc_iobuf(SEG_FOOTER_SIZE);
+    fbuf.fill(0, 0, SEG_FOOTER_SIZE);
+    fbuf.write_u32_le(0, SEG_MAGIC_FOOT);
+    fbuf.write_u32_le(4, SEG_VERSION);
+    fbuf.write_i64_le(8, seg_id);
+    fbuf.write_u32_le(16, page_count);
+    fbuf.write_u32_le(20, nrows);
+    fbuf.write_i64_le(24, trailer_off);
+    fbuf.write_u32_le(32, trailer_len);
+    fbuf.write_i64_le(36, bloom_off);
+    fbuf.write_u32_le(44, bloom_len);
+    fbuf.write_i64_le(48, seg_min_pk);
+    fbuf.write_u32_le(56, 0);
+    let fcrc = platform.crc32c(fbuf, 0, SEG_FOOTER_SIZE - 4);
+    fbuf.write_u32_le(SEG_FOOTER_SIZE - 4, fcrc);
+    let fwr = platform.file_pwrite(fd, file_off, fbuf, 0, SEG_FOOTER_SIZE);
+    if fwr.is_err() or fwr.unwrap() != SEG_FOOTER_SIZE {
+        let _c = platform.file_close(fd);
+        return err("segment_footer_write_failed");
+    }
+
+    let fl = platform.file_flush(fd);
+    if fl.is_err() {
+        let _c = platform.file_close(fd);
+        return fl;
+    }
+    let fs = platform.file_fdatasync(fd);
+    if fs.is_err() {
+        let _c = platform.file_close(fd);
+        return fs;
+    }
+    let _c = platform.file_close(fd);
+
+    return ok(map(
+        "seg_id", seg_id,
+        "path", path,
+        "page_count", page_count,
+        "row_count", nrows,
+        "size_bytes", total_size,
+        "min_pk", seg_min_pk
+    ));
+}
+
+public class SegmentReader {
+    private let _path: string;
+    private let _fd: int;
+    private let _seg_id: int;
+    private let _page_count: int;
+    private let _row_count: int;
+    private let _size_bytes: int;
+    private let _min_pks: list<int>;
+    private let _max_pks: list<int>;
+    private let _page_offs: list<int>;
+    private let _page_lens: list<int>;
+    private let _page_flags: list<int>;
+    private let _bloom;
+    private let _disk_reads: int;
+    private let _disk_bytes_read: int;
+    private let _bloom_skips: int;
+
+    fn new(path: string, fd: int, seg_id: int, page_count: int, row_count: int, size_bytes: int, min_pks: list<int>, max_pks: list<int>, page_offs: list<int>, page_lens: list<int>, page_flags: list<int>, bf) {
+        self._path = path;
+        self._fd = fd;
+        self._seg_id = seg_id;
+        self._page_count = page_count;
+        self._row_count = row_count;
+        self._size_bytes = size_bytes;
+        self._min_pks = min_pks;
+        self._max_pks = max_pks;
+        self._page_offs = page_offs;
+        self._page_lens = page_lens;
+        self._page_flags = page_flags;
+        self._bloom = bf;
+        self._disk_reads = 0;
+        self._disk_bytes_read = 0;
+        self._bloom_skips = 0;
+    }
+
+    public fn path(self) -> string { return self._path; }
+    public fn seg_id(self) -> int { return self._seg_id; }
+    public fn page_count(self) -> int { return self._page_count; }
+    public fn row_count(self) -> int { return self._row_count; }
+    public fn size_bytes(self) -> int { return self._size_bytes; }
+    public fn disk_reads(self) -> int { return self._disk_reads; }
+    public fn disk_bytes_read(self) -> int { return self._disk_bytes_read; }
+    public fn bloom_skips(self) -> int { return self._bloom_skips; }
+    public fn min_pk(self, p: int) -> int { return self._min_pks[p]; }
+    public fn max_pk(self, p: int) -> int { return self._max_pks[p]; }
+    public fn page_flag(self, p: int) -> int { return self._page_flags[p]; }
+    public fn bloom_filter(self) { return self._bloom; }
+
+    public fn reset_counters(self) {
+        self._disk_reads = 0;
+        self._disk_bytes_read = 0;
+        self._bloom_skips = 0;
+    }
+
+    public fn read_page(self, page_idx: int, page_cache, dst_buf) {
+        if page_idx < 0 or page_idx >= self._page_count {
+            return err("segment_page_out_of_bounds");
+        }
+        if page_cache != null {
+            if page_cache.lookup_into(self._seg_id, page_idx, dst_buf) {
+                return ok(true);
+            }
+        }
+        let poff = self._page_offs[page_idx];
+        let plen = self._page_lens[page_idx];
+        let pflag = self._page_flags[page_idx];
+        let raw_buf = dst_buf;
+        if pflag == PAGE_FLAG_DEFLATE {
+            raw_buf = platform.alloc_iobuf(plen);
+        }
+        let rr = platform.file_pread(self._fd, poff, raw_buf, 0, plen);
+        self._disk_reads = self._disk_reads + 1;
+        self._disk_bytes_read = self._disk_bytes_read + plen;
+        if rr.is_err() or rr.unwrap() != plen {
+            return err("segment_page_read_failed");
+        }
+
+        if pflag == PAGE_FLAG_RAW {
+            if plen != SEG_PAGE_SIZE {
+                return err("page_invalid_raw_size");
+            }
+            if raw_buf.read_u32_le(0) != SEG_MAGIC_PAGE {
+                return err("page_bad_magic");
+            }
+            let stored = raw_buf.read_u32_le(SEG_PAGE_SIZE - 4);
+            let calc = platform.crc32c(raw_buf, 0, SEG_PAGE_SIZE - 4);
+            if stored != calc {
+                return err("page_crc_mismatch");
+            }
+        } else if pflag == PAGE_FLAG_DEFLATE {
+            if plen < 16 or raw_buf.read_u32_le(0) != SEG_MAGIC_COMP {
+                return err("page_bad_comp_magic");
+            }
+            let raw_len = raw_buf.read_u32_le(4);
+            let comp_len = raw_buf.read_u32_le(8);
+            if raw_len != SEG_PAGE_SIZE or 12 + comp_len + 4 != plen {
+                return err("page_bad_comp_header");
+            }
+            let stored_c = raw_buf.read_u32_le(12 + comp_len);
+            let calc_c = platform.crc32c(raw_buf, 0, 12 + comp_len);
+            if stored_c != calc_c {
+                return err("page_crc_mismatch");
+            }
+            let inf_res = platform.inflate(raw_buf, 12, comp_len);
+            if inf_res.is_err() {
+                return err("page_inflate_failed");
+            }
+            let dec = inf_res.unwrap();
+            if len(dec) != SEG_PAGE_SIZE {
+                return err("page_inflate_size_mismatch");
+            }
+            dst_buf.copy_from(dec, 0, 0, SEG_PAGE_SIZE);
+            if dst_buf.read_u32_le(0) != SEG_MAGIC_PAGE {
+                return err("page_inner_bad_magic");
+            }
+            let inner_stored = dst_buf.read_u32_le(SEG_PAGE_SIZE - 4);
+            let inner_calc = platform.crc32c(dst_buf, 0, SEG_PAGE_SIZE - 4);
+            if inner_stored != inner_calc {
+                return err("page_inner_crc_mismatch");
+            }
+        } else {
+            return err("page_unknown_flag");
+        }
+
+        if page_cache != null {
+            page_cache.insert(self._seg_id, page_idx, dst_buf);
+        }
+        return ok(true);
+    }
+
+    public fn _find_first_page(self, pk: int) -> int {
+        let lo = 0;
+        let hi = self._page_count - 1;
+        let ans = self._page_count;
+        while lo <= hi {
+            let mid = (lo + hi) >> 1;
+            if self._max_pks[mid] >= pk {
+                ans = mid;
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return ans;
+    }
+
+    public fn lookup_pk(self, pk: int, snap_seq: int, page_cache) {
+        if not self._bloom.may_contain(pk) {
+            self._bloom_skips = self._bloom_skips + 1;
+            return ok(null);
+        }
+        let p = self._find_first_page(pk);
+        if p >= self._page_count or self._min_pks[p] > pk {
+            return ok(null);
+        }
+        let pbuf = platform.alloc_iobuf(SEG_PAGE_SIZE);
+        while p < self._page_count and self._min_pks[p] <= pk {
+            let pr = self.read_page(p, page_cache, pbuf);
+            if pr.is_err() {
+                return pr;
+            }
+            let rc = pbuf.read_u32_le(8);
+            let i = 0;
+            while i < rc {
+                let base = SEG_PAGE_HDR_SIZE + i * SEG_ROW_SIZE;
+                let rpk = pbuf.read_i64_le(base);
+                if rpk > pk {
+                    return ok(null);
+                }
+                if rpk == pk {
+                    let xmin = pbuf.read_i64_le(base + 8);
+                    let xmax = pbuf.read_i64_le(base + 16);
+                    // Tombstone (xmin == xmax) at xmin <= snap_seq hides older versions
+                    if xmin > 0 and xmin == xmax and xmin <= snap_seq {
+                        return ok(map(
+                            "pk", rpk,
+                            "xmin", xmin,
+                            "xmax", xmax,
+                            "int_v0", 0,
+                            "k2", 0,
+                            "var_u64", 0
+                        ));
+                    }
+                    if xmin > 0 and xmin <= snap_seq and (xmax == 0 or xmax > snap_seq) {
+                        return ok(map(
+                            "pk", rpk,
+                            "xmin", xmin,
+                            "xmax", xmax,
+                            "int_v0", pbuf.read_i64_le(base + 24),
+                            "k2", pbuf.read_i64_le(base + 32),
+                            "var_u64", pbuf.read_i64_le(base + 40)
+                        ));
+                    }
+                }
+                i = i + 1;
+            }
+            p = p + 1;
+        }
+        return ok(null);
+    }
+
+    public fn scan_all_rows(self) {
+        let out = [];
+        let pbuf = platform.alloc_iobuf(SEG_PAGE_SIZE);
+        let p = 0;
+        while p < self._page_count {
+            let pr = self.read_page(p, null, pbuf);
+            if pr.is_err() {
+                return pr;
+            }
+            let rc = pbuf.read_u32_le(8);
+            let i = 0;
+            while i < rc {
+                let base = SEG_PAGE_HDR_SIZE + i * SEG_ROW_SIZE;
+                out.push(map(
+                    "pk", pbuf.read_i64_le(base),
+                    "xmin", pbuf.read_i64_le(base + 8),
+                    "xmax", pbuf.read_i64_le(base + 16),
+                    "int_v0", pbuf.read_i64_le(base + 24),
+                    "k2", pbuf.read_i64_le(base + 32),
+                    "var_u64", pbuf.read_i64_le(base + 40)
+                ));
+                i = i + 1;
+            }
+            p = p + 1;
+        }
+        return ok(out);
+    }
+
+    public fn close(self) {
+        return platform.file_close(self._fd);
+    }
+}
+
+public fn segment_open(path: string) {
+    let sz_res = platform.file_size(path);
+    if sz_res.is_err() {
+        return sz_res;
+    }
+    let fsize = sz_res.unwrap();
+    if fsize < SEG_FOOTER_SIZE or fsize > SEG_MAX_SIZE {
+        return err("segment_bad_file_size");
+    }
+    let fr = platform.file_open(path, "r");
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+
+    // Read & verify 64-byte footer
+    let fbuf = platform.alloc_iobuf(SEG_FOOTER_SIZE);
+    let rr = platform.file_pread(fd, fsize - SEG_FOOTER_SIZE, fbuf, 0, SEG_FOOTER_SIZE);
+    if rr.is_err() or rr.unwrap() != SEG_FOOTER_SIZE {
+        let _c = platform.file_close(fd);
+        return err("segment_footer_read_failed");
+    }
+    if fbuf.read_u32_le(0) != SEG_MAGIC_FOOT or fbuf.read_u32_le(4) != SEG_VERSION {
+        let _c = platform.file_close(fd);
+        return err("segment_bad_footer_magic");
+    }
+    let fcrc_s = fbuf.read_u32_le(SEG_FOOTER_SIZE - 4);
+    let fcrc_c = platform.crc32c(fbuf, 0, SEG_FOOTER_SIZE - 4);
+    if fcrc_s != fcrc_c {
+        let _c = platform.file_close(fd);
+        return err("segment_footer_crc_mismatch");
+    }
+
+    let seg_id = fbuf.read_i64_le(8);
+    let page_count = fbuf.read_u32_le(16);
+    let row_count = fbuf.read_u32_le(20);
+    let trailer_off = fbuf.read_i64_le(24);
+    let trailer_len = fbuf.read_u32_le(32);
+    let bloom_off = fbuf.read_i64_le(36);
+    let bloom_len = fbuf.read_u32_le(44);
+
+    if page_count <= 0 or page_count > SEG_MAX_PAGES or trailer_len != page_count * SEG_TRAILER_ENTRY_SIZE + 4 {
+        let _c = platform.file_close(fd);
+        return err("segment_bad_trailer_header");
+    }
+    if trailer_off + trailer_len > fsize or bloom_off + bloom_len > fsize {
+        let _c = platform.file_close(fd);
+        return err("segment_bounds_overflow");
+    }
+
+    // Read & verify trailer page index
+    let tbuf = platform.alloc_iobuf(trailer_len);
+    let tr = platform.file_pread(fd, trailer_off, tbuf, 0, trailer_len);
+    if tr.is_err() or tr.unwrap() != trailer_len {
+        let _c = platform.file_close(fd);
+        return err("segment_trailer_read_failed");
+    }
+    let tbody = page_count * SEG_TRAILER_ENTRY_SIZE;
+    if tbuf.read_u32_le(tbody) != platform.crc32c(tbuf, 0, tbody) {
+        let _c = platform.file_close(fd);
+        return err("segment_trailer_crc_mismatch");
+    }
+
+    let min_pks: list<int> = [];
+    let max_pks: list<int> = [];
+    let page_offs: list<int> = [];
+    let page_lens: list<int> = [];
+    let page_flags: list<int> = [];
+    let p = 0;
+    while p < page_count {
+        let base = p * SEG_TRAILER_ENTRY_SIZE;
+        min_pks.push(tbuf.read_i64_le(base));
+        max_pks.push(tbuf.read_i64_le(base + 8));
+        page_offs.push(tbuf.read_i64_le(base + 16));
+        page_lens.push(tbuf.read_u32_le(base + 24));
+        page_flags.push(tbuf.read_u32_le(base + 28));
+        p = p + 1;
+    }
+
+    // Read & verify Bloom filter
+    let bbuf = platform.alloc_iobuf(bloom_len);
+    let br = platform.file_pread(fd, bloom_off, bbuf, 0, bloom_len);
+    if br.is_err() or br.unwrap() != bloom_len {
+        let _c = platform.file_close(fd);
+        return err("segment_bloom_read_failed");
+    }
+    let bf_res = bloom.bloom_deserialize(bbuf, 0, bloom_len);
+    if bf_res.is_err() {
+        let _c = platform.file_close(fd);
+        return bf_res;
+    }
+    return ok(SegmentReader(
+        path, fd, seg_id, page_count, row_count, fsize,
+        min_pks, max_pks, page_offs, page_lens, page_flags, bf_res.unwrap()
+    ));
+}

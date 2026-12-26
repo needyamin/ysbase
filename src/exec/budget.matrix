@@ -1,0 +1,54 @@
+// src/exec/budget.matrix
+// Per-query resource & time budgets (statement_timeout, lock_timeout, work_mem)
+// plus cooperative cancel_flag and ArenaSlice scratch buffer accounting.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+public class QueryBudget {
+    private let _stmt_timeout_ms: int;
+    private let _lock_timeout_ms: int;
+    private let _work_mem_bytes: int;
+    private let _start_ms: int;
+    private let _cancel_flag;
+    private let _arena;
+
+    fn new(stmt_timeout_ms: int, lock_timeout_ms: int, work_mem_bytes: int, cancel_flag) {
+        self._stmt_timeout_ms = stmt_timeout_ms;
+        self._lock_timeout_ms = lock_timeout_ms;
+        self._work_mem_bytes = work_mem_bytes;
+        self._start_ms = platform.mono_ms();
+        if cancel_flag == null {
+            self._cancel_flag = atomic_int(0);
+        } else {
+            self._cancel_flag = cancel_flag;
+        }
+        self._arena = platform.alloc_arena(65536);
+    }
+
+    public fn stmt_timeout_ms(self) -> int { return self._stmt_timeout_ms; }
+    public fn lock_timeout_ms(self) -> int { return self._lock_timeout_ms; }
+    public fn work_mem_bytes(self) -> int { return self._work_mem_bytes; }
+    public fn arena(self) { return self._arena; }
+    public fn cancel(self) { self._cancel_flag.store(1); }
+
+    public fn check_batch(self, rows_processed: int, bytes_used: int) {
+        if self._cancel_flag.load() != 0 {
+            return err(sqlerr.sql_err(sqlerr.ERR_CANCELED, "canceling statement due to user request"));
+        }
+        if self._stmt_timeout_ms > 0 {
+            let elapsed = platform.mono_ms() - self._start_ms;
+            if elapsed > self._stmt_timeout_ms {
+                return err(sqlerr.sql_err(sqlerr.ERR_CANCELED, "canceling statement due to statement timeout (" + string(self._stmt_timeout_ms) + "ms)"));
+            }
+        }
+        if self._work_mem_bytes > 0 and bytes_used > self._work_mem_bytes {
+            return err(sqlerr.sql_err(sqlerr.ERR_OOM, "query exceeded work_mem limit (" + string(self._work_mem_bytes) + " bytes) at row " + string(rows_processed)));
+        }
+        return ok(true);
+    }
+}
+
+public fn query_budget_new(stmt_timeout_ms: int, lock_timeout_ms: int, work_mem_bytes: int, cancel_flag) {
+    return QueryBudget(stmt_timeout_ms, lock_timeout_ms, work_mem_bytes, cancel_flag);
+}

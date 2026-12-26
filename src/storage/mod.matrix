@@ -1,6 +1,53 @@
 // src/storage/mod.matrix
 // YSBASE group-commit WAL, 2 MiB / 16 KiB paged segments, Bloom, manifest (Phase 2).
 
+import "storage/wal" as wal_mod;
+import "storage/bloom" as bloom_mod;
+import "storage/segment" as seg_mod;
+import "storage/manifest" as mf_mod;
+import "storage/engine" as eng_mod;
+import "storage/verify" as ver_mod;
+
 public fn module_info() {
-    return map("module", "storage", "phase", 2, "status", "stub");
+    return map("module", "storage", "phase", 2, "status", "active");
+}
+
+public fn wal_open_writer(path: string, start_lsn: int, start_offset: int, now_ms: int) {
+    return wal_mod.wal_open_writer(path, start_lsn, start_offset, now_ms);
+}
+
+public fn wal_scan(path: string, strict_verify: bool) {
+    return wal_mod.wal_scan(path, strict_verify);
+}
+
+public fn bloom_new(expected_keys: int, bits_per_key: int) {
+    return bloom_mod.bloom_new(expected_keys, bits_per_key);
+}
+
+public fn page_cache_new(max_frames: int) {
+    return bloom_mod.page_cache_new(max_frames);
+}
+
+public fn segment_write(path: string, seg_id: int, rows, compress_cold: bool) {
+    return seg_mod.segment_write(path, seg_id, rows, compress_cold);
+}
+
+public fn segment_open(path: string) {
+    return seg_mod.segment_open(path);
+}
+
+public fn manifest_write(data_dir: string, state) {
+    return mf_mod.manifest_write(data_dir, state);
+}
+
+public fn manifest_load(data_dir: string) {
+    return mf_mod.manifest_load(data_dir);
+}
+
+public fn storage_engine_open(data_dir: string, mode: int, turbo_flush_ms: int, page_cache_frames: int) {
+    return eng_mod.storage_engine_open(data_dir, mode, turbo_flush_ms, page_cache_frames);
+}
+
+public fn verify_data_dir(data_dir: string) {
+    return ver_mod.verify_data_dir(data_dir);
 }

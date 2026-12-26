@@ -181,6 +181,10 @@ public fn host_fs_stat(path: string) {
     return fs_stat(path);
 }
 
+public fn host_list_dir(path: string) {
+    return list_dir(path);
+}
+
 // ------------------------------------------------- per-worker OS handle pool
 
 // Each worker acquires its own OS file handle from the pool so Windows

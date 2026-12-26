@@ -1,6 +1,24 @@
 // src/fastpath/mod.matrix
 // YSBASE 0-planner prepared PK/KV/TTL/counter micro-op compiler (Phase 3).
 
+import "fastpath/compiler" as comp_mod;
+
 public fn module_info() {
-    return map("module", "fastpath", "phase", 3, "status", "stub");
+    return map("module", "fastpath", "phase", 3, "status", "active");
+}
+
+public fn try_compile_fastpath(stmt, catalog) {
+    return comp_mod.try_compile_fastpath(stmt, catalog);
+}
+
+public fn execute_fastpath(fplan, params, now_ms: int) {
+    return comp_mod.execute_fastpath(fplan, params, now_ms);
+}
+
+public fn execute_fastpath_scalar_get(fplan, pk_int: int, now_ms: int) -> int {
+    return comp_mod.execute_fastpath_scalar_get(fplan, pk_int, now_ms);
+}
+
+public fn execute_fastpath_scalar_incr(fplan, pk_int: int, delta: int, now_ms: int) -> int {
+    return comp_mod.execute_fastpath_scalar_incr(fplan, pk_int, delta, now_ms);
 }

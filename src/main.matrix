@@ -1,28 +1,30 @@
 // src/main.matrix
-// YSBASE CLI entrypoint (Phase 0 skeleton).
+// YSBASE CLI entrypoint (Phase 3: pgwire v3 serve + read-only verify).
 // Zero direct OS calls: everything routes through src/platform/mod.matrix.
 
 import "platform/mod" as platform;
+import "storage/verify" as verifier;
+import "wire/server" as pgwire;
 
 fn ysbase_version() -> string {
-    return "0.1.0-phase1";
+    return "0.1.0-phase3";
 }
 
 fn print_help() {
     println("ysbased - YSBASE hybrid relational database engine (" + ysbase_version() + ")");
     println("");
     println("USAGE:");
-    println("    ysbased <command>");
+    println("    ysbased <command> [options]");
     println("");
     println("COMMANDS:");
-    println("    version    Print version and platform adapter name");
-    println("    status     Print runtime platform status, limits, and GC counters");
-    println("    serve      Start pgwire v3 server (scheduled: Phase 3)");
-    println("    verify     Verify manifest, segments, and WAL CRC32C (scheduled: Phase 2)");
-    println("    backup     Create full/incremental backup (scheduled: Phase 6)");
-    println("    restore    Point-in-time restore from backup + WAL (scheduled: Phase 6)");
-    println("    promote    Promote standby with fencing epoch (scheduled: Phase 6)");
-    println("    help       Show this help message");
+    println("    version                              Print version and platform adapter name");
+    println("    status                               Print runtime status, limits, and GC counters");
+    println("    serve [--listen 127.0.0.1:5432]      Start pgwire v3 SQL server");
+    println("    verify <data_dir>                    Read-only scan of MANIFEST, segments, Bloom & WAL");
+    println("    backup                               Create full/incremental backup (scheduled: Phase 6)");
+    println("    restore                              Point-in-time restore (scheduled: Phase 6)");
+    println("    promote                              Promote standby with fencing epoch (scheduled: Phase 6)");
+    println("    help                                 Show this help message");
 }
 
 fn print_version() {
@@ -33,7 +35,7 @@ fn print_status() {
     let gs = platform.gc_stats();
     println("ysbased status");
     println("  version:         " + ysbase_version());
-    println("  phase:           1 (memtier + hash/btree + MVCC + shards + 2PC)");
+    println("  phase:           3 (pgwire v3 + FastPath + SQL v1.0 + Catalog + Planner)");
     println("  platform:        " + platform.platform_name());
     println("  max_bytes_limit: " + string(platform.max_bytes_limit()));
     println("  mono_ns:         " + string(platform.mono_ns()));
@@ -41,6 +43,61 @@ fn print_status() {
     println("  gc_live_cells:   " + string(gs["live_cells"]));
     println("  gc_minor:        " + string(gs["minor_collections"]));
     println("  gc_full:         " + string(gs["full_collections"]));
+}
+
+fn run_verify(data_dir: string) -> int {
+    let rep = verifier.verify_data_dir(data_dir);
+    println("ysbased verify: " + data_dir);
+    println("  manifest_gen:        " + string(rep["manifest_gen"]));
+    println("  checkpoint_lsn:      " + string(rep["checkpoint_lsn"]));
+    println("  fencing_epoch:       " + string(rep["fencing_epoch"]));
+    println("  segments_checked:    " + string(rep["segments_checked"]));
+    println("  pages_checked:       " + string(rep["pages_checked"]));
+    println("  rows_checked:        " + string(rep["rows_checked"]));
+    println("  wal_files_checked:   " + string(rep["wal_files_checked"]));
+    println("  wal_records_checked: " + string(rep["wal_records_checked"]));
+    let warns = rep["warnings"];
+    let wi = 0;
+    while wi < len(warns) {
+        println("  WARN: " + warns[wi]);
+        wi = wi + 1;
+    }
+    let errs = rep["errors"];
+    let ei = 0;
+    while ei < len(errs) {
+        println("  ERROR: " + errs[ei]);
+        ei = ei + 1;
+    }
+    if rep["ok"] {
+        println("  result: OK");
+        return 0;
+    }
+    println("  result: CORRUPT (" + string(len(errs)) + " error(s))");
+    return 1;
+}
+
+fn run_serve(argv) -> int {
+    let listen_addr = "127.0.0.1:5432";
+    let i = 1;
+    while i < len(argv) {
+        if argv[i] == "--listen" and i + 1 < len(argv) {
+            listen_addr = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--data-dir" and i + 1 < len(argv) {
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    let srv = pgwire.pg_server_new();
+    let lr = srv.listen(listen_addr);
+    if lr.is_err() {
+        println("ysbased serve: failed to bind " + listen_addr + ": " + string(lr.unwrap_err()));
+        return 1;
+    }
+    println("YSBASE_LISTENING " + lr.unwrap());
+    let _sr = srv.serve_forever();
+    return 0;
 }
 
 fn main() -> int {
@@ -63,15 +120,17 @@ fn main() -> int {
         return 0;
     }
     if cmd == "verify" {
-        println("ysbased verify: not yet implemented in Phase 0 (scheduled for Phase 2)");
-        return 1;
+        if len(argv) < 2 {
+            println("ysbased verify: missing <data_dir> argument");
+            return 2;
+        }
+        return run_verify(argv[1]);
     }
     if cmd == "serve" {
-        println("ysbased serve: not yet implemented in Phase 0 (scheduled for Phase 3)");
-        return 1;
+        return run_serve(argv);
     }
     if cmd == "backup" or cmd == "restore" or cmd == "promote" {
-        println("ysbased " + cmd + ": not yet implemented in Phase 0 (scheduled for Phase 6)");
+        println("ysbased " + cmd + ": not yet implemented in Phase 3 (scheduled for Phase 6)");
         return 1;
     }
     println("ysbased: unknown command '" + cmd + "' (try 'ysbased help')");

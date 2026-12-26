@@ -1,0 +1,177 @@
+// src/storage/verify.matrix
+// Strictly read-only integrity scanner (`ysbased verify <data_dir>`).
+// Validates dual-slot MANIFEST CRC32C, every active segment footer/trailer/
+// 16 KiB page CRC32C, sorted key fence bounds, Bloom filter membership, and
+// every WAL file record CRC32C & LSN monotonicity without mutating any file.
+
+import "platform/mod" as platform;
+import "storage/wal" as wal;
+import "storage/segment" as seg;
+import "storage/manifest" as mf;
+
+public fn verify_data_dir(data_dir: string) {
+    let errors: list<string> = [];
+    let warnings: list<string> = [];
+    let segments_checked = 0;
+    let pages_checked = 0;
+    let rows_checked = 0;
+    let wal_files_checked = 0;
+    let wal_records_checked = 0;
+    let manifest_gen = -1;
+    let ckpt_lsn = -1;
+    let fencing_epoch = -1;
+
+    if not platform.file_exists(data_dir) {
+        errors.push("data_dir_missing: " + data_dir);
+        return map(
+            "ok", false,
+            "manifest_gen", manifest_gen,
+            "checkpoint_lsn", ckpt_lsn,
+            "fencing_epoch", fencing_epoch,
+            "segments_checked", 0,
+            "pages_checked", 0,
+            "rows_checked", 0,
+            "wal_files_checked", 0,
+            "wal_records_checked", 0,
+            "errors", errors,
+            "warnings", warnings
+        );
+    }
+
+    // 1. Verify dual-slot MANIFEST
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() {
+        errors.push("manifest_error: " + string(ml.unwrap_err()));
+        return map(
+            "ok", false,
+            "manifest_gen", manifest_gen,
+            "checkpoint_lsn", ckpt_lsn,
+            "fencing_epoch", fencing_epoch,
+            "segments_checked", 0,
+            "pages_checked", 0,
+            "rows_checked", 0,
+            "wal_files_checked", 0,
+            "wal_records_checked", 0,
+            "errors", errors,
+            "warnings", warnings
+        );
+    }
+    let mres = ml.unwrap();
+    let active = mres["active"];
+    manifest_gen = active["generation"];
+    ckpt_lsn = active["checkpoint_lsn"];
+    fencing_epoch = active["fencing_epoch"];
+
+    if not mres["slot0_ok"] {
+        warnings.push("manifest_slot_0_invalid_or_empty");
+    }
+    if not mres["slot1_ok"] {
+        warnings.push("manifest_slot_1_invalid_or_empty");
+    }
+
+    // 2. Verify every active segment (footer, trailer, every 16 KiB page CRC32C, fence order, Bloom)
+    let seg_ids = active["active_seg_ids"];
+    let si = 0;
+    while si < len(seg_ids) {
+        let sid = seg_ids[si];
+        let spath = data_dir + "/" + seg.segment_filename(sid);
+        let sr = seg.segment_open(spath);
+        if sr.is_err() {
+            errors.push("segment_open_failed seg=" + string(sid) + ": " + string(sr.unwrap_err()));
+            si = si + 1;
+            continue;
+        }
+        let rd = sr.unwrap();
+        let bf = rd.bloom_filter();
+        let pbuf = platform.alloc_iobuf(seg.SEG_PAGE_SIZE);
+        let pcount = rd.page_count();
+        let prev_max_pk = 0;
+        let has_prev = false;
+        let p = 0;
+        while p < pcount {
+            let pr = rd.read_page(p, null, pbuf);
+            if pr.is_err() {
+                errors.push("seg=" + string(sid) + " page=" + string(p) + ": " + string(pr.unwrap_err()));
+                p = p + 1;
+                continue;
+            }
+            pages_checked = pages_checked + 1;
+            let rc = pbuf.read_u32_le(8);
+            let fmin = rd.min_pk(p);
+            let fmax = rd.max_pk(p);
+            if has_prev and fmin < prev_max_pk {
+                errors.push("seg=" + string(sid) + " page=" + string(p) + ": fence_order_violation");
+            }
+            let r_prev_pk = 0;
+            let r_has_prev = false;
+            let r = 0;
+            while r < rc {
+                let base = seg.SEG_PAGE_HDR_SIZE + r * seg.SEG_ROW_SIZE;
+                let rpk = pbuf.read_i64_le(base);
+                if rpk < fmin or rpk > fmax {
+                    errors.push("seg=" + string(sid) + " page=" + string(p) + ": row_outside_fence pk=" + string(rpk));
+                }
+                if r_has_prev and rpk < r_prev_pk {
+                    errors.push("seg=" + string(sid) + " page=" + string(p) + ": row_unsorted pk=" + string(rpk));
+                }
+                if not bf.may_contain(rpk) {
+                    errors.push("seg=" + string(sid) + " page=" + string(p) + ": bloom_false_negative pk=" + string(rpk));
+                }
+                r_prev_pk = rpk;
+                r_has_prev = true;
+                rows_checked = rows_checked + 1;
+                r = r + 1;
+            }
+            prev_max_pk = fmax;
+            has_prev = true;
+            p = p + 1;
+        }
+        let _cc = rd.close();
+        segments_checked = segments_checked + 1;
+        si = si + 1;
+    }
+
+    // 3. Verify all WAL files present in data_dir (strict CRC32C & LSN monotonicity)
+    let ld = platform.list_dir(data_dir);
+    if ld.is_err() {
+        errors.push("list_dir_failed: " + string(ld.unwrap_err()));
+    } else {
+        let names = ld.unwrap();
+        let ni = 0;
+        while ni < len(names) {
+            let name = string(names[ni]);
+            if name.starts_with("wal_") and name.ends_with(".wal") {
+                let wpath = data_dir + "/" + name;
+                let ws = wal.wal_scan(wpath, true);
+                if ws.is_err() {
+                    errors.push("wal_scan_failed file=" + name + ": " + string(ws.unwrap_err()));
+                } else {
+                    let rep = ws.unwrap();
+                    wal_files_checked = wal_files_checked + 1;
+                    wal_records_checked = wal_records_checked + len(rep["records"]);
+                    let werrs = rep["errors"];
+                    let ei = 0;
+                    while ei < len(werrs) {
+                        errors.push("wal=" + name + ": " + werrs[ei]);
+                        ei = ei + 1;
+                    }
+                }
+            }
+            ni = ni + 1;
+        }
+    }
+
+    return map(
+        "ok", len(errors) == 0,
+        "manifest_gen", manifest_gen,
+        "checkpoint_lsn", ckpt_lsn,
+        "fencing_epoch", fencing_epoch,
+        "segments_checked", segments_checked,
+        "pages_checked", pages_checked,
+        "rows_checked", rows_checked,
+        "wal_files_checked", wal_files_checked,
+        "wal_records_checked", wal_records_checked,
+        "errors", errors,
+        "warnings", warnings
+    );
+}

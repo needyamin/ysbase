@@ -1,0 +1,35 @@
+// tests/drivers/driver_spid3r_db.matrix
+// Live Spid3r stdlib db.matrix driver test against a running `ysbased serve`.
+// Usage: spid3r run tests/drivers/driver_spid3r_db.matrix <host:port>
+
+import "db" as db;
+
+fn main() -> int {
+    let argv = args();
+    let addr = "127.0.0.1:5432";
+    if len(argv) >= 1 { addr = argv[0]; }
+    let conn = db.db_connect("postgres://ysbase:dev@" + addr + "/ysbase?sslmode=disable").unwrap();
+
+    assert(conn.exec("DROP TABLE IF EXISTS drv_spid3r").is_ok());
+    assert(conn.exec("CREATE TABLE drv_spid3r (id INT8 PRIMARY KEY, label TEXT NOT NULL, cnt INT4) MODE CACHE").is_ok());
+    assert(conn.exec("INSERT INTO drv_spid3r (id, label, cnt) VALUES (1, 'one', 10)").is_ok());
+    assert(conn.exec("INSERT INTO drv_spid3r (id, label, cnt) VALUES (2, 'two', 20)").is_ok());
+
+    let r = conn.query("SELECT id, label, cnt FROM drv_spid3r WHERE id = $1", [1]).unwrap();
+    assert_eq(len(r), 1);
+    assert_eq(r[0]["label"], "one");
+    assert_eq(r[0]["cnt"], 10);
+
+    assert(conn.exec("UPDATE drv_spid3r SET cnt = cnt + $1 WHERE id = $2", [5, 1]).is_ok());
+    let r2 = conn.query("SELECT cnt FROM drv_spid3r WHERE id = $1", [1]).unwrap();
+    assert_eq(r2[0]["cnt"], 15);
+
+    let bad = conn.exec("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r");
+    assert(bad.is_err());
+    assert(string(bad.unwrap_err()).contains("not supported"));
+
+    assert(conn.exec("DROP TABLE drv_spid3r").is_ok());
+    let _c = conn.close();
+    println("DRIVER_SPID3R_DB_OK");
+    return 0;
+}

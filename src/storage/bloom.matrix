@@ -1,0 +1,283 @@
+// src/storage/bloom.matrix
+// Per-segment Bloom filter (Kirsch-Mitzenmacher k=7 over off-heap IoBuf)
+// and bounded LRU 16 KiB PageCache backed by a single contiguous IoBuf slab.
+
+import "platform/mod" as platform;
+import "index/hash" as hidx;
+import "memtier/cache" as cache;
+
+public let BLOOM_MAGIC = 1498628678; // 0x59534246 ("YSBF")
+public let BLOOM_HDR_SIZE = 16;
+public let BLOOM_TRL_SIZE = 4;
+public let PC_PAGE_SIZE = 16384;
+
+fn bl_hash1(k: int) -> int {
+    let x = k & 2147483647;
+    if k < 0 {
+        x = (x ^ 1431655765) & 2147483647;
+    }
+    x = (x ^ (x >> 16)) & 2147483647;
+    x = ((x & 65535) * 40503 + (((x >> 16) & 32767) * 26543)) & 2147483647;
+    x = (x ^ (x >> 13)) & 2147483647;
+    return x & 2147483647;
+}
+
+fn bl_hash2(k: int) -> int {
+    let x = (k ^ 1717986918) & 2147483647;
+    if k < 0 {
+        x = (x ^ 858993459) & 2147483647;
+    }
+    x = (x ^ (x >> 15)) & 2147483647;
+    x = ((x & 65535) * 45327 + (((x >> 16) & 32767) * 31991)) & 2147483647;
+    x = (x ^ (x >> 14)) & 2147483647;
+    if x == 0 {
+        return 104729;
+    }
+    return x & 2147483647;
+}
+
+public class BloomFilter {
+    private let _m_bits: int;
+    private let _k_hashes: int;
+    private let _byte_len: int;
+    private let _bits;
+
+    fn new(expected_keys: int, bits_per_key: int, k_hashes: int) {
+        let ek = expected_keys;
+        if ek < 16 {
+            ek = 16;
+        }
+        let bpk = bits_per_key;
+        if bpk < 4 {
+            bpk = 4;
+        }
+        let kh = k_hashes;
+        if kh < 1 {
+            kh = 1;
+        }
+        let raw_bits = ek * bpk;
+        let blen = (raw_bits + 7) / 8;
+        if blen < 8 {
+            blen = 8;
+        }
+        let buf = platform.alloc_iobuf(blen);
+        buf.fill(0, 0, blen);
+        self._m_bits = blen * 8;
+        self._k_hashes = kh;
+        self._byte_len = blen;
+        self._bits = buf;
+    }
+
+    public fn init_from_raw(self, m_bits: int, k_hashes: int, byte_len: int, raw_buf) {
+        self._m_bits = m_bits;
+        self._k_hashes = k_hashes;
+        self._byte_len = byte_len;
+        self._bits = raw_buf;
+    }
+
+    public fn num_bits(self) -> int { return self._m_bits; }
+    public fn num_hashes(self) -> int { return self._k_hashes; }
+    public fn byte_len(self) -> int { return self._byte_len; }
+    public fn serialized_len(self) -> int { return BLOOM_HDR_SIZE + self._byte_len + BLOOM_TRL_SIZE; }
+
+    public fn add(self, key: int) {
+        let h1 = bl_hash1(key);
+        let h2 = bl_hash2(key);
+        let m = self._m_bits;
+        let i = 0;
+        while i < self._k_hashes {
+            let bit_idx = (h1 + (i * (h2 & 65535)) + ((i * 7919) ^ (h2 >> 16))) & 2147483647;
+            bit_idx = bit_idx % m;
+            let byte_pos = bit_idx >> 3;
+            let mask = 1 << (bit_idx & 7);
+            let cur = self._bits.get(byte_pos);
+            self._bits.set(byte_pos, cur | mask);
+            i = i + 1;
+        }
+    }
+
+    public fn may_contain(self, key: int) -> bool {
+        let h1 = bl_hash1(key);
+        let h2 = bl_hash2(key);
+        let m = self._m_bits;
+        let i = 0;
+        while i < self._k_hashes {
+            let bit_idx = (h1 + (i * (h2 & 65535)) + ((i * 7919) ^ (h2 >> 16))) & 2147483647;
+            bit_idx = bit_idx % m;
+            let byte_pos = bit_idx >> 3;
+            let mask = 1 << (bit_idx & 7);
+            if (self._bits.get(byte_pos) & mask) == 0 {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public fn serialize_into(self, dst, off: int) -> int {
+        dst.write_u32_le(off, BLOOM_MAGIC);
+        dst.write_u32_le(off + 4, self._m_bits);
+        dst.write_u32_le(off + 8, self._k_hashes);
+        dst.write_u32_le(off + 12, self._byte_len);
+        dst.copy_from(self._bits, 0, off + BLOOM_HDR_SIZE, self._byte_len);
+        let body_len = BLOOM_HDR_SIZE + self._byte_len;
+        let crc = platform.crc32c(dst, off, body_len);
+        dst.write_u32_le(off + body_len, crc);
+        return body_len + BLOOM_TRL_SIZE;
+    }
+}
+
+public fn bloom_new(expected_keys: int, bits_per_key: int) {
+    return BloomFilter(expected_keys, bits_per_key, 7);
+}
+
+public fn bloom_deserialize(src, off: int, total_len: int) {
+    if total_len < BLOOM_HDR_SIZE + BLOOM_TRL_SIZE {
+        return err("bloom_too_short");
+    }
+    let magic = src.read_u32_le(off);
+    if magic != BLOOM_MAGIC {
+        return err("bloom_bad_magic");
+    }
+    let m_bits = src.read_u32_le(off + 4);
+    let k_hashes = src.read_u32_le(off + 8);
+    let blen = src.read_u32_le(off + 12);
+    if blen <= 0 or m_bits != blen * 8 or k_hashes < 1 or k_hashes > 32 {
+        return err("bloom_invalid_header");
+    }
+    let expect_len = BLOOM_HDR_SIZE + blen + BLOOM_TRL_SIZE;
+    if total_len != expect_len {
+        return err("bloom_length_mismatch");
+    }
+    let body_len = BLOOM_HDR_SIZE + blen;
+    let stored_crc = src.read_u32_le(off + body_len);
+    let calc_crc = platform.crc32c(src, off, body_len);
+    if stored_crc != calc_crc {
+        return err("bloom_crc_mismatch");
+    }
+    let raw = platform.alloc_iobuf(blen);
+    raw.copy_from(src, off + BLOOM_HDR_SIZE, 0, blen);
+    let bf = BloomFilter(16, 10, 7);
+    bf.init_from_raw(m_bits, k_hashes, blen, raw);
+    return ok(bf);
+}
+
+// Bounded LRU 16 KiB page cache backed by one contiguous off-heap IoBuf slab.
+public class PageCache {
+    private let _max_frames: int;
+    private let _slab;
+    private let _map;
+    private let _lru;
+    private let _frame_key: list<int>;
+    private let _next_free: int;
+    private let _hits: int;
+    private let _misses: int;
+    private let _evictions: int;
+
+    fn new(max_frames: int) {
+        let cap = max_frames;
+        if cap < 4 {
+            cap = 4;
+        }
+        self._max_frames = cap;
+        self._slab = platform.alloc_iobuf(cap * PC_PAGE_SIZE);
+        self._map = hidx.hash_index_new(cap * 2, cap * 4);
+        self._lru = cache.lru_list_new(cap, cap);
+        let fk: list<int> = [];
+        let i = 0;
+        while i < cap {
+            fk.push(-1);
+            i = i + 1;
+        }
+        self._frame_key = fk;
+        self._next_free = 0;
+        self._hits = 0;
+        self._misses = 0;
+        self._evictions = 0;
+    }
+
+    public fn capacity(self) -> int { return self._max_frames; }
+    public fn used_frames(self) -> int { return self._lru.len(); }
+    public fn hits(self) -> int { return self._hits; }
+    public fn misses(self) -> int { return self._misses; }
+    public fn evictions(self) -> int { return self._evictions; }
+
+    public fn reset_counters(self) {
+        self._hits = 0;
+        self._misses = 0;
+        self._evictions = 0;
+    }
+
+    fn _key(self, seg_id: int, page_idx: int) -> int {
+        return (seg_id << 16) | (page_idx & 65535);
+    }
+
+    public fn lookup_into(self, seg_id: int, page_idx: int, dst_buf) -> bool {
+        let key = self._key(seg_id, page_idx);
+        let fid = self._map.get(key);
+        if fid < 0 {
+            self._misses = self._misses + 1;
+            return false;
+        }
+        dst_buf.copy_from(self._slab, fid * PC_PAGE_SIZE, 0, PC_PAGE_SIZE);
+        self._lru.touch(fid);
+        self._hits = self._hits + 1;
+        return true;
+    }
+
+    public fn insert(self, seg_id: int, page_idx: int, src_buf) {
+        let key = self._key(seg_id, page_idx);
+        let fid = self._map.get(key);
+        if fid < 0 {
+            if self._next_free < self._max_frames {
+                fid = self._next_free;
+                self._next_free = self._next_free + 1;
+            } else {
+                fid = self._lru.evict_tail();
+                if fid < 0 {
+                    fid = 0;
+                }
+                let old_key = self._frame_key[fid];
+                if old_key >= 0 {
+                    let _d = self._map.delete(old_key);
+                }
+                self._evictions = self._evictions + 1;
+            }
+            self._frame_key[fid] = key;
+            let _p = self._map.put_raw(key, fid);
+        }
+        self._slab.copy_from(src_buf, 0, fid * PC_PAGE_SIZE, PC_PAGE_SIZE);
+        self._lru.touch(fid);
+    }
+
+    public fn invalidate_segment(self, seg_id: int) {
+        let i = 0;
+        while i < self._next_free {
+            let k = self._frame_key[i];
+            if k >= 0 and (k >> 16) == seg_id {
+                let _d = self._map.delete(k);
+                self._lru.remove(i);
+                self._frame_key[i] = -1;
+            }
+            i = i + 1;
+        }
+    }
+
+    public fn clear(self) {
+        let i = 0;
+        while i < self._next_free {
+            let k = self._frame_key[i];
+            if k >= 0 {
+                let _d = self._map.delete(k);
+                self._lru.remove(i);
+                self._frame_key[i] = -1;
+            }
+            i = i + 1;
+        }
+        self._next_free = 0;
+    }
+}
+
+public fn page_cache_new(max_frames: int) {
+    return PageCache(max_frames);
+}

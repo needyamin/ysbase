@@ -1,0 +1,284 @@
+// src/wire/protocol.matrix
+// PostgreSQL wire protocol v3 framing with strict 1 MiB frame cap validated
+// before payload allocation, zero-copy IoBuf reads/writes, and message encoders.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "sql/types" as sqltypes;
+
+public let PGWIRE_PROTO_V3 = 196608;      // 0x00030000
+public let PGWIRE_SSL_REQ = 80877103;     // 0x04D2162F
+public let PGWIRE_CANCEL_REQ = 80877102;  // 0x04D2162E
+public let PGWIRE_MAX_FRAME = 1048576;    // strict 1 MiB cap (< 16 MiB bytes limit)
+
+public fn wr_read_exact(conn: int, buf, off: int, n: int) {
+    let got = 0;
+    while got < n {
+        let r = platform.tcp_read_into(conn, buf, off + got, n - got);
+        if r.is_err() {
+            return r;
+        }
+        let chunk = r.unwrap();
+        if chunk <= 0 {
+            return err("EOF");
+        }
+        got = got + chunk;
+    }
+    return ok(got);
+}
+
+public fn wr_write_all(conn: int, buf, off: int, n: int) {
+    let sent = 0;
+    while sent < n {
+        let r = platform.tcp_write_from(conn, buf, off + sent, n - sent);
+        if r.is_err() {
+            return r;
+        }
+        let chunk = r.unwrap();
+        if chunk <= 0 {
+            return err("write_closed");
+        }
+        sent = sent + chunk;
+    }
+    return ok(sent);
+}
+
+// Writes a typed backend message: [tag: u8][len = 4 + payload_len: u32 BE][payload].
+public fn wr_send_msg(conn: int, tag_code: int, payload_buf, payload_len: int) {
+    let hdr = platform.alloc_iobuf(5);
+    hdr.set(0, tag_code);
+    hdr.write_u32_be(1, 4 + payload_len);
+    let r1 = wr_write_all(conn, hdr, 0, 5);
+    if r1.is_err() { return r1; }
+    if payload_len > 0 {
+        return wr_write_all(conn, payload_buf, 0, payload_len);
+    }
+    return ok(5);
+}
+
+public fn wr_send_empty_tag(conn: int, tag_code: int) {
+    let buf = platform.alloc_iobuf(5);
+    buf.set(0, tag_code);
+    buf.write_u32_be(1, 4);
+    return wr_write_all(conn, buf, 0, 5);
+}
+
+public fn wr_send_single_byte(conn: int, byte_val: int) {
+    let b = platform.alloc_iobuf(1);
+    b.set(0, byte_val);
+    return wr_write_all(conn, b, 0, 1);
+}
+
+public fn wr_send_auth_ok(conn: int) {
+    let p = platform.alloc_iobuf(4);
+    p.write_u32_be(0, 0);
+    return wr_send_msg(conn, 82, p, 4); // 'R'
+}
+
+public fn wr_send_param_status(conn: int, key: string, val: string) {
+    let kb = bytes(key);
+    let vb = bytes(val);
+    let plen = len(kb) + 1 + len(vb) + 1;
+    let p = platform.alloc_iobuf(plen);
+    p.copy_from(kb, 0, 0, len(kb));
+    p.set(len(kb), 0);
+    p.copy_from(vb, 0, len(kb) + 1, len(vb));
+    p.set(plen - 1, 0);
+    return wr_send_msg(conn, 83, p, plen); // 'S'
+}
+
+public fn wr_send_backend_key(conn: int, pid: int, secret: int) {
+    let p = platform.alloc_iobuf(8);
+    p.write_u32_be(0, pid & 2147483647);
+    p.write_u32_be(4, secret & 2147483647);
+    return wr_send_msg(conn, 75, p, 8); // 'K'
+}
+
+public fn wr_send_ready(conn: int, tx_status: string) {
+    let p = platform.alloc_iobuf(1);
+    let code = 73; // 'I'
+    if tx_status == "T" { code = 84; }
+    else if tx_status == "E" { code = 69; }
+    p.set(0, code);
+    return wr_send_msg(conn, 90, p, 1); // 'Z'
+}
+
+public fn wr_send_cmd_complete(conn: int, tag: string) {
+    let tb = bytes(tag);
+    let p = platform.alloc_iobuf(len(tb) + 1);
+    if len(tb) > 0 { p.copy_from(tb, 0, 0, len(tb)); }
+    p.set(len(tb), 0);
+    return wr_send_msg(conn, 67, p, len(tb) + 1); // 'C'
+}
+
+public fn wr_send_error(conn: int, sqlstate: string, msg: string) {
+    let cb = bytes(sqlstate);
+    let mb = bytes(msg);
+    let sev = bytes("ERROR");
+    let plen = 1 + len(sev) + 1 + 1 + len(sev) + 1 + 1 + len(cb) + 1 + 1 + len(mb) + 1 + 1;
+    let p = platform.alloc_iobuf(plen);
+    let off = 0;
+    p.set(off, 83); off = off + 1; // 'S' severity
+    p.copy_from(sev, 0, off, len(sev)); off = off + len(sev);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 86); off = off + 1; // 'V' non-localized severity
+    p.copy_from(sev, 0, off, len(sev)); off = off + len(sev);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 67); off = off + 1; // 'C' SQLSTATE
+    p.copy_from(cb, 0, off, len(cb)); off = off + len(cb);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 77); off = off + 1; // 'M' message
+    p.copy_from(mb, 0, off, len(mb)); off = off + len(mb);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 0); off = off + 1; // terminator
+    return wr_send_msg(conn, 69, p, off); // 'E'
+}
+
+public fn wr_send_row_desc(conn: int, cols) {
+    let total = 2;
+    let i = 0;
+    while i < len(cols) {
+        total = total + len(bytes(cols[i]["name"])) + 1 + 18;
+        i = i + 1;
+    }
+    let p = platform.alloc_iobuf(total);
+    p.write_u16_be(0, len(cols));
+    let off = 2;
+    i = 0;
+    while i < len(cols) {
+        let nb = bytes(cols[i]["name"]);
+        p.copy_from(nb, 0, off, len(nb));
+        off = off + len(nb);
+        p.set(off, 0); off = off + 1;
+        p.write_u32_be(off, 0); off = off + 4; // table oid
+        p.write_u16_be(off, i + 1); off = off + 2; // attr num
+        p.write_u32_be(off, cols[i]["oid"]); off = off + 4; // type oid
+        p.write_u16_be(off, 65535); off = off + 2; // typlen = -1
+        p.write_i32_be(off, -1); off = off + 4; // typmod
+        p.write_u16_be(off, 0); off = off + 2; // format = text (0)
+        i = i + 1;
+    }
+    return wr_send_msg(conn, 84, p, off); // 'T'
+}
+
+public fn wr_send_data_row(conn: int, cols, row) {
+    let total = 2;
+    let encoded = [];
+    let i = 0;
+    while i < len(row) {
+        let v = row[i];
+        if v == null {
+            encoded.push(null);
+            total = total + 4;
+        } else {
+            let txt = sqltypes.format_wire_text(v, cols[i]["oid"]);
+            let tb = bytes(txt);
+            encoded.push(tb);
+            total = total + 4 + len(tb);
+        }
+        i = i + 1;
+    }
+    if total > PGWIRE_MAX_FRAME {
+        return err(sqlerr.sql_err(sqlerr.ERR_PROTOCOL, "row exceeds 1 MiB pgwire frame limit"));
+    }
+    let p = platform.alloc_iobuf(total);
+    p.write_u16_be(0, len(row));
+    let off = 2;
+    i = 0;
+    while i < len(encoded) {
+        let eb = encoded[i];
+        if eb == null {
+            p.write_i32_be(off, -1);
+            off = off + 4;
+        } else {
+            p.write_u32_be(off, len(eb));
+            off = off + 4;
+            if len(eb) > 0 {
+                p.copy_from(eb, 0, off, len(eb));
+                off = off + len(eb);
+            }
+        }
+        i = i + 1;
+    }
+    return wr_send_msg(conn, 68, p, off); // 'D'
+}
+
+public fn wr_send_param_desc(conn: int, n_params: int) {
+    let plen = 2 + n_params * 4;
+    let p = platform.alloc_iobuf(plen);
+    p.write_u16_be(0, n_params);
+    let i = 0;
+    while i < n_params {
+        p.write_u32_be(2 + i * 4, 0); // unspecified OID
+        i = i + 1;
+    }
+    return wr_send_msg(conn, 116, p, plen); // 't'
+}
+
+public fn wr_send_copy_in_response(conn: int, ncols: int) {
+    let plen = 1 + 2 + ncols * 2;
+    let p = platform.alloc_iobuf(plen);
+    p.set(0, 0); // text format
+    p.write_u16_be(1, ncols);
+    let i = 0;
+    while i < ncols {
+        p.write_u16_be(3 + i * 2, 0);
+        i = i + 1;
+    }
+    return wr_send_msg(conn, 71, p, plen); // 'G'
+}
+
+public fn wr_send_copy_out_response(conn: int, ncols: int) {
+    let plen = 1 + 2 + ncols * 2;
+    let p = platform.alloc_iobuf(plen);
+    p.set(0, 0);
+    p.write_u16_be(1, ncols);
+    let i = 0;
+    while i < ncols {
+        p.write_u16_be(3 + i * 2, 0);
+        i = i + 1;
+    }
+    return wr_send_msg(conn, 72, p, plen); // 'H'
+}
+
+public fn wr_send_copy_data(conn: int, line_bytes) {
+    let p = platform.alloc_iobuf(len(line_bytes));
+    if len(line_bytes) > 0 { p.copy_from(line_bytes, 0, 0, len(line_bytes)); }
+    return wr_send_msg(conn, 100, p, len(line_bytes)); // 'd'
+}
+
+// Reads a typed frontend message validating msg_len <= PGWIRE_MAX_FRAME BEFORE allocating.
+public fn wr_read_msg(conn: int) {
+    let hdr = platform.alloc_iobuf(5);
+    let hr = wr_read_exact(conn, hdr, 0, 5);
+    if hr.is_err() {
+        return hr;
+    }
+    let tag = hdr.get(0);
+    let msg_len = hdr.read_u32_be(1);
+    if msg_len < 4 or msg_len > PGWIRE_MAX_FRAME {
+        return err(sqlerr.sql_err(sqlerr.ERR_PROTOCOL, "invalid pgwire frame length: " + string(msg_len) + " (cap=" + string(PGWIRE_MAX_FRAME) + ")"));
+    }
+    let body_len = msg_len - 4;
+    let body = platform.alloc_iobuf(body_len);
+    if body_len > 0 {
+        let br = wr_read_exact(conn, body, 0, body_len);
+        if br.is_err() {
+            return br;
+        }
+    }
+    return ok(map("tag", tag, "len", body_len, "buf", body));
+}
+
+// Extracts a null-terminated UTF-8 string starting at off; returns map("str", ..., "next", ...).
+public fn wr_read_cstr(buf, off: int, total_len: int) {
+    let end_p = off;
+    while end_p < total_len and buf.get(end_p) != 0 {
+        end_p = end_p + 1;
+    }
+    let s = "";
+    if end_p > off {
+        s = buf.slice(off, end_p - off).to_bytes().utf8();
+    }
+    return map("str", s, "next", end_p + 1);
+}

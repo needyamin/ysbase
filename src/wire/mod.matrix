@@ -1,6 +1,17 @@
 // src/wire/mod.matrix
 // YSBASE pgwire v3 multiplexer & framing (Phase 3).
 
+import "wire/protocol" as proto_mod;
+import "wire/server" as srv_mod;
+
 public fn module_info() {
-    return map("module", "wire", "phase", 3, "status", "stub");
+    return map("module", "wire", "phase", 3, "status", "active");
+}
+
+public fn pg_server_new() {
+    return srv_mod.pg_server_new();
+}
+
+public fn max_frame_bytes() -> int {
+    return proto_mod.PGWIRE_MAX_FRAME;
 }

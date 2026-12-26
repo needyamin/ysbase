@@ -1,6 +1,12 @@
 // src/catalog/mod.matrix
 // YSBASE system tables, pg_catalog & information_schema views (Phase 3).
 
+import "catalog/catalog" as cat_mod;
+
 public fn module_info() {
-    return map("module", "catalog", "phase", 3, "status", "stub");
+    return map("module", "catalog", "phase", 3, "status", "active");
+}
+
+public fn catalog_new() {
+    return cat_mod.catalog_new();
 }

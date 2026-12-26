@@ -1,6 +1,21 @@
 // src/exec/mod.matrix
 // YSBASE ArenaSlice batch operators, work_mem & statement_timeout (Phase 3).
 
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
 public fn module_info() {
-    return map("module", "exec", "phase", 3, "status", "stub");
+    return map("module", "exec", "phase", 3, "status", "active");
+}
+
+public fn query_budget_new(stmt_timeout_ms: int, lock_timeout_ms: int, work_mem_bytes: int, cancel_flag) {
+    return budget_mod.query_budget_new(stmt_timeout_ms, lock_timeout_ms, work_mem_bytes, cancel_flag);
+}
+
+public fn session_new(pid: int, secret: int) {
+    return exec_mod.session_new(pid, secret);
+}
+
+public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
+    return exec_mod.execute_stmt(stmt, params, catalog, planner, session, budget);
 }

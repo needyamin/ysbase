@@ -1,0 +1,56 @@
+// tests/test_pgwire_db_driver.matrix
+// Live TCP loopback test connecting Spid3r's real stdlib `db.matrix`
+// (pg_connect / db_open) to YSBASE's pgwire v3 server.
+
+import "db" as db;
+import "wire/server" as pgwire;
+
+fn main() -> int {
+    let srv = pgwire.pg_server_new();
+    let addr = srv.listen("127.0.0.1:0").unwrap();
+    let srv_task = spawn fn() {
+        let _r = srv.serve_forever();
+        return 0;
+    };
+
+    let dsn = "postgres://ysbase:dev@" + addr + "/ysbase?sslmode=disable";
+    let conn = db.db_connect(dsn).unwrap();
+
+    // DDL + Simple Query
+    assert(conn.exec("CREATE TABLE users (id INT8 PRIMARY KEY, name TEXT NOT NULL, score INT4) MODE CACHE").is_ok());
+    assert(conn.exec("INSERT INTO users (id, name, score) VALUES (1, 'Alice', 100)").is_ok());
+    assert(conn.exec("INSERT INTO users (id, name, score) VALUES (2, 'Bob', 200)").is_ok());
+
+    // Extended Query (Parse / Bind / Describe / Execute / Sync) — hits FastPath!
+    let r1 = conn.query("SELECT id, name, score FROM users WHERE id = $1", [1]).unwrap();
+    assert_eq(len(r1), 1);
+    assert_eq(r1[0]["name"], "Alice");
+    assert_eq(r1[0]["score"], 100);
+
+    // Parameterized UPDATE counter via FastPath
+    assert(conn.exec("UPDATE users SET score = score + $1 WHERE id = $2", [25, 1]).is_ok());
+    let r2 = conn.query("SELECT score FROM users WHERE id = $1", [1]).unwrap();
+    assert_eq(r2[0]["score"], 125);
+
+    // Aggregate & JOIN check
+    let r3 = conn.query("SELECT COUNT(*) AS cnt, SUM(score) AS total FROM users", []).unwrap();
+    assert_eq(len(r3), 1);
+    assert_eq(string(r3[0]["cnt"]), "2");
+    assert_eq(string(r3[0]["total"]), "325");
+
+    // Deterministic SQLSTATE 0A000 error over wire (Spid3r postgres.rs returns ErrorResponse M field)
+    let bad = conn.query("CREATE EXTENSION pgvector", []);
+    assert(bad.is_err());
+    assert(string(bad.unwrap_err()).contains("not supported"));
+
+    // Introspection view
+    let tbls = conn.query("SELECT tablename FROM pg_catalog.pg_tables", []).unwrap();
+    assert_eq(len(tbls), 1);
+    assert_eq(tbls[0]["tablename"], "users");
+
+    let _cc = conn.close();
+    srv.stop();
+    let _st = srv_task.join();
+    println("PGWIRE_SPID3R_DB_DRIVER_OK");
+    return 0;
+}

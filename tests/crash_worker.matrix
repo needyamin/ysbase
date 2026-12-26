@@ -1,0 +1,140 @@
+// tests/crash_worker.matrix
+// Real kill-9 crash-recovery worker for Phase 2 Gate p2-g1.
+// Usage:
+//   crash_worker run <data_dir> <ack_file> <wal_storm|checkpoint_storm|compact_storm>
+//   crash_worker recover <data_dir> <ack_file>
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+
+fn cw_parse_int(s: string) -> int {
+    return int(s);
+}
+
+fn cw_run(data_dir: string, ack_file: string, scenario: string) -> int {
+    let e = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 32).unwrap();
+    let afd = platform.file_open(ack_file, "w+").unwrap();
+    let max_iters = 50000;
+    let pk = 1;
+    let acked = 0;
+
+    while pk <= max_iters {
+        let val = pk * 37 + 13;
+        let lsn_res = e.put(pk, val, pk % 64, val + 1, platform.mono_ms());
+        if lsn_res.is_err() {
+            println("WORKER_PUT_ERR: " + string(lsn_res.unwrap_err()));
+            return 1;
+        }
+        // Only append to ack_file AFTER STRICT put() returned ok (durable on disk!)
+        let line = string(pk) + "," + string(val) + "\n";
+        let lb = bytes(line);
+        let _wr = platform.file_write(afd, lb, 0, len(lb));
+        let _fl = platform.file_flush(afd);
+        acked = acked + 1;
+
+        if scenario == "checkpoint_storm" and (pk % 25) == 0 {
+            let ck = e.checkpoint((pk % 50) == 0);
+            if ck.is_err() {
+                println("WORKER_CKPT_ERR: " + string(ck.unwrap_err()));
+                return 1;
+            }
+        } else if scenario == "compact_storm" and (pk % 20) == 0 {
+            let ck = e.checkpoint(false);
+            if ck.is_err() {
+                println("WORKER_CKPT_ERR: " + string(ck.unwrap_err()));
+                return 1;
+            }
+            if e.active_segment_count() >= 2 {
+                let cm = e.compact(e.commit_seq(), 4194304, (pk % 40) == 0);
+                if cm.is_err() {
+                    println("WORKER_COMPACT_ERR: " + string(cm.unwrap_err()));
+                    return 1;
+                }
+            }
+        }
+
+        if (pk % 10) == 0 {
+            println("ACKED " + string(acked));
+        }
+        pk = pk + 1;
+    }
+    let _ac = platform.file_close(afd);
+    let _ec = e.close();
+    return 0;
+}
+
+fn cw_recover(data_dir: string, ack_file: string) -> int {
+    let t0 = platform.mono_ms();
+    let e_res = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 32);
+    if e_res.is_err() {
+        println("RECOVER_OPEN_ERR: " + string(e_res.unwrap_err()));
+        return 1;
+    }
+    let e = e_res.unwrap();
+    let replay_ms = platform.mono_ms() - t0;
+
+    // Read ack_file using platform.file_open + platform.file_read chunks
+    let sz = platform.file_size(ack_file).unwrap();
+    let afd = platform.file_open(ack_file, "r").unwrap();
+    let raw = platform.file_read(afd, sz).unwrap().utf8();
+    let _ac = platform.file_close(afd);
+
+    let lines = raw.split("\n");
+    let verified = 0;
+    let lost = 0;
+    let i = 0;
+    while i < len(lines) {
+        let ln = lines[i].trim();
+        if ln != "" {
+            let parts = ln.split(",");
+            if len(parts) == 2 {
+                let pk = cw_parse_int(parts[0]);
+                let want_v = cw_parse_int(parts[1]);
+                let gr = e.get(pk, 0);
+                if gr.is_err() {
+                    println("RECOVER_READ_ERR pk=" + string(pk) + ": " + string(gr.unwrap_err()));
+                    return 1;
+                }
+                let row = gr.unwrap();
+                if row == null or row["int_v0"] != want_v {
+                    println("LOST_TXN pk=" + string(pk) + " want=" + string(want_v));
+                    lost = lost + 1;
+                } else {
+                    verified = verified + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let _ec = e.close();
+    if lost > 0 {
+        println("RECOVER_FAIL lost=" + string(lost) + " verified=" + string(verified));
+        return 1;
+    }
+    println("RECOVER_OK verified=" + string(verified) + " lost=0 replay_ms=" + string(replay_ms) + " truncated_tail=" + string(e.truncated_tail()));
+    return 0;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 3 {
+        println("usage: crash_worker <run|recover> <data_dir> <ack_file> [scenario]");
+        return 2;
+    }
+    let mode = argv[0];
+    let data_dir = argv[1];
+    let ack_file = argv[2];
+    if mode == "run" {
+        let scen = "wal_storm";
+        if len(argv) >= 4 {
+            scen = argv[3];
+        }
+        return cw_run(data_dir, ack_file, scen);
+    }
+    if mode == "recover" {
+        return cw_recover(data_dir, ack_file);
+    }
+    println("unknown mode: " + mode);
+    return 2;
+}

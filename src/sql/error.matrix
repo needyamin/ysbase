@@ -1,0 +1,34 @@
+// src/sql/error.matrix
+// Versioned PostgreSQL SQLSTATE error encoding and decoding.
+
+public let ERR_SYNTAX = "42601";
+public let ERR_UNSUPPORTED = "0A000";
+public let ERR_UNDEF_TABLE = "42P01";
+public let ERR_DUP_TABLE = "42P07";
+public let ERR_UNDEF_COL = "42703";
+public let ERR_UNIQUE = "23505";
+public let ERR_FK = "23503";
+public let ERR_NOT_NULL = "23502";
+public let ERR_CHECK = "23514";
+public let ERR_INVALID_TEXT = "22P02";
+public let ERR_DIV_ZERO = "22012";
+public let ERR_RANGE = "22003";
+public let ERR_CANCELED = "57014";
+public let ERR_LOCK_TIMEOUT = "55P03";
+public let ERR_OOM = "53200";
+public let ERR_PROTOCOL = "08P01";
+public let ERR_INTERNAL = "XX000";
+
+public fn sql_err(code: string, msg: string) -> string {
+    return "SQLSTATE:" + code + ":" + msg;
+}
+
+public fn parse_sql_err(raw: string) {
+    let s = string(raw);
+    if s.starts_with("SQLSTATE:") and len(s) >= 15 {
+        let code = s.slice(9, 14);
+        let msg = s.slice(15, len(s));
+        return map("code", code, "message", msg);
+    }
+    return map("code", ERR_INTERNAL, "message", s);
+}

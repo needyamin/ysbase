@@ -1,0 +1,223 @@
+// src/sql/lexer.matrix
+// SQL lexer producing tokens for the recursive-descent parser.
+// Supports comments (--, /* */), single-quoted strings with '' escape,
+// double-quoted identifiers, $N parameters, numeric literals, and operators.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+fn lx_is_digit(b: int) -> bool {
+    return b >= 48 and b <= 57;
+}
+
+fn lx_is_alpha(b: int) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95;
+}
+
+fn lx_is_alnum(b: int) -> bool {
+    return lx_is_alpha(b) or lx_is_digit(b);
+}
+
+fn lx_slice_str(src_buf, start: int, end_pos: int) -> string {
+    if end_pos <= start {
+        return "";
+    }
+    return src_buf.slice(start, end_pos - start).to_bytes().utf8();
+}
+
+fn lx_is_keyword(up: string) -> bool {
+    let kws = [
+        "SELECT", "FROM", "WHERE", "AS", "AND", "OR", "NOT", "NULL", "TRUE", "FALSE",
+        "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+        "INSERT", "INTO", "VALUES", "ON", "CONFLICT", "DO", "NOTHING", "UPDATE", "SET",
+        "DELETE", "RETURNING", "CREATE", "ALTER", "DROP", "TABLE", "INDEX", "UNIQUE", "VIEW",
+        "IF", "REPLACE", "ADD", "COLUMN", "RENAME", "TO", "PRIMARY", "KEY", "FOREIGN",
+        "REFERENCES", "CHECK", "DEFAULT", "MODE", "STRICT", "TURBO", "CACHE", "TTL",
+        "JOIN", "INNER", "LEFT", "OUTER", "RIGHT", "CROSS", "GROUP", "BY", "HAVING",
+        "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "DISTINCT", "UNION", "ALL", "WITH",
+        "RECURSIVE", "OVER", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION",
+        "ISOLATION", "LEVEL", "READ", "COMMITTED", "REPEATABLE", "LOCAL", "SHOW",
+        "COPY", "STDIN", "STDOUT", "EXTENSION", "FUNCTION", "PROCEDURE", "TRIGGER",
+        "CAST", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "CHARACTER", "DOUBLE", "CURRENT_TIMESTAMP"
+    ];
+    let i = 0;
+    while i < len(kws) {
+        if kws[i] == up {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn tokenize(sql: string) {
+    let raw = bytes(sql);
+    let n = len(raw);
+    let b = platform.alloc_iobuf(n);
+    if n > 0 {
+        b.copy_from(raw, 0, 0, n);
+    }
+    let i = 0;
+    let tokens = [];
+
+    while i < n {
+        let c = b.get(i);
+        // Whitespace
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            i = i + 1;
+            continue;
+        }
+        // Line comment --
+        if c == 45 and i + 1 < n and b.get(i + 1) == 45 {
+            i = i + 2;
+            while i < n and b.get(i) != 10 {
+                i = i + 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if c == 47 and i + 1 < n and b.get(i + 1) == 42 {
+            i = i + 2;
+            let closed = false;
+            while i + 1 < n {
+                if b.get(i) == 42 and b.get(i + 1) == 47 {
+                    i = i + 2;
+                    closed = true;
+                    break;
+                }
+                i = i + 1;
+            }
+            if not closed {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unterminated block comment"));
+            }
+            continue;
+        }
+        // Single-quoted string literal ('...''...')
+        if c == 39 {
+            i = i + 1;
+            let parts = [];
+            let closed = false;
+            while i < n {
+                if b.get(i) == 39 {
+                    if i + 1 < n and b.get(i + 1) == 39 {
+                        parts.push("'");
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    parts.push(chr(b.get(i)));
+                    i = i + 1;
+                }
+            }
+            if not closed {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unterminated string literal"));
+            }
+            tokens.push(map("kind", "STR", "val", parts.join("")));
+            continue;
+        }
+        // Double-quoted identifier
+        if c == 34 {
+            i = i + 1;
+            let parts = [];
+            let closed = false;
+            while i < n {
+                if b.get(i) == 34 {
+                    if i + 1 < n and b.get(i + 1) == 34 {
+                        parts.push("\"");
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    parts.push(chr(b.get(i)));
+                    i = i + 1;
+                }
+            }
+            if not closed {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unterminated quoted identifier"));
+            }
+            tokens.push(map("kind", "IDENT", "val", parts.join("")));
+            continue;
+        }
+        // Parameter $1, $2, ...
+        if c == 36 and i + 1 < n and lx_is_digit(b.get(i + 1)) {
+            let start = i + 1;
+            i = i + 1;
+            while i < n and lx_is_digit(b.get(i)) {
+                i = i + 1;
+            }
+            let num_s = lx_slice_str(b, start, i);
+            tokens.push(map("kind", "PARAM", "val", num_s));
+            continue;
+        }
+        // Numbers
+        if lx_is_digit(c) {
+            let start = i;
+            let is_flt = false;
+            while i < n and lx_is_digit(b.get(i)) {
+                i = i + 1;
+            }
+            if i + 1 < n and b.get(i) == 46 and lx_is_digit(b.get(i + 1)) {
+                is_flt = true;
+                i = i + 1;
+                while i < n and lx_is_digit(b.get(i)) {
+                    i = i + 1;
+                }
+            }
+            let lit = lx_slice_str(b, start, i);
+            if is_flt {
+                tokens.push(map("kind", "FLOAT", "val", lit));
+            } else {
+                tokens.push(map("kind", "INT", "val", lit));
+            }
+            continue;
+        }
+        // Identifiers / keywords
+        if lx_is_alpha(c) {
+            let start = i;
+            i = i + 1;
+            while i < n and lx_is_alnum(b.get(i)) {
+                i = i + 1;
+            }
+            let raw_id = lx_slice_str(b, start, i);
+            let up = raw_id.upper();
+            if lx_is_keyword(up) {
+                tokens.push(map("kind", "KW", "val", up));
+            } else {
+                tokens.push(map("kind", "IDENT", "val", raw_id.lower()));
+            }
+            continue;
+        }
+        // Two-char operators
+        if i + 1 < n {
+            let c2 = b.get(i + 1);
+            if c == 33 and c2 == 61 { tokens.push(map("kind", "OP", "val", "!=")); i = i + 2; continue; }
+            if c == 60 and c2 == 62 { tokens.push(map("kind", "OP", "val", "<>")); i = i + 2; continue; }
+            if c == 60 and c2 == 61 { tokens.push(map("kind", "OP", "val", "<=")); i = i + 2; continue; }
+            if c == 62 and c2 == 61 { tokens.push(map("kind", "OP", "val", ">=")); i = i + 2; continue; }
+            if c == 124 and c2 == 124 { tokens.push(map("kind", "OP", "val", "||")); i = i + 2; continue; }
+            if c == 58 and c2 == 58 { tokens.push(map("kind", "OP", "val", "::")); i = i + 2; continue; }
+        }
+        // Single-char operators
+        if c == 61 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 {
+            tokens.push(map("kind", "OP", "val", chr(c)));
+            i = i + 1;
+            continue;
+        }
+        // Punctuation symbols
+        if c == 40 or c == 41 or c == 44 or c == 59 or c == 46 or c == 91 or c == 93 {
+            tokens.push(map("kind", "SYM", "val", chr(c)));
+            i = i + 1;
+            continue;
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unexpected character '" + chr(c) + "' at pos " + string(i)));
+    }
+
+    tokens.push(map("kind", "EOF", "val", ""));
+    return ok(tokens);
+}

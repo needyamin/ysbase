@@ -1,0 +1,382 @@
+// src/storage/wal.matrix
+// Append-only WAL segments with binary framing, Castagnoli CRC32C checksums,
+// per-shard group-commit sync batching, and strict/recovery scanners.
+//
+// Binary record format:
+//   [0..4]      u32 magic 0x5953574C ("YSWL", LE)
+//   [4..12]     u64 lsn (LE)
+//   [12..20]    u64 commit_seq (LE)
+//   [20..24]    u32 rec_type (LE: 1=PUT, 2=DEL, 3=COMMIT, 4=CHECKPOINT)
+//   [24..28]    u32 payload_len (LE, <= 1,048,576)
+//   [28..28+N]  payload bytes
+//   [28+N..32+N] u32 crc32c over [0..28+N] (LE)
+
+import "platform/mod" as platform;
+
+public let WAL_MAGIC = 1498634060; // 0x5953574C ("YSWL")
+public let WAL_HDR_SIZE = 28;
+public let WAL_TRL_SIZE = 4;
+public let WAL_MAX_PAYLOAD = 1048576; // 1 MiB cap (< 16 MiB bytes limit)
+public let WAL_BATCH_BUF_CAP = 262144; // 256 KiB reusable off-heap IoBuf
+
+public let WAL_PUT = 1;
+public let WAL_DELETE = 2;
+public let WAL_COMMIT = 3;
+public let WAL_CHECKPOINT = 4;
+
+public fn wal_filename(seq: int) -> string {
+    return "wal_" + string(seq) + ".wal";
+}
+
+public class WalWriter {
+    private let _path: string;
+    private let _fd: int;
+    private let _next_lsn: int;
+    private let _synced_lsn: int;
+    private let _file_offset: int;
+    private let _buf;
+    private let _buf_used: int;
+    private let _pending_records: int;
+    private let _sync_count: int;
+    private let _flushed_bytes: int;
+    private let _last_flush_ms: int;
+
+    fn new(path: string, fd: int, start_lsn: int, file_offset: int, now_ms: int) {
+        self._path = path;
+        self._fd = fd;
+        self._next_lsn = start_lsn;
+        self._synced_lsn = start_lsn - 1;
+        self._file_offset = file_offset;
+        self._buf = platform.alloc_iobuf(WAL_BATCH_BUF_CAP);
+        self._buf_used = 0;
+        self._pending_records = 0;
+        self._sync_count = 0;
+        self._flushed_bytes = 0;
+        self._last_flush_ms = now_ms;
+    }
+
+    public fn path(self) -> string { return self._path; }
+    public fn next_lsn(self) -> int { return self._next_lsn; }
+    public fn synced_lsn(self) -> int { return self._synced_lsn; }
+    public fn file_offset(self) -> int { return self._file_offset; }
+    public fn pending_records(self) -> int { return self._pending_records; }
+    public fn buf_used(self) -> int { return self._buf_used; }
+    public fn sync_count(self) -> int { return self._sync_count; }
+    public fn flushed_bytes(self) -> int { return self._flushed_bytes; }
+    public fn last_flush_ms(self) -> int { return self._last_flush_ms; }
+
+    fn _ensure_space(self, need: int) {
+        if self._buf_used + need > WAL_BATCH_BUF_CAP and self._buf_used > 0 {
+            let _fl = self.flush_nosync();
+        }
+    }
+
+    fn _write_header(self, base: int, lsn: int, commit_seq: int, rec_type: int, payload_len: int) {
+        self._buf.write_u32_le(base, WAL_MAGIC);
+        self._buf.write_u64_le(base + 4, lsn);
+        self._buf.write_u64_le(base + 12, commit_seq);
+        self._buf.write_u32_le(base + 20, rec_type);
+        self._buf.write_u32_le(base + 24, payload_len);
+    }
+
+    fn _finalize_record(self, base: int, payload_len: int) {
+        let body_len = WAL_HDR_SIZE + payload_len;
+        let crc = platform.crc32c(self._buf, base, body_len);
+        self._buf.write_u32_le(base + body_len, crc);
+        self._buf_used = base + body_len + WAL_TRL_SIZE;
+        self._pending_records = self._pending_records + 1;
+    }
+
+    public fn append_put(self, commit_seq: int, pk: int, int_v0: int, k2: int, var_u64: int) -> int {
+        let rec_len = WAL_HDR_SIZE + 32 + WAL_TRL_SIZE;
+        self._ensure_space(rec_len);
+        let lsn = self._next_lsn;
+        self._next_lsn = self._next_lsn + 1;
+        let base = self._buf_used;
+        self._write_header(base, lsn, commit_seq, WAL_PUT, 32);
+        let p = base + WAL_HDR_SIZE;
+        self._buf.write_i64_le(p, pk);
+        self._buf.write_i64_le(p + 8, int_v0);
+        self._buf.write_i64_le(p + 16, k2);
+        self._buf.write_i64_le(p + 24, var_u64);
+        self._finalize_record(base, 32);
+        return lsn;
+    }
+
+    public fn append_delete(self, commit_seq: int, pk: int) -> int {
+        let rec_len = WAL_HDR_SIZE + 8 + WAL_TRL_SIZE;
+        self._ensure_space(rec_len);
+        let lsn = self._next_lsn;
+        self._next_lsn = self._next_lsn + 1;
+        let base = self._buf_used;
+        self._write_header(base, lsn, commit_seq, WAL_DELETE, 8);
+        self._buf.write_i64_le(base + WAL_HDR_SIZE, pk);
+        self._finalize_record(base, 8);
+        return lsn;
+    }
+
+    public fn append_commit(self, commit_seq: int, tx_id: int) -> int {
+        let rec_len = WAL_HDR_SIZE + 8 + WAL_TRL_SIZE;
+        self._ensure_space(rec_len);
+        let lsn = self._next_lsn;
+        self._next_lsn = self._next_lsn + 1;
+        let base = self._buf_used;
+        self._write_header(base, lsn, commit_seq, WAL_COMMIT, 8);
+        self._buf.write_i64_le(base + WAL_HDR_SIZE, tx_id);
+        self._finalize_record(base, 8);
+        return lsn;
+    }
+
+    public fn append_checkpoint(self, commit_seq: int, ckpt_lsn: int) -> int {
+        let rec_len = WAL_HDR_SIZE + 8 + WAL_TRL_SIZE;
+        self._ensure_space(rec_len);
+        let lsn = self._next_lsn;
+        self._next_lsn = self._next_lsn + 1;
+        let base = self._buf_used;
+        self._write_header(base, lsn, commit_seq, WAL_CHECKPOINT, 8);
+        self._buf.write_i64_le(base + WAL_HDR_SIZE, ckpt_lsn);
+        self._finalize_record(base, 8);
+        return lsn;
+    }
+
+    public fn flush_nosync(self) {
+        if self._buf_used == 0 {
+            return ok(self._next_lsn - 1);
+        }
+        let n = self._buf_used;
+        let wr = platform.file_pwrite(self._fd, self._file_offset, self._buf, 0, n);
+        if wr.is_err() {
+            return wr;
+        }
+        if wr.unwrap() != n {
+            return err("wal_short_write");
+        }
+        self._file_offset = self._file_offset + n;
+        self._flushed_bytes = self._flushed_bytes + n;
+        self._buf_used = 0;
+        let fl = platform.file_flush(self._fd);
+        if fl.is_err() {
+            return fl;
+        }
+        return ok(self._next_lsn - 1);
+    }
+
+    public fn flush_and_sync(self, use_fsync: bool) {
+        if self._buf_used == 0 and self._pending_records == 0 {
+            return ok(self._synced_lsn);
+        }
+        if self._buf_used > 0 {
+            let fn_res = self.flush_nosync();
+            if fn_res.is_err() {
+                return fn_res;
+            }
+        }
+        let sr = null;
+        if use_fsync {
+            sr = platform.file_fsync(self._fd);
+        } else {
+            sr = platform.file_fdatasync(self._fd);
+        }
+        if sr.is_err() {
+            return sr;
+        }
+        self._synced_lsn = self._next_lsn - 1;
+        self._pending_records = 0;
+        self._sync_count = self._sync_count + 1;
+        self._last_flush_ms = platform.mono_ms();
+        return ok(self._synced_lsn);
+    }
+
+    public fn flush_and_sync_at(self, use_fsync: bool, now_ms: int) {
+        let r = self.flush_and_sync(use_fsync);
+        if r.is_ok() {
+            self._last_flush_ms = now_ms;
+        }
+        return r;
+    }
+
+    public fn rotate(self, new_path: string, start_lsn: int, now_ms: int) {
+        let nr = platform.file_open(new_path, "w+");
+        if nr.is_err() {
+            return nr;
+        }
+        let new_fd = nr.unwrap();
+        let _old_c = platform.file_close(self._fd);
+        self._path = new_path;
+        self._fd = new_fd;
+        self._next_lsn = start_lsn;
+        self._synced_lsn = start_lsn - 1;
+        self._file_offset = 0;
+        self._buf_used = 0;
+        self._pending_records = 0;
+        self._last_flush_ms = now_ms;
+        return ok(true);
+    }
+
+    public fn close(self) {
+        return platform.file_close(self._fd);
+    }
+}
+
+public fn wal_open_writer(path: string, start_lsn: int, start_offset: int, now_ms: int) {
+    let mode = "r+";
+    if not platform.file_exists(path) {
+        mode = "w+";
+    }
+    let fr = platform.file_open(path, mode);
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+    if start_offset >= 0 {
+        let _tr = platform.file_truncate(fd, start_offset);
+    }
+    return ok(WalWriter(path, fd, start_lsn, start_offset, now_ms));
+}
+
+// Scans a WAL file sequentially using positional pread into an off-heap IoBuf.
+// strict_verify = true  -> reports every corrupt/truncated/bad-LSN record (never mutates).
+// strict_verify = false -> stops cleanly at torn EOF tail for crash recovery.
+public fn wal_scan(path: string, strict_verify: bool) {
+    if not platform.file_exists(path) {
+        return ok(map(
+            "records", [],
+            "valid_bytes", 0,
+            "last_lsn", 0,
+            "last_commit_seq", 0,
+            "truncated_tail", false,
+            "errors", []
+        ));
+    }
+    let sz_res = platform.file_size(path);
+    if sz_res.is_err() {
+        return sz_res;
+    }
+    let fsize = sz_res.unwrap();
+    let fr = platform.file_open(path, "r");
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+
+    let hdr_buf = platform.alloc_iobuf(WAL_HDR_SIZE);
+    let rec_buf = platform.alloc_iobuf(WAL_HDR_SIZE + 64 + WAL_TRL_SIZE);
+    let recs = [];
+    let errs: list<string> = [];
+    let off = 0;
+    let last_good_off = 0;
+    let last_lsn = 0;
+    let last_cseq = 0;
+    let truncated = false;
+
+    while off < fsize {
+        if fsize - off < WAL_HDR_SIZE {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_truncated_header at off=" + string(off));
+            }
+            break;
+        }
+        let hr = platform.file_pread(fd, off, hdr_buf, 0, WAL_HDR_SIZE);
+        if hr.is_err() or hr.unwrap() != WAL_HDR_SIZE {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_header_read_error at off=" + string(off));
+            }
+            break;
+        }
+        let magic = hdr_buf.read_u32_le(0);
+        if magic != WAL_MAGIC {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_bad_magic at off=" + string(off) + " got=" + string(magic));
+            }
+            break;
+        }
+        let lsn = hdr_buf.read_u64_le(4);
+        let cseq = hdr_buf.read_u64_le(12);
+        let rtype = hdr_buf.read_u32_le(20);
+        let plen = hdr_buf.read_u32_le(24);
+        if plen < 0 or plen > WAL_MAX_PAYLOAD {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_bad_payload_len at off=" + string(off) + " plen=" + string(plen));
+            }
+            break;
+        }
+        let total = WAL_HDR_SIZE + plen + WAL_TRL_SIZE;
+        if off + total > fsize {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_truncated_record at off=" + string(off) + " need=" + string(total));
+            }
+            break;
+        }
+        let rbuf = rec_buf;
+        if total > rbuf.cap() {
+            rbuf = platform.alloc_iobuf(total);
+        }
+        let rr = platform.file_pread(fd, off, rbuf, 0, total);
+        if rr.is_err() or rr.unwrap() != total {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_record_read_error at off=" + string(off));
+            }
+            break;
+        }
+        let stored_crc = rbuf.read_u32_le(WAL_HDR_SIZE + plen);
+        let calc_crc = platform.crc32c(rbuf, 0, WAL_HDR_SIZE + plen);
+        if stored_crc != calc_crc {
+            truncated = true;
+            if strict_verify {
+                errs.push("wal_crc_mismatch at off=" + string(off) + " lsn=" + string(lsn));
+            }
+            break;
+        }
+        if last_lsn > 0 and lsn <= last_lsn {
+            if strict_verify {
+                errs.push("wal_non_monotonic_lsn at off=" + string(off) + " lsn=" + string(lsn) + " prev=" + string(last_lsn));
+                off = off + total;
+                continue;
+            }
+            break;
+        }
+        let p = WAL_HDR_SIZE;
+        let rec = map("lsn", lsn, "commit_seq", cseq, "rec_type", rtype);
+        if rtype == WAL_PUT and plen == 32 {
+            rec.set("pk", rbuf.read_i64_le(p));
+            rec.set("int_v0", rbuf.read_i64_le(p + 8));
+            rec.set("k2", rbuf.read_i64_le(p + 16));
+            rec.set("var_u64", rbuf.read_i64_le(p + 24));
+        } else if rtype == WAL_DELETE and plen == 8 {
+            rec.set("pk", rbuf.read_i64_le(p));
+        } else if rtype == WAL_COMMIT and plen == 8 {
+            rec.set("tx_id", rbuf.read_i64_le(p));
+        } else if rtype == WAL_CHECKPOINT and plen == 8 {
+            rec.set("ckpt_lsn", rbuf.read_i64_le(p));
+        } else {
+            if strict_verify {
+                errs.push("wal_unknown_rec_type at off=" + string(off) + " type=" + string(rtype) + " plen=" + string(plen));
+            }
+            truncated = true;
+            break;
+        }
+        recs.push(rec);
+        last_lsn = lsn;
+        if cseq > last_cseq {
+            last_cseq = cseq;
+        }
+        off = off + total;
+        last_good_off = off;
+    }
+
+    let _c = platform.file_close(fd);
+    return ok(map(
+        "records", recs,
+        "valid_bytes", last_good_off,
+        "last_lsn", last_lsn,
+        "last_commit_seq", last_cseq,
+        "truncated_tail", truncated,
+        "errors", errs
+    ));
+}

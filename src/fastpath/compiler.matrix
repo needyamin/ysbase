@@ -1,0 +1,319 @@
+// src/fastpath/compiler.matrix
+// 0-planner prepared PK micro-op compiler & direct Robin-Hood executor.
+// Bypasses SQL parsing, planning, and operator-tree allocation on point ops:
+//   - SELECT <cols> FROM tbl WHERE pk = $1
+//   - INSERT INTO tbl (...) VALUES (...) [ON CONFLICT (pk) DO UPDATE SET ...]
+//   - UPDATE tbl SET col = col + $2 WHERE pk = $1 [RETURNING col]
+//   - UPDATE tbl SET col = $2 WHERE pk = $1 [RETURNING ...]
+//   - DELETE FROM tbl WHERE pk = $1 [RETURNING ...]
+
+import "sql/error" as sqlerr;
+
+public let FP_NONE = 0;
+public let FP_PK_SELECT = 1;
+public let FP_PK_INSERT = 2;
+public let FP_PK_UPSERT = 3;
+public let FP_PK_UPDATE = 4;
+public let FP_PK_COUNTER = 5;
+public let FP_PK_DELETE = 6;
+
+fn fp_extract_pk_eq(where_expr, pk_name: string) {
+    if where_expr == null or where_expr["node"] != "binop" or where_expr["op"] != "=" {
+        return null;
+    }
+    let l = where_expr["left"];
+    let r = where_expr["right"];
+    if l["node"] == "col" and l["name"] == pk_name {
+        if r["node"] == "param" { return map("kind", "param", "index", r["index"]); }
+        if r["node"] == "lit" and type_of(r["val"]) == "int" { return map("kind", "lit", "val", r["val"]); }
+    }
+    if r["node"] == "col" and r["name"] == pk_name {
+        if l["node"] == "param" { return map("kind", "param", "index", l["index"]); }
+        if l["node"] == "lit" and type_of(l["val"]) == "int" { return map("kind", "lit", "val", l["val"]); }
+    }
+    return null;
+}
+
+fn fp_eval_arg(spec, params) {
+    if spec["kind"] == "param" {
+        return params[spec["index"] - 1];
+    }
+    return spec["val"];
+}
+
+fn fp_expr_to_spec(e) {
+    if e["node"] == "param" { return map("kind", "param", "index", e["index"]); }
+    if e["node"] == "lit" { return map("kind", "lit", "val", e["val"]); }
+    return null;
+}
+
+public fn try_compile_fastpath(stmt, catalog) {
+    if stmt == null { return null; }
+    let kind = stmt["stmt"];
+
+    if kind == "select" {
+        if stmt["distinct"] or len(stmt["joins"]) > 0 or len(stmt["group_by"]) > 0 { return null; }
+        if len(stmt["order_by"]) > 0 or len(stmt["ctes"]) > 0 or stmt["having"] != null { return null; }
+        let fr = stmt["from"];
+        if fr == null or fr["kind"] != "table" or fr["schema"] != "" { return null; }
+        let tbl = catalog.get_table(fr["table"]);
+        if tbl == null or not tbl.pk_is_int() { return null; }
+        let pk_ci = tbl.pk_col_idx();
+        let pk_name = tbl.cols()[pk_ci]["name"];
+        let pk_spec = fp_extract_pk_eq(stmt["where"], pk_name);
+        if pk_spec == null { return null; }
+
+        let proj_idxs: list<int> = [];
+        let proj_cols = [];
+        let projs = stmt["projections"];
+        let tcols = tbl.cols();
+        let i = 0;
+        while i < len(projs) {
+            let p = projs[i];
+            let pe = p["expr"];
+            if pe["node"] == "star" {
+                let c = 0;
+                while c < len(tcols) {
+                    proj_idxs.push(c);
+                    proj_cols.push(map("name", tcols[c]["name"], "oid", tcols[c]["oid"]));
+                    c = c + 1;
+                }
+            } else if pe["node"] == "col" {
+                let ci = tbl.col_idx_of(pe["name"]);
+                if ci < 0 { return null; }
+                let cname = p["alias"];
+                if cname == "" { cname = tcols[ci]["name"]; }
+                proj_idxs.push(ci);
+                proj_cols.push(map("name", cname, "oid", tcols[ci]["oid"]));
+            } else {
+                return null;
+            }
+            i = i + 1;
+        }
+        return map(
+            "op", FP_PK_SELECT,
+            "table", tbl,
+            "pk_spec", pk_spec,
+            "proj_idxs", proj_idxs,
+            "cols", proj_cols
+        );
+    }
+
+    if kind == "update" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null or not tbl.pk_is_int() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
+        if len(tbl.indexes()) > 0 { return null; }
+        let pk_ci = tbl.pk_col_idx();
+        let pk_name = tbl.cols()[pk_ci]["name"];
+        let pk_spec = fp_extract_pk_eq(stmt["where"], pk_name);
+        if pk_spec == null { return null; }
+        let sets = stmt["sets"];
+        if len(sets) != 1 { return null; }
+        let s0 = sets[0];
+        let target_ci = tbl.col_idx_of(s0["col"]);
+        if target_ci < 0 or target_ci == pk_ci { return null; }
+        let se = s0["expr"];
+
+        // Detect atomic counter: col = col + $2  (or col = col - $2)
+        if se["node"] == "binop" and (se["op"] == "+" or se["op"] == "-") {
+            let l = se["left"];
+            let r = se["right"];
+            if l["node"] == "col" and l["name"] == s0["col"] {
+                let dspec = fp_expr_to_spec(r);
+                if dspec != null {
+                    let sign = 1;
+                    if se["op"] == "-" { sign = -1; }
+                    return map(
+                        "op", FP_PK_COUNTER,
+                        "table", tbl,
+                        "pk_spec", pk_spec,
+                        "target_ci", target_ci,
+                        "delta_spec", dspec,
+                        "sign", sign,
+                        "has_returning", len(stmt["returning"]) > 0,
+                        "cols", [map("name", s0["col"], "oid", tbl.cols()[target_ci]["oid"])]
+                    );
+                }
+            }
+        }
+
+        // Direct column set: col = $2
+        let vspec = fp_expr_to_spec(se);
+        if vspec != null {
+            return map(
+                "op", FP_PK_UPDATE,
+                "table", tbl,
+                "pk_spec", pk_spec,
+                "target_ci", target_ci,
+                "val_spec", vspec,
+                "has_returning", len(stmt["returning"]) > 0,
+                "cols", [map("name", s0["col"], "oid", tbl.cols()[target_ci]["oid"])]
+            );
+        }
+        return null;
+    }
+
+    if kind == "delete" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null or not tbl.pk_is_int() { return null; }
+        let pk_ci = tbl.pk_col_idx();
+        let pk_name = tbl.cols()[pk_ci]["name"];
+        let pk_spec = fp_extract_pk_eq(stmt["where"], pk_name);
+        if pk_spec == null { return null; }
+        return map(
+            "op", FP_PK_DELETE,
+            "table", tbl,
+            "pk_spec", pk_spec,
+            "cols", []
+        );
+    }
+
+    if kind == "insert" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null or not tbl.pk_is_int() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
+        if len(stmt["rows"]) != 1 or len(stmt["returning"]) > 0 { return null; }
+        let in_cols = stmt["cols"];
+        if len(in_cols) != tbl.col_count() { return null; }
+        let val_row = stmt["rows"][0];
+        let val_specs = [];
+        let col_map: list<int> = [];
+        let pk_val_pos = -1;
+        let i = 0;
+        while i < len(in_cols) {
+            let ci = tbl.col_idx_of(in_cols[i]);
+            if ci < 0 { return null; }
+            let vs = fp_expr_to_spec(val_row[i]);
+            if vs == null { return null; }
+            col_map.push(ci);
+            val_specs.push(vs);
+            if ci == tbl.pk_col_idx() { pk_val_pos = i; }
+            i = i + 1;
+        }
+        if pk_val_pos < 0 { return null; }
+        let oc = stmt["on_conflict"];
+        if oc == null {
+            return map("op", FP_PK_INSERT, "table", tbl, "col_map", col_map, "val_specs", val_specs, "pk_pos", pk_val_pos);
+        }
+        if oc["action"] == "update" and len(oc["sets"]) == 1 {
+            let s0 = oc["sets"][0];
+            let tci = tbl.col_idx_of(s0["col"]);
+            let vs = fp_expr_to_spec(s0["expr"]);
+            if tci >= 0 and vs != null {
+                return map("op", FP_PK_UPSERT, "table", tbl, "col_map", col_map, "val_specs", val_specs, "pk_pos", pk_val_pos, "upd_ci", tci, "upd_spec", vs);
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+public fn execute_fastpath(fplan, params, now_ms: int) {
+    let op = fplan["op"];
+    let tbl = fplan["table"];
+
+    if op == FP_PK_SELECT {
+        let pk = int(fp_eval_arg(fplan["pk_spec"], params));
+        let slot = tbl.pk_lookup_slot(pk, now_ms);
+        if slot < 0 {
+            return ok(map("cols", fplan["cols"], "rows", [], "tag", "SELECT 0", "fastpath", true));
+        }
+        let r = tbl.row_at(slot);
+        let p_idxs = fplan["proj_idxs"];
+        let out_row = [];
+        let i = 0;
+        while i < len(p_idxs) {
+            out_row.push(r[p_idxs[i]]);
+            i = i + 1;
+        }
+        return ok(map("cols", fplan["cols"], "rows", [out_row], "tag", "SELECT 1", "fastpath", true));
+    }
+
+    if op == FP_PK_COUNTER {
+        let pk = int(fp_eval_arg(fplan["pk_spec"], params));
+        let slot = tbl.pk_lookup_slot(pk, now_ms);
+        if slot < 0 {
+            return ok(map("cols", [], "rows", [], "tag", "UPDATE 0", "fastpath", true));
+        }
+        let delta = int(fp_eval_arg(fplan["delta_spec"], params)) * fplan["sign"];
+        let tci = fplan["target_ci"];
+        let nv = int(tbl.row_at(slot)[tci]) + delta;
+        tbl.update_col_fast(slot, tci, nv, now_ms);
+        if fplan["has_returning"] {
+            return ok(map("cols", fplan["cols"], "rows", [[nv]], "tag", "UPDATE 1", "fastpath", true));
+        }
+        return ok(map("cols", [], "rows", [], "tag", "UPDATE 1", "fastpath", true));
+    }
+
+    if op == FP_PK_UPDATE {
+        let pk = int(fp_eval_arg(fplan["pk_spec"], params));
+        let slot = tbl.pk_lookup_slot(pk, now_ms);
+        if slot < 0 {
+            return ok(map("cols", [], "rows", [], "tag", "UPDATE 0", "fastpath", true));
+        }
+        let nv = fp_eval_arg(fplan["val_spec"], params);
+        let tci = fplan["target_ci"];
+        tbl.update_col_fast(slot, tci, nv, now_ms);
+        if fplan["has_returning"] {
+            return ok(map("cols", fplan["cols"], "rows", [[nv]], "tag", "UPDATE 1", "fastpath", true));
+        }
+        return ok(map("cols", [], "rows", [], "tag", "UPDATE 1", "fastpath", true));
+    }
+
+    if op == FP_PK_DELETE {
+        let pk = int(fp_eval_arg(fplan["pk_spec"], params));
+        let slot = tbl.pk_lookup_slot(pk, now_ms);
+        if slot < 0 {
+            return ok(map("cols", [], "rows", [], "tag", "DELETE 0", "fastpath", true));
+        }
+        tbl.delete_slot(slot);
+        return ok(map("cols", [], "rows", [], "tag", "DELETE 1", "fastpath", true));
+    }
+
+    if op == FP_PK_INSERT or op == FP_PK_UPSERT {
+        let pk = int(fp_eval_arg(fplan["val_specs"][fplan["pk_pos"]], params));
+        let existing = tbl.pk_lookup_slot(pk, now_ms);
+        if existing >= 0 {
+            if op == FP_PK_INSERT {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates primary key constraint"));
+            }
+            let uv = fp_eval_arg(fplan["upd_spec"], params);
+            tbl.update_col_fast(existing, fplan["upd_ci"], uv, now_ms);
+            return ok(map("cols", [], "rows", [], "tag", "INSERT 0 1", "fastpath", true));
+        }
+        let nc = tbl.col_count();
+        let row = [];
+        let z = 0;
+        while z < nc { row.push(null); z = z + 1; }
+        let cmap = fplan["col_map"];
+        let vspecs = fplan["val_specs"];
+        let i = 0;
+        while i < len(cmap) {
+            row[cmap[i]] = fp_eval_arg(vspecs[i], params);
+            i = i + 1;
+        }
+        let _s = tbl.insert_row(row, now_ms);
+        return ok(map("cols", [], "rows", [], "tag", "INSERT 0 1", "fastpath", true));
+    }
+
+    return err(sqlerr.sql_err(sqlerr.ERR_INTERNAL, "unknown fastpath opcode"));
+}
+
+// Zero-allocation scalar PK lookup (direct Robin-Hood probe on TableStore).
+public fn execute_fastpath_scalar_get(fplan, pk_int: int, now_ms: int) -> int {
+    let tbl = fplan["table"];
+    let slot = tbl.pk_lookup_slot(pk_int, now_ms);
+    if slot < 0 { return -1; }
+    let ci = fplan["proj_idxs"][0];
+    return tbl.row_at(slot)[ci];
+}
+
+// Zero-allocation scalar PK counter increment.
+public fn execute_fastpath_scalar_incr(fplan, pk_int: int, delta: int, now_ms: int) -> int {
+    let tbl = fplan["table"];
+    let slot = tbl.pk_lookup_slot(pk_int, now_ms);
+    if slot < 0 { return -1; }
+    let tci = fplan["target_ci"];
+    let nv = tbl.row_at(slot)[tci] + (delta * fplan["sign"]);
+    tbl.update_col_fast(slot, tci, nv, now_ms);
+    return nv;
+}

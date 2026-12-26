@@ -69,12 +69,19 @@ python tools/run_phase1_soak.py
 
 ```text
 src/
-├── main.matrix          # CLI entrypoint (version, status, help)
+├── main.matrix          # CLI entrypoint (version, status, serve, verify, help)
 ├── platform/            # Sole OS/I/O boundary (mod, host, yamos stub)
 ├── memtier/             # Flat typed MemTable, ping-pong VarSlab, TTL wheel, LRU, atomics
 ├── index/               # Robin-Hood hash index & composite slot-based B+Tree
 ├── txn/                 # MVCC manager, sharded engine, 2PC coordinator
-└── ...                  # Stubs ready for Phases 2–8 (storage, wire, sql, plan, etc.)
+├── storage/             # Group-commit WAL, 16 KiB/2 MiB segments, Bloom, PageCache, MANIFEST, verify
+├── sql/                 # Lexer, parser, AST, types, uuidv7, SQLSTATE errors
+├── catalog/             # TableStore, pg_catalog, information_schema, ys_* views
+├── fastpath/            # 0-planner prepared PK micro-op compiler & executor
+├── plan/                # Cost-based planner, plan cache, EXPLAIN
+├── exec/                # QueryBudget (ArenaSlice/timeouts/work_mem) & batch executor
+├── wire/                # pgwire v3 framing (1 MiB cap) & TCP server
+└── ...                  # Stubs ready for Phases 4–8 (console, auth, crypto, audit, repl, backup, ops)
 tests/                   # Differential suites (tree / vm / AOT)
 benchmarks/              # Phase 0 spikes (S1–S3) & Phase 1 50M-op soak
 docs/adr/                # Architecture decision records (ADR-001 through ADR-004)
@@ -85,7 +92,7 @@ tools/                   # Boundary linter & external RSS soak monitor
 
 ## Progress & Measured Benchmarks
 
-**Status:** Phases **0–1** complete and gated · Phases **2–8** planned (see [implementation_plan.html](implementation_plan.html)).
+**Status:** Phases **0–2** complete and gated · Phase **3** implemented (`p3-t1`–`p3-t8` & `p3-g2` PASS; `p3-g1` awaits external `psql`/`psycopg`/`pgx`/`pg`/JDBC binaries) · Phases **4–8** planned (see [implementation_plan.html](implementation_plan.html)).
 
 | Suite | Key Measured Result |
 | :--- | :--- |
@@ -93,13 +100,15 @@ tools/                   # Boundary linter & external RSS soak monitor
 | **Spike S2** — Group-commit WAL (`160 B` + `crc32c`) | `file_fsync`: `360` (`b1`) → **`196,332 commits/s`** (`b256`, **`545.4x`**) · `crc_verify=OK` |
 | **Spike S3** — Cold-page `deflate` (`16 KiB` pages) | JSON: `204 B` (`80.3x`, **`663.5 MB/s`** decomp) · Random: `SKIP_RAW` · `1 MiB` chunks (`< 16 MiB` limit) |
 | **Phase 1 Soak** — `50M` ops (`4` shards, `MODE_CACHE`) | **`380,802 ops/s`** · `4.88M` LRU evictions · `1,016` slab compactions · `0` GC pauses · **`-0.05 MiB` RSS drift** (`14.62 MiB` peak) |
+| **Phase 2 Kill-9 Crash & Verify** | `wal_storm`, `checkpoint_storm`, `compact_storm`: **`0` lost `STRICT` txns** (`0–6 ms` replay) · cold lookup = exact **`1 × 16 KiB`** page · bit-flips caught by `ysbased verify` |
+| **Phase 3 FastPath vs Full SQL** | Full SQL: `10,742 ops/s` (`p50 93.8 us`) · **FastPath: `547,511 ops/s` (`p50 1.9 us`)** → **`49.0x` lower p50, `51.0x` higher throughput** |
 
 ### Roadmap
 
 - [x] **Phase 0** — Bootstrap, `src/platform/` adapter, boundary linter, spikes S1–S4
 - [x] **Phase 1** — Zero-GC `MemTable`/`VarSlab`, Robin-Hood & B+Tree indexes, TTL/LRU/atomics, MVCC, shards, 2PC
-- [ ] **Phase 2** — Group-commit WAL, `16 KiB` / `2 MiB` paged segments, Bloom filters, crash recovery
-- [ ] **Phase 3** — `pgwire v3`, 0-planner fast-path, core relational SQL
+- [x] **Phase 2** — Group-commit WAL, `16 KiB` / `2 MiB` paged segments, Bloom filters, `PageCache`, `MANIFEST`, crash recovery & `ysbased verify`
+- [~] **Phase 3** — `pgwire v3`, 0-planner FastPath (`49x` p50), SQL v1.0, Catalog, Planner & Budgets *(external drivers `psql`/`psycopg`/`pgx`/`pg`/JDBC pending install)*
 - [ ] **Phase 4** — YSBASE Console UI (strictly over `pgwire v3`)
 - [ ] **Phase 5** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, encryption, audit chain
 - [ ] **Phase 6** — Replication, fencing, backup, PITR

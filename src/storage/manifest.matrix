@@ -1,0 +1,190 @@
+// src/storage/manifest.matrix
+// Dual-slot CRC32C manifest (<data_dir>/MANIFEST, exact 8,192 bytes = 2 x 4,096 B).
+// Writes alternate between slot 0 (even generation) and slot 1 (odd generation)
+// so a crash or bit-flip in the newest slot always preserves the previous valid slot.
+
+import "platform/mod" as platform;
+
+public let MANIFEST_MAGIC = 1498631494; // 0x59534D46 ("YSMF")
+public let MANIFEST_VERSION = 1;
+public let MANIFEST_SLOT_SIZE = 4096;
+public let MANIFEST_FILE_SIZE = 8192;
+public let MANIFEST_MAX_SEGS = 500;
+
+public fn manifest_path(data_dir: string) -> string {
+    return data_dir + "/MANIFEST";
+}
+
+public fn manifest_make_state(generation: int, checkpoint_lsn: int, fencing_epoch: int, commit_seq: int, wal_seq: int, next_seg_id: int, active_segs) {
+    return map(
+        "generation", generation,
+        "checkpoint_lsn", checkpoint_lsn,
+        "fencing_epoch", fencing_epoch,
+        "commit_seq", commit_seq,
+        "wal_seq", wal_seq,
+        "next_seg_id", next_seg_id,
+        "active_seg_ids", active_segs
+    );
+}
+
+fn mf_encode_slot(buf, state) {
+    let segs = state["active_seg_ids"];
+    let sc = len(segs);
+    if sc > MANIFEST_MAX_SEGS {
+        return err("manifest_too_many_segments");
+    }
+    buf.fill(0, 0, MANIFEST_SLOT_SIZE);
+    buf.write_u32_le(0, MANIFEST_MAGIC);
+    buf.write_u32_le(4, MANIFEST_VERSION);
+    buf.write_i64_le(8, state["generation"]);
+    buf.write_i64_le(16, state["checkpoint_lsn"]);
+    buf.write_i64_le(24, state["fencing_epoch"]);
+    buf.write_i64_le(32, state["commit_seq"]);
+    buf.write_i64_le(40, state["wal_seq"]);
+    buf.write_u32_le(48, sc);
+    buf.write_u32_le(52, state["next_seg_id"]);
+    let i = 0;
+    while i < sc {
+        buf.write_i64_le(56 + i * 8, segs[i]);
+        i = i + 1;
+    }
+    let crc = platform.crc32c(buf, 0, MANIFEST_SLOT_SIZE - 4);
+    buf.write_u32_le(MANIFEST_SLOT_SIZE - 4, crc);
+    return ok(true);
+}
+
+fn mf_decode_slot(buf) {
+    let magic = buf.read_u32_le(0);
+    if magic != MANIFEST_MAGIC {
+        return err("manifest_bad_magic");
+    }
+    let ver = buf.read_u32_le(4);
+    if ver != MANIFEST_VERSION {
+        return err("manifest_bad_version");
+    }
+    let stored = buf.read_u32_le(MANIFEST_SLOT_SIZE - 4);
+    let calc = platform.crc32c(buf, 0, MANIFEST_SLOT_SIZE - 4);
+    if stored != calc {
+        return err("manifest_crc_mismatch");
+    }
+    let sc = buf.read_u32_le(48);
+    if sc < 0 or sc > MANIFEST_MAX_SEGS {
+        return err("manifest_bad_seg_count");
+    }
+    let segs: list<int> = [];
+    let i = 0;
+    while i < sc {
+        segs.push(buf.read_i64_le(56 + i * 8));
+        i = i + 1;
+    }
+    return ok(map(
+        "generation", buf.read_i64_le(8),
+        "checkpoint_lsn", buf.read_i64_le(16),
+        "fencing_epoch", buf.read_i64_le(24),
+        "commit_seq", buf.read_i64_le(32),
+        "wal_seq", buf.read_i64_le(40),
+        "next_seg_id", buf.read_u32_le(52),
+        "active_seg_ids", segs
+    ));
+}
+
+public fn manifest_write(data_dir: string, state) {
+    let mpath = manifest_path(data_dir);
+    let slot_buf = platform.alloc_iobuf(MANIFEST_SLOT_SIZE);
+    let enc = mf_encode_slot(slot_buf, state);
+    if enc.is_err() {
+        return enc;
+    }
+    let mode = "r+";
+    let is_new = not platform.file_exists(mpath);
+    if is_new {
+        mode = "w+";
+    }
+    let fr = platform.file_open(mpath, mode);
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+    if is_new {
+        let _tr = platform.file_truncate(fd, MANIFEST_FILE_SIZE);
+    }
+    let slot_idx = state["generation"] & 1;
+    let off = slot_idx * MANIFEST_SLOT_SIZE;
+    let wr = platform.file_pwrite(fd, off, slot_buf, 0, MANIFEST_SLOT_SIZE);
+    if wr.is_err() or wr.unwrap() != MANIFEST_SLOT_SIZE {
+        let _c = platform.file_close(fd);
+        return err("manifest_write_failed");
+    }
+    let fl = platform.file_flush(fd);
+    if fl.is_err() {
+        let _c = platform.file_close(fd);
+        return fl;
+    }
+    let fs = platform.file_fdatasync(fd);
+    if fs.is_err() {
+        let _c = platform.file_close(fd);
+        return fs;
+    }
+    let _c = platform.file_close(fd);
+    let _df = platform.dir_fsync(data_dir);
+    return ok(slot_idx);
+}
+
+public fn manifest_load(data_dir: string) {
+    let mpath = manifest_path(data_dir);
+    if not platform.file_exists(mpath) {
+        return err("manifest_missing");
+    }
+    let fr = platform.file_open(mpath, "r");
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+    let s0_buf = platform.alloc_iobuf(MANIFEST_SLOT_SIZE);
+    let s1_buf = platform.alloc_iobuf(MANIFEST_SLOT_SIZE);
+    let r0 = platform.file_pread(fd, 0, s0_buf, 0, MANIFEST_SLOT_SIZE);
+    let r1 = platform.file_pread(fd, MANIFEST_SLOT_SIZE, s1_buf, 0, MANIFEST_SLOT_SIZE);
+    let _c = platform.file_close(fd);
+
+    let s0_ok = false;
+    let s1_ok = false;
+    let s0 = null;
+    let s1 = null;
+    let s0_gen = -1;
+    let s1_gen = -1;
+
+    if r0.is_ok() and r0.unwrap() == MANIFEST_SLOT_SIZE {
+        let d0 = mf_decode_slot(s0_buf);
+        if d0.is_ok() {
+            s0_ok = true;
+            s0 = d0.unwrap();
+            s0_gen = s0["generation"];
+        }
+    }
+    if r1.is_ok() and r1.unwrap() == MANIFEST_SLOT_SIZE {
+        let d1 = mf_decode_slot(s1_buf);
+        if d1.is_ok() {
+            s1_ok = true;
+            s1 = d1.unwrap();
+            s1_gen = s1["generation"];
+        }
+    }
+
+    if (not s0_ok) and (not s1_ok) {
+        return err("manifest_corrupt");
+    }
+    let active = s0;
+    let active_slot = 0;
+    if s1_ok and ((not s0_ok) or s1_gen >= s0_gen) {
+        active = s1;
+        active_slot = 1;
+    }
+    return ok(map(
+        "active", active,
+        "slot0_ok", s0_ok,
+        "slot1_ok", s1_ok,
+        "slot0_gen", s0_gen,
+        "slot1_gen", s1_gen,
+        "active_slot", active_slot
+    ));
+}

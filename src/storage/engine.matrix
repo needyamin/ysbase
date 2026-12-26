@@ -1,0 +1,747 @@
+// src/storage/engine.matrix
+// Durable storage engine integrating:
+//   - STRICT (sync WAL fdatasync before commit ack, RPO 0)
+//   - TURBO  (group-async WAL flush every turbo_flush_ms, default 2 ms)
+//   - CACHE  (UNLOGGED RAM-only, zero WAL writes)
+//   - 2 MiB / 16 KiB immutable segments with Bloom + bounded LRU PageCache
+//   - Dual-slot CRC32C MANIFEST
+//   - Crash-safe checkpointing & I/O-budgeted MVCC compaction
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/wal" as wal;
+import "storage/bloom" as bloom;
+import "storage/segment" as seg;
+import "storage/manifest" as mf;
+
+fn se_copy_list_int(xs) -> list<int> {
+    let out: list<int> = [];
+    let i = 0;
+    while i < len(xs) {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+public class StorageEngine {
+    private let _data_dir: string;
+    private let _mode: int;
+    private let _turbo_flush_ms: int;
+    private let _wal;
+    private let _manifest_state;
+    private let _page_cache;
+    private let _readers;
+    private let _dirty_rows;
+    private let _hot_index;
+    private let _commit_seq: int;
+    private let _tx_id: int;
+    private let _last_replay_ms: int;
+    private let _replayed_records: int;
+    private let _truncated_tail: bool;
+    private let _wal_writes: int;
+
+    fn new(data_dir: string, mode: int, turbo_flush_ms: int, page_cache_frames: int, wal_writer, mstate, readers, dirty_rows, hot_index, commit_seq: int, replay_ms: int, replayed_n: int, was_trunc: bool) {
+        self._data_dir = data_dir;
+        self._mode = mode;
+        self._turbo_flush_ms = turbo_flush_ms;
+        self._wal = wal_writer;
+        self._manifest_state = mstate;
+        self._page_cache = bloom.page_cache_new(page_cache_frames);
+        self._readers = readers;
+        self._dirty_rows = dirty_rows;
+        self._hot_index = hot_index;
+        self._commit_seq = commit_seq;
+        self._tx_id = 1;
+        self._last_replay_ms = replay_ms;
+        self._replayed_records = replayed_n;
+        self._truncated_tail = was_trunc;
+        self._wal_writes = 0;
+    }
+
+    public fn data_dir(self) -> string { return self._data_dir; }
+    public fn mode(self) -> int { return self._mode; }
+    public fn commit_seq(self) -> int { return self._commit_seq; }
+    public fn last_replay_ms(self) -> int { return self._last_replay_ms; }
+    public fn replayed_records(self) -> int { return self._replayed_records; }
+    public fn truncated_tail(self) -> bool { return self._truncated_tail; }
+    public fn wal_writes(self) -> int { return self._wal_writes; }
+    public fn wal_sync_count(self) -> int { return self._wal.sync_count(); }
+    public fn wal_synced_lsn(self) -> int { return self._wal.synced_lsn(); }
+    public fn wal_pending(self) -> int { return self._wal.pending_records(); }
+    public fn page_cache(self) { return self._page_cache; }
+    public fn manifest_state(self) { return self._manifest_state; }
+    public fn active_segment_count(self) -> int { return len(self._readers); }
+
+    public fn reader(self, idx: int) {
+        return self._readers[idx];
+    }
+
+    public fn reset_io_counters(self) {
+        self._page_cache.reset_counters();
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            rd.reset_counters();
+            i = i + 1;
+        }
+    }
+
+    public fn total_disk_reads(self) -> int {
+        let tot = 0;
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            tot = tot + rd.disk_reads();
+            i = i + 1;
+        }
+        return tot;
+    }
+
+    public fn total_disk_bytes_read(self) -> int {
+        let tot = 0;
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            tot = tot + rd.disk_bytes_read();
+            i = i + 1;
+        }
+        return tot;
+    }
+
+    public fn total_bloom_skips(self) -> int {
+        let tot = 0;
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            tot = tot + rd.bloom_skips();
+            i = i + 1;
+        }
+        return tot;
+    }
+
+    fn _apply_hot_row(self, row) {
+        let pk = row["pk"];
+        let key = string(pk);
+        if self._hot_index.has(key) {
+            let prev = self._hot_index[key];
+            if prev["xmax"] == 0 {
+                prev.set("xmax", row["xmin"]);
+            }
+        }
+        self._dirty_rows.push(row);
+        self._hot_index.set(key, row);
+    }
+
+    public fn flush_turbo_if_due(self, now_ms: int) {
+        if self._mode != shard.MODE_TURBO {
+            return ok(self._wal.synced_lsn());
+        }
+        if self._wal.pending_records() == 0 {
+            return ok(self._wal.synced_lsn());
+        }
+        if now_ms - self._wal.last_flush_ms() >= self._turbo_flush_ms {
+            return self._wal.flush_and_sync_at(false, now_ms);
+        }
+        return ok(self._wal.synced_lsn());
+    }
+
+    public fn flush_turbo_now(self, now_ms: int) {
+        if self._wal.pending_records() == 0 {
+            return ok(self._wal.synced_lsn());
+        }
+        return self._wal.flush_and_sync_at(false, now_ms);
+    }
+
+    public fn put(self, pk: int, int_v0: int, k2: int, var_u64: int, now_ms: int) {
+        let cseq = self._commit_seq + 1;
+        let tx = self._tx_id;
+        let lsn = 0;
+
+        if self._mode != shard.MODE_CACHE {
+            let _l1 = self._wal.append_put(cseq, pk, int_v0, k2, var_u64);
+            lsn = self._wal.append_commit(cseq, tx);
+            self._wal_writes = self._wal_writes + 2;
+            if self._mode == shard.MODE_STRICT {
+                let sr = self._wal.flush_and_sync_at(false, now_ms);
+                if sr.is_err() {
+                    return sr;
+                }
+            } else {
+                let fr = self.flush_turbo_if_due(now_ms);
+                if fr.is_err() {
+                    return fr;
+                }
+            }
+        }
+
+        self._commit_seq = cseq;
+        self._tx_id = tx + 1;
+        let row = map(
+            "pk", pk,
+            "xmin", cseq,
+            "xmax", 0,
+            "int_v0", int_v0,
+            "k2", k2,
+            "var_u64", var_u64
+        );
+        self._apply_hot_row(row);
+        return ok(lsn);
+    }
+
+    // Group-commits a batch of puts under a single WAL fdatasync (STRICT RPO 0).
+    // Each item is map("pk", ..., "int_v0", ..., "k2", ..., "var_u64", ...).
+    public fn put_batch_strict(self, items, now_ms: int) {
+        if len(items) == 0 {
+            return ok(self._wal.synced_lsn());
+        }
+        let base_cseq = self._commit_seq;
+        let last_lsn = 0;
+        let i = 0;
+        if self._mode != shard.MODE_CACHE {
+            while i < len(items) {
+                let it = items[i];
+                let cseq = base_cseq + i + 1;
+                let _l1 = self._wal.append_put(cseq, it["pk"], it["int_v0"], it["k2"], it["var_u64"]);
+                last_lsn = self._wal.append_commit(cseq, self._tx_id + i);
+                self._wal_writes = self._wal_writes + 2;
+                i = i + 1;
+            }
+            let sr = self._wal.flush_and_sync_at(false, now_ms);
+            if sr.is_err() {
+                return sr;
+            }
+        }
+        i = 0;
+        while i < len(items) {
+            let it = items[i];
+            let cseq = base_cseq + i + 1;
+            self._apply_hot_row(map(
+                "pk", it["pk"],
+                "xmin", cseq,
+                "xmax", 0,
+                "int_v0", it["int_v0"],
+                "k2", it["k2"],
+                "var_u64", it["var_u64"]
+            ));
+            i = i + 1;
+        }
+        self._commit_seq = base_cseq + len(items);
+        self._tx_id = self._tx_id + len(items);
+        return ok(last_lsn);
+    }
+
+    public fn delete(self, pk: int, now_ms: int) {
+        let cseq = self._commit_seq + 1;
+        let tx = self._tx_id;
+        let lsn = 0;
+
+        if self._mode != shard.MODE_CACHE {
+            let _l1 = self._wal.append_delete(cseq, pk);
+            lsn = self._wal.append_commit(cseq, tx);
+            self._wal_writes = self._wal_writes + 2;
+            if self._mode == shard.MODE_STRICT {
+                let sr = self._wal.flush_and_sync_at(false, now_ms);
+                if sr.is_err() {
+                    return sr;
+                }
+            } else {
+                let fr = self.flush_turbo_if_due(now_ms);
+                if fr.is_err() {
+                    return fr;
+                }
+            }
+        }
+
+        self._commit_seq = cseq;
+        self._tx_id = tx + 1;
+        let key = string(pk);
+        if self._hot_index.has(key) {
+            let prev = self._hot_index[key];
+            if prev["xmax"] == 0 {
+                prev.set("xmax", cseq);
+            }
+        }
+        // Record tombstone row (xmax == xmin marks a committed delete at xmin).
+        let tomb = map("pk", pk, "xmin", cseq, "xmax", cseq, "int_v0", 0, "k2", 0, "var_u64", 0);
+        self._dirty_rows.push(tomb);
+        self._hot_index.set(key, tomb);
+        return ok(lsn);
+    }
+
+    public fn get(self, pk: int, snap_seq: int) {
+        let use_snap = snap_seq;
+        if use_snap <= 0 {
+            use_snap = self._commit_seq;
+        }
+        // 1. Check in-memory dirty version chain (newest first)
+        let key = string(pk);
+        if self._hot_index.has(key) {
+            let h = self._hot_index[key];
+            let h_xmin = h["xmin"];
+            let h_xmax = h["xmax"];
+            // Tombstone (xmin == xmax) hides older segment rows if <= snap_seq
+            if h_xmin == h_xmax and h_xmin <= use_snap {
+                return ok(null);
+            }
+            if h_xmin <= use_snap and (h_xmax == 0 or h_xmax > use_snap) {
+                return ok(h);
+            }
+            // Snapshot is older than head -> scan dirty_rows newest-to-oldest
+            let di = len(self._dirty_rows) - 1;
+            while di >= 0 {
+                let r = self._dirty_rows[di];
+                if r["pk"] == pk {
+                    let rxn = r["xmin"];
+                    let rxx = r["xmax"];
+                    if rxn == rxx and rxn <= use_snap {
+                        return ok(null);
+                    }
+                    if rxn <= use_snap and (rxx == 0 or rxx > use_snap) {
+                        return ok(r);
+                    }
+                }
+                di = di - 1;
+            }
+        }
+        // 2. Search immutable segments newest-to-oldest via Bloom + fence + 16 KiB PageCache
+        let i = len(self._readers) - 1;
+        while i >= 0 {
+            let rd = self._readers[i];
+            let lr = rd.lookup_pk(pk, use_snap, self._page_cache);
+            if lr.is_err() {
+                return lr;
+            }
+            let val = lr.unwrap();
+            if val != null {
+                if val["xmin"] == val["xmax"] {
+                    return ok(null);
+                }
+                return ok(val);
+            }
+            i = i - 1;
+        }
+        return ok(null);
+    }
+
+    // Crash-safe checkpoint:
+    //   1. Flush & sync current WAL (ckpt_lsn)
+    //   2. Write dirty rows to immutable 2 MiB / 16 KiB segment(s) + fdatasync + dir_fsync
+    //   3. Atomically write next MANIFEST generation into alternate slot + fdatasync + dir_fsync
+    //   4. Rotate WAL, open new SegmentReader(s), clear dirty rows, delete obsolete WAL
+    public fn checkpoint(self, compress_cold: bool) {
+        if self._mode == shard.MODE_CACHE {
+            return ok(map("flushed_rows", 0, "new_segs", 0));
+        }
+        let now_ms = platform.mono_ms();
+        let sync_res = self._wal.flush_and_sync_at(false, now_ms);
+        if sync_res.is_err() {
+            return sync_res;
+        }
+        let ckpt_lsn = self._wal.synced_lsn();
+        let old_wal_seq = self._manifest_state["wal_seq"];
+        let old_wal_path = self._data_dir + "/" + wal.wal_filename(old_wal_seq);
+        let new_wal_seq = old_wal_seq + 1;
+        let new_wal_path = self._data_dir + "/" + wal.wal_filename(new_wal_seq);
+
+        let next_seg_id = self._manifest_state["next_seg_id"];
+        let new_active_ids = se_copy_list_int(self._manifest_state["active_seg_ids"]);
+        let new_readers = [];
+        let flushed_rows = len(self._dirty_rows);
+        let new_seg_count = 0;
+
+        if flushed_rows > 0 {
+            let max_per_seg = seg.SEG_MAX_PAGES * seg.SEG_MAX_ROWS_PER_PAGE;
+            let pos = 0;
+            while pos < flushed_rows {
+                let batch = [];
+                let end = pos + max_per_seg;
+                if end > flushed_rows {
+                    end = flushed_rows;
+                }
+                let j = pos;
+                while j < end {
+                    batch.push(self._dirty_rows[j]);
+                    j = j + 1;
+                }
+                let sid = next_seg_id;
+                next_seg_id = next_seg_id + 1;
+                let spath = self._data_dir + "/" + seg.segment_filename(sid);
+                let wr = seg.segment_write(spath, sid, batch, compress_cold);
+                if wr.is_err() {
+                    return wr;
+                }
+                let rdr = seg.segment_open(spath);
+                if rdr.is_err() {
+                    return rdr;
+                }
+                new_active_ids.push(sid);
+                new_readers.push(rdr.unwrap());
+                new_seg_count = new_seg_count + 1;
+                pos = end;
+            }
+            let _df = platform.dir_fsync(self._data_dir);
+        }
+
+        // Write next MANIFEST generation atomically before retiring old WAL!
+        let new_gen = self._manifest_state["generation"] + 1;
+        let new_mstate = mf.manifest_make_state(
+            new_gen,
+            ckpt_lsn,
+            self._manifest_state["fencing_epoch"],
+            self._commit_seq,
+            new_wal_seq,
+            next_seg_id,
+            new_active_ids
+        );
+        let mw = mf.manifest_write(self._data_dir, new_mstate);
+        if mw.is_err() {
+            return mw;
+        }
+
+        // Rotate WAL writer to new segment starting at ckpt_lsn + 1
+        let rot = self._wal.rotate(new_wal_path, ckpt_lsn + 1, now_ms);
+        if rot.is_err() {
+            return rot;
+        }
+
+        // Commit in-memory engine state transition
+        self._manifest_state = new_mstate;
+        let ri = 0;
+        while ri < len(new_readers) {
+            self._readers.push(new_readers[ri]);
+            ri = ri + 1;
+        }
+        self._dirty_rows = [];
+        self._hot_index = map();
+
+        // Now safe to delete obsolete old WAL segment
+        if platform.file_exists(old_wal_path) {
+            let _del = platform.file_delete(old_wal_path);
+        }
+
+        return ok(map(
+            "flushed_rows", flushed_rows,
+            "new_segs", new_seg_count,
+            "manifest_gen", new_gen,
+            "checkpoint_lsn", ckpt_lsn
+        ));
+    }
+
+    // I/O-budgeted MVCC compactor reclaiming dead versions with xmax <= oldest_snap_seq.
+    public fn compact(self, oldest_snap_seq: int, max_io_bytes: int, compress_cold: bool) {
+        if len(self._readers) < 2 {
+            return ok(map("compacted_segs", 0, "dropped_rows", 0, "kept_rows", 0, "io_bytes_used", 0));
+        }
+        let budget = max_io_bytes;
+        if budget <= 0 {
+            budget = seg.SEG_MAX_SIZE * 4;
+        }
+        // Select oldest prefix of segments fitting within max_io_bytes
+        let pick_count = 0;
+        let est_io = 0;
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            let sz = rd.size_bytes();
+            if pick_count >= 2 and est_io + sz > budget {
+                break;
+            }
+            if est_io + sz > budget and pick_count > 0 {
+                break;
+            }
+            est_io = est_io + sz;
+            pick_count = pick_count + 1;
+            i = i + 1;
+        }
+        if pick_count < 2 {
+            return ok(map("compacted_segs", 0, "dropped_rows", 0, "kept_rows", 0, "io_bytes_used", 0));
+        }
+
+        let all_rows = [];
+        let old_ids: list<int> = [];
+        let io_used = 0;
+        i = 0;
+        while i < pick_count {
+            let rd = self._readers[i];
+            old_ids.push(rd.seg_id());
+            io_used = io_used + rd.size_bytes();
+            let sr = rd.scan_all_rows();
+            if sr.is_err() {
+                return sr;
+            }
+            let rlist = sr.unwrap();
+            let j = 0;
+            while j < len(rlist) {
+                all_rows.push(rlist[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+
+        // Deduplicate & drop superseded dead versions and expired tombstones
+        seg.seg_sort_rows(all_rows);
+        let kept = [];
+        let dropped = 0;
+        let k = 0;
+        while k < len(all_rows) {
+            let r = all_rows[k];
+            let rpk = r["pk"];
+            let rxn = r["xmin"];
+            let rxx = r["xmax"];
+            let is_tomb = (rxn == rxx);
+            let superseded_by_newer = false;
+            if k > 0 {
+                let prev = all_rows[k - 1];
+                if prev["pk"] == rpk and prev["xmin"] <= oldest_snap_seq {
+                    superseded_by_newer = true;
+                }
+            }
+            if superseded_by_newer {
+                dropped = dropped + 1;
+            } else if rxx > 0 and rxx <= oldest_snap_seq and not is_tomb {
+                dropped = dropped + 1;
+            } else if is_tomb and rxn <= oldest_snap_seq {
+                dropped = dropped + 1;
+            } else {
+                kept.push(r);
+            }
+            k = k + 1;
+        }
+
+        let next_seg_id = self._manifest_state["next_seg_id"];
+        let new_readers = [];
+        let new_ids: list<int> = [];
+        if len(kept) > 0 {
+            let max_per_seg = seg.SEG_MAX_PAGES * seg.SEG_MAX_ROWS_PER_PAGE;
+            let pos = 0;
+            while pos < len(kept) {
+                let batch = [];
+                let end = pos + max_per_seg;
+                if end > len(kept) {
+                    end = len(kept);
+                }
+                let bi = pos;
+                while bi < end {
+                    batch.push(kept[bi]);
+                    bi = bi + 1;
+                }
+                let sid = next_seg_id;
+                next_seg_id = next_seg_id + 1;
+                let spath = self._data_dir + "/" + seg.segment_filename(sid);
+                let wr = seg.segment_write(spath, sid, batch, compress_cold);
+                if wr.is_err() {
+                    return wr;
+                }
+                io_used = io_used + wr.unwrap()["size_bytes"];
+                let rdr = seg.segment_open(spath);
+                if rdr.is_err() {
+                    return rdr;
+                }
+                new_ids.push(sid);
+                new_readers.push(rdr.unwrap());
+                pos = end;
+            }
+            let _df = platform.dir_fsync(self._data_dir);
+        }
+
+        // Build updated active segment list preserving newer untouched segments
+        let final_ids: list<int> = [];
+        let final_readers = [];
+        let ni = 0;
+        while ni < len(new_ids) {
+            final_ids.push(new_ids[ni]);
+            final_readers.push(new_readers[ni]);
+            ni = ni + 1;
+        }
+        let ui = pick_count;
+        while ui < len(self._readers) {
+            let rd = self._readers[ui];
+            final_ids.push(rd.seg_id());
+            final_readers.push(rd);
+            ui = ui + 1;
+        }
+
+        let new_gen = self._manifest_state["generation"] + 1;
+        let new_mstate = mf.manifest_make_state(
+            new_gen,
+            self._manifest_state["checkpoint_lsn"],
+            self._manifest_state["fencing_epoch"],
+            self._commit_seq,
+            self._manifest_state["wal_seq"],
+            next_seg_id,
+            final_ids
+        );
+        let mw = mf.manifest_write(self._data_dir, new_mstate);
+        if mw.is_err() {
+            return mw;
+        }
+
+        // Close, invalidate cache, and delete replaced old segments AFTER manifest is durable
+        let old_readers = self._readers;
+        self._manifest_state = new_mstate;
+        self._readers = final_readers;
+        i = 0;
+        while i < pick_count {
+            let ord = old_readers[i];
+            let osid = ord.seg_id();
+            let opath = ord.path();
+            self._page_cache.invalidate_segment(osid);
+            let _cc = ord.close();
+            if platform.file_exists(opath) {
+                let _del = platform.file_delete(opath);
+            }
+            i = i + 1;
+        }
+
+        return ok(map(
+            "compacted_segs", pick_count,
+            "new_segs", len(new_ids),
+            "dropped_rows", dropped,
+            "kept_rows", len(kept),
+            "io_bytes_used", io_used
+        ));
+    }
+
+    public fn close(self) {
+        if self._mode == shard.MODE_TURBO and self._wal.pending_records() > 0 {
+            let _fl = self._wal.flush_and_sync(false);
+        }
+        let _wc = self._wal.close();
+        let i = 0;
+        while i < len(self._readers) {
+            let rd = self._readers[i];
+            let _rc = rd.close();
+            i = i + 1;
+        }
+        return ok(true);
+    }
+}
+
+public fn storage_engine_open(data_dir: string, mode: int, turbo_flush_ms: int, page_cache_frames: int) {
+    let t_start = platform.mono_ms();
+    if not platform.file_exists(data_dir) {
+        let mk = platform.dir_create(data_dir);
+        if mk.is_err() {
+            return mk;
+        }
+    }
+
+    let mstate = null;
+    let mpath = mf.manifest_path(data_dir);
+    if not platform.file_exists(mpath) {
+        mstate = mf.manifest_make_state(0, 0, 1, 1, 1, 1, []);
+        let mw = mf.manifest_write(data_dir, mstate);
+        if mw.is_err() {
+            return mw;
+        }
+    } else {
+        let ml = mf.manifest_load(data_dir);
+        if ml.is_err() {
+            return ml;
+        }
+        mstate = ml.unwrap()["active"];
+    }
+
+    // Open active immutable segments
+    let readers = [];
+    let seg_ids = mstate["active_seg_ids"];
+    let si = 0;
+    while si < len(seg_ids) {
+        let spath = data_dir + "/" + seg.segment_filename(seg_ids[si]);
+        let sr = seg.segment_open(spath);
+        if sr.is_err() {
+            return sr;
+        }
+        readers.push(sr.unwrap());
+        si = si + 1;
+    }
+
+    // Replay active WAL from checkpoint_lsn (recovery mode tolerates torn EOF tail)
+    let wal_seq = mstate["wal_seq"];
+    let wpath = data_dir + "/" + wal.wal_filename(wal_seq);
+    let scan_res = wal.wal_scan(wpath, false);
+    if scan_res.is_err() {
+        return scan_res;
+    }
+    let scan = scan_res.unwrap();
+    let recs = scan["records"];
+    let valid_bytes = scan["valid_bytes"];
+    let was_trunc = scan["truncated_tail"];
+
+    let commit_seq = mstate["commit_seq"];
+    let ckpt_lsn = mstate["checkpoint_lsn"];
+    let last_lsn = ckpt_lsn;
+    let dirty_rows = [];
+    let hot_index = map();
+    let replayed = 0;
+
+    // Group WAL operations by commit_seq and apply ONLY committed transactions!
+    let pending_by_cseq = map();
+    let ri = 0;
+    while ri < len(recs) {
+        let rec = recs[ri];
+        let rlsn = rec["lsn"];
+        if rlsn > last_lsn {
+            last_lsn = rlsn;
+        }
+        if rlsn > ckpt_lsn {
+            let rtype = rec["rec_type"];
+            let ckey = string(rec["commit_seq"]);
+            if rtype == wal.WAL_PUT or rtype == wal.WAL_DELETE {
+                pending_by_cseq.set(ckey, rec);
+            } else if rtype == wal.WAL_COMMIT {
+                if pending_by_cseq.has(ckey) {
+                    let op = pending_by_cseq[ckey];
+                    let op_cseq = op["commit_seq"];
+                    let row = null;
+                    if op["rec_type"] == wal.WAL_PUT {
+                        row = map(
+                            "pk", op["pk"],
+                            "xmin", op_cseq,
+                            "xmax", 0,
+                            "int_v0", op["int_v0"],
+                            "k2", op["k2"],
+                            "var_u64", op["var_u64"]
+                        );
+                    } else {
+                        row = map(
+                            "pk", op["pk"],
+                            "xmin", op_cseq,
+                            "xmax", op_cseq,
+                            "int_v0", 0,
+                            "k2", 0,
+                            "var_u64", 0
+                        );
+                    }
+                    let pk_key = string(op["pk"]);
+                    if hot_index.has(pk_key) {
+                        let prev = hot_index[pk_key];
+                        if prev["xmax"] == 0 {
+                            prev.set("xmax", op_cseq);
+                        }
+                    }
+                    dirty_rows.push(row);
+                    hot_index.set(pk_key, row);
+                    if op_cseq > commit_seq {
+                        commit_seq = op_cseq;
+                    }
+                    replayed = replayed + 1;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+
+    let now_ms = platform.mono_ms();
+    let wr = wal.wal_open_writer(wpath, last_lsn + 1, valid_bytes, now_ms);
+    if wr.is_err() {
+        return wr;
+    }
+    let replay_ms = now_ms - t_start;
+    return ok(StorageEngine(
+        data_dir, mode, turbo_flush_ms, page_cache_frames,
+        wr.unwrap(), mstate, readers, dirty_rows, hot_index,
+        commit_seq, replay_ms, replayed, was_trunc
+    ));
+}

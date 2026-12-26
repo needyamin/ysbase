@@ -1,6 +1,35 @@
 // src/sql/mod.matrix
-// YSBASE SQL lexer, recursive-descent parser, AST, SQLSTATE errors (Phase 3).
+// YSBASE SQL lexer, recursive-descent parser, AST, types & SQLSTATE errors (Phase 3).
+
+import "sql/error" as err_mod;
+import "sql/types" as types_mod;
+import "sql/lexer" as lex_mod;
+import "sql/parser" as parse_mod;
 
 public fn module_info() {
-    return map("module", "sql", "phase", 3, "status", "stub");
+    return map("module", "sql", "phase", 3, "status", "active");
+}
+
+public fn sql_err(code: string, msg: string) -> string {
+    return err_mod.sql_err(code, msg);
+}
+
+public fn parse_sql_err(raw: string) {
+    return err_mod.parse_sql_err(raw);
+}
+
+public fn uuidv7() -> string {
+    return types_mod.uuidv7();
+}
+
+public fn tokenize(sql: string) {
+    return lex_mod.tokenize(sql);
+}
+
+public fn parse_sql(sql: string) {
+    return parse_mod.parse_sql(sql);
+}
+
+public fn parse_sql_multi(sql: string) {
+    return parse_mod.parse_sql_multi(sql);
 }

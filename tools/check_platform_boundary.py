@@ -56,6 +56,7 @@ RAW_OS_NATIVES = (
     "copy_file",
     "dir_create",
     "dir_remove",
+    "list_dir",
     "tcp_listen",
     "tcp_listen_opts",
     "tcp_accept",

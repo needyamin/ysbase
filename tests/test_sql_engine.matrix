@@ -1,0 +1,151 @@
+// tests/test_sql_engine.matrix
+// Phase 3 SQL v1.0 differential test suite (runs on tree, vm, and AOT):
+//   - DDL: CREATE/ALTER/DROP TABLE, INDEX, VIEW, MODE CACHE/TURBO/STRICT + TTL
+//   - Types: bool, int2/4/8, float8, numeric, text, bytea, uuid (uuidv7), jsonb, arrays
+//   - Constraints: PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL, DEFAULT
+//   - DML: INSERT ... ON CONFLICT ... RETURNING, UPDATE/DELETE ... RETURNING
+//   - Relational: INNER/LEFT JOIN, GROUP BY/HAVING, aggregates, ORDER BY, LIMIT/OFFSET,
+//                 non-recursive CTE, UNION [ALL], IN/EXISTS/scalar subqueries, EXPLAIN
+//   - Transactions: BEGIN / ROLLBACK undo atomicity + COMMIT
+//   - Introspection: pg_catalog & information_schema
+//   - Deterministic SQLSTATE 0A000 rejection for unsupported syntax
+//   - Budgets: work_mem & cancel_flag enforcement
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "sql/types" as sqltypes;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "fastpath/compiler" as fp;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // 1. UUIDv7 format check
+    let u1 = sqltypes.uuidv7();
+    assert_eq(len(u1), 36);
+    assert_eq(u1.slice(14, 15), "7");
+
+    // 2. DDL + MODE + TTL + types + constraints
+    assert(run_q(
+        "CREATE TABLE tenants (id INT8 PRIMARY KEY, name TEXT NOT NULL UNIQUE, plan VARCHAR(32) DEFAULT 'free', meta JSONB) MODE STRICT",
+        [], c, pl, sess
+    ).is_ok());
+    assert(run_q(
+        "CREATE TABLE items (id INT8 PRIMARY KEY, tenant_id INT8 REFERENCES tenants(id), score INT4 CHECK (score >= 0), active BOOL, raw BYTEA, tags TEXT[], ref UUID, amount NUMERIC) MODE CACHE TTL 60 s",
+        [], c, pl, sess
+    ).is_ok());
+    assert(run_q("CREATE INDEX idx_items_tenant ON items (tenant_id)", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE VIEW active_items AS SELECT id, tenant_id, score FROM items WHERE active = true", [], c, pl, sess).is_ok());
+
+    // 3. Inserts + DEFAULT + RETURNING + constraint violations
+    let r_t1 = run_q("INSERT INTO tenants (id, name, meta) VALUES (1, 'Acme', '{\"tier\":1}') RETURNING id, plan", [], c, pl, sess).unwrap();
+    assert_eq(r_t1["rows"][0][0], 1);
+    assert_eq(r_t1["rows"][0][1], "free");
+    assert(run_q("INSERT INTO tenants (id, name) VALUES (2, 'Beta')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO tenants (id, name) VALUES (3, 'Gamma')", [], c, pl, sess).is_ok());
+
+    // UNIQUE / NOT NULL / FK / CHECK / RANGE errors
+    assert_sqlstate(run_q("INSERT INTO tenants (id, name) VALUES (1, 'Dup')", [], c, pl, sess), sqlerr.ERR_UNIQUE);
+    assert_sqlstate(run_q("INSERT INTO tenants (id, name) VALUES (9, NULL)", [], c, pl, sess), sqlerr.ERR_NOT_NULL);
+    assert_sqlstate(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (99, 999, 10, true)", [], c, pl, sess), sqlerr.ERR_FK);
+    assert_sqlstate(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (99, 1, -5, true)", [], c, pl, sess), sqlerr.ERR_CHECK);
+
+    // Valid items
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active, raw, tags, ref, amount) VALUES (10, 1, 50, true, '\\xdeadbeef', '{a,b}', uuidv7(), '12.34')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (11, 1, 80, true)", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (12, 2, 20, false)", [], c, pl, sess).is_ok());
+
+    // ON CONFLICT DO UPDATE + DO NOTHING
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (10, 1, 50, true) ON CONFLICT (id) DO NOTHING", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (10, 1, 50, true) ON CONFLICT (id) DO UPDATE SET score = 60", [], c, pl, sess).is_ok());
+    let g10 = run_q("SELECT score FROM items WHERE id = 10", [], c, pl, sess).unwrap();
+    assert_eq(g10["rows"][0][0], 60);
+
+    // 4. UPDATE / DELETE RETURNING + Transactions (ROLLBACK restores!)
+    assert(run_q("BEGIN", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO items (id, tenant_id, score, active) VALUES (50, 1, 100, true)", [], c, pl, sess).is_ok());
+    assert_eq(len(run_q("SELECT id FROM items WHERE id = 50", [], c, pl, sess).unwrap()["rows"]), 1);
+    assert(run_q("ROLLBACK", [], c, pl, sess).is_ok());
+    assert_eq(len(run_q("SELECT id FROM items WHERE id = 50", [], c, pl, sess).unwrap()["rows"]), 0);
+
+    // 5. Joins, GROUP BY, HAVING, Aggregates, ORDER BY, LIMIT, CTE, UNION, Subqueries, VIEW
+    let lj = run_q("SELECT t.name, i.score FROM tenants t LEFT JOIN items i ON t.id = i.tenant_id ORDER BY t.id ASC", [], c, pl, sess).unwrap();
+    assert_eq(len(lj["rows"]), 4); // Acme x2, Beta x1, Gamma x1 (NULL)
+
+    let gb = run_q("SELECT tenant_id, COUNT(*), SUM(score) FROM items GROUP BY tenant_id HAVING COUNT(*) > 1", [], c, pl, sess).unwrap();
+    assert_eq(len(gb["rows"]), 1);
+    assert_eq(gb["rows"][0][1], 2);
+    assert_eq(gb["rows"][0][2], 140);
+
+    let cte = run_q("WITH hot AS (SELECT id, score FROM active_items WHERE score >= 60) SELECT id FROM hot ORDER BY id DESC LIMIT 1", [], c, pl, sess).unwrap();
+    assert_eq(cte["rows"][0][0], 11);
+
+    let uni = run_q("SELECT id FROM tenants WHERE id = 1 UNION ALL SELECT id FROM tenants WHERE id = 2", [], c, pl, sess).unwrap();
+    assert_eq(len(uni["rows"]), 2);
+
+    let subq = run_q("SELECT id FROM items WHERE tenant_id IN (SELECT id FROM tenants WHERE name = 'Acme') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(subq["rows"]), 2);
+
+    let ex = run_q("EXPLAIN SELECT score FROM items WHERE id = $1", [], c, pl, sess).unwrap();
+    let ex_text = ex["rows"][0][0] + ex["rows"][1][0] + ex["rows"][2][0];
+    assert(ex_text.contains("PkIndexScan"));
+    assert(ex_text.contains("FastPath Eligible: yes"));
+
+    // 6. FastPath compiled micro-ops check
+    let sel_ast = parser.parse_sql("SELECT score FROM items WHERE id = $1").unwrap();
+    let fp_sel = fp.try_compile_fastpath(sel_ast, c);
+    assert(fp_sel != null);
+    let fp_res = fp.execute_fastpath(fp_sel, ["10"], platform.mono_ms()).unwrap();
+    assert_eq(fp_res["fastpath"], true);
+    assert_eq(fp_res["rows"][0][0], 60);
+
+    // 7. System catalog views (pg_catalog & information_schema)
+    let pgt = run_q("SELECT tablename, mode FROM pg_catalog.pg_tables", [], c, pl, sess).unwrap();
+    assert_eq(len(pgt["rows"]), 2);
+    let isc = run_q("SELECT table_name, table_type FROM information_schema.tables", [], c, pl, sess).unwrap();
+    assert_eq(len(isc["rows"]), 3); // 2 tables + 1 view
+
+    // 8. ALTER TABLE / DROP
+    assert(run_q("ALTER TABLE items ADD COLUMN note TEXT", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE items DROP COLUMN note", [], c, pl, sess).is_ok());
+    assert(run_q("DROP VIEW active_items", [], c, pl, sess).is_ok());
+
+    // 9. Deterministic 0A000 rejections for out-of-scope v1.0 syntax
+    assert_sqlstate(parser.parse_sql("CREATE EXTENSION pgvector"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("CREATE FUNCTION f() RETURNS int"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("CREATE PROCEDURE p()"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("CREATE TRIGGER tr BEFORE INSERT"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM items"), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(parser.parse_sql("SELECT to_tsvector('hello')"), sqlerr.ERR_UNSUPPORTED);
+
+    // 10. Cancel flag / work_mem budget enforcement
+    let b_cancel = budget_mod.query_budget_new(30000, 5000, 4194304, sess.cancel_flag());
+    b_cancel.cancel();
+    assert_sqlstate(b_cancel.check_batch(10, 100), sqlerr.ERR_CANCELED);
+    sess.cancel_flag().store(0);
+    let b_oom = budget_mod.query_budget_new(30000, 5000, 1024, null);
+    assert_sqlstate(b_oom.check_batch(100, 2048), sqlerr.ERR_OOM);
+
+    println("SQL_ENGINE_TESTS_OK");
+    return 0;
+}

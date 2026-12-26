@@ -1,0 +1,164 @@
+// src/plan/planner.matrix
+// Cost-based planner with schema-versioned plan cache, FastPath annotation,
+// PK / secondary index vs SeqScan selection, join order hint, and EXPLAIN formatting.
+
+import "fastpath/compiler" as fp;
+
+fn pl_extract_eq_col(where_expr, cname: string) {
+    if where_expr == null or where_expr["node"] != "binop" or where_expr["op"] != "=" {
+        return null;
+    }
+    let l = where_expr["left"];
+    let r = where_expr["right"];
+    if l["node"] == "col" and l["name"] == cname { return r; }
+    if r["node"] == "col" and r["name"] == cname { return l; }
+    return null;
+}
+
+public class Planner {
+    private let _cache;
+    private let _cached_ver: int;
+    private let _hits: int;
+    private let _misses: int;
+
+    fn new() {
+        self._cache = map();
+        self._cached_ver = 0;
+        self._hits = 0;
+        self._misses = 0;
+    }
+
+    public fn hits(self) -> int { return self._hits; }
+    public fn misses(self) -> int { return self._misses; }
+
+    public fn plan_stmt(self, sql_key: string, stmt, catalog) {
+        let sver = catalog.schema_version();
+        if sver != self._cached_ver {
+            self._cache = map();
+            self._cached_ver = sver;
+        }
+        if sql_key != "" and self._cache.has(sql_key) {
+            self._hits = self._hits + 1;
+            return ok(self._cache[sql_key]);
+        }
+        self._misses = self._misses + 1;
+
+        let fplan = fp.try_compile_fastpath(stmt, catalog);
+        let plan = map(
+            "stmt_kind", stmt["stmt"],
+            "scan", "None",
+            "table", "",
+            "index", "",
+            "cost", 0.1,
+            "est_rows", 1,
+            "fastpath_eligible", fplan != null,
+            "fastpath", fplan,
+            "join_order", [],
+            "lines", []
+        );
+
+        let sk = stmt["stmt"];
+        if sk == "select" {
+            let fr = stmt["from"];
+            if fr != null and fr["kind"] == "table" and fr["schema"] == "" {
+                let tname = fr["table"];
+                let tbl = catalog.get_table(tname);
+                if tbl != null {
+                    let est = tbl.live_count();
+                    plan.set("table", tname);
+                    plan.set("est_rows", est);
+                    let chose_idx = false;
+                    if tbl.pk_col_idx() >= 0 {
+                        let pk_name = tbl.cols()[tbl.pk_col_idx()]["name"];
+                        let eq_val = pl_extract_eq_col(stmt["where"], pk_name);
+                        if eq_val != null {
+                            plan.set("scan", "PkIndexScan");
+                            plan.set("index", pk_name + "_pkey");
+                            plan.set("cost", 1.0);
+                            plan.set("est_rows", 1);
+                            chose_idx = true;
+                        }
+                    }
+                    if not chose_idx and stmt["where"] != null and stmt["where"]["node"] == "binop" and stmt["where"]["op"] == "=" {
+                        let wl = stmt["where"]["left"];
+                        let wr = stmt["where"]["right"];
+                        let cname = "";
+                        if wl["node"] == "col" { cname = wl["name"]; }
+                        else if wr["node"] == "col" { cname = wr["name"]; }
+                        if cname != "" {
+                            let sidx = tbl.find_secondary_index_for_col(cname);
+                            if sidx != null {
+                                plan.set("scan", "SecondaryIndexScan");
+                                plan.set("index", sidx["name"]);
+                                plan.set("cost", float(est) * 0.1 + 2.0);
+                                chose_idx = true;
+                            }
+                        }
+                    }
+                    if not chose_idx {
+                        plan.set("scan", "SeqScan");
+                        let c = float(est);
+                        if c < 1.0 { c = 1.0; }
+                        plan.set("cost", c);
+                    }
+                    // Estimate join order (smaller build side first)
+                    let joins = stmt["joins"];
+                    if len(joins) > 0 {
+                        let jorder = [tname];
+                        let ji = 0;
+                        while ji < len(joins) {
+                            jorder.push(joins[ji]["table"]);
+                            ji = ji + 1;
+                        }
+                        plan.set("join_order", jorder);
+                    }
+                }
+            } else if fr != null and fr["schema"] != "" {
+                plan.set("scan", "SystemScan");
+                plan.set("table", fr["schema"] + "." + fr["table"]);
+                plan.set("cost", 1.0);
+            } else if fr != null and fr["kind"] == "subquery" {
+                plan.set("scan", "SubqueryScan");
+                plan.set("cost", 10.0);
+            } else {
+                plan.set("scan", "Result");
+                plan.set("cost", 0.01);
+            }
+        } else if sk == "insert" or sk == "update" or sk == "delete" {
+            plan.set("table", stmt["table"]);
+            if fplan != null {
+                plan.set("scan", "FastPathPK");
+                plan.set("cost", 0.5);
+            } else {
+                plan.set("scan", "TableMutate");
+                plan.set("cost", 5.0);
+            }
+        }
+
+        if sql_key != "" {
+            self._cache.set(sql_key, plan);
+        }
+        return ok(plan);
+    }
+
+    public fn format_explain(self, plan) -> list<string> {
+        let lines: list<string> = [];
+        let fp_flag = "no";
+        if plan["fastpath_eligible"] { fp_flag = "yes"; }
+        lines.push("Plan: " + plan["stmt_kind"] + " (cost=" + string(plan["cost"]) + " rows=" + string(plan["est_rows"]) + ")");
+        let scan_line = "  -> " + plan["scan"];
+        if plan["table"] != "" { scan_line = scan_line + " on " + plan["table"]; }
+        if plan["index"] != "" { scan_line = scan_line + " using " + plan["index"]; }
+        lines.push(scan_line);
+        let jo = plan["join_order"];
+        if len(jo) > 1 {
+            lines.push("  -> JoinOrder: " + jo.join(" -> "));
+        }
+        lines.push("  -> FastPath Eligible: " + fp_flag);
+        return lines;
+    }
+}
+
+public fn planner_new() {
+    return Planner();
+}

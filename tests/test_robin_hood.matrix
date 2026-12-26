@@ -1,0 +1,166 @@
+// tests/test_robin_hood.matrix
+// Verifies Robin-Hood open-addressed hash table + backward-shift delete +
+// off-heap IoBuf slab integrity across tree, vm, and AOT.
+
+import "platform/mod" as platform;
+
+fn mix_hash(k: int) -> int {
+    let x = k & 2147483647;
+    x = (x ^ (x >> 16)) & 2147483647;
+    x = ((x & 65535) * 40503 + (((x >> 16) & 32767) * 26543)) & 2147483647;
+    x = (x ^ (x >> 13)) & 2147483647;
+    return x;
+}
+
+fn rh_put(keys: list<int>, offs: list<int>, dists: list<int>, mask: int, key: int, off: int) -> int {
+    let idx = mix_hash(key) & mask;
+    let cur_k = key;
+    let cur_o = off;
+    let cur_d = 0;
+    while true {
+        let ek = keys[idx];
+        if ek == 0 {
+            keys[idx] = cur_k;
+            offs[idx] = cur_o;
+            dists[idx] = cur_d;
+            return 1;
+        }
+        if ek == cur_k {
+            offs[idx] = cur_o;
+            return 0;
+        }
+        let ed = dists[idx];
+        if ed < cur_d {
+            let old_o = offs[idx];
+            keys[idx] = cur_k;
+            offs[idx] = cur_o;
+            dists[idx] = cur_d;
+            cur_k = ek;
+            cur_o = old_o;
+            cur_d = ed;
+        }
+        idx = (idx + 1) & mask;
+        cur_d = cur_d + 1;
+    }
+    return 0;
+}
+
+fn rh_get(keys: list<int>, dists: list<int>, mask: int, key: int) -> int {
+    let idx = mix_hash(key) & mask;
+    let d = 0;
+    while true {
+        let ek = keys[idx];
+        if ek == 0 {
+            return -1;
+        }
+        if ek == key {
+            return idx;
+        }
+        if dists[idx] < d {
+            return -1;
+        }
+        idx = (idx + 1) & mask;
+        d = d + 1;
+    }
+    return -1;
+}
+
+fn rh_del(keys: list<int>, offs: list<int>, dists: list<int>, mask: int, key: int) -> int {
+    let idx = rh_get(keys, dists, mask, key);
+    if idx < 0 {
+        return 0;
+    }
+    while true {
+        let nxt = (idx + 1) & mask;
+        let nk = keys[nxt];
+        let nd = dists[nxt];
+        if nk == 0 or nd == 0 {
+            keys[idx] = 0;
+            offs[idx] = 0;
+            dists[idx] = 0;
+            return 1;
+        }
+        keys[idx] = nk;
+        offs[idx] = offs[nxt];
+        dists[idx] = nd - 1;
+        idx = nxt;
+    }
+    return 0;
+}
+
+fn main() -> int {
+    let cap = 2048;
+    let mask = cap - 1;
+    let n = 1024;
+    let keys: list<int> = [];
+    let offs: list<int> = [];
+    let dists: list<int> = [];
+    let i = 0;
+    while i < cap {
+        keys.push(0);
+        offs.push(0);
+        dists.push(0);
+        i = i + 1;
+    }
+    let slab = platform.alloc_iobuf(n * 16);
+
+    // Insert 1024 keys (50% load factor)
+    let k = 1;
+    while k <= n {
+        let off = (k - 1) * 16;
+        slab.write_u64_le(off, k * 100);
+        slab.write_u64_le(off + 8, k * 100 + 7);
+        assert_eq(rh_put(keys, offs, dists, mask, k, off), 1);
+        k = k + 1;
+    }
+    // Overwrite test
+    slab.write_u64_le(0, 999999);
+    assert_eq(rh_put(keys, offs, dists, mask, 1, 0), 0);
+    let s1 = rh_get(keys, dists, mask, 1);
+    assert(s1 >= 0);
+    assert_eq(slab.read_u64_le(offs[s1]), 999999);
+
+    // Restore key 1
+    slab.write_u64_le(0, 100);
+
+    // Delete all even keys
+    k = 2;
+    while k <= n {
+        assert_eq(rh_del(keys, offs, dists, mask, k), 1);
+        assert_eq(rh_del(keys, offs, dists, mask, k), 0);
+        k = k + 2;
+    }
+
+    // Verify all even keys missing and all odd keys intact
+    k = 1;
+    while k <= n {
+        let slot = rh_get(keys, dists, mask, k);
+        if (k & 1) == 0 {
+            assert_eq(slot, -1);
+        } else {
+            assert(slot >= 0);
+            assert_eq(slab.read_u64_le(offs[slot]), k * 100);
+            assert_eq(slab.read_u64_le(offs[slot] + 8), k * 100 + 7);
+        }
+        k = k + 1;
+    }
+
+    // Re-insert even keys
+    k = 2;
+    while k <= n {
+        let off = (k - 1) * 16;
+        assert_eq(rh_put(keys, offs, dists, mask, k, off), 1);
+        k = k + 2;
+    }
+    // Verify all 1024 keys intact
+    k = 1;
+    while k <= n {
+        let slot = rh_get(keys, dists, mask, k);
+        assert(slot >= 0);
+        assert_eq(slab.read_u64_le(offs[slot]), k * 100);
+        k = k + 1;
+    }
+
+    println("ROBIN_HOOD_TESTS_OK");
+    return 0;
+}

@@ -1,0 +1,229 @@
+// benchmarks/spike_s2_wal.matrix
+// Spike S2: Group-commit WAL throughput across batch sizes 1 / 16 / 64 / 256
+// with durable file_fsync (and comparative file_fdatasync pass) + per-record
+// CRC32C verification on desktop NVMe.
+//
+// WAL record format (160 bytes):
+//   [0..8]    u64 LSN (LE)
+//   [8..16]   u64 commit_seq (LE)
+//   [16..20]  u32 record_type (1 = PUT, LE)
+//   [20..24]  u32 payload_len (132, LE)
+//   [24..156] payload (132 bytes)
+//   [156..160] u32 crc32c over [0..156] (LE)
+//
+// Gate: group-commit amortizes NVMe fsync >= 10x over batch-size 1.
+
+import "platform/mod" as platform;
+
+fn fill_batch_buf(buf, batch_size: int, start_lsn: int, rec_size: int) {
+    let i = 0;
+    while i < batch_size {
+        let base = i * rec_size;
+        let lsn = start_lsn + i;
+        buf.write_u64_le(base, lsn);
+        buf.write_u64_le(base + 8, lsn);
+        buf.write_u32_le(base + 16, 1);
+        buf.write_u32_le(base + 20, 132);
+        buf.write_u64_le(base + 24, lsn * 31 + 7);
+        let crc = platform.crc32c(buf, base, rec_size - 4);
+        buf.write_u32_le(base + rec_size - 4, crc);
+        i = i + 1;
+    }
+}
+
+fn verify_wal_file(path: string, expected_records: int, rec_size: int) -> bool {
+    let fd_res = platform.file_open(path, "r");
+    if fd_res.is_err() {
+        println("verify_wal open failed: " + string(fd_res.unwrap_err()));
+        return false;
+    }
+    let fd = fd_res.unwrap();
+    let rbuf = platform.alloc_iobuf(rec_size * 256);
+    let checked = 0;
+    let file_off = 0;
+    while checked < expected_records {
+        let rem = expected_records - checked;
+        let chunk_recs = 256;
+        if rem < chunk_recs {
+            chunk_recs = rem;
+        }
+        let want_bytes = chunk_recs * rec_size;
+        let rres = platform.file_pread(fd, file_off, rbuf, 0, want_bytes);
+        if rres.is_err() or rres.unwrap() != want_bytes {
+            let _c = platform.file_close(fd);
+            println("verify_wal short read at offset " + string(file_off));
+            return false;
+        }
+        let j = 0;
+        while j < chunk_recs {
+            let base = j * rec_size;
+            let got_lsn = rbuf.read_u64_le(base);
+            let want_lsn = checked + j + 1;
+            if got_lsn != want_lsn {
+                let _c = platform.file_close(fd);
+                println("verify_wal lsn mismatch: got " + string(got_lsn) + " want " + string(want_lsn));
+                return false;
+            }
+            let got_crc = rbuf.read_u32_le(base + rec_size - 4);
+            let calc_crc = platform.crc32c(rbuf, base, rec_size - 4);
+            if got_crc != calc_crc {
+                let _c = platform.file_close(fd);
+                println("verify_wal crc32c mismatch at lsn " + string(want_lsn));
+                return false;
+            }
+            j = j + 1;
+        }
+        checked = checked + chunk_recs;
+        file_off = file_off + want_bytes;
+    }
+    let _c = platform.file_close(fd);
+    return true;
+}
+
+fn run_wal_pass(label: string, use_fdatasync: bool, batch_size: int, rounds: int, rec_size: int, buf) -> int {
+    let path = "bench_tmp/spike_s2_" + label + "_b" + string(batch_size) + ".wal";
+    let fd_res = platform.file_open(path, "w+");
+    if fd_res.is_err() {
+        println("ERROR: cannot open " + path + ": " + string(fd_res.unwrap_err()));
+        return -1;
+    }
+    let fd = fd_res.unwrap();
+    let payload_len = batch_size * rec_size;
+
+    // Warmup 5 durable flushes
+    let w = 0;
+    while w < 5 {
+        fill_batch_buf(buf, batch_size, 1, rec_size);
+        let _wr = platform.file_write(fd, buf, 0, payload_len);
+        let _fl = platform.file_flush(fd);
+        if use_fdatasync {
+            let _fs = platform.file_fdatasync(fd);
+        } else {
+            let _fs = platform.file_fsync(fd);
+        }
+        w = w + 1;
+    }
+    // Truncate back to 0 for clean measured run & exact LSN verification
+    let _tr = platform.file_truncate(fd, 0);
+    let _sk = platform.file_seek(fd, 0, 0);
+
+    let lsn = 1;
+    let t0 = platform.mono_ns();
+    let r = 0;
+    while r < rounds {
+        fill_batch_buf(buf, batch_size, lsn, rec_size);
+        let wr = platform.file_write(fd, buf, 0, payload_len);
+        if wr.is_err() {
+            println("ERROR: file_write failed: " + string(wr.unwrap_err()));
+            let _c = platform.file_close(fd);
+            return -1;
+        }
+        let fl = platform.file_flush(fd);
+        if fl.is_err() {
+            println("ERROR: file_flush failed: " + string(fl.unwrap_err()));
+            let _c = platform.file_close(fd);
+            return -1;
+        }
+        if use_fdatasync {
+            let fs = platform.file_fdatasync(fd);
+            if fs.is_err() {
+                println("ERROR: file_fdatasync failed: " + string(fs.unwrap_err()));
+                let _c = platform.file_close(fd);
+                return -1;
+            }
+        } else {
+            let fs = platform.file_fsync(fd);
+            if fs.is_err() {
+                println("ERROR: file_fsync failed: " + string(fs.unwrap_err()));
+                let _c = platform.file_close(fd);
+                return -1;
+            }
+        }
+        lsn = lsn + batch_size;
+        r = r + 1;
+    }
+    let t1 = platform.mono_ns();
+    let _c = platform.file_close(fd);
+
+    let elapsed_ns = t1 - t0;
+    let total_commits = rounds * batch_size;
+    let commits_per_sec = 0;
+    let fsyncs_per_sec = 0;
+    if elapsed_ns > 0 {
+        commits_per_sec = (total_commits * 1000000000) / elapsed_ns;
+        fsyncs_per_sec = (rounds * 1000000000) / elapsed_ns;
+    }
+    let avg_fsync_us = (elapsed_ns / rounds) / 1000;
+
+    let ok_verify = verify_wal_file(path, total_commits, rec_size);
+    let _del = platform.file_delete(path);
+    if not ok_verify {
+        println("ERROR: WAL CRC32C verification FAILED for " + path);
+        return -1;
+    }
+
+    println(
+        label + " batch=" + string(batch_size)
+        + " rounds=" + string(rounds)
+        + " total_commits=" + string(total_commits)
+        + " elapsed_ms=" + string(elapsed_ns / 1000000)
+        + " commits_per_sec=" + string(commits_per_sec)
+        + " syncs_per_sec=" + string(fsyncs_per_sec)
+        + " avg_sync_us=" + string(avg_fsync_us)
+        + " crc_verify=OK"
+    );
+    return commits_per_sec;
+}
+
+fn main() -> int {
+    let _mk = platform.dir_create("bench_tmp");
+    let rec_size = 160;
+    let rounds = 100;
+    let batch_sizes = [1, 16, 64, 256];
+    let buf = platform.alloc_iobuf(256 * rec_size);
+    // Pre-fill deterministic payload region once
+    buf.fill(88, 0, 256 * rec_size);
+
+    println("=== SPIKE S2: GROUP-COMMIT WAL DURABILITY BENCHMARK ===");
+    println("config: rec_size=" + string(rec_size) + "B rounds_per_batch=" + string(rounds) + " batches=[1,16,64,256]");
+
+    let fsync_rates: list<int> = [];
+    let fdata_rates: list<int> = [];
+
+    let i = 0;
+    while i < len(batch_sizes) {
+        let rate = run_wal_pass("fsync", false, batch_sizes[i], rounds, rec_size, buf);
+        if rate < 0 {
+            return 1;
+        }
+        fsync_rates.push(rate);
+        i = i + 1;
+    }
+
+    i = 0;
+    while i < len(batch_sizes) {
+        let rate = run_wal_pass("fdatasync", true, batch_sizes[i], rounds, rec_size, buf);
+        if rate < 0 {
+            return 1;
+        }
+        fdata_rates.push(rate);
+        i = i + 1;
+    }
+
+    let base_fsync = fsync_rates[0];
+    let b64_fsync = fsync_rates[2];
+    let b256_fsync = fsync_rates[3];
+    let speedup_64 = float(b64_fsync) / float(base_fsync);
+    let speedup_256 = float(b256_fsync) / float(base_fsync);
+    let speedup_fdata_256 = float(fdata_rates[3]) / float(fdata_rates[0]);
+
+    println("summary_fsync:     b1=" + string(base_fsync) + " b64=" + string(b64_fsync) + " (" + string(speedup_64) + "x) b256=" + string(b256_fsync) + " (" + string(speedup_256) + "x)");
+    println("summary_fdatasync: b1=" + string(fdata_rates[0]) + " b64=" + string(fdata_rates[2]) + " b256=" + string(fdata_rates[3]) + " (" + string(speedup_fdata_256) + "x)");
+
+    if speedup_256 >= 10.0 {
+        println("SPIKE_S2_GATE: PASS (fsync batch256 speedup=" + string(speedup_256) + "x >= 10x)");
+        return 0;
+    }
+    println("SPIKE_S2_GATE: FAIL (fsync batch256 speedup=" + string(speedup_256) + "x < 10x)");
+    return 1;
+}

@@ -1,0 +1,9 @@
+[package]
+name = "ysbase"
+version = "0.1.0"
+entry = "src/main.matrix"
+description = "YSBASE - Memory-first hybrid relational database engine built on Spid3r"
+spid3r = ">=1.7.5"
+
+[bin]
+ysbased = "src/main.matrix"

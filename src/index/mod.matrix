@@ -1,0 +1,17 @@
+// src/index/mod.matrix
+// YSBASE O(1) Robin-Hood hash index & ordered B+Tree indexes (Phase 1).
+
+import "index/hash" as hash_mod;
+import "index/btree" as btree_mod;
+
+public fn module_info() {
+    return map("module", "index", "phase", 1, "status", "active");
+}
+
+public fn hash_index_new(init_cap: int, max_cap: int) {
+    return hash_mod.hash_index_new(init_cap, max_cap);
+}
+
+public fn btree_index_new(is_unique: bool, max_nodes: int) {
+    return btree_mod.btree_index_new(is_unique, max_nodes);
+}

@@ -1,0 +1,165 @@
+// src/txn/coordinator.matrix
+// Deterministic 2-phase local commit coordinator for cross-shard transactions.
+// Always acquires shard locks in strictly ascending shard_id order (deadlock-free).
+
+import "txn/mvcc" as mvcc;
+
+fn co_collect_sorted_shards(ops) -> list<int> {
+    let sids: list<int> = [];
+    let i = 0;
+    while i < len(ops) {
+        let op_rec = ops[i];
+        let sid = op_rec["shard_id"];
+        let found = false;
+        let j = 0;
+        while j < len(sids) {
+            if sids[j] == sid {
+                found = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if not found {
+            sids.push(sid);
+        }
+        i = i + 1;
+    }
+    // Insertion sort ascending
+    let a = 1;
+    while a < len(sids) {
+        let key = sids[a];
+        let b = a - 1;
+        while b >= 0 and sids[b] > key {
+            sids[b + 1] = sids[b];
+            b = b - 1;
+        }
+        sids[b + 1] = key;
+        a = a + 1;
+    }
+    return sids;
+}
+
+public class TwoPhaseCoordinator {
+    private let _commits;
+    private let _aborts;
+
+    fn new() {
+        self._commits = atomic_int(0);
+        self._aborts = atomic_int(0);
+    }
+
+    public fn commits(self) -> int {
+        return self._commits.load();
+    }
+
+    public fn aborts(self) -> int {
+        return self._aborts.load();
+    }
+
+    public fn lock_shards_canonical(self, engine, sids: list<int>) {
+        let i = 0;
+        while i < len(sids) {
+            let sh = engine.shard(sids[i]);
+            sh.lock_shard();
+            i = i + 1;
+        }
+    }
+
+    public fn unlock_shards_reverse(self, engine, sids: list<int>) {
+        let i = len(sids) - 1;
+        while i >= 0 {
+            let sh = engine.shard(sids[i]);
+            sh.unlock_shard();
+            i = i - 1;
+        }
+    }
+
+    // Commits a multi-shard transaction atomically. Set fail_on_shard = -1 for
+    // normal execution, or >= 0 to inject a prepare failure on that shard.
+    public fn commit(self, engine, tx, fail_on_shard: int) {
+        let ops = tx.write_ops();
+        if len(ops) == 0 {
+            tx.set_state(mvcc.TX_COMMITTED);
+            engine.mvcc().finish_tx(tx.tx_id());
+            return ok(engine.mvcc().current_commit_seq());
+        }
+        let sids = co_collect_sorted_shards(ops);
+        self.lock_shards_canonical(engine, sids);
+
+        // Phase 1: Prepare & validate every staged write op across locked shards.
+        let fail_reason = "";
+        let i = 0;
+        while i < len(ops) {
+            let op_rec = ops[i];
+            let sid = op_rec["shard_id"];
+            if fail_on_shard >= 0 and sid == fail_on_shard {
+                fail_reason = "injected_prepare_failure_shard_" + string(sid);
+                break;
+            }
+            let sh = engine.shard(sid);
+            if not sh.validate_prepare_op(op_rec) {
+                fail_reason = "prepare_validation_failed_shard_" + string(sid);
+                break;
+            }
+            i = i + 1;
+        }
+
+        if fail_reason != "" {
+            // Abort: roll back every staged op in reverse order on locked shards.
+            let r = len(ops) - 1;
+            while r >= 0 {
+                let op_rec = ops[r];
+                let sh = engine.shard(op_rec["shard_id"]);
+                sh.apply_rollback_op(op_rec);
+                r = r - 1;
+            }
+            tx.set_state(mvcc.TX_ABORTED);
+            engine.mvcc().finish_tx(tx.tx_id());
+            self.unlock_shards_reverse(engine, sids);
+            let _a = self._aborts.fetch_add(1);
+            return err(fail_reason);
+        }
+
+        // Phase 2: Allocate one commit_seq and commit every op atomically.
+        tx.set_state(mvcc.TX_PREPARED);
+        let cseq = engine.mvcc().allocate_commit_seq();
+        i = 0;
+        while i < len(ops) {
+            let op_rec = ops[i];
+            let sh = engine.shard(op_rec["shard_id"]);
+            sh.apply_commit_op(op_rec, cseq);
+            i = i + 1;
+        }
+        tx.set_state(mvcc.TX_COMMITTED);
+        engine.mvcc().finish_tx(tx.tx_id());
+        self.unlock_shards_reverse(engine, sids);
+        let _c = self._commits.fetch_add(1);
+        return ok(cseq);
+    }
+
+    public fn rollback(self, engine, tx) {
+        let ops = tx.write_ops();
+        if len(ops) == 0 {
+            tx.set_state(mvcc.TX_ABORTED);
+            engine.mvcc().finish_tx(tx.tx_id());
+            return;
+        }
+        let sids = co_collect_sorted_shards(ops);
+        self.lock_shards_canonical(engine, sids);
+        let r = len(ops) - 1;
+        while r >= 0 {
+            let op_rec = ops[r];
+            let sh = engine.shard(op_rec["shard_id"]);
+            sh.apply_rollback_op(op_rec);
+            r = r - 1;
+        }
+        tx.set_state(mvcc.TX_ABORTED);
+        engine.mvcc().finish_tx(tx.tx_id());
+        self.unlock_shards_reverse(engine, sids);
+        let _a = self._aborts.fetch_add(1);
+    }
+}
+
+public fn coordinator_new() {
+    return TwoPhaseCoordinator();
+}

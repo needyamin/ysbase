@@ -1,0 +1,11 @@
+build/
+bench_tmp/
+*.exe
+*.obj
+*.o
+*.pdb
+*.tmp
+*.wal
+*.seg
+__pycache__/
+*.pyc

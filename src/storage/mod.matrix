@@ -1,0 +1,6 @@
+// src/storage/mod.matrix
+// YSBASE group-commit WAL, 2 MiB / 16 KiB paged segments, Bloom, manifest (Phase 2).
+
+public fn module_info() {
+    return map("module", "storage", "phase", 2, "status", "stub");
+}

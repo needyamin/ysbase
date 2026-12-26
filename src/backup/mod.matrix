@@ -1,0 +1,6 @@
+// src/backup/mod.matrix
+// YSBASE full/incremental segment backup, WAL archive, PITR, verify (Phase 6).
+
+public fn module_info() {
+    return map("module", "backup", "phase", 6, "status", "stub");
+}

@@ -1,0 +1,169 @@
+// src/txn/mvcc.matrix
+// u64 commit_seq MVCC snapshots, visibility rules, READ COMMITTED and
+// REPEATABLE READ isolation, and oldest active snapshot tracking.
+
+public let ISO_READ_COMMITTED = 1;
+public let ISO_REPEATABLE_READ = 2;
+
+public let TX_ACTIVE = 1;
+public let TX_PREPARED = 2;
+public let TX_COMMITTED = 3;
+public let TX_ABORTED = 4;
+
+// Visibility rule using signed xmin/xmax convention:
+//   xmin > 0 : committed at commit_seq = xmin
+//   xmin < 0 : uncommitted write belonging to tx_id = -xmin
+//   xmax == 0: not deleted/superseded
+//   xmax > 0 : deleted/superseded at commit_seq = xmax
+//   xmax < 0 : uncommitted delete/update belonging to tx_id = -xmax
+public fn mv_is_visible(xmin: int, xmax: int, tx_id: int, snap_seq: int) -> bool {
+    let neg_tx = 0 - tx_id;
+    // Check creation visibility
+    if xmin < 0 {
+        if xmin != neg_tx {
+            return false;
+        }
+        // Own uncommitted insert is visible unless deleted by self
+        if xmax == neg_tx {
+            return false;
+        }
+        return true;
+    }
+    if xmin == 0 or xmin > snap_seq {
+        return false;
+    }
+    // Check deletion visibility
+    if xmax == 0 {
+        return true;
+    }
+    if xmax < 0 {
+        if xmax == neg_tx {
+            return false;
+        }
+        // Another uncommitted delete/update has not committed yet
+        return true;
+    }
+    return xmax > snap_seq;
+}
+
+public class Txn {
+    private let _tx_id: int;
+    private let _isolation: int;
+    private let _start_seq: int;
+    private let _state: int;
+    private let _write_ops;
+
+    fn new(tx_id: int, isolation: int, start_seq: int) {
+        self._tx_id = tx_id;
+        self._isolation = isolation;
+        self._start_seq = start_seq;
+        self._state = TX_ACTIVE;
+        self._write_ops = [];
+    }
+
+    public fn tx_id(self) -> int {
+        return self._tx_id;
+    }
+
+    public fn isolation(self) -> int {
+        return self._isolation;
+    }
+
+    public fn start_seq(self) -> int {
+        return self._start_seq;
+    }
+
+    public fn state(self) -> int {
+        return self._state;
+    }
+
+    public fn set_state(self, st: int) {
+        self._state = st;
+    }
+
+    public fn add_write_op(self, op_rec) {
+        self._write_ops.push(op_rec);
+    }
+
+    public fn write_ops(self) {
+        return self._write_ops;
+    }
+
+    public fn write_count(self) -> int {
+        return len(self._write_ops);
+    }
+}
+
+public class MvccManager {
+    private let _commit_seq;
+    private let _next_tx_id;
+    private let _active_mu;
+
+    fn new() {
+        self._commit_seq = atomic_int(1);
+        self._next_tx_id = atomic_int(1);
+        self._active_mu = mutex(map());
+    }
+
+    public fn current_commit_seq(self) -> int {
+        return self._commit_seq.load();
+    }
+
+    public fn allocate_commit_seq(self) -> int {
+        return self._commit_seq.fetch_add(1) + 1;
+    }
+
+    public fn begin(self, isolation: int) {
+        let tx_id = self._next_tx_id.fetch_add(1);
+        let start_seq = self._commit_seq.load();
+        let act = self._active_mu.lock();
+        act.set(string(tx_id), start_seq);
+        self._active_mu.unlock();
+        return Txn(tx_id, isolation, start_seq);
+    }
+
+    public fn finish_tx(self, tx_id: int) {
+        let key = string(tx_id);
+        let act = self._active_mu.lock();
+        let rebuilt = map();
+        for k in act.keys() {
+            if k != key {
+                rebuilt.set(k, act[k]);
+            }
+        }
+        self._active_mu.set(rebuilt);
+        self._active_mu.unlock();
+    }
+
+    public fn active_count(self) -> int {
+        let act = self._active_mu.lock();
+        let n = len(act);
+        self._active_mu.unlock();
+        return n;
+    }
+
+    public fn oldest_active_snapshot(self) -> int {
+        let cur = self._commit_seq.load();
+        let act = self._active_mu.lock();
+        let oldest = cur;
+        for k in act.keys() {
+            let s = act[k];
+            if s < oldest {
+                oldest = s;
+            }
+        }
+        self._active_mu.unlock();
+        return oldest;
+    }
+
+    public fn effective_read_seq(self, tx) -> int {
+        if tx.isolation() == ISO_REPEATABLE_READ {
+            return tx.start_seq();
+        }
+        return self._commit_seq.load();
+    }
+}
+
+public fn mvcc_manager_new() {
+    return MvccManager();
+}

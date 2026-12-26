@@ -1,0 +1,6 @@
+// src/wire/mod.matrix
+// YSBASE pgwire v3 multiplexer & framing (Phase 3).
+
+public fn module_info() {
+    return map("module", "wire", "phase", 3, "status", "stub");
+}

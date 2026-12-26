@@ -1,0 +1,29 @@
+// src/memtier/mod.matrix
+// YSBASE memory-first flat typed columns, IoBuf varlen slab, TTL wheel, LRU (Phase 1).
+
+import "memtier/table" as table_mod;
+import "memtier/cache" as cache_mod;
+
+public fn module_info() {
+    return map("module", "memtier", "phase", 1, "status", "active");
+}
+
+public fn var_slab_new(cap: int) {
+    return table_mod.var_slab_new(cap);
+}
+
+public fn mem_table_new(n_int_cols: int, n_float_cols: int, n_var_cols: int, max_slots: int, slab_cap: int) {
+    return table_mod.mem_table_new(n_int_cols, n_float_cols, n_var_cols, max_slots, slab_cap);
+}
+
+public fn ttl_wheel_new(max_slots: int, start_ms: int) {
+    return cache_mod.ttl_wheel_new(max_slots, start_ms);
+}
+
+public fn lru_list_new(max_slots: int, max_entries: int) {
+    return cache_mod.lru_list_new(max_slots, max_entries);
+}
+
+public fn atomic_counter_bank_new(size: int) {
+    return cache_mod.atomic_counter_bank_new(size);
+}

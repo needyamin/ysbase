@@ -1,0 +1,603 @@
+// src/txn/shard.matrix
+// Independent per-shard in-memory engine (shared-nothing for single-shard ops)
+// combining MemTable, RobinHoodIndex, BTreeIndex, TtlWheel, and LruList.
+
+import "memtier/mod" as memtier;
+import "index/mod" as idx;
+import "txn/mvcc" as mvcc;
+
+public let MODE_STRICT = 1;
+public let MODE_TURBO = 2;
+public let MODE_CACHE = 3;
+
+fn sh_mix_shard_hash(k: int) -> int {
+    let x = k & 2147483647;
+    if k < 0 {
+        x = (x ^ 1431655765) & 2147483647;
+    }
+    x = (x ^ (x >> 16)) & 2147483647;
+    x = ((x & 65535) * 40503 + (((x >> 16) & 32767) * 26543)) & 2147483647;
+    return x & 2147483647;
+}
+
+public class Shard {
+    private let _shard_id: int;
+    private let _mode: int;
+    private let _table;
+    private let _pk_index;
+    private let _range_index;
+    private let _ttl_wheel;
+    private let _lru;
+    private let _lock_mu;
+    private let _reads: int;
+    private let _writes: int;
+    private let _evictions: int;
+    private let _expirations: int;
+    private let _conflicts: int;
+
+    fn new(shard_id: int, mode: int, max_slots: int, max_entries: int, slab_cap: int, start_ms: int) {
+        self._shard_id = shard_id;
+        self._mode = mode;
+        self._table = memtier.mem_table_new(2, 1, 1, max_slots, slab_cap);
+        let idx_cap = max_slots * 2;
+        if idx_cap < 64 {
+            idx_cap = 64;
+        }
+        self._pk_index = idx.hash_index_new(idx_cap, idx_cap * 2);
+        self._range_index = idx.btree_index_new(false, (max_slots / 4) + 32);
+        self._ttl_wheel = memtier.ttl_wheel_new(max_slots, start_ms);
+        self._lru = memtier.lru_list_new(max_slots, max_entries);
+        self._lock_mu = mutex(0);
+        self._reads = 0;
+        self._writes = 0;
+        self._evictions = 0;
+        self._expirations = 0;
+        self._conflicts = 0;
+    }
+
+    public fn shard_id(self) -> int { return self._shard_id; }
+    public fn mode(self) -> int { return self._mode; }
+    public fn table(self) { return self._table; }
+    public fn pk_index(self) { return self._pk_index; }
+    public fn range_index(self) { return self._range_index; }
+    public fn ttl_wheel(self) { return self._ttl_wheel; }
+    public fn lru(self) { return self._lru; }
+    public fn reads(self) -> int { return self._reads; }
+    public fn writes(self) -> int { return self._writes; }
+    public fn evictions(self) -> int { return self._evictions; }
+    public fn expirations(self) -> int { return self._expirations; }
+    public fn conflicts(self) -> int { return self._conflicts; }
+
+    public fn lock_shard(self) {
+        let _v = self._lock_mu.lock();
+    }
+
+    public fn unlock_shard(self) {
+        self._lock_mu.unlock();
+    }
+
+    public fn _evict_one_lru(self) -> int {
+        let victim = self._lru.evict_tail();
+        if victim < 0 {
+            return -1;
+        }
+        let vpk = self._table.pk(victim);
+        let head = self._pk_index.get(vpk);
+        if head == victim {
+            let _d = self._pk_index.delete(vpk);
+        }
+        self._ttl_wheel.cancel(victim);
+        self._table.free_slot(victim);
+        self._evictions = self._evictions + 1;
+        return victim;
+    }
+
+    public fn mvcc_get_slot(self, pk: int, tx, read_seq: int, now_ms: int) -> int {
+        self._reads = self._reads + 1;
+        let slot = self._pk_index.get(pk);
+        let tx_id = tx.tx_id();
+        while slot >= 0 {
+            let xmin = self._table.xmin(slot);
+            let xmax = self._table.xmax(slot);
+            if mvcc.mv_is_visible(xmin, xmax, tx_id, read_seq) {
+                let exp = self._table.expire_ms(slot);
+                if exp > 0 and exp <= now_ms {
+                    return -1;
+                }
+                if self._mode == MODE_CACHE {
+                    self._lru.touch(slot);
+                }
+                return slot;
+            }
+            slot = self._table.prev_ver(slot);
+        }
+        return -1;
+    }
+
+    public fn mvcc_stage_put(self, pk: int, int_v0: int, float_v0: float, var_u64: int, k2: int, ttl_ms: int, tx, now_ms: int) {
+        let tx_id = tx.tx_id();
+        let neg_tx = 0 - tx_id;
+        let head = self._pk_index.get(pk);
+
+        if head >= 0 {
+            let h_exp = self._table.expire_ms(head);
+            if h_exp > 0 and h_exp <= now_ms {
+                // Expired head can be replaced cleanly
+                self._ttl_wheel.cancel(head);
+                self._lru.remove(head);
+                self._table.free_slot(head);
+                self._expirations = self._expirations + 1;
+                head = -1;
+            } else {
+                let h_xmin = self._table.xmin(head);
+                let h_xmax = self._table.xmax(head);
+                if h_xmin < 0 and h_xmin != neg_tx {
+                    self._conflicts = self._conflicts + 1;
+                    return err("write_conflict");
+                }
+                if h_xmax < 0 and h_xmax != neg_tx {
+                    self._conflicts = self._conflicts + 1;
+                    return err("write_conflict");
+                }
+                if tx.isolation() == mvcc.ISO_REPEATABLE_READ {
+                    if h_xmin > tx.start_seq() or h_xmax > tx.start_seq() {
+                        self._conflicts = self._conflicts + 1;
+                        return err("serialization_failure");
+                    }
+                }
+            }
+        }
+
+        if self._mode == MODE_CACHE and self._lru.is_full() {
+            let _ev = self._evict_one_lru();
+        }
+        let new_slot = self._table.alloc_slot(pk, neg_tx);
+        if new_slot < 0 {
+            if self._mode == MODE_CACHE {
+                let _ev = self._evict_one_lru();
+                new_slot = self._table.alloc_slot(pk, neg_tx);
+            }
+            if new_slot < 0 {
+                return err("shard_slot_cap");
+            }
+        }
+        self._table.set_int(new_slot, 0, int_v0);
+        self._table.set_int(new_slot, 1, k2);
+        self._table.set_float(new_slot, 0, float_v0);
+        if not self._table.set_var_u64(new_slot, 0, var_u64) {
+            self._table.free_slot(new_slot);
+            return err("slab_oom");
+        }
+        self._table.set_prev_ver(new_slot, head);
+
+        if head >= 0 {
+            self._table.set_xmax(head, neg_tx);
+        }
+        if ttl_ms > 0 {
+            let exp_at = now_ms + ttl_ms;
+            self._table.set_expire_ms(new_slot, exp_at);
+            self._ttl_wheel.schedule(new_slot, exp_at, now_ms);
+        }
+        let put_res = self._pk_index.put(pk, new_slot);
+        if put_res.is_err() {
+            if head >= 0 {
+                self._table.set_xmax(head, 0);
+            }
+            self._ttl_wheel.cancel(new_slot);
+            self._table.free_slot(new_slot);
+            return put_res;
+        }
+        if self._mode == MODE_CACHE {
+            self._lru.touch(new_slot);
+        }
+        self._writes = self._writes + 1;
+        let op_rec = map(
+            "shard_id", self._shard_id,
+            "pk", pk,
+            "new_slot", new_slot,
+            "prev_slot", head,
+            "k2", k2,
+            "op", 1,
+            "tx_id", tx_id
+        );
+        tx.add_write_op(op_rec);
+        return ok(op_rec);
+    }
+
+    public fn mvcc_stage_delete(self, pk: int, tx, now_ms: int) {
+        let tx_id = tx.tx_id();
+        let neg_tx = 0 - tx_id;
+        let head = self._pk_index.get(pk);
+        if head < 0 {
+            return err("not_found");
+        }
+        let h_exp = self._table.expire_ms(head);
+        if h_exp > 0 and h_exp <= now_ms {
+            return err("not_found");
+        }
+        let h_xmin = self._table.xmin(head);
+        let h_xmax = self._table.xmax(head);
+        if (h_xmin < 0 and h_xmin != neg_tx) or (h_xmax < 0 and h_xmax != neg_tx) {
+            self._conflicts = self._conflicts + 1;
+            return err("write_conflict");
+        }
+        if tx.isolation() == mvcc.ISO_REPEATABLE_READ {
+            if h_xmin > tx.start_seq() or h_xmax > tx.start_seq() {
+                self._conflicts = self._conflicts + 1;
+                return err("serialization_failure");
+            }
+        }
+        self._table.set_xmax(head, neg_tx);
+        let k2 = self._table.get_int(head, 1);
+        let op_rec = map(
+            "shard_id", self._shard_id,
+            "pk", pk,
+            "new_slot", -1,
+            "prev_slot", head,
+            "k2", k2,
+            "op", 2,
+            "tx_id", tx_id
+        );
+        tx.add_write_op(op_rec);
+        return ok(op_rec);
+    }
+
+    public fn validate_prepare_op(self, op_rec) -> bool {
+        let neg_tx = 0 - op_rec["tx_id"];
+        let kind = op_rec["op"];
+        if kind == 1 {
+            let ns = op_rec["new_slot"];
+            if ns < 0 or self._table.xmin(ns) != neg_tx {
+                return false;
+            }
+            let ps = op_rec["prev_slot"];
+            if ps >= 0 and self._table.xmax(ps) != neg_tx {
+                return false;
+            }
+            return true;
+        }
+        if kind == 2 {
+            let ps = op_rec["prev_slot"];
+            if ps < 0 or self._table.xmax(ps) != neg_tx {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    public fn apply_commit_op(self, op_rec, cseq: int) {
+        let kind = op_rec["op"];
+        let ns = op_rec["new_slot"];
+        let ps = op_rec["prev_slot"];
+        if kind == 1 {
+            self._table.set_xmin(ns, cseq);
+            if ps >= 0 {
+                self._table.set_xmax(ps, cseq);
+                if self._mode == MODE_CACHE {
+                    self._lru.remove(ps);
+                }
+            }
+            let _bi = self._range_index.insert(op_rec["k2"], op_rec["pk"], ns);
+            if self._mode == MODE_CACHE {
+                self._lru.touch(ns);
+            }
+            return;
+        }
+        if kind == 2 {
+            if ps >= 0 {
+                self._table.set_xmax(ps, cseq);
+                self._ttl_wheel.cancel(ps);
+                if self._mode == MODE_CACHE {
+                    self._lru.remove(ps);
+                }
+            }
+        }
+    }
+
+    public fn apply_rollback_op(self, op_rec) {
+        let kind = op_rec["op"];
+        let pk = op_rec["pk"];
+        let ns = op_rec["new_slot"];
+        let ps = op_rec["prev_slot"];
+        if kind == 1 {
+            if ps >= 0 {
+                self._table.set_xmax(ps, 0);
+                let _pr = self._pk_index.put(pk, ps);
+                if self._mode == MODE_CACHE {
+                    self._lru.touch(ps);
+                }
+            } else {
+                let _del = self._pk_index.delete(pk);
+            }
+            if ns >= 0 {
+                self._ttl_wheel.cancel(ns);
+                if self._mode == MODE_CACHE {
+                    self._lru.remove(ns);
+                }
+                self._table.free_slot(ns);
+            }
+            return;
+        }
+        if kind == 2 {
+            if ps >= 0 {
+                self._table.set_xmax(ps, 0);
+            }
+        }
+    }
+
+    public fn sweep_expired(self, now_ms: int) -> int {
+        let expired: list<int> = [];
+        let n = self._ttl_wheel.advance(now_ms, expired);
+        let i = 0;
+        while i < n {
+            let slot = expired[i];
+            if self._table.state(slot) == 1 {
+                let pk = self._table.pk(slot);
+                if self._pk_index.get(pk) == slot {
+                    let _d = self._pk_index.delete(pk);
+                }
+                self._lru.remove(slot);
+                self._table.free_slot(slot);
+                self._expirations = self._expirations + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    public fn reclaim_dead_versions(self, pk: int, oldest_snap: int) -> int {
+        let freed = 0;
+        let head = self._pk_index.get(pk);
+        if head < 0 {
+            return 0;
+        }
+        // If head itself is committed-deleted strictly before oldest_snap, remove entire chain
+        let h_xmax = self._table.xmax(head);
+        if h_xmax > 0 and h_xmax <= oldest_snap {
+            let _d = self._pk_index.delete(pk);
+            let cur = head;
+            while cur >= 0 {
+                let nxt = self._table.prev_ver(cur);
+                self._ttl_wheel.cancel(cur);
+                self._lru.remove(cur);
+                self._table.free_slot(cur);
+                freed = freed + 1;
+                cur = nxt;
+            }
+            return freed;
+        }
+        let parent = head;
+        let cur = self._table.prev_ver(head);
+        while cur >= 0 {
+            let nxt = self._table.prev_ver(cur);
+            let cxmax = self._table.xmax(cur);
+            if cxmax > 0 and cxmax <= oldest_snap {
+                self._table.set_prev_ver(parent, nxt);
+                self._ttl_wheel.cancel(cur);
+                self._lru.remove(cur);
+                self._table.free_slot(cur);
+                freed = freed + 1;
+            } else {
+                parent = cur;
+            }
+            cur = nxt;
+        }
+        return freed;
+    }
+
+    // ---- Zero-GC fast-path operations (no map/list/Result allocations) ----
+
+    public fn fast_put_u64(self, pk: int, int_v0: int, var_u64: int, cseq: int) -> int {
+        let slot = self._pk_index.get(pk);
+        if slot >= 0 {
+            self._table.set_int(slot, 0, int_v0);
+            self._table.set_xmin(slot, cseq);
+            let _ok = self._table.set_var_u64(slot, 0, var_u64);
+            if self._mode == MODE_CACHE {
+                self._lru.touch(slot);
+            }
+            self._writes = self._writes + 1;
+            return slot;
+        }
+        if self._mode == MODE_CACHE and self._lru.is_full() {
+            let _ev = self._evict_one_lru();
+        }
+        slot = self._table.alloc_slot(pk, cseq);
+        if slot < 0 {
+            if self._mode == MODE_CACHE {
+                let _ev = self._evict_one_lru();
+                slot = self._table.alloc_slot(pk, cseq);
+            }
+            if slot < 0 {
+                return -1;
+            }
+        }
+        self._table.set_int(slot, 0, int_v0);
+        let _ok = self._table.set_var_u64(slot, 0, var_u64);
+        let pr = self._pk_index.put_raw(pk, slot);
+        if pr < 0 {
+            self._table.free_slot(slot);
+            return -1;
+        }
+        if self._mode == MODE_CACHE {
+            self._lru.touch(slot);
+        }
+        self._writes = self._writes + 1;
+        return slot;
+    }
+
+    public fn fast_get_int0(self, pk: int) -> int {
+        self._reads = self._reads + 1;
+        let slot = self._pk_index.get(pk);
+        if slot < 0 {
+            return -1;
+        }
+        if self._mode == MODE_CACHE {
+            self._lru.touch(slot);
+        }
+        return self._table.get_int(slot, 0);
+    }
+
+    public fn fast_get_var_u64(self, pk: int) -> int {
+        self._reads = self._reads + 1;
+        let slot = self._pk_index.get(pk);
+        if slot < 0 {
+            return -1;
+        }
+        if self._mode == MODE_CACHE {
+            self._lru.touch(slot);
+        }
+        return self._table.get_var_u64(slot, 0);
+    }
+
+    public fn atomic_incr(self, pk: int, delta: int, ttl_ms: int, now_ms: int, cseq: int) -> int {
+        self.lock_shard();
+        let slot = self._pk_index.get(pk);
+        if slot >= 0 {
+            let exp = self._table.expire_ms(slot);
+            if exp > 0 and exp <= now_ms {
+                self._ttl_wheel.cancel(slot);
+                self._table.set_int(slot, 0, 0);
+                self._table.set_expire_ms(slot, 0);
+            }
+            let nv = self._table.get_int(slot, 0) + delta;
+            self._table.set_int(slot, 0, nv);
+            self._table.set_xmin(slot, cseq);
+            if ttl_ms > 0 {
+                let exp_at = now_ms + ttl_ms;
+                self._table.set_expire_ms(slot, exp_at);
+                self._ttl_wheel.schedule(slot, exp_at, now_ms);
+            }
+            if self._mode == MODE_CACHE {
+                self._lru.touch(slot);
+            }
+            self.unlock_shard();
+            return nv;
+        }
+        if self._mode == MODE_CACHE and self._lru.is_full() {
+            let _ev = self._evict_one_lru();
+        }
+        slot = self._table.alloc_slot(pk, cseq);
+        self._table.set_int(slot, 0, delta);
+        let _ok = self._table.set_var_u64(slot, 0, 0);
+        if ttl_ms > 0 {
+            let exp_at = now_ms + ttl_ms;
+            self._table.set_expire_ms(slot, exp_at);
+            self._ttl_wheel.schedule(slot, exp_at, now_ms);
+        }
+        let _pr = self._pk_index.put_raw(pk, slot);
+        if self._mode == MODE_CACHE {
+            self._lru.touch(slot);
+        }
+        self.unlock_shard();
+        return delta;
+    }
+
+    public fn atomic_cas(self, pk: int, expected: int, new_val: int, now_ms: int, cseq: int) -> bool {
+        self.lock_shard();
+        let slot = self._pk_index.get(pk);
+        if slot < 0 {
+            self.unlock_shard();
+            return false;
+        }
+        let exp = self._table.expire_ms(slot);
+        if exp > 0 and exp <= now_ms {
+            self.unlock_shard();
+            return false;
+        }
+        if self._table.get_int(slot, 0) != expected {
+            self.unlock_shard();
+            return false;
+        }
+        self._table.set_int(slot, 0, new_val);
+        self._table.set_xmin(slot, cseq);
+        self.unlock_shard();
+        return true;
+    }
+}
+
+public class ShardedEngine {
+    private let _num_shards: int;
+    private let _shards;
+    private let _mvcc;
+
+    fn new(num_shards: int, mode: int, max_slots_per_shard: int, max_entries_per_shard: int, slab_cap_per_shard: int, start_ms: int) {
+        let n = num_shards;
+        if n < 1 {
+            n = 1;
+        }
+        let arr = [];
+        let i = 0;
+        while i < n {
+            arr.push(Shard(i, mode, max_slots_per_shard, max_entries_per_shard, slab_cap_per_shard, start_ms));
+            i = i + 1;
+        }
+        self._num_shards = n;
+        self._shards = arr;
+        self._mvcc = mvcc.mvcc_manager_new();
+    }
+
+    public fn num_shards(self) -> int {
+        return self._num_shards;
+    }
+
+    public fn shard(self, sid: int) {
+        return self._shards[sid];
+    }
+
+    public fn mvcc(self) {
+        return self._mvcc;
+    }
+
+    public fn route_key(self, shard_key: int) -> int {
+        return sh_mix_shard_hash(shard_key) % self._num_shards;
+    }
+
+    public fn route_tenant_pk(self, tenant_id: int, pk: int) -> int {
+        if tenant_id != 0 {
+            return self.route_key(tenant_id);
+        }
+        return self.route_key(pk);
+    }
+
+    public fn begin(self, isolation: int) {
+        return self._mvcc.begin(isolation);
+    }
+
+    public fn commit_single_shard(self, tx) {
+        let ops = tx.write_ops();
+        let cseq = self._mvcc.allocate_commit_seq();
+        let i = 0;
+        while i < len(ops) {
+            let op_rec = ops[i];
+            let sh = self._shards[op_rec["shard_id"]];
+            sh.apply_commit_op(op_rec, cseq);
+            i = i + 1;
+        }
+        tx.set_state(mvcc.TX_COMMITTED);
+        self._mvcc.finish_tx(tx.tx_id());
+        return ok(cseq);
+    }
+
+    public fn rollback_single_shard(self, tx) {
+        let ops = tx.write_ops();
+        let i = len(ops) - 1;
+        while i >= 0 {
+            let op_rec = ops[i];
+            let sh = self._shards[op_rec["shard_id"]];
+            sh.apply_rollback_op(op_rec);
+            i = i - 1;
+        }
+        tx.set_state(mvcc.TX_ABORTED);
+        self._mvcc.finish_tx(tx.tx_id());
+    }
+}
+
+public fn shard_new(shard_id: int, mode: int, max_slots: int, max_entries: int, slab_cap: int, start_ms: int) {
+    return Shard(shard_id, mode, max_slots, max_entries, slab_cap, start_ms);
+}
+
+public fn sharded_engine_new(num_shards: int, mode: int, max_slots_per_shard: int, max_entries_per_shard: int, slab_cap_per_shard: int, start_ms: int) {
+    return ShardedEngine(num_shards, mode, max_slots_per_shard, max_entries_per_shard, slab_cap_per_shard, start_ms);
+}

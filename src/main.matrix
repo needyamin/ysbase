@@ -1,0 +1,79 @@
+// src/main.matrix
+// YSBASE CLI entrypoint (Phase 0 skeleton).
+// Zero direct OS calls: everything routes through src/platform/mod.matrix.
+
+import "platform/mod" as platform;
+
+fn ysbase_version() -> string {
+    return "0.1.0-phase1";
+}
+
+fn print_help() {
+    println("ysbased - YSBASE hybrid relational database engine (" + ysbase_version() + ")");
+    println("");
+    println("USAGE:");
+    println("    ysbased <command>");
+    println("");
+    println("COMMANDS:");
+    println("    version    Print version and platform adapter name");
+    println("    status     Print runtime platform status, limits, and GC counters");
+    println("    serve      Start pgwire v3 server (scheduled: Phase 3)");
+    println("    verify     Verify manifest, segments, and WAL CRC32C (scheduled: Phase 2)");
+    println("    backup     Create full/incremental backup (scheduled: Phase 6)");
+    println("    restore    Point-in-time restore from backup + WAL (scheduled: Phase 6)");
+    println("    promote    Promote standby with fencing epoch (scheduled: Phase 6)");
+    println("    help       Show this help message");
+}
+
+fn print_version() {
+    println("ysbased " + ysbase_version() + " (platform=" + platform.platform_name() + ")");
+}
+
+fn print_status() {
+    let gs = platform.gc_stats();
+    println("ysbased status");
+    println("  version:         " + ysbase_version());
+    println("  phase:           1 (memtier + hash/btree + MVCC + shards + 2PC)");
+    println("  platform:        " + platform.platform_name());
+    println("  max_bytes_limit: " + string(platform.max_bytes_limit()));
+    println("  mono_ns:         " + string(platform.mono_ns()));
+    println("  unix_time_s:     " + string(platform.unix_time_s()));
+    println("  gc_live_cells:   " + string(gs["live_cells"]));
+    println("  gc_minor:        " + string(gs["minor_collections"]));
+    println("  gc_full:         " + string(gs["full_collections"]));
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) == 0 {
+        print_help();
+        return 0;
+    }
+    let cmd = argv[0];
+    if cmd == "version" or cmd == "--version" or cmd == "-v" {
+        print_version();
+        return 0;
+    }
+    if cmd == "status" {
+        print_status();
+        return 0;
+    }
+    if cmd == "help" or cmd == "--help" or cmd == "-h" {
+        print_help();
+        return 0;
+    }
+    if cmd == "verify" {
+        println("ysbased verify: not yet implemented in Phase 0 (scheduled for Phase 2)");
+        return 1;
+    }
+    if cmd == "serve" {
+        println("ysbased serve: not yet implemented in Phase 0 (scheduled for Phase 3)");
+        return 1;
+    }
+    if cmd == "backup" or cmd == "restore" or cmd == "promote" {
+        println("ysbased " + cmd + ": not yet implemented in Phase 0 (scheduled for Phase 6)");
+        return 1;
+    }
+    println("ysbased: unknown command '" + cmd + "' (try 'ysbased help')");
+    return 2;
+}

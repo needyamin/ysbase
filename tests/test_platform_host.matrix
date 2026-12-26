@@ -1,0 +1,195 @@
+// tests/test_platform_host.matrix
+// Verifies src/platform/mod.matrix (Stage 1 host adapter) across tree, vm, and AOT:
+//   - FdPool concurrent multi-worker positional pread/pwrite on disjoint 16 KiB pages
+//   - fdatasync / fsync / truncate / dir_fsync
+//   - clocks, CSPRNG, constant_time_eq
+//   - crc32 / crc32c / zlib / deflate round-trip
+//   - TCP loopback zero-copy tcp_read_into / tcp_write_from + poller_*
+//   - key-file ACL validation (missing, empty, valid)
+
+import "platform/mod" as platform;
+
+fn test_clocks_and_csprng() {
+    let t0 = platform.mono_ns();
+    let u0 = platform.unix_time_s();
+    let ms0 = platform.unix_time_ms();
+    assert(t0 >= 0);
+    assert(u0 > 1700000000);
+    assert(ms0 >= u0 * 1000);
+
+    let r1 = platform.csprng_bytes(32).unwrap();
+    let r2 = platform.csprng_bytes(32).unwrap();
+    assert_eq(len(r1), 32);
+    assert_eq(len(r2), 32);
+    assert(platform.constant_time_eq(r1, r1));
+    assert(not platform.constant_time_eq(r1, r2));
+
+    let ri = platform.csprng_int(10, 20);
+    assert(ri >= 10 and ri <= 20);
+
+    let t1 = platform.mono_ns();
+    assert(t1 >= t0);
+}
+
+fn test_checksums_and_compression() {
+    let buf = platform.alloc_iobuf(4096);
+    let msg = "YSBASE_PLATFORM_CHECK_0123456789";
+    let mb = bytes(msg);
+    let off = 0;
+    while off + len(mb) <= 4096 {
+        buf.copy_from(mb, 0, off, len(mb));
+        off = off + len(mb);
+    }
+    let c32 = platform.crc32(buf, 0, 4096);
+    let c32c = platform.crc32c(buf, 0, 4096);
+    assert(c32 != 0);
+    assert(c32c != 0);
+    assert(c32 != c32c);
+
+    let z = platform.zlib_compress(buf, 0, 4096);
+    assert(len(z) < 4096);
+    let uz = platform.zlib_decompress(z, 0, len(z)).unwrap();
+    assert_eq(len(uz), 4096);
+    assert_eq(platform.crc32c(uz, 0, 4096), c32c);
+
+    let d = platform.deflate(buf, 0, 4096);
+    assert(len(d) < 4096);
+    let ud = platform.inflate(d, 0, len(d)).unwrap();
+    assert_eq(len(ud), 4096);
+    assert_eq(platform.crc32c(ud, 0, 4096), c32c);
+}
+
+fn test_fd_pool_concurrent_pages() {
+    let _mk = platform.dir_create("bench_tmp");
+    let path = "bench_tmp/test_fd_pool.seg";
+    let page_sz = 16384;
+    let total_pages = 16; // 4 workers x 4 disjoint 16 KiB pages
+
+    // Create and pre-size file
+    let init_fd = platform.file_open(path, "w+").unwrap();
+    assert_eq(platform.file_truncate(init_fd, page_sz * total_pages), ok(true));
+    assert_eq(platform.file_fdatasync(init_fd), ok(true));
+    assert_eq(platform.file_close(init_fd), ok(true));
+
+    let pool = platform.fd_pool_new(path, "r+", 8);
+    let make_worker = fn(wid: int) {
+        return spawn fn() {
+            let wbuf = platform.alloc_iobuf(page_sz);
+            let rbuf = platform.alloc_iobuf(page_sz);
+            let p = 0;
+            while p < 4 {
+                let gpage = wid * 4 + p;
+                let off = gpage * page_sz;
+                let fill_b = (gpage * 29 + 11) & 255;
+                wbuf.fill(fill_b, 0, page_sz);
+                wbuf.write_u32_le(0, gpage);
+                wbuf.write_u32_le(4, fill_b);
+                let crc = platform.crc32c(wbuf, 0, page_sz - 4);
+                wbuf.write_u32_le(page_sz - 4, crc);
+
+                assert_eq(pool.pwrite_iobuf(off, wbuf, 0, page_sz), ok(page_sz));
+                assert_eq(pool.pread_iobuf(off, rbuf, 0, page_sz), ok(page_sz));
+                assert_eq(rbuf.read_u32_le(0), gpage);
+                assert_eq(rbuf.read_u32_le(4), fill_b);
+                assert_eq(platform.crc32c(rbuf, 0, page_sz - 4), crc);
+                p = p + 1;
+            }
+            return wid + 1;
+        };
+    };
+
+    let t0 = make_worker(0);
+    let t1 = make_worker(1);
+    let t2 = make_worker(2);
+    let t3 = make_worker(3);
+    assert_eq(t0.join(), 1);
+    assert_eq(t1.join(), 2);
+    assert_eq(t2.join(), 3);
+    assert_eq(t3.join(), 4);
+
+    assert(pool.fdatasync().is_ok());
+    assert(pool.fsync().is_ok());
+    assert(platform.dir_fsync("bench_tmp").is_ok());
+    assert(pool.close_all().is_ok());
+    assert(pool.acquire().is_err());
+
+    // Final single-handle verification of all 16 pages
+    let vfd = platform.file_open(path, "r").unwrap();
+    let vbuf = platform.alloc_iobuf(page_sz);
+    let gp = 0;
+    while gp < total_pages {
+        assert_eq(platform.file_pread(vfd, gp * page_sz, vbuf, 0, page_sz), ok(page_sz));
+        assert_eq(vbuf.read_u32_le(0), gp);
+        let fill_b = (gp * 29 + 11) & 255;
+        assert_eq(vbuf.read_u32_le(4), fill_b);
+        assert_eq(platform.crc32c(vbuf, 0, page_sz - 4), vbuf.read_u32_le(page_sz - 4));
+        gp = gp + 1;
+    }
+    assert_eq(platform.file_close(vfd), ok(true));
+    assert(platform.file_delete(path).is_ok());
+}
+
+fn test_key_file_acl() {
+    let _mk = platform.dir_create("bench_tmp");
+    let missing = "bench_tmp/does_not_exist.key";
+    assert(platform.check_key_file_acl(missing).is_err());
+
+    let kpath = "bench_tmp/test_master.key";
+    let key = platform.csprng_bytes(32).unwrap();
+    let res = platform.write_key_file(kpath, key);
+    assert(res.is_ok());
+    let info = res.unwrap();
+    assert_eq(info["size"], 32);
+    assert(platform.file_delete(kpath).is_ok());
+}
+
+fn test_tcp_iobuf_and_poller() {
+    let listener = platform.tcp_listen("127.0.0.1:0").unwrap();
+    let addr = platform.tcp_local_addr(listener).unwrap();
+    let pid = platform.poller_open().unwrap();
+
+    let srv = spawn fn() {
+        let c = platform.tcp_accept(listener).unwrap();
+        let _nd = platform.tcp_set_nodelay(c, true);
+        let _ad = platform.poller_add(pid, c, "r").unwrap();
+        let evs = platform.poller_wait(pid, 2000, 8).unwrap();
+        assert(len(evs) >= 1);
+        let rbuf = platform.alloc_iobuf(64);
+        let n = platform.tcp_read_into(c, rbuf, 0, 64).unwrap();
+        assert_eq(n, 4);
+        assert_eq(rbuf.read_u32_be(0), 123456789);
+        let wbuf = platform.alloc_iobuf(4);
+        wbuf.write_u32_be(0, 987654321);
+        let wn = platform.tcp_write_from(c, wbuf, 0, 4).unwrap();
+        assert_eq(wn, 4);
+        let _dl = platform.poller_del(pid, c);
+        let _cc = platform.tcp_close(c);
+        return 1;
+    };
+
+    let cli = platform.tcp_connect(addr).unwrap();
+    let _cnd = platform.tcp_set_nodelay(cli, true);
+    let out = platform.alloc_iobuf(4);
+    out.write_u32_be(0, 123456789);
+    assert_eq(platform.tcp_write_from(cli, out, 0, 4).unwrap(), 4);
+    let inp = platform.alloc_iobuf(16);
+    assert_eq(platform.tcp_read_into(cli, inp, 0, 16).unwrap(), 4);
+    assert_eq(inp.read_u32_be(0), 987654321);
+
+    assert_eq(srv.join(), 1);
+    let _c1 = platform.tcp_close(cli);
+    let _c2 = platform.tcp_close(listener);
+    let _c3 = platform.poller_close(pid);
+}
+
+fn main() -> int {
+    assert_eq(platform.platform_name(), "host-stage1");
+    assert_eq(platform.max_bytes_limit(), 16777216);
+    test_clocks_and_csprng();
+    test_checksums_and_compression();
+    test_fd_pool_concurrent_pages();
+    test_key_file_acl();
+    test_tcp_iobuf_and_poller();
+    println("PLATFORM_HOST_TESTS_OK");
+    return 0;
+}

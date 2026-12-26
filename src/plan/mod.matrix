@@ -1,0 +1,6 @@
+// src/plan/mod.matrix
+// YSBASE logical/physical planner, FORCE RLS injection, partition pruning (Phase 3).
+
+public fn module_info() {
+    return map("module", "plan", "phase", 3, "status", "stub");
+}

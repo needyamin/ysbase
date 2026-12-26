@@ -1,0 +1,6 @@
+// src/fastpath/mod.matrix
+// YSBASE 0-planner prepared PK/KV/TTL/counter micro-op compiler (Phase 3).
+
+public fn module_info() {
+    return map("module", "fastpath", "phase", 3, "status", "stub");
+}

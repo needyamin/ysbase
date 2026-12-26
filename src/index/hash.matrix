@@ -1,0 +1,232 @@
+// src/index/hash.matrix
+// Open-addressed Robin-Hood hash index over unboxed list<int> arrays.
+// Uses val == -1 as empty sentinel so any i64 key (including 0 and negatives)
+// is supported. Backward-shift deletion preserves probe order with zero tombstones.
+
+fn rh_mix_hash(k: int) -> int {
+    let x = k & 2147483647;
+    if k < 0 {
+        x = (x ^ 1431655765) & 2147483647;
+    }
+    x = (x ^ (x >> 16)) & 2147483647;
+    x = ((x & 65535) * 40503 + (((x >> 16) & 32767) * 26543)) & 2147483647;
+    x = (x ^ (x >> 13)) & 2147483647;
+    x = ((x & 65535) * 45327 + (((x >> 16) & 32767) * 31991)) & 2147483647;
+    x = (x ^ (x >> 16)) & 2147483647;
+    return x;
+}
+
+fn rh_next_pow2(n: int) -> int {
+    let p = 16;
+    while p < n {
+        p = p * 2;
+    }
+    return p;
+}
+
+fn rh_make_int_list(n: int, init_val: int) -> list<int> {
+    let xs: list<int> = [];
+    let i = 0;
+    while i < n {
+        xs.push(init_val);
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn rh_insert_into(keys: list<int>, vals: list<int>, dists: list<int>, mask: int, key: int, slot_id: int) -> int {
+    let idx = rh_mix_hash(key) & mask;
+    let cur_k = key;
+    let cur_v = slot_id;
+    let cur_d = 0;
+    while true {
+        let ev = vals[idx];
+        if ev == -1 {
+            keys[idx] = cur_k;
+            vals[idx] = cur_v;
+            dists[idx] = cur_d;
+            return 1;
+        }
+        let ek = keys[idx];
+        if ek == cur_k {
+            vals[idx] = cur_v;
+            return 0;
+        }
+        let ed = dists[idx];
+        if ed < cur_d {
+            keys[idx] = cur_k;
+            vals[idx] = cur_v;
+            dists[idx] = cur_d;
+            cur_k = ek;
+            cur_v = ev;
+            cur_d = ed;
+        }
+        idx = (idx + 1) & mask;
+        cur_d = cur_d + 1;
+    }
+    return 0;
+}
+
+public class RobinHoodIndex {
+    private let _keys: list<int>;
+    private let _vals: list<int>;
+    private let _dists: list<int>;
+    private let _cap: int;
+    private let _mask: int;
+    private let _max_cap: int;
+    private let _count: int;
+    private let _resizes: int;
+
+    fn new(init_cap: int, max_cap: int) {
+        let cap = rh_next_pow2(init_cap);
+        let mcap = rh_next_pow2(max_cap);
+        if mcap < cap {
+            mcap = cap;
+        }
+        self._keys = rh_make_int_list(cap, 0);
+        self._vals = rh_make_int_list(cap, -1);
+        self._dists = rh_make_int_list(cap, 0);
+        self._cap = cap;
+        self._mask = cap - 1;
+        self._max_cap = mcap;
+        self._count = 0;
+        self._resizes = 0;
+    }
+
+    public fn count(self) -> int {
+        return self._count;
+    }
+
+    public fn capacity(self) -> int {
+        return self._cap;
+    }
+
+    public fn max_capacity(self) -> int {
+        return self._max_cap;
+    }
+
+    public fn resizes(self) -> int {
+        return self._resizes;
+    }
+
+    fn _find_bucket(self, key: int) -> int {
+        let idx = rh_mix_hash(key) & self._mask;
+        let d = 0;
+        while true {
+            if self._vals[idx] == -1 {
+                return -1;
+            }
+            if self._keys[idx] == key {
+                return idx;
+            }
+            if self._dists[idx] < d {
+                return -1;
+            }
+            idx = (idx + 1) & self._mask;
+            d = d + 1;
+        }
+        return -1;
+    }
+
+    public fn get(self, key: int) -> int {
+        let idx = self._find_bucket(key);
+        if idx < 0 {
+            return -1;
+        }
+        return self._vals[idx];
+    }
+
+    fn _grow(self) -> bool {
+        let new_cap = self._cap * 2;
+        if new_cap > self._max_cap {
+            return false;
+        }
+        let new_mask = new_cap - 1;
+        let nkeys = rh_make_int_list(new_cap, 0);
+        let nvals = rh_make_int_list(new_cap, -1);
+        let ndists = rh_make_int_list(new_cap, 0);
+        let i = 0;
+        while i < self._cap {
+            let v = self._vals[i];
+            if v != -1 {
+                let _ins = rh_insert_into(nkeys, nvals, ndists, new_mask, self._keys[i], v);
+            }
+            i = i + 1;
+        }
+        self._keys = nkeys;
+        self._vals = nvals;
+        self._dists = ndists;
+        self._cap = new_cap;
+        self._mask = new_mask;
+        self._resizes = self._resizes + 1;
+        return true;
+    }
+
+    // Zero-GC fast path: returns 1 (inserted), 0 (updated), or -1 (memory cap).
+    public fn put_raw(self, key: int, slot_id: int) -> int {
+        if slot_id < 0 {
+            return -1;
+        }
+        let existing = self._find_bucket(key);
+        if existing >= 0 {
+            self._vals[existing] = slot_id;
+            return 0;
+        }
+        if (self._count + 1) * 10 > self._cap * 7 {
+            if not self._grow() {
+                if self._count >= self._cap {
+                    return -1;
+                }
+            }
+        }
+        let res = rh_insert_into(self._keys, self._vals, self._dists, self._mask, key, slot_id);
+        if res == 1 {
+            self._count = self._count + 1;
+        }
+        return res;
+    }
+
+    public fn put(self, key: int, slot_id: int) {
+        let r = self.put_raw(key, slot_id);
+        if r == -1 {
+            return err("index_memory_cap");
+        }
+        return ok(r == 1);
+    }
+
+    public fn put_unique(self, key: int, slot_id: int) {
+        if self._find_bucket(key) >= 0 {
+            return err("unique_violation");
+        }
+        return self.put(key, slot_id);
+    }
+
+    public fn delete(self, key: int) -> int {
+        let idx = self._find_bucket(key);
+        if idx < 0 {
+            return -1;
+        }
+        let removed = self._vals[idx];
+        while true {
+            let nxt = (idx + 1) & self._mask;
+            let nv = self._vals[nxt];
+            let nd = self._dists[nxt];
+            if nv == -1 or nd == 0 {
+                self._keys[idx] = 0;
+                self._vals[idx] = -1;
+                self._dists[idx] = 0;
+                self._count = self._count - 1;
+                return removed;
+            }
+            self._keys[idx] = self._keys[nxt];
+            self._vals[idx] = nv;
+            self._dists[idx] = nd - 1;
+            idx = nxt;
+        }
+        return removed;
+    }
+}
+
+public fn hash_index_new(init_cap: int, max_cap: int) {
+    return RobinHoodIndex(init_cap, max_cap);
+}

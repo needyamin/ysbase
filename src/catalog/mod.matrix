@@ -1,0 +1,6 @@
+// src/catalog/mod.matrix
+// YSBASE system tables, pg_catalog & information_schema views (Phase 3).
+
+public fn module_info() {
+    return map("module", "catalog", "phase", 3, "status", "stub");
+}

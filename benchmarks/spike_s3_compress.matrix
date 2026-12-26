@@ -1,0 +1,216 @@
+// benchmarks/spike_s3_compress.matrix
+// Spike S3: Cold-page zlib/deflate compression ratio & CPU cost on 16 KiB pages
+// plus < 16 MiB bytes chunking verification (2 MiB segment + 20 MiB stream).
+
+import "platform/mod" as platform;
+
+fn build_json_page(page_size: int) {
+    let buf = platform.alloc_iobuf(page_size);
+    let sample = "{\"tenant_id\":42,\"user_id\":100234,\"status\":\"active\",\"region\":\"us-east-1\",\"plan\":\"enterprise\",\"flags\":[\"mfa\",\"sso\",\"audit\"],\"ts\":1798247585}\n";
+    let off = 0;
+    let sbytes = bytes(sample);
+    let slen = len(sbytes);
+    while off + slen <= page_size {
+        buf.copy_from(sbytes, 0, off, slen);
+        off = off + slen;
+    }
+    if off < page_size {
+        buf.fill(32, off, page_size - off);
+    }
+    return buf;
+}
+
+fn build_mixed_page(page_size: int) {
+    let buf = platform.alloc_iobuf(page_size);
+    let row_size = 64;
+    let off = 0;
+    let id = 1;
+    while off + row_size <= page_size {
+        buf.write_u64_le(off, id);
+        buf.write_u64_le(off + 8, 1798247585 + id);
+        buf.write_u32_le(off + 16, (id & 15) + 1);
+        buf.write_u32_le(off + 20, id * 100);
+        // Short ASCII prefix tag + numeric padding
+        let tag = "row-us-east-ok!!";
+        let tb = bytes(tag);
+        buf.copy_from(tb, 0, off + 24, len(tb));
+        buf.write_u64_le(off + 40, id ^ 1234567);
+        buf.write_u64_le(off + 48, 0);
+        buf.write_u64_le(off + 56, id * 3);
+        off = off + row_size;
+        id = id + 1;
+    }
+    return buf;
+}
+
+fn build_random_page(page_size: int) {
+    let buf = platform.alloc_iobuf(page_size);
+    let rb = platform.csprng_bytes(page_size).unwrap();
+    buf.copy_from(rb, 0, 0, page_size);
+    return buf;
+}
+
+fn bench_codec(name: string, use_zlib: bool, page_buf, page_size: int, iters: int) -> bool {
+    let raw_crc = platform.crc32c(page_buf, 0, page_size);
+
+    // Measure compress
+    let t0 = platform.mono_ns();
+    let comp = bytes(0);
+    let i = 0;
+    while i < iters {
+        if use_zlib {
+            comp = platform.zlib_compress(page_buf, 0, page_size);
+        } else {
+            comp = platform.deflate(page_buf, 0, page_size);
+        }
+        i = i + 1;
+    }
+    let t1 = platform.mono_ns();
+    let comp_ns = t1 - t0;
+    let comp_len = len(comp);
+
+    // Measure decompress
+    let t2 = platform.mono_ns();
+    let decomp = bytes(0);
+    i = 0;
+    while i < iters {
+        let dr = null;
+        if use_zlib {
+            dr = platform.zlib_decompress(comp, 0, comp_len);
+        } else {
+            dr = platform.inflate(comp, 0, comp_len);
+        }
+        if dr.is_err() {
+            println("ERROR: decompress failed for " + name + ": " + string(dr.unwrap_err()));
+            return false;
+        }
+        decomp = dr.unwrap();
+        i = i + 1;
+    }
+    let t3 = platform.mono_ns();
+    let decomp_ns = t3 - t2;
+
+    if len(decomp) != page_size {
+        println("ERROR: decompressed length mismatch for " + name);
+        return false;
+    }
+    let got_crc = platform.crc32c(decomp, 0, page_size);
+    if got_crc != raw_crc {
+        println("ERROR: CRC32C mismatch after roundtrip for " + name);
+        return false;
+    }
+
+    let total_bytes = page_size * iters;
+    let comp_mbs = 0.0;
+    let decomp_mbs = 0.0;
+    if comp_ns > 0 {
+        comp_mbs = (float(total_bytes) / 1048576.0) / (float(comp_ns) / 1000000000.0);
+    }
+    if decomp_ns > 0 {
+        decomp_mbs = (float(total_bytes) / 1048576.0) / (float(decomp_ns) / 1000000000.0);
+    }
+    let ratio = float(page_size) / float(comp_len);
+    let pct_of_raw = (float(comp_len) * 100.0) / float(page_size);
+    let store_policy = "COMPRESS";
+    if pct_of_raw >= 90.0 {
+        store_policy = "SKIP_RAW";
+    }
+
+    println(
+        name
+        + " raw=" + string(page_size) + "B"
+        + " comp=" + string(comp_len) + "B"
+        + " (" + string(pct_of_raw) + "%, " + string(ratio) + "x)"
+        + " comp_MBs=" + string(comp_mbs)
+        + " decomp_MBs=" + string(decomp_mbs)
+        + " policy=" + store_policy
+        + " crc=OK"
+    );
+    return true;
+}
+
+fn verify_chunking_below_limit() -> bool {
+    let limit = platform.max_bytes_limit(); // 16,777,216
+    let seg_size = 2097152; // 2 MiB
+    let page_size = 16384; // 16 KiB
+    let pages_per_seg = seg_size / page_size; // 128
+    assert_eq(pages_per_seg, 128);
+    assert(seg_size < limit);
+    assert(page_size < limit);
+
+    // Build and verify 20 MiB logical stream using 1 MiB wire chunks (strictly < 16 MiB)
+    let wire_chunk_sz = 1048576; // 1 MiB
+    let stream_chunks = 20; // 20 MiB total
+    let total_stream = 0;
+    let max_seen = 0;
+    let chunk = platform.alloc_iobuf(wire_chunk_sz);
+    let running_crc = 0;
+    let c = 0;
+    while c < stream_chunks {
+        let fill_val = (c * 13 + 7) & 255;
+        chunk.fill(fill_val, 0, wire_chunk_sz);
+        chunk.write_u32_le(0, c);
+        let b = chunk.to_bytes();
+        let blen = len(b);
+        if blen >= limit {
+            println("ERROR: chunk exceeded 16 MiB bytes limit: " + string(blen));
+            return false;
+        }
+        if blen > max_seen {
+            max_seen = blen;
+        }
+        running_crc = running_crc ^ platform.crc32c(b, 0, blen);
+        total_stream = total_stream + blen;
+        c = c + 1;
+    }
+
+    // Verify 2 MiB segment composed of 128 x 16 KiB pages
+    let seg_pages_ok = 0;
+    let p = 0;
+    let pbuf = platform.alloc_iobuf(page_size);
+    while p < pages_per_seg {
+        pbuf.fill((p * 7) & 255, 0, page_size);
+        let crc = platform.crc32c(pbuf, 0, page_size - 4);
+        pbuf.write_u32_le(page_size - 4, crc);
+        let got = pbuf.read_u32_le(page_size - 4);
+        if got != crc {
+            return false;
+        }
+        seg_pages_ok = seg_pages_ok + 1;
+        p = p + 1;
+    }
+
+    println(
+        "chunking_check: logical_stream=" + string(total_stream) + "B (20 MiB)"
+        + " wire_chunk=" + string(wire_chunk_sz) + "B"
+        + " max_bytes_seen=" + string(max_seen) + "B"
+        + " limit=" + string(limit) + "B"
+        + " seg_pages=" + string(seg_pages_ok) + "/128"
+        + " stream_xor_crc=" + string(running_crc)
+        + " status=OK"
+    );
+    return true;
+}
+
+fn main() -> int {
+    let page_size = 16384;
+    let iters = 200;
+
+    let json_page = build_json_page(page_size);
+    let mixed_page = build_mixed_page(page_size);
+    let rand_page = build_random_page(page_size);
+
+    println("=== SPIKE S3: COLD-PAGE COMPRESSION & <16 MiB CHUNKING ===");
+    println("config: page_size=" + string(page_size) + "B iters=" + string(iters));
+
+    if not bench_codec("A_json_zlib   ", true,  json_page,  page_size, iters) { return 1; }
+    if not bench_codec("A_json_deflate", false, json_page,  page_size, iters) { return 1; }
+    if not bench_codec("B_mix_zlib    ", true,  mixed_page, page_size, iters) { return 1; }
+    if not bench_codec("B_mix_deflate ", false, mixed_page, page_size, iters) { return 1; }
+    if not bench_codec("C_rand_zlib   ", true,  rand_page,  page_size, iters) { return 1; }
+    if not bench_codec("C_rand_deflate", false, rand_page,  page_size, iters) { return 1; }
+
+    if not verify_chunking_below_limit() { return 1; }
+    println("SPIKE_S3_GATE: PASS");
+    return 0;
+}

@@ -1,0 +1,322 @@
+// src/memtier/cache.matrix
+// Intrusive Zero-GC hierarchical TTL wheel (2 levels + overflow),
+// intrusive bounded LRU eviction list, and lock-free AtomicCounterBank.
+
+fn ca_make_int_list(n: int, init_val: int) -> list<int> {
+    let xs: list<int> = [];
+    let i = 0;
+    while i < n {
+        xs.push(init_val);
+        i = i + 1;
+    }
+    return xs;
+}
+
+// 2-level hierarchical timing wheel:
+//   Buckets 0..63:    Level 0 (100 ms ticks, covers 0 .. 6,399 ms)
+//   Buckets 64..127:  Level 1 (6,400 ms ticks, covers 6,400 .. 409,599 ms)
+//   Bucket 128:       Overflow (>= 409,600 ms)
+public class TtlWheel {
+    private let _max_slots: int;
+    private let _prev: list<int>;
+    private let _next: list<int>;
+    private let _bucket: list<int>;
+    private let _expire_ms: list<int>;
+    private let _heads: list<int>;
+    private let _base_ms: int;
+    private let _count: int;
+
+    fn new(max_slots: int, start_ms: int) {
+        let cap = max_slots;
+        if cap < 1 {
+            cap = 1;
+        }
+        self._max_slots = cap;
+        self._prev = ca_make_int_list(cap, -1);
+        self._next = ca_make_int_list(cap, -1);
+        self._bucket = ca_make_int_list(cap, -1);
+        self._expire_ms = ca_make_int_list(cap, 0);
+        self._heads = ca_make_int_list(129, -1);
+        self._base_ms = start_ms;
+        self._count = 0;
+    }
+
+    public fn len(self) -> int {
+        return self._count;
+    }
+
+    fn _pick_bucket(self, expire_ms: int, now_ms: int) -> int {
+        let delta = expire_ms - now_ms;
+        if delta < 0 {
+            delta = 0;
+        }
+        if delta < 6400 {
+            return delta / 100;
+        }
+        if delta < 409600 {
+            return 64 + (delta / 6400);
+        }
+        return 128;
+    }
+
+    fn _link(self, slot: int, bkt: int) {
+        let old_head = self._heads[bkt];
+        self._prev[slot] = -1;
+        self._next[slot] = old_head;
+        if old_head >= 0 {
+            self._prev[old_head] = slot;
+        }
+        self._heads[bkt] = slot;
+        self._bucket[slot] = bkt;
+    }
+
+    public fn cancel(self, slot: int) {
+        if slot < 0 or slot >= self._max_slots {
+            return;
+        }
+        let bkt = self._bucket[slot];
+        if bkt < 0 {
+            return;
+        }
+        let p = self._prev[slot];
+        let n = self._next[slot];
+        if p >= 0 {
+            self._next[p] = n;
+        } else {
+            self._heads[bkt] = n;
+        }
+        if n >= 0 {
+            self._prev[n] = p;
+        }
+        self._prev[slot] = -1;
+        self._next[slot] = -1;
+        self._bucket[slot] = -1;
+        self._expire_ms[slot] = 0;
+        self._count = self._count - 1;
+    }
+
+    public fn schedule(self, slot: int, expire_ms: int, now_ms: int) {
+        if slot < 0 or slot >= self._max_slots {
+            return;
+        }
+        if self._bucket[slot] >= 0 {
+            self.cancel(slot);
+        }
+        let bkt = self._pick_bucket(expire_ms, now_ms);
+        self._expire_ms[slot] = expire_ms;
+        self._link(slot, bkt);
+        self._count = self._count + 1;
+    }
+
+    public fn is_expired(self, slot: int, now_ms: int) -> bool {
+        if slot < 0 or slot >= self._max_slots {
+            return false;
+        }
+        let exp = self._expire_ms[slot];
+        return exp > 0 and exp <= now_ms;
+    }
+
+    // Scans active wheel buckets against now_ms, cascades slots whose remaining
+    // TTL moved down a tier, removes expired slots, and appends them to
+    // out_expired. Returns number of newly expired slots.
+    public fn advance(self, now_ms: int, out_expired: list<int>) -> int {
+        let expired_n = 0;
+        let bkt = 0;
+        while bkt <= 128 {
+            let cur = self._heads[bkt];
+            // Only scan L0 always; scan L1/overflow when delta could have shrunk
+            // or any slot might be due.
+            let _elapsed = now_ms - self._base_ms;
+            while cur >= 0 {
+                let nxt = self._next[cur];
+                let exp = self._expire_ms[cur];
+                if exp > 0 and exp <= now_ms {
+                    self.cancel(cur);
+                    out_expired.push(cur);
+                    expired_n = expired_n + 1;
+                } else {
+                    let want_bkt = self._pick_bucket(exp, now_ms);
+                    if want_bkt < bkt {
+                        self.cancel(cur);
+                        self._expire_ms[cur] = exp;
+                        self._link(cur, want_bkt);
+                        self._count = self._count + 1;
+                    }
+                }
+                cur = nxt;
+            }
+            bkt = bkt + 1;
+        }
+        if now_ms > self._base_ms {
+            self._base_ms = now_ms;
+        }
+        return expired_n;
+    }
+}
+
+// Intrusive doubly-linked LRU eviction list indexed by slot_id (zero allocations).
+public class LruList {
+    private let _max_slots: int;
+    private let _max_entries: int;
+    private let _prev: list<int>;
+    private let _next: list<int>;
+    private let _present: list<int>;
+    private let _head: int;
+    private let _tail: int;
+    private let _count: int;
+
+    fn new(max_slots: int, max_entries: int) {
+        let cap = max_slots;
+        if cap < 1 {
+            cap = 1;
+        }
+        let me = max_entries;
+        if me < 1 {
+            me = 1;
+        }
+        if me > cap {
+            me = cap;
+        }
+        self._max_slots = cap;
+        self._max_entries = me;
+        self._prev = ca_make_int_list(cap, -1);
+        self._next = ca_make_int_list(cap, -1);
+        self._present = ca_make_int_list(cap, 0);
+        self._head = -1;
+        self._tail = -1;
+        self._count = 0;
+    }
+
+    public fn len(self) -> int {
+        return self._count;
+    }
+
+    public fn max_entries(self) -> int {
+        return self._max_entries;
+    }
+
+    public fn is_full(self) -> bool {
+        return self._count >= self._max_entries;
+    }
+
+    public fn contains(self, slot: int) -> bool {
+        if slot < 0 or slot >= self._max_slots {
+            return false;
+        }
+        return self._present[slot] == 1;
+    }
+
+    public fn remove(self, slot: int) {
+        if slot < 0 or slot >= self._max_slots {
+            return;
+        }
+        if self._present[slot] == 0 {
+            return;
+        }
+        let p = self._prev[slot];
+        let n = self._next[slot];
+        if p >= 0 {
+            self._next[p] = n;
+        } else {
+            self._head = n;
+        }
+        if n >= 0 {
+            self._prev[n] = p;
+        } else {
+            self._tail = p;
+        }
+        self._prev[slot] = -1;
+        self._next[slot] = -1;
+        self._present[slot] = 0;
+        self._count = self._count - 1;
+    }
+
+    public fn touch(self, slot: int) {
+        if slot < 0 or slot >= self._max_slots {
+            return;
+        }
+        if self._head == slot and self._present[slot] == 1 {
+            return;
+        }
+        if self._present[slot] == 1 {
+            self.remove(slot);
+        }
+        self._prev[slot] = -1;
+        self._next[slot] = self._head;
+        if self._head >= 0 {
+            self._prev[self._head] = slot;
+        }
+        self._head = slot;
+        if self._tail < 0 {
+            self._tail = slot;
+        }
+        self._present[slot] = 1;
+        self._count = self._count + 1;
+    }
+
+    public fn evict_tail(self) -> int {
+        let victim = self._tail;
+        if victim < 0 {
+            return -1;
+        }
+        self.remove(victim);
+        return victim;
+    }
+}
+
+// Lock-free atomic counter bank backed by Spid3r atomic_int primitives.
+public class AtomicCounterBank {
+    private let _counters;
+    private let _size: int;
+
+    fn new(size: int) {
+        let n = size;
+        if n < 1 {
+            n = 1;
+        }
+        let arr = [];
+        let i = 0;
+        while i < n {
+            arr.push(atomic_int(0));
+            i = i + 1;
+        }
+        self._counters = arr;
+        self._size = n;
+    }
+
+    public fn size(self) -> int {
+        return self._size;
+    }
+
+    public fn load(self, idx: int) -> int {
+        let c = self._counters[idx];
+        return c.load();
+    }
+
+    public fn store(self, idx: int, val: int) {
+        let c = self._counters[idx];
+        c.store(val);
+    }
+
+    public fn fetch_add(self, idx: int, delta: int) -> int {
+        let c = self._counters[idx];
+        return c.fetch_add(delta);
+    }
+
+    public fn cas(self, idx: int, expected: int, new_val: int) -> bool {
+        let c = self._counters[idx];
+        return c.cas(expected, new_val);
+    }
+}
+
+public fn ttl_wheel_new(max_slots: int, start_ms: int) {
+    return TtlWheel(max_slots, start_ms);
+}
+
+public fn lru_list_new(max_slots: int, max_entries: int) {
+    return LruList(max_slots, max_entries);
+}
+
+public fn atomic_counter_bank_new(size: int) {
+    return AtomicCounterBank(size);
+}

@@ -1,0 +1,6 @@
+// src/sql/mod.matrix
+// YSBASE SQL lexer, recursive-descent parser, AST, SQLSTATE errors (Phase 3).
+
+public fn module_info() {
+    return map("module", "sql", "phase", 3, "status", "stub");
+}

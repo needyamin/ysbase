@@ -1,0 +1,235 @@
+// tests/test_mvcc_and_shards.matrix
+// Differential test suite for Phase 1 MVCC, TTL, LRU, atomics & 2PC (tree, vm, AOT):
+//   - READ COMMITTED vs REPEATABLE READ visibility
+//   - write-write conflict & first-committer-wins serialization failure
+//   - oldest_active_snapshot tracking & reclaim_dead_versions
+//   - TtlWheel across L0 (100ms), L1 (10s), Overflow (500s) + lazy expiry
+//   - LruList bounded cache cap enforcement & hot-key retention
+//   - atomic_incr / atomic_cas / concurrent AtomicCounterBank (4 workers)
+//   - TwoPhaseCoordinator cross-shard commit, rollback atomicity, deadlock-freedom
+
+import "memtier/cache" as cache;
+import "txn/mvcc" as mvcc;
+import "txn/shard" as shard;
+import "txn/coordinator" as coord;
+
+fn test_mvcc_visibility_and_conflicts() {
+    let eng = shard.sharded_engine_new(1, shard.MODE_STRICT, 256, 256, 65536, 1000);
+    let sh = eng.shard(0);
+    let mgr = eng.mvcc();
+
+    // Seed pk=10 -> val=100 at commit_seq 2
+    let t0 = eng.begin(mvcc.ISO_READ_COMMITTED);
+    assert(sh.mvcc_stage_put(10, 100, 1.0, 1000, 1, 0, t0, 1000).is_ok());
+    let c0 = eng.commit_single_shard(t0).unwrap();
+    assert(c0 >= 2);
+
+    // Start long-lived REPEATABLE READ reader and READ COMMITTED reader
+    let t_rr = eng.begin(mvcc.ISO_REPEATABLE_READ);
+    let t_rc = eng.begin(mvcc.ISO_READ_COMMITTED);
+    let snap_rr = mgr.effective_read_seq(t_rr);
+    assert_eq(mgr.oldest_active_snapshot(), t_rr.start_seq());
+
+    // Writer t_w updates pk=10 -> val=200 (uncommitted)
+    let t_w = eng.begin(mvcc.ISO_READ_COMMITTED);
+    assert(sh.mvcc_stage_put(10, 200, 2.0, 2000, 1, 0, t_w, 1000).is_ok());
+
+    // Uncommitted write hidden from both t_rr and t_rc; visible to t_w itself
+    let s_rr_before = sh.mvcc_get_slot(10, t_rr, snap_rr, 1000);
+    let s_rc_before = sh.mvcc_get_slot(10, t_rc, mgr.effective_read_seq(t_rc), 1000);
+    let s_w_self = sh.mvcc_get_slot(10, t_w, mgr.effective_read_seq(t_w), 1000);
+    assert_eq(sh.table().get_int(s_rr_before, 0), 100);
+    assert_eq(sh.table().get_int(s_rc_before, 0), 100);
+    assert_eq(sh.table().get_int(s_w_self, 0), 200);
+
+    // Concurrent uncommitted write conflict
+    let t_conf = eng.begin(mvcc.ISO_READ_COMMITTED);
+    let conf_res = sh.mvcc_stage_put(10, 300, 3.0, 3000, 1, 0, t_conf, 1000);
+    assert(conf_res.is_err());
+    assert_eq(conf_res.unwrap_err(), "write_conflict");
+    eng.rollback_single_shard(t_conf);
+
+    // Commit t_w
+    let c_w = eng.commit_single_shard(t_w).unwrap();
+    assert(c_w > snap_rr);
+
+    // READ COMMITTED sees 200; REPEATABLE READ still sees 100!
+    let s_rc_after = sh.mvcc_get_slot(10, t_rc, mgr.effective_read_seq(t_rc), 1000);
+    let s_rr_after = sh.mvcc_get_slot(10, t_rr, snap_rr, 1000);
+    assert_eq(sh.table().get_int(s_rc_after, 0), 200);
+    assert_eq(sh.table().get_int(s_rr_after, 0), 100);
+
+    // REPEATABLE READ first-committer-wins conflict
+    let rr_w = sh.mvcc_stage_put(10, 999, 9.0, 9000, 1, 0, t_rr, 1000);
+    assert(rr_w.is_err());
+    assert_eq(rr_w.unwrap_err(), "serialization_failure");
+
+    // Dead version CANNOT be reclaimed while t_rr holds older snapshot
+    let reclaimed_blocked = sh.reclaim_dead_versions(10, mgr.oldest_active_snapshot());
+    assert_eq(reclaimed_blocked, 0);
+
+    // Finish t_rr and t_rc; now oldest snapshot advances and old version is reclaimed!
+    eng.rollback_single_shard(t_rr);
+    eng.rollback_single_shard(t_rc);
+    let reclaimed_ok = sh.reclaim_dead_versions(10, mgr.oldest_active_snapshot());
+    assert_eq(reclaimed_ok, 1);
+    assert_eq(sh.table().live_count(), 1);
+}
+
+fn test_ttl_wheel_and_lru_cache() {
+    let eng = shard.sharded_engine_new(1, shard.MODE_CACHE, 256, 64, 65536, 1000);
+    let sh = eng.shard(0);
+
+    // 1. Hierarchical TTL wheel (L0 = 100ms, L1 = 10,000ms, Overflow = 500,000ms)
+    let tx = eng.begin(mvcc.ISO_READ_COMMITTED);
+    assert(sh.mvcc_stage_put(1, 10, 0.0, 1, 1, 100, tx, 1000).is_ok());
+    assert(sh.mvcc_stage_put(2, 20, 0.0, 2, 1, 10000, tx, 1000).is_ok());
+    assert(sh.mvcc_stage_put(3, 30, 0.0, 3, 1, 500000, tx, 1000).is_ok());
+    let _c = eng.commit_single_shard(tx).unwrap();
+
+    // Advance to 1100: only pk=1 expires (L0)
+    assert_eq(sh.sweep_expired(1100), 1);
+    assert_eq(sh.pk_index().get(1), -1);
+    assert(sh.pk_index().get(2) >= 0);
+    assert(sh.pk_index().get(3) >= 0);
+
+    // Advance to 11000: pk=2 expires (L1)
+    assert_eq(sh.sweep_expired(11000), 1);
+    assert_eq(sh.pk_index().get(2), -1);
+    assert(sh.pk_index().get(3) >= 0);
+
+    // Lazy read expiry at 501000 for pk=3 before sweep
+    let tr = eng.begin(mvcc.ISO_READ_COMMITTED);
+    assert_eq(sh.mvcc_get_slot(3, tr, eng.mvcc().effective_read_seq(tr), 501000), -1);
+    eng.rollback_single_shard(tr);
+    assert_eq(sh.sweep_expired(501000), 1);
+    assert_eq(sh.pk_index().get(3), -1);
+
+    // 2. Bounded LRU eviction (max_entries = 64, insert 200 keys)
+    let k = 100;
+    while k < 300 {
+        let _s = sh.fast_put_u64(k, k, k, k);
+        // Keep pk=100 hot so it survives eviction!
+        let _hot = sh.fast_get_int0(100);
+        k = k + 1;
+    }
+    assert_eq(sh.lru().len(), 64);
+    assert(sh.evictions() >= 136);
+    // Hot key 100 MUST still be resident; cold key 101 MUST be evicted
+    assert_eq(sh.fast_get_int0(100), 100);
+    assert_eq(sh.fast_get_int0(101), -1);
+}
+
+fn test_atomics_and_counters() {
+    let eng = shard.sharded_engine_new(1, shard.MODE_CACHE, 64, 64, 8192, 1000);
+    let sh = eng.shard(0);
+    assert_eq(sh.atomic_incr(77, 10, 0, 1000, 1), 10);
+    assert_eq(sh.atomic_incr(77, 5, 0, 1000, 2), 15);
+    assert(not sh.atomic_cas(77, 99, 100, 1000, 3));
+    assert(sh.atomic_cas(77, 15, 42, 1000, 4));
+    assert_eq(sh.fast_get_int0(77), 42);
+
+    // Multi-task contention on AtomicCounterBank (4 x 500 = 2000 exact)
+    let bank = cache.atomic_counter_bank_new(4);
+    let make_worker = fn() {
+        return spawn fn() {
+            let i = 0;
+            while i < 500 {
+                let _old = bank.fetch_add(0, 1);
+                i = i + 1;
+            }
+            return 1;
+        };
+    };
+    let w0 = make_worker();
+    let w1 = make_worker();
+    let w2 = make_worker();
+    let w3 = make_worker();
+    assert_eq(w0.join() + w1.join() + w2.join() + w3.join(), 4);
+    assert_eq(bank.load(0), 2000);
+}
+
+fn test_cross_shard_2pc_and_deadlock_freedom() {
+    let eng = shard.sharded_engine_new(4, shard.MODE_STRICT, 128, 128, 32768, 1000);
+    let co = coord.coordinator_new();
+
+    // 1. Successful atomic commit across all 4 shards
+    let tx1 = eng.begin(mvcc.ISO_READ_COMMITTED);
+    let s = 0;
+    while s < 4 {
+        assert(eng.shard(s).mvcc_stage_put(500 + s, 1000 + s, 0.0, s, 1, 0, tx1, 1000).is_ok());
+        s = s + 1;
+    }
+    let c1 = co.commit(eng, tx1, -1);
+    assert(c1.is_ok());
+
+    let tr = eng.begin(mvcc.ISO_READ_COMMITTED);
+    let rseq = eng.mvcc().effective_read_seq(tr);
+    s = 0;
+    while s < 4 {
+        let sl = eng.shard(s).mvcc_get_slot(500 + s, tr, rseq, 1000);
+        assert(sl >= 0);
+        assert_eq(eng.shard(s).table().get_int(sl, 0), 1000 + s);
+        s = s + 1;
+    }
+    eng.rollback_single_shard(tr);
+
+    // 2. Injected prepare failure on shard 3 => rolls back shards 0, 1, 2 atomically!
+    let tx2 = eng.begin(mvcc.ISO_READ_COMMITTED);
+    s = 0;
+    while s < 4 {
+        assert(eng.shard(s).mvcc_stage_put(600 + s, 2000 + s, 0.0, s, 1, 0, tx2, 1000).is_ok());
+        s = s + 1;
+    }
+    let c2 = co.commit(eng, tx2, 3);
+    assert(c2.is_err());
+
+    let tr2 = eng.begin(mvcc.ISO_READ_COMMITTED);
+    let rseq2 = eng.mvcc().effective_read_seq(tr2);
+    s = 0;
+    while s < 4 {
+        assert_eq(eng.shard(s).mvcc_get_slot(600 + s, tr2, rseq2, 1000), -1);
+        s = s + 1;
+    }
+    eng.rollback_single_shard(tr2);
+
+    // 3. Concurrent opposing-order cross-shard commits (canonical lock order => zero deadlocks)
+    let make_locker = fn(ascending: bool, base_pk: int) {
+        return spawn fn() {
+            let iter = 0;
+            while iter < 40 {
+                let tx = eng.begin(mvcc.ISO_READ_COMMITTED);
+                let first = 0;
+                let second = 3;
+                if not ascending {
+                    first = 3;
+                    second = 0;
+                }
+                let r1 = eng.shard(first).mvcc_stage_put(base_pk + iter, iter, 0.0, iter, 1, 0, tx, 1000);
+                let r2 = eng.shard(second).mvcc_stage_put(base_pk + 1000 + iter, iter, 0.0, iter, 1, 0, tx, 1000);
+                if r1.is_ok() and r2.is_ok() {
+                    let cr = co.commit(eng, tx, -1);
+                    assert(cr.is_ok());
+                } else {
+                    co.rollback(eng, tx);
+                }
+                iter = iter + 1;
+            }
+            return 1;
+        };
+    };
+    let wa = make_locker(true, 1000);
+    let wb = make_locker(false, 5000);
+    assert_eq(wa.join() + wb.join(), 2);
+    assert(co.commits() >= 81);
+    assert_eq(co.aborts(), 1);
+}
+
+fn main() -> int {
+    test_mvcc_visibility_and_conflicts();
+    test_ttl_wheel_and_lru_cache();
+    test_atomics_and_counters();
+    test_cross_shard_2pc_and_deadlock_freedom();
+    println("MVCC_AND_SHARDS_OK");
+    return 0;
+}

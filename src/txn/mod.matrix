@@ -1,0 +1,26 @@
+// src/txn/mod.matrix
+// YSBASE u64 commit_seq MVCC snapshots, shards, and 2PC coordinator (Phase 1).
+
+import "txn/mvcc" as mvcc_mod;
+import "txn/shard" as shard_mod;
+import "txn/coordinator" as coord_mod;
+
+public fn module_info() {
+    return map("module", "txn", "phase", 1, "status", "active");
+}
+
+public fn mvcc_manager_new() {
+    return mvcc_mod.mvcc_manager_new();
+}
+
+public fn shard_new(shard_id: int, mode: int, max_slots: int, max_entries: int, slab_cap: int, start_ms: int) {
+    return shard_mod.shard_new(shard_id, mode, max_slots, max_entries, slab_cap, start_ms);
+}
+
+public fn sharded_engine_new(num_shards: int, mode: int, max_slots_per_shard: int, max_entries_per_shard: int, slab_cap_per_shard: int, start_ms: int) {
+    return shard_mod.sharded_engine_new(num_shards, mode, max_slots_per_shard, max_entries_per_shard, slab_cap_per_shard, start_ms);
+}
+
+public fn coordinator_new() {
+    return coord_mod.coordinator_new();
+}

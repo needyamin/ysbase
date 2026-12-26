@@ -1,0 +1,539 @@
+// src/index/btree.matrix
+// Compact slot-based B+Tree index supporting composite keys (k1, k2),
+// unique and non-unique modes, and ASC / DESC ordered range scans.
+// Stored in flat list<int> node pools (zero per-key heap objects).
+
+let BT_STRIDE = 16;
+let BT_MAX_KEYS = 15;
+let BT_MID = 8;
+let BT_CHILD_STRIDE = 17;
+
+fn bt_cmp_pair(a1: int, a2: int, b1: int, b2: int) -> int {
+    if a1 < b1 { return -1; }
+    if a1 > b1 { return 1; }
+    if a2 < b2 { return -1; }
+    if a2 > b2 { return 1; }
+    return 0;
+}
+
+fn bt_cmp_entry(a1: int, a2: int, av: int, b1: int, b2: int, bv: int, unique_flag: bool) -> int {
+    let c = bt_cmp_pair(a1, a2, b1, b2);
+    if c != 0 or unique_flag {
+        return c;
+    }
+    if av < bv { return -1; }
+    if av > bv { return 1; }
+    return 0;
+}
+
+public class BTreeIndex {
+    private let _is_unique: bool;
+    private let _max_nodes: int;
+    private let _next_node: int;
+    private let _root: int;
+    private let _total_count: int;
+    private let _node_is_leaf: list<int>;
+    private let _node_len: list<int>;
+    private let _node_next: list<int>;
+    private let _node_prev: list<int>;
+    private let _pool_k1: list<int>;
+    private let _pool_k2: list<int>;
+    private let _pool_val: list<int>;
+    private let _pool_child: list<int>;
+    // Scratch outputs for recursive split propagation (zero allocations)
+    private let _split_promoted: bool;
+    private let _split_k1: int;
+    private let _split_k2: int;
+    private let _split_v: int;
+    private let _split_right: int;
+    private let _split_oom: bool;
+    private let _dup_hit: bool;
+
+    fn new(is_unique: bool, max_nodes: int) {
+        let mn = max_nodes;
+        if mn < 8 {
+            mn = 8;
+        }
+        self._is_unique = is_unique;
+        self._max_nodes = mn;
+        self._next_node = 0;
+        self._root = 0;
+        self._total_count = 0;
+
+        let nleaf: list<int> = [];
+        let nlen: list<int> = [];
+        let nnext: list<int> = [];
+        let nprev: list<int> = [];
+        let i = 0;
+        while i < mn {
+            nleaf.push(0);
+            nlen.push(0);
+            nnext.push(-1);
+            nprev.push(-1);
+            i = i + 1;
+        }
+        self._node_is_leaf = nleaf;
+        self._node_len = nlen;
+        self._node_next = nnext;
+        self._node_prev = nprev;
+
+        let pk1: list<int> = [];
+        let pk2: list<int> = [];
+        let pv: list<int> = [];
+        let ktot = mn * BT_STRIDE;
+        i = 0;
+        while i < ktot {
+            pk1.push(0);
+            pk2.push(0);
+            pv.push(0);
+            i = i + 1;
+        }
+        self._pool_k1 = pk1;
+        self._pool_k2 = pk2;
+        self._pool_val = pv;
+
+        let pc: list<int> = [];
+        let ctot = mn * BT_CHILD_STRIDE;
+        i = 0;
+        while i < ctot {
+            pc.push(-1);
+            i = i + 1;
+        }
+        self._pool_child = pc;
+
+        self._split_promoted = false;
+        self._split_k1 = 0;
+        self._split_k2 = 0;
+        self._split_v = 0;
+        self._split_right = -1;
+        self._split_oom = false;
+        self._dup_hit = false;
+
+        self._root = self._alloc_node(1);
+    }
+
+    fn _alloc_node(self, is_leaf: int) -> int {
+        if self._next_node >= self._max_nodes {
+            return -1;
+        }
+        let nid = self._next_node;
+        self._next_node = self._next_node + 1;
+        self._node_is_leaf[nid] = is_leaf;
+        self._node_len[nid] = 0;
+        self._node_next[nid] = -1;
+        self._node_prev[nid] = -1;
+        return nid;
+    }
+
+    public fn count(self) -> int {
+        return self._total_count;
+    }
+
+    public fn node_count(self) -> int {
+        return self._next_node;
+    }
+
+    fn _find_leaf(self, k1: int, k2: int, slot_id: int, use_tiebreak: bool) -> int {
+        let nid = self._root;
+        while self._node_is_leaf[nid] == 0 {
+            let n = self._node_len[nid];
+            let base = nid * BT_STRIDE;
+            let cbase = nid * BT_CHILD_STRIDE;
+            let pos = 0;
+            while pos < n {
+                let cmp = 0;
+                if use_tiebreak and (not self._is_unique) {
+                    cmp = bt_cmp_entry(k1, k2, slot_id, self._pool_k1[base + pos], self._pool_k2[base + pos], self._pool_val[base + pos], false);
+                } else {
+                    cmp = bt_cmp_pair(k1, k2, self._pool_k1[base + pos], self._pool_k2[base + pos]);
+                }
+                if cmp < 0 {
+                    break;
+                }
+                pos = pos + 1;
+            }
+            nid = self._pool_child[cbase + pos];
+        }
+        return nid;
+    }
+
+    public fn get(self, k1: int, k2: int) -> int {
+        let nid = self._find_leaf(k1, k2, 0, false);
+        while nid >= 0 {
+            let n = self._node_len[nid];
+            let base = nid * BT_STRIDE;
+            let i = 0;
+            while i < n {
+                let c = bt_cmp_pair(self._pool_k1[base + i], self._pool_k2[base + i], k1, k2);
+                if c == 0 {
+                    return self._pool_val[base + i];
+                }
+                if c > 0 {
+                    return -1;
+                }
+                i = i + 1;
+            }
+            nid = self._node_next[nid];
+        }
+        return -1;
+    }
+
+    fn _insert_leaf_entry(self, nid: int, k1: int, k2: int, slot_id: int) {
+        let n = self._node_len[nid];
+        let base = nid * BT_STRIDE;
+        let pos = 0;
+        while pos < n {
+            let c = bt_cmp_entry(self._pool_k1[base + pos], self._pool_k2[base + pos], self._pool_val[base + pos], k1, k2, slot_id, self._is_unique);
+            if c == 0 and self._is_unique {
+                self._dup_hit = true;
+                self._split_promoted = false;
+                return;
+            }
+            if c >= 0 {
+                break;
+            }
+            pos = pos + 1;
+        }
+        // Shift right to make room (BT_STRIDE = 16 accommodates temp 16th entry before split)
+        let j = n;
+        while j > pos {
+            self._pool_k1[base + j] = self._pool_k1[base + j - 1];
+            self._pool_k2[base + j] = self._pool_k2[base + j - 1];
+            self._pool_val[base + j] = self._pool_val[base + j - 1];
+            j = j - 1;
+        }
+        self._pool_k1[base + pos] = k1;
+        self._pool_k2[base + pos] = k2;
+        self._pool_val[base + pos] = slot_id;
+        n = n + 1;
+        self._node_len[nid] = n;
+        self._total_count = self._total_count + 1;
+
+        if n <= BT_MAX_KEYS {
+            self._split_promoted = false;
+            return;
+        }
+
+        // Split leaf at BT_MID
+        let right = self._alloc_node(1);
+        if right < 0 {
+            self._split_oom = true;
+            self._split_promoted = false;
+            return;
+        }
+        let rbase = right * BT_STRIDE;
+        let rlen = n - BT_MID;
+        let r = 0;
+        while r < rlen {
+            self._pool_k1[rbase + r] = self._pool_k1[base + BT_MID + r];
+            self._pool_k2[rbase + r] = self._pool_k2[base + BT_MID + r];
+            self._pool_val[rbase + r] = self._pool_val[base + BT_MID + r];
+            r = r + 1;
+        }
+        self._node_len[nid] = BT_MID;
+        self._node_len[right] = rlen;
+
+        // Splice doubly-linked leaf chain: nid <-> right <-> old_next
+        let old_next = self._node_next[nid];
+        self._node_next[right] = old_next;
+        self._node_prev[right] = nid;
+        self._node_next[nid] = right;
+        if old_next >= 0 {
+            self._node_prev[old_next] = right;
+        }
+
+        self._split_promoted = true;
+        self._split_k1 = self._pool_k1[rbase];
+        self._split_k2 = self._pool_k2[rbase];
+        self._split_v = self._pool_val[rbase];
+        self._split_right = right;
+    }
+
+    fn _insert_internal_sep(self, nid: int, pos: int, sk1: int, sk2: int, sv: int, right_child: int) {
+        let n = self._node_len[nid];
+        let base = nid * BT_STRIDE;
+        let cbase = nid * BT_CHILD_STRIDE;
+        let j = n;
+        while j > pos {
+            self._pool_k1[base + j] = self._pool_k1[base + j - 1];
+            self._pool_k2[base + j] = self._pool_k2[base + j - 1];
+            self._pool_val[base + j] = self._pool_val[base + j - 1];
+            self._pool_child[cbase + j + 1] = self._pool_child[cbase + j];
+            j = j - 1;
+        }
+        self._pool_k1[base + pos] = sk1;
+        self._pool_k2[base + pos] = sk2;
+        self._pool_val[base + pos] = sv;
+        self._pool_child[cbase + pos + 1] = right_child;
+        n = n + 1;
+        self._node_len[nid] = n;
+
+        if n <= BT_MAX_KEYS {
+            self._split_promoted = false;
+            return;
+        }
+
+        let right = self._alloc_node(0);
+        if right < 0 {
+            self._split_oom = true;
+            self._split_promoted = false;
+            return;
+        }
+        let prom_k1 = self._pool_k1[base + BT_MID];
+        let prom_k2 = self._pool_k2[base + BT_MID];
+        let prom_v = self._pool_val[base + BT_MID];
+
+        let rbase = right * BT_STRIDE;
+        let rcbase = right * BT_CHILD_STRIDE;
+        let rlen = n - (BT_MID + 1);
+        let r = 0;
+        while r < rlen {
+            self._pool_k1[rbase + r] = self._pool_k1[base + BT_MID + 1 + r];
+            self._pool_k2[rbase + r] = self._pool_k2[base + BT_MID + 1 + r];
+            self._pool_val[rbase + r] = self._pool_val[base + BT_MID + 1 + r];
+            self._pool_child[rcbase + r] = self._pool_child[cbase + BT_MID + 1 + r];
+            r = r + 1;
+        }
+        self._pool_child[rcbase + rlen] = self._pool_child[cbase + n];
+        self._node_len[nid] = BT_MID;
+        self._node_len[right] = rlen;
+
+        self._split_promoted = true;
+        self._split_k1 = prom_k1;
+        self._split_k2 = prom_k2;
+        self._split_v = prom_v;
+        self._split_right = right;
+    }
+
+    fn _insert_rec(self, nid: int, k1: int, k2: int, slot_id: int) {
+        if self._node_is_leaf[nid] == 1 {
+            self._insert_leaf_entry(nid, k1, k2, slot_id);
+            return;
+        }
+        let n = self._node_len[nid];
+        let base = nid * BT_STRIDE;
+        let cbase = nid * BT_CHILD_STRIDE;
+        let pos = 0;
+        while pos < n {
+            let cmp = bt_cmp_entry(k1, k2, slot_id, self._pool_k1[base + pos], self._pool_k2[base + pos], self._pool_val[base + pos], self._is_unique);
+            if cmp < 0 {
+                break;
+            }
+            pos = pos + 1;
+        }
+        let child = self._pool_child[cbase + pos];
+        self._insert_rec(child, k1, k2, slot_id);
+        if self._split_promoted {
+            let sk1 = self._split_k1;
+            let sk2 = self._split_k2;
+            let sv = self._split_v;
+            let rc = self._split_right;
+            self._insert_internal_sep(nid, pos, sk1, sk2, sv, rc);
+        }
+    }
+
+    public fn insert(self, k1: int, k2: int, slot_id: int) {
+        self._split_promoted = false;
+        self._split_oom = false;
+        self._dup_hit = false;
+
+        self._insert_rec(self._root, k1, k2, slot_id);
+        if self._dup_hit {
+            return err("unique_violation");
+        }
+        if self._split_oom {
+            return err("btree_node_cap");
+        }
+        if self._split_promoted {
+            let new_root = self._alloc_node(0);
+            if new_root < 0 {
+                return err("btree_node_cap");
+            }
+            let base = new_root * BT_STRIDE;
+            let cbase = new_root * BT_CHILD_STRIDE;
+            self._pool_k1[base] = self._split_k1;
+            self._pool_k2[base] = self._split_k2;
+            self._pool_val[base] = self._split_v;
+            self._pool_child[cbase] = self._root;
+            self._pool_child[cbase + 1] = self._split_right;
+            self._node_len[new_root] = 1;
+            self._root = new_root;
+            self._split_promoted = false;
+        }
+        return ok(true);
+    }
+
+    public fn delete(self, k1: int, k2: int, slot_id: int) -> bool {
+        let nid = self._find_leaf(k1, k2, slot_id, true);
+        while nid >= 0 {
+            let n = self._node_len[nid];
+            let base = nid * BT_STRIDE;
+            let i = 0;
+            while i < n {
+                let c = bt_cmp_pair(self._pool_k1[base + i], self._pool_k2[base + i], k1, k2);
+                if c > 0 {
+                    return false;
+                }
+                if c == 0 and self._pool_val[base + i] == slot_id {
+                    let j = i;
+                    while j + 1 < n {
+                        self._pool_k1[base + j] = self._pool_k1[base + j + 1];
+                        self._pool_k2[base + j] = self._pool_k2[base + j + 1];
+                        self._pool_val[base + j] = self._pool_val[base + j + 1];
+                        j = j + 1;
+                    }
+                    self._node_len[nid] = n - 1;
+                    self._total_count = self._total_count - 1;
+                    return true;
+                }
+                i = i + 1;
+            }
+            nid = self._node_next[nid];
+        }
+        return false;
+    }
+
+    public fn range_scan(self, min_k1: int, min_k2: int, max_k1: int, max_k2: int, desc: bool, limit: int) -> list<int> {
+        let out: list<int> = [];
+        if not desc {
+            let nid = self._find_leaf(min_k1, min_k2, 0, false);
+            // Step back if previous leaf might also contain min key (non-unique ties)
+            while self._node_prev[nid] >= 0 {
+                let pn = self._node_prev[nid];
+                let plen = self._node_len[pn];
+                if plen > 0 {
+                    let pbase = pn * BT_STRIDE + (plen - 1);
+                    if bt_cmp_pair(self._pool_k1[pbase], self._pool_k2[pbase], min_k1, min_k2) >= 0 {
+                        nid = pn;
+                    } else {
+                        break;
+                    }
+                } else {
+                    nid = pn;
+                }
+            }
+            while nid >= 0 {
+                let n = self._node_len[nid];
+                let base = nid * BT_STRIDE;
+                let i = 0;
+                while i < n {
+                    let ek1 = self._pool_k1[base + i];
+                    let ek2 = self._pool_k2[base + i];
+                    if bt_cmp_pair(ek1, ek2, max_k1, max_k2) > 0 {
+                        return out;
+                    }
+                    if bt_cmp_pair(ek1, ek2, min_k1, min_k2) >= 0 {
+                        out.push(self._pool_val[base + i]);
+                        if limit > 0 and len(out) >= limit {
+                            return out;
+                        }
+                    }
+                    i = i + 1;
+                }
+                nid = self._node_next[nid];
+            }
+            return out;
+        }
+        // DESC scan: find upper leaf, walk backward via node_prev
+        let nid = self._find_leaf(max_k1, max_k2, 0, false);
+        while self._node_next[nid] >= 0 {
+            let nn = self._node_next[nid];
+            let nlen = self._node_len[nn];
+            if nlen > 0 {
+                let nbase = nn * BT_STRIDE;
+                if bt_cmp_pair(self._pool_k1[nbase], self._pool_k2[nbase], max_k1, max_k2) <= 0 {
+                    nid = nn;
+                } else {
+                    break;
+                }
+            } else {
+                nid = nn;
+            }
+        }
+        while nid >= 0 {
+            let n = self._node_len[nid];
+            let base = nid * BT_STRIDE;
+            let i = n - 1;
+            while i >= 0 {
+                let ek1 = self._pool_k1[base + i];
+                let ek2 = self._pool_k2[base + i];
+                if bt_cmp_pair(ek1, ek2, min_k1, min_k2) < 0 {
+                    return out;
+                }
+                if bt_cmp_pair(ek1, ek2, max_k1, max_k2) <= 0 {
+                    out.push(self._pool_val[base + i]);
+                    if limit > 0 and len(out) >= limit {
+                        return out;
+                    }
+                }
+                i = i - 1;
+            }
+            nid = self._node_prev[nid];
+        }
+        return out;
+    }
+
+    public fn verify_invariants(self) -> bool {
+        // Walk to leftmost leaf
+        let nid = self._root;
+        while self._node_is_leaf[nid] == 0 {
+            let n = self._node_len[nid];
+            let base = nid * BT_STRIDE;
+            let i = 0;
+            while i + 1 < n {
+                if bt_cmp_entry(self._pool_k1[base + i], self._pool_k2[base + i], self._pool_val[base + i], self._pool_k1[base + i + 1], self._pool_k2[base + i + 1], self._pool_val[base + i + 1], self._is_unique) >= 0 {
+                    return false;
+                }
+                i = i + 1;
+            }
+            nid = self._pool_child[nid * BT_CHILD_STRIDE];
+        }
+        if self._node_prev[nid] != -1 {
+            return false;
+        }
+        let seen = 0;
+        let has_prev_key = false;
+        let pk1 = 0;
+        let pk2 = 0;
+        let pv = 0;
+        let prev_nid = -1;
+        while nid >= 0 {
+            if self._node_prev[nid] != prev_nid {
+                return false;
+            }
+            let n = self._node_len[nid];
+            if n < 0 or n > BT_MAX_KEYS {
+                return false;
+            }
+            let base = nid * BT_STRIDE;
+            let i = 0;
+            while i < n {
+                let ck1 = self._pool_k1[base + i];
+                let ck2 = self._pool_k2[base + i];
+                let cv = self._pool_val[base + i];
+                if has_prev_key {
+                    let c = bt_cmp_entry(pk1, pk2, pv, ck1, ck2, cv, self._is_unique);
+                    if self._is_unique and c >= 0 {
+                        return false;
+                    }
+                    if (not self._is_unique) and c > 0 {
+                        return false;
+                    }
+                }
+                has_prev_key = true;
+                pk1 = ck1;
+                pk2 = ck2;
+                pv = cv;
+                seen = seen + 1;
+                i = i + 1;
+            }
+            prev_nid = nid;
+            nid = self._node_next[nid];
+        }
+        return seen == self._total_count;
+    }
+}
+
+public fn btree_index_new(is_unique: bool, max_nodes: int) {
+    return BTreeIndex(is_unique, max_nodes);
+}

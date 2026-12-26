@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YSBASE — Implementation Plan &amp; Architectural Audit</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --surface: #f8f9fa;
+    --surface-hover: #f3f4f6;
+    --border: #d1d5db;
+    --border-subtle: #e5e7eb;
+    --text: #111827;
+    --muted: #4b5563;
+    --code-bg: #f3f4f6;
+    --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #161920;
+      --surface-hover: #1d212a;
+      --border: #2a2f3a;
+      --border-subtle: #222630;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --code-bg: #1c2028;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.55;
+  }
+
+  .container {
+    max-width: 1080px;
+    margin: 0 auto;
+    padding: 28px 20px 64px;
+  }
+
+  header {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 18px;
+    margin-bottom: 20px;
+  }
+
+  h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .meta {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0;
+  }
+
+  .toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 10px 14px;
+    margin-bottom: 24px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+  }
+
+  .toolbar-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 12px;
+  }
+
+  .toolbar a {
+    color: var(--muted);
+    text-decoration: none;
+    border-bottom: 1px dotted var(--border);
+  }
+  .toolbar a:hover {
+    color: var(--text);
+    border-bottom-color: var(--text);
+  }
+
+  button {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 5px 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+  button:hover {
+    background: var(--surface-hover);
+  }
+
+  section {
+    margin: 28px 0;
+  }
+
+  h2 {
+    margin: 0 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 17px;
+    font-weight: 700;
+  }
+
+  h3 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 700;
+  }
+
+  p { margin: 0 0 10px; }
+  p.muted { color: var(--muted); font-size: 13.5px; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    background: var(--code-bg);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 4px;
+  }
+
+  pre {
+    margin: 10px 0 14px;
+    padding: 14px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  pre code {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  .tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0 5px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .verdict-box {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    padding: 14px 16px;
+    margin: 12px 0;
+  }
+  .verdict-box p:last-child { margin-bottom: 0; }
+
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    margin: 10px 0 16px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  th, td {
+    text-align: left;
+    vertical-align: top;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  th {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+  }
+  tr:last-child td { border-bottom: 0; }
+
+  .phase {
+    border: 1px solid var(--border);
+    margin: 14px 0;
+    background: var(--bg);
+  }
+
+  .phase-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .phase-header label {
+    cursor: pointer;
+    flex: 1;
+  }
+
+  .phase-goal {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .phase-list {
+    list-style: none;
+    margin: 0;
+    padding: 8px 14px 12px;
+  }
+
+  .phase-list li {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 5px 0;
+    border-bottom: 1px dotted var(--border-subtle);
+  }
+  .phase-list li:last-child { border-bottom: 0; }
+
+  .phase-list label {
+    cursor: pointer;
+    flex: 1;
+  }
+
+  input[type="checkbox"] {
+    margin-top: 3px;
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+    accent-color: #111827;
+    flex: 0 0 auto;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    input[type="checkbox"] {
+      accent-color: #e5e7eb;
+    }
+  }
+
+  .is-checked {
+    text-decoration: line-through;
+    opacity: 0.65;
+  }
+
+  footer {
+    margin-top: 36px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  @media (max-width: 720px) {
+    .container { padding: 18px 12px 48px; }
+    .toolbar { position: static; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <header>
+    <h1>YSBASE — Implementation Plan &amp; Architectural Audit</h1>
+    <p class="meta">Workspace: C:\Users\needyamin\OneDrive\Desktop\YSBASE | Toolchain: Spid3r v1.7.4 AOT | Stage 1: Desktop Host -&gt; Stage 2: YamOS 1.0.0-LTS (x86_64-unknown-yamos)</p>
+    <p class="meta">Source reviewed: YSBASE/plan.html (24 Dec 2026) cross-checked against live Spid3r v1.7.4 &amp; YamOS 1.0.0-LTS trees (26 Dec 2026)</p>
+  </header>
+
+  <div class="toolbar">
+    <div id="progress-counter">Completed: 0 / 0 tasks (0 / 9 phases)</div>
+    <div class="toolbar-links">
+      <a href="#verdict">Verdict</a>
+      <a href="#audit">plan.html Audit</a>
+      <a href="#pros-cons">Pros &amp; Cons</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#phases">Phases 0–8</a>
+    </div>
+    <button type="button" id="reset-btn">Reset all checkboxes</button>
+  </div>
+
+  <!-- SECTION 1: DIRECT VERDICT -->
+  <section id="verdict">
+    <h2>1. Direct Engineering Verdict — Is YSBASE Worth Building?</h2>
+
+    <div class="verdict-box">
+      <p><span class="tag">[NO-GO]</span> <strong>Not worth building as written in <code>plan.html</code> (pure disk-first PostgreSQL clone).</strong></p>
+      <p><code>plan.html</code> targets <code>2–5k QPS</code> with a single-writer disk-<code>fsync</code> path, flat <code>1–4 MiB</code> immutable blocks without sub-pages or Bloom filters, hex-encoded crypto strings, and full SQL parsing/planning on every request. That architecture is roughly <strong>50x–200x slower than Redis</strong> (<code>100k–500k+ ops/s</code>) and slower than stock C PostgreSQL 18 (<code>30k–150k+ QPS</code> on NVMe), while trying to re-implement decades of C optimizer work with a small team. If you only need standard PostgreSQL + Redis on Linux, running PostgreSQL 18 + Redis is strictly cheaper, faster, and safer.</p>
+    </div>
+
+    <div class="verdict-box">
+      <p><span class="tag">[GO — PIVOT]</span> <strong>Worth building IF pivoted to a Memory-First Hybrid Relational Engine (Redis-speed hot tier + PostgreSQL-style SQL/<code>pgwire v3</code> + NVMe group-commit persistence).</strong></p>
+      <p>The real opportunity is putting sub-millisecond in-memory hash/B-tree tables, native <code>TTL</code>/eviction cache tables, atomic counters, and ACID relational tables inside <strong>one</strong> <code>pgwire v3</code> SQL schema (similar in spirit to VoltDB / Tarantool / Dragonfly-meets-Postgres). This removes the dual-stack cache-invalidation bug class between Redis and PostgreSQL, keeps zero-GC off-heap memory discipline under Spid3r AOT, and delivers a real strategic payoff on <strong>YamOS</strong>: replacing YamOS's current SQLite-backed <code>pg16d</code> shim on <code>:5432</code> with a first-party, multi-core, memory-safe database exploiting <code>YamRing</code>, <code>IoBuf</code>/<code>ArenaSlice</code>, <code>2 MiB HugePage SHM</code>, <code>YamFS</code>, <code>YamGraph</code>, and <code>TPM 2.0</code>.</p>
+    </div>
+
+    <p class="muted"><strong>Honest expectation check:</strong> With one developer or a small team in Spid3r AOT, expect realistic v1.0 targets of <strong>sub-millisecond p50 point lookups</strong>, <strong>100k–300k+ ops/s</strong> in-memory <code>CACHE</code>/<code>TURBO</code> prepared PK fast-path (per multi-core host), and <strong>20k–80k+ commits/s</strong> durable group-commit <code>STRICT</code> mode on NVMe — while complex multi-join analytics, extensions (<code>PostGIS</code>/<code>pgvector</code>), and <code>PL/pgSQL</code> remain out of scope for v1.0. Measure every claim in Phase 0 and Phase 7 rather than promising numbers.</p>
+  </section>
+
+  <!-- SECTION 2: AUDIT OF EXISTING PLAN.HTML -->
+  <section id="audit">
+    <h2>2. Audit of <code>plan.html</code> — Factual Corrections &amp; Architectural Fixes</h2>
+    <p class="muted">Cross-checked against live <code>spid3r/stdlib/yamos.matrix</code>, <code>spid3r/src/stdlib/mod.rs</code>, <code>spid3r/src/value/collections/mod.rs</code>, and <code>YamOS/README.md</code>.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:16%">Area</th>
+            <th style="width:27%"><code>plan.html</code> Assumption</th>
+            <th style="width:30%">Verified Reality (v1.7.4 / YamOS 1.0.0-LTS)</th>
+            <th style="width:27%">Required Fix in YSBASE</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Async I/O</strong></td>
+            <td>"epoll only; no <code>io_uring</code> or IOCP"</td>
+            <td>Spid3r &amp; YamOS already ship zero-copy lockless <strong><code>YamRing</code></strong> (<code>yamring_open</code>, <code>yamring_submit_poll</code>, <code>yamring_submit_send_iobuf</code>, <code>yamring_submit_recv_iobuf</code>, <code>yamring_enter</code>, <code>yamring_drain_cqe</code>, <code>yamos_sendfile</code>) + off-heap <code>iobuf</code> / <code>arena_slice</code>.</td>
+            <td><span class="tag">[FIX]</span> Build <code>platform</code> around completion-ready <code>IoBuf</code> operations so Stage 2 uses <code>YamRing</code> zero-copy I/O directly.</td>
+          </tr>
+          <tr>
+            <td><strong>Block Size &amp; Read Amp</strong></td>
+            <td>Flat <code>1–4 MiB</code> immutable blocks</td>
+            <td>A cold point lookup reads an entire <code>1–4 MiB</code> block (64x–256x read amplification), destroying Redis-like tail latency.</td>
+            <td><span class="tag">[FIX]</span> Keep <code>2 MiB</code> immutable segments for sequential writes, subdivided into <strong><code>16 KiB</code> CRC32 pages</strong> with in-memory fence pointers &amp; per-segment Bloom filters.</td>
+          </tr>
+          <tr>
+            <td><strong>Hot-Path Speed</strong></td>
+            <td>Parse/plan SQL + sync disk <code>fsync</code> on every write (<code>2–5k QPS</code>)</td>
+            <td>Incompatible with "faster like Redis". Parsing SQL and calling synchronous <code>fsync</code> per request caps latency at milliseconds.</td>
+            <td><span class="tag">[FIX]</span> Add shard-per-core in-memory typed tables, a <strong>0-planner prepared PK fast-path</strong>, and per-table durability modes: <code>STRICT</code> / <code>TURBO</code> / <code>CACHE</code> (<code>TTL</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>GC Pressure</strong></td>
+            <td>Managed Spid3r rows/maps in memory</td>
+            <td>Millions of heap-allocated Spid3r objects/maps in RAM trigger <code>YamGC 3.0</code> tracing pauses and RC churn.</td>
+            <td><span class="tag">[FIX]</span> Pack hot tables in flat typed scalar arrays (<code>list&lt;int&gt;</code>, <code>list&lt;float&gt;</code>) + off-heap <code>IoBuf</code>/<code>ArenaSlice</code> varlen slabs indexed by <code>u64</code> slot IDs (<code>O(shards)</code> GC roots).</td>
+          </tr>
+          <tr>
+            <td><strong>Crypto &amp; FD Hex API</strong></td>
+            <td>Assumes <code>yamos_aes256_gcm_enc/dec</code> works for blocks; notes hex overhead</td>
+            <td>Verified in <code>stdlib/yamos.matrix</code>: <code>yamos_aes256_gcm_enc/dec</code> and <code>yamos_fd_read_hex/write_hex</code> pass hex strings (2x RAM + CPU encode/decode).</td>
+            <td><span class="tag">[FIX]</span> Never serialize megabyte pages as hex. Use binary <code>bytes</code>/<code>IoBuf</code> on Stage 1; add binary <code>IoBuf</code> PAL shims for AES-256-GCM and <code>pread</code>/<code>pwrite</code> in Stage 2 (syncing per <code>YamOS/AGENTS.md</code>).</td>
+          </tr>
+          <tr>
+            <td><strong>YamOS Capabilities</strong></td>
+            <td>"No swap, IPv4-only, no QUIC, no RAID, no compression, no hardware key root"</td>
+            <td><code>YamOS/README.md</code> documents <code>zram0</code>/disk swap + MGLRU, dual-stack IPv6, QUIC/H3, <code>2 MiB HugePage SHM</code> (<code>yamos_shm_*</code>), <code>YamFS</code> LZ4 + CRC32C scrub + mirror/RAID-Z + snapshots, and <strong>TPM 2.0</strong> measured boot. Spid3r v1.7.4 also ships native <code>deflate</code>/<code>zlib</code>/<code>gzip</code>.</td>
+            <td><span class="tag">[FIX]</span> Use <code>yamos_madvise</code> / cgroups to avoid swap jitter, <code>zlib</code>/<code>deflate</code> (or YamFS LZ4) on cold segments, <code>HugePage SHM</code> for local IPC, and TPM 2.0 for master-key unsealing.</td>
+          </tr>
+          <tr>
+            <td><strong>Concurrency Model</strong></td>
+            <td>1 task per connection + 1 single writer task</td>
+            <td>A single writer task serializes all cores, leaving 15–31 CPU cores idle on enterprise hardware.</td>
+            <td><span class="tag">[FIX]</span> Event-polled connection multiplexer dispatching into <strong>N core-sharded workers</strong> (shared-nothing for single-shard OLTP; deterministic 2-phase commit for cross-shard txns).</td>
+          </tr>
+          <tr>
+            <td><strong>Scope &amp; Team Realism</strong></td>
+            <td>Mixes engine engineering with HR/SIEM/Big-4 SOC 2 paperwork (4–6 engineers)</td>
+            <td>Unrelated corporate governance bloats milestones and hides critical engine feasibility gates.</td>
+            <td><span class="tag">[FIX]</span> Keep concrete engine security (TLS 1.3, SCRAM-SHA-256, RBAC, planner RLS, AES-256-GCM, hash-chained Ed25519 audit) in scope; remove non-code corporate bureaucracy from engine phases.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 3: PROS & CONS -->
+  <section id="pros-cons">
+    <h2>3. Complete Pros &amp; Cons Analysis</h2>
+
+    <h3>Pros — 12 Real Engineering Advantages</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:11%">ID</th>
+            <th style="width:28%">Advantage</th>
+            <th>Concrete Technical Benefit</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="tag">[PRO-01]</span></td><td><strong>Unified cache + relational DB</strong></td><td>Replaces separate Redis + PostgreSQL deployments for hot state, sessions, rate limits, and relational records — eliminating dual-write drift and cache-invalidation bugs.</td></tr>
+          <tr><td><span class="tag">[PRO-02]</span></td><td><strong>Sub-ms prepared fast-path</strong></td><td><code>pgwire</code> <code>Parse</code>/<code>Bind</code>/<code>Execute</code> compiles PK point reads/writes/upserts/counters into direct <code>O(1)</code> Robin-Hood hash micro-ops with zero per-query SQL parsing or planning.</td></tr>
+          <tr><td><span class="tag">[PRO-03]</span></td><td><strong>Zero-GC hot row storage</strong></td><td>Flat typed scalar arrays (<code>list&lt;int&gt;</code>, <code>list&lt;float&gt;</code>) plus off-heap <code>IoBuf</code>/<code>ArenaSlice</code> slabs keep <code>YamGC 3.0</code> root counts <code>O(tables * shards)</code> instead of <code>O(rows)</code>.</td></tr>
+          <tr><td><span class="tag">[PRO-04]</span></td><td><strong>Standard <code>pgwire v3</code> compatibility</strong></td><td>Works with existing PostgreSQL clients (<code>psql</code>, Spid3r <code>db.matrix</code>, <code>pgx</code>, <code>psycopg</code>, <code>node-postgres</code>, JDBC) — no proprietary client SDK required for basic access.</td></tr>
+          <tr><td><span class="tag">[PRO-05]</span></td><td><strong>No <code>VACUUM</code> or XID wraparound</strong></td><td><code>u64 commit_seq</code> MVCC + immutable paged segments eliminate PostgreSQL's 32-bit transaction-ID wraparound, autovacuum stalls, and sudden table-bloat cliffs.</td></tr>
+          <tr><td><span class="tag">[PRO-06]</span></td><td><strong>Per-table durability tuning</strong></td><td>Mix <code>STRICT</code> (sync WAL fsync, RPO 0), <code>TURBO</code> (1–5 ms group-async flush), and <code>CACHE</code> (<code>UNLOGGED</code> + native row <code>TTL</code> &amp; LRU eviction) in the same database schema.</td></tr>
+          <tr><td><span class="tag">[PRO-07]</span></td><td><strong>Memory-safe engine code</strong></td><td>Zero <code>unsafe</code> blocks, zero raw pointer arithmetic, and zero manual <code>free()</code> bugs in the wire decoder, SQL parser, planner, and storage logic written in <code>.matrix</code>.</td></tr>
+          <tr><td><span class="tag">[PRO-08]</span></td><td><strong>Engine-enforced multi-tenancy</strong></td><td><code>FORCE ROW LEVEL SECURITY</code> injected in the planner and default-deny RBAC prevent cross-tenant leaks even when application SQL forgets a <code>WHERE tenant_id = ?</code> clause.</td></tr>
+          <tr><td><span class="tag">[PRO-09]</span></td><td><strong>Tamper-evident audit chain</strong></td><td>SHA-256 hash-chained audit segments with Ed25519-signed Merkle checkpoints anchored outside YSBASE (in YamOS <code>/var/log/audit.yamlog</code>) detect post-compromise edits.</td></tr>
+          <tr><td><span class="tag">[PRO-10]</span></td><td><strong>First-party YamOS integration</strong></td><td>Replaces single-writer SQLite-backed <code>pg16d</code> with native <code>YamRing</code> zero-copy I/O, <code>2 MiB HugePage SHM</code>, <code>YamGraph</code> capability confinement, and <code>PSI</code> memory backpressure.</td></tr>
+          <tr><td><span class="tag">[PRO-11]</span></td><td><strong>Desktop-first velocity</strong></td><td>Stage 1 develops, debugs, and benchmarks cleanly on Windows/Linux/macOS with Spid3r <code>tree</code>/<code>vm</code> differential tests and a dogfooded <code>YSBASE Console</code> web/GUI app before porting.</td></tr>
+          <tr><td><span class="tag">[PRO-12]</span></td><td><strong>Single AOT binary &amp; hard limits</strong></td><td>Deploys cleanly as one self-contained executable with bounded memory pools, <code>work_mem</code>, <code>statement_timeout</code>, and admission control — predictable ops under load.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Cons — 12 Hard Risks, Trade-Offs &amp; Mitigations</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:11%">ID</th>
+            <th style="width:27%">Limitation / Risk</th>
+            <th style="width:32%">Impact</th>
+            <th style="width:30%">Mitigation</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><span class="tag">[CON-01]</span></td><td><strong>Spid3r AOT vs C/Rust SIMD</strong></td><td>Pure <code>.matrix</code> lacks custom AVX-512 intrinsics and raw pointer tricks; tight scan/hash loops can trail hand-tuned C/Rust by <code>1.3x–3x</code>.</td><td>Use unboxed <code>list&lt;int&gt;</code>/<code>list&lt;float&gt;</code> (14 <code>ulist</code> fast paths), <code>IoBuf</code>, and native C-ABI <code>crc32</code>/<code>sha256</code>/<code>zlib</code> stdlib calls.</td></tr>
+          <tr><td><span class="tag">[CON-02]</span></td><td><strong><code>16 MiB</code> <code>bytes</code> limit</strong></td><td>Verified in <code>src/value/collections/mod.rs</code> (<code>16,777,216</code> bytes max). Large blobs or 64 MiB SSTables cannot live in a single <code>bytes</code> value.</td><td>Cap wire frames at <code>1 MiB</code>, pages at <code>16 KiB</code>, segments at <code>2 MiB</code>, and stream <code>COPY</code> / large values in chunks.</td></tr>
+          <tr><td><span class="tag">[CON-03]</span></td><td><strong><code>YamGC</code> pause risk</strong></td><td>Naive heap-map row caches allocate millions of RC cells and degrade tail p99 latency under high write churn.</td><td>Store hot rows in flat scalar arrays + off-heap <code>ArenaSlice</code> per-query scratch; enforce Phase 0 GC-pause gate.</td></tr>
+          <tr><td><span class="tag">[CON-04]</span></td><td><strong>No portable <code>pread</code>/<code>pwrite</code> or <code>O_DIRECT</code></strong></td><td>Portable Spid3r stdlib file natives are sequential (<code>file_seek</code>/<code>file_read</code>/<code>file_write</code>); sharing one FD across readers adds lock contention.</td><td>Per-worker FD pool on Stage 1; add binary <code>yam_pal_pread</code>/<code>pwrite</code> (<code>IoBuf</code>) PAL binding in Stage 2.</td></tr>
+          <tr><td><span class="tag">[CON-05]</span></td><td><strong>YamOS hex-string PAL APIs</strong></td><td><code>yamos_aes256_gcm_enc/dec</code> and <code>yamos_fd_read_hex</code> currently allocate hex strings, doubling memory and burning CPU.</td><td>Benchmark in Phase 0/8; add binary <code>IoBuf</code> PAL entrypoints before enabling default TDE on YamOS.</td></tr>
+          <tr><td><span class="tag">[CON-06]</span></td><td><strong><code>pg_catalog</code> uncanny valley</strong></td><td>ORMs and admin tools (Prisma, Hibernate, <code>pg_dump</code>) probe obscure system views/functions; partial mocks cause brittle errors.</td><td>Publish a strict v1.0 driver/ORM matrix (<code>psql</code>, <code>db.matrix</code>, <code>pgx</code>, <code>psycopg</code>, <code>node-postgres</code>, JDBC) tested in CI; fail unsupported probes cleanly.</td></tr>
+          <tr><td><span class="tag">[CON-07]</span></td><td><strong>No extensions, triggers, or <code>PL/pgSQL</code></strong></td><td>Apps relying on <code>PostGIS</code>, <code>pgvector</code>, <code>Timescale</code>, triggers, or stored procedures cannot migrate unmodified in v1.0.</td><td>Document honestly; add native built-in vector/index primitives or isolated <code>YamPod</code> RPC hooks later (v1.2+).</td></tr>
+          <tr><td><span class="tag">[CON-08]</span></td><td><strong>Hot-tier RAM cost</strong></td><td>Redis-class speed requires hot tables and primary indexes to stay resident in RAM (target &le; 70% of memory budget).</td><td>Classify tables explicitly as <code>HOT</code> (in-RAM) vs <code>PAGED</code> (16 KiB block-cached on NVMe) with cold-row eviction.</td></tr>
+          <tr><td><span class="tag">[CON-09]</span></td><td><strong>Cross-shard txn coordination</strong></td><td>Shared-nothing shards are lock-free only for single-shard operations; multi-shard writes need deterministic lock ordering / 2PC.</td><td>Co-locate tenant data by <code>HASH(tenant_id)</code> shard key so 95%+ of OLTP transactions stay single-shard.</td></tr>
+          <tr><td><span class="tag">[CON-10]</span></td><td><strong>Weak complex analytics vs PG 18 / DuckDB</strong></td><td>Simple cost model, no parallel query, no columnar storage, and no window functions in v1.0 mean slower ad-hoc analytics.</td><td>Serve analytics from async read replicas or export CSV/Parquet; enforce <code>statement_timeout</code> &amp; <code>work_mem</code> caps.</td></tr>
+          <tr><td><span class="tag">[CON-11]</span></td><td><strong>No cloud KMS / HSM / S3 in base YamOS</strong></td><td>Local key files alone are weaker than managed HSMs if an attacker gains both root and physical disk access.</td><td>Seal master key via YamOS <strong>TPM 2.0</strong> PCR policy in Stage 2; ship encrypted backups to an append-only remote receiver.</td></tr>
+          <tr><td><span class="tag">[CON-12]</span></td><td><strong>Large build scope</strong></td><td>Storage + MVCC + SQL + <code>pgwire</code> + HA + console totals ~25k–40k LOC of Spid3r — high burnout risk if built waterfall-style.</td><td>Strict 9-phase vertical slicing with Phase 0 go/no-go speed gate; ship a fast usable engine by Phase 3 before HA/YamOS layers.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SECTION 4: TARGET ARCHITECTURE & DIRECTORY LAYOUT -->
+  <section id="architecture">
+    <h2>4. Revised Hybrid Architecture &amp; Directory Blueprint</h2>
+    <p class="muted">Replaces the single-writer disk-first flow from <code>plan.html</code> with a memory-first, shard-per-core architecture behind one portable <code>platform</code> adapter.</p>
+
+<pre><code>Clients (psql / Spid3r db.matrix / pgx / psycopg / node-postgres / JDBC / YSBASE Console)
+                                     |
+                      TLS 1.3 + pgwire v3 Multiplexer
+          [Stage 1: host TCP/TLS | Stage 2: YamRing + IoBuf + HugePage SHM]
+                                     |
+                     +---------------+---------------+
+                     |                               |
+          [0-Planner Fast-Path]              [Relational SQL Path]
+       Prepared PK GET/SET/DEL/UPSERT      Lexer -> Parser -> Planner
+        Atomic INCR / TTL / CAS             + FORCE RLS + Cost Model
+           (&lt;0.2 ms target)                 + ArenaSlice Batch Ops
+                     |                               |
+                     +---------------+---------------+
+                                     |
+        +---------------------------------------------------------+
+        |       Core-Sharded Engine (Shard 0 .. Shard N-1)        |
+        |   Co-located by HASH(tenant_id) / PK | u64 commit_seq   |
+        |   Deterministic 2PC coordinator for cross-shard txns    |
+        +------------------+-------------------------+------------+
+                           |                         |
+            [Hot Memory Tier (Zero-GC)]      [Durable NVMe Tier]
+            - Flat typed scalar columns      - Group-commit WAL (CRC32)
+            - Off-heap IoBuf varlen slab       STRICT | TURBO | CACHE
+            - O(1) Robin-Hood PK hash        - 2 MiB immutable segments
+            - Ordered B-tree indexes           of 16 KiB CRC32 pages
+            - TTL wheel + LRU eviction       - Fence ptrs + Bloom filter
+                                             - Dual-slot CRC32 manifest
+                                             - Throttled MVCC compactor
+                                     |
+            +------------------------+------------------------+
+            |                                                 |
+   [Evidence / Audit]                                 [HA / Backup / DR]
+   - SHA-256 hash chain                               - Streaming WAL shipping
+   - Ed25519 Merkle roots                             - Sync standby (RPO 0)
+   - YamOS /var/log/audit.yamlog                      - Async read replicas
+     external anchor (Stage 2)                        - Fencing epoch + witness
+                                                      - Append-only receiver</code></pre>
+
+<pre><code>C:\Users\needyamin\OneDrive\Desktop\YSBASE\
+├── spider.toml                  # package manifest &amp; build metadata
+├── spid3r.ini                   # project-root runtime/memory/security overlay
+├── plan.html                    # original reference design (preserved)
+├── implementation_plan.html     # this checklist-driven engineering plan
+├── src/
+│   ├── main.matrix              # CLI entry: serve, verify, backup, restore, promote, status
+│   ├── platform/                # ONLY layer allowed to import OS / yamos bindings
+│   │   ├── mod.matrix           # adapter interface (files, clock, rand, tls, ring, shm, key)
+│   │   ├── host.matrix          # Stage 1: Windows/Linux/macOS stdlib adapter
+│   │   └── yamos.matrix         # Stage 2: import "yamos" (YamFS, YamRing, mbedTLS, TPM, audit)
+│   ├── wire/                    # pgwire v3 framing (1 MiB cap), SCRAM, COPY, cancel
+│   ├── fastpath/                # 0-planner prepared PK/KV/TTL/counter micro-op compiler
+│   ├── memtier/                 # packed scalar columns, IoBuf varlen slab, TTL wheel, LRU
+│   ├── index/                   # O(1) Robin-Hood hash index + ordered B-tree indexes
+│   ├── txn/                     # u64 commit_seq MVCC, snapshots, 2PC shard coordinator
+│   ├── storage/                 # group-commit WAL, 2 MiB/16 KiB paged segments, Bloom, manifest, compactor
+│   ├── sql/                     # lexer, recursive-descent parser, AST, SQLSTATE errors
+│   ├── catalog/                 # system tables, pg_catalog &amp; information_schema views
+│   ├── plan/                    # logical/physical planner, FORCE RLS injection, partition pruning
+│   ├── exec/                    # ArenaSlice batch operators, work_mem &amp; statement_timeout budgets
+│   ├── auth/                    # TLS 1.3 accept, SCRAM-SHA-256, enrollment keys, RBAC
+│   ├── crypto/                  # AES-256-GCM envelope, HMAC blind index, key rotation, crypto-shred
+│   ├── audit/                   # SHA-256 hash chain, Ed25519 Merkle checkpoints, external anchor
+│   ├── repl/                    # WAL streaming, sync standby ack, async replicas, fencing epoch
+│   ├── backup/                  # full/incremental segment backup, WAL archive, PITR, verify
+│   ├── ops/                     # metrics endpoint, slow-query fingerprints, admission control, PSI
+│   └── console/                 # standalone YSBASE Console (HTTP + optional spid3r gui wrapper)
+├── tests/                       # unit, differential (tree/vm/aot), crash-injection, RLS, driver matrix
+└── benchmarks/                  # reproducible suites vs Redis &amp; PostgreSQL 16/18</code></pre>
+  </section>
+
+  <!-- SECTION 5: CHECKBOX-DRIVEN PHASED PLAN -->
+  <section id="phases">
+    <h2>5. Phased Implementation Plan (Interactive Checklist)</h2>
+    <p class="muted">Every phase heading and individual task/gate has a persistent checkbox saved in <code>localStorage</code>. Do not advance past a <code>[GATE]</code> until its real measurement passes on this machine.</p>
+
+    <!-- PHASE 0 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-0" data-phase="0" checked>
+        <label for="phase-0">
+          <h3><span class="tag">[P0]</span> Phase 0 — Repo Bootstrap, Portability Adapter &amp; Feasibility Spikes</h3>
+          <p class="phase-goal">Stage 1 desktop skeleton plus hard go/no-go speed and memory spikes before writing any SQL layer.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p0-t1" data-phase="0" checked><label for="p0-t1"><span class="tag">[P0]</span> Initialize <code>spider.toml</code>, <code>spid3r.ini</code>, and <code>src/</code> module skeleton with CI/lint script blocking OS or <code>yamos</code> imports outside <code>src/platform/</code>.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t2" data-phase="0" checked><label for="p0-t2"><span class="tag">[P0]</span> Implement <code>src/platform/mod.matrix</code> interface covering FD pool, sequential/positional I/O on <code>IoBuf</code>, monotonic clock, CSPRNG, TCP/TLS, and key-file ACLs.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t3" data-phase="0" checked><label for="p0-t3"><span class="tag">[P0]</span> Implement <code>src/platform/host.matrix</code> backed by Spid3r v1.7.4 stdlib (per-worker FD pool to avoid shared <code>file_seek</code> contention) and build <code>ysbased.exe</code> via <code>spid3r build --release</code>.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t4" data-phase="0" checked><label for="p0-t4"><span class="tag">[P0]</span> Write Spike <code>S1</code>: benchmark in-process Robin-Hood hash lookup over flat <code>list&lt;int&gt;</code> + off-heap <code>IoBuf</code> varlen slab (measuring ops/sec, p99, and <code>gc_stats</code> pause count under 10M ops).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t5" data-phase="0" checked><label for="p0-t5"><span class="tag">[P0]</span> Write Spike <code>S2</code>: benchmark group-commit WAL <code>write + flush + file_fsync</code> throughput across batch sizes 1 / 16 / 64 / 256 on target desktop NVMe (with durability on).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t6" data-phase="0" checked><label for="p0-t6"><span class="tag">[P1]</span> Write Spike <code>S3</code>: measure <code>zlib</code>/<code>deflate</code> cold-page compression ratio and CPU cost, plus confirm binary <code>bytes</code> chunking stays cleanly below Spid3r's <code>16,777,216</code> byte limit.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-t7" data-phase="0" checked><label for="p0-t7"><span class="tag">[P1]</span> Write Spike <code>S4</code>: record concise ADRs covering storage page format (<code>16 KiB</code> / <code>2 MiB</code>), durability modes (<code>STRICT</code>/<code>TURBO</code>/<code>CACHE</code>), SQL subset v1.0, and Stage 2 PAL gaps.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-g1" data-phase="0" checked><label for="p0-g1"><span class="tag">[GATE]</span> <strong>Go/No-Go Speed Gate:</strong> Spike <code>S1</code> sustains &ge; 200k ops/s in-process with zero runaway GC collections, and Spike <code>S2</code> proves group-commit amortises NVMe fsync &ge; 10x over batch-size 1.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p0-g2" data-phase="0" checked><label for="p0-g2"><span class="tag">[GATE]</span> <code>src/platform/</code> boundary check passes 100%; clean AOT build runs on desktop with zero external C dependencies.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 1 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-1" data-phase="1" checked>
+        <label for="phase-1">
+          <h3><span class="tag">[P0]</span> Phase 1 — Memory-First Hot Tier, Off-Heap Slabs &amp; Shard-per-Core MVCC Kernel</h3>
+          <p class="phase-goal">Build the Redis-speed in-memory data substrate with zero-GC row layout, hash/B-tree indexes, TTL, and <code>u64 commit_seq</code> MVCC.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p1-t1" data-phase="1" checked><label for="p1-t1"><span class="tag">[P0]</span> Build <code>src/memtier/table.matrix</code>: columnar/flat typed storage (<code>list&lt;int&gt;</code>, <code>list&lt;float&gt;</code>, null bitsets) + off-heap <code>IoBuf</code>/<code>ArenaSlice</code> varlen byte slab indexed by <code>u64</code> slot IDs.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t2" data-phase="1" checked><label for="p1-t2"><span class="tag">[P0]</span> Implement <code>src/index/hash.matrix</code>: open-addressed Robin-Hood hash index for <code>O(1)</code> primary-key &amp; unique-key lookups, supporting automatic resize within memory cap.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t3" data-phase="1" checked><label for="p1-t3"><span class="tag">[P0]</span> Implement <code>src/index/btree.matrix</code>: composite, unique, and ordered range B-tree index backed by compact slot-based nodes (supporting <code>ASC</code>/<code>DESC</code> scans).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t4" data-phase="1" checked><label for="p1-t4"><span class="tag">[P0]</span> Implement shard-per-core router (<code>src/txn/shard.matrix</code>) hashing <code>tenant_id</code> or PK onto <code>N</code> independent shards with zero shared-memory write locks for single-shard operations.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t5" data-phase="1" checked><label for="p1-t5"><span class="tag">[P0]</span> Implement <code>src/txn/mvcc.matrix</code>: <code>u64 commit_seq</code> snapshots (<code>xmin</code>/<code>xmax</code>), <code>READ COMMITTED</code> &amp; <code>REPEATABLE READ</code>, write-set conflict detection, and oldest-snapshot tracking.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t6" data-phase="1" checked><label for="p1-t6"><span class="tag">[P1]</span> Add hierarchical <code>TTL</code> expiration wheel + bounded LRU eviction for <code>CACHE</code> (<code>UNLOGGED</code>) tables and atomic integer counter / compare-and-swap primitives.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-t7" data-phase="1" checked><label for="p1-t7"><span class="tag">[P1]</span> Implement deterministic 2-phase local commit coordinator with canonical shard-lock ordering for cross-shard transactions (no deadlocks).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-g1" data-phase="1" checked><label for="p1-g1"><span class="tag">[GATE]</span> Differential tests pass on both <code>tree</code> and <code>vm</code> and AOT: MVCC visibility, write-write conflicts, TTL expiration, LRU cap enforcement, and cross-shard rollback atomicity.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p1-g2" data-phase="1" checked><label for="p1-g2"><span class="tag">[GATE]</span> 50M-op in-memory soak shows flat RSS and bounded <code>gc_stats</code> heap object count (proving zero-GC row storage holds under churn).</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 2 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-2" data-phase="2">
+        <label for="phase-2">
+          <h3><span class="tag">[P0]</span> Phase 2 — Durable Storage: Group-Commit WAL, 16 KiB Paged Segments &amp; Crash Recovery</h3>
+          <p class="phase-goal">Replace flat 1–4 MiB blocks with CRC32-protected 16 KiB pages inside 2 MiB immutable segments, Bloom filters, and kill-9-safe recovery.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p2-t1" data-phase="2"><label for="p2-t1"><span class="tag">[P0]</span> Implement <code>src/storage/wal.matrix</code>: append-only WAL segments with <code>u64</code> LSN, <code>commit_seq</code>, record type, payload length, IEEE <code>crc32</code>, and group-commit fsync batching per shard.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t2" data-phase="2"><label for="p2-t2"><span class="tag">[P0]</span> Wire per-table durability modes: <code>STRICT</code> (sync WAL fsync before commit ack, RPO 0), <code>TURBO</code> (1–5 ms group-async epoch flush), and <code>CACHE</code> (<code>UNLOGGED</code>, RAM + TTL only).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t3" data-phase="2"><label for="p2-t3"><span class="tag">[P0]</span> Implement <code>src/storage/segment.matrix</code>: <code>2 MiB</code> immutable segments subdivided into <strong><code>16 KiB</code> CRC32 pages</strong>, trailer page index with in-memory fence pointers, and optional <code>deflate</code>/<code>zlib</code> cold-page compression.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t4" data-phase="2"><label for="p2-t4"><span class="tag">[P0]</span> Add per-segment Bloom filter (<code>src/storage/bloom.matrix</code>) so negative point lookups skip disk reads entirely; pair with bounded LRU <code>16 KiB</code> page cache.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t5" data-phase="2"><label for="p2-t5"><span class="tag">[P0]</span> Implement dual-slot CRC32 manifest (<code>src/storage/manifest.matrix</code>) storing generation, <code>checkpoint_lsn</code>, <code>fencing_epoch</code>, format version, and active segment list (highest valid slot wins).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t6" data-phase="2"><label for="p2-t6"><span class="tag">[P1]</span> Implement crash-safe checkpointing and I/O-budgeted background MVCC compactor reclaiming dead versions below <code>oldest_active_snapshot.commit_seq</code> (no VACUUM stalls).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-t7" data-phase="2"><label for="p2-t7"><span class="tag">[P1]</span> Implement <code>ysbase verify</code> CLI scanner validating manifest slots, segment page CRC32s, Bloom filters, B-tree keys, and WAL chains without mutating data.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-g1" data-phase="2"><label for="p2-g1"><span class="tag">[GATE]</span> Fault-injection / kill-9 crash harness across WAL append, flush, checkpoint, and compaction yields <strong>0 lost <code>STRICT</code> committed transactions</strong> and bounded recovery replay time.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p2-g2" data-phase="2"><label for="p2-g2"><span class="tag">[GATE]</span> Cold point lookup reads exactly 1 <code>16 KiB</code> page (not 2 MiB); bit-flip injection in any page/WAL record is caught by CRC32 and reported by <code>ysbase verify</code>.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 3 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-3" data-phase="3">
+        <label for="phase-3">
+          <h3><span class="tag">[P0]</span> Phase 3 — <code>pgwire v3</code> Multiplexer, 0-Planner Fast-Path &amp; Core Relational SQL</h3>
+          <p class="phase-goal">Ship a usable database speaking standard PostgreSQL wire protocol v3 with Redis-class prepared point ops and published SQL subset.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p3-t1" data-phase="3"><label for="p3-t1"><span class="tag">[P0]</span> Implement <code>src/wire/</code>: <code>pgwire v3</code> framing (strict <code>1 MiB</code> frame cap validated before allocation), startup, simple &amp; extended query (<code>Parse</code>/<code>Bind</code>/<code>Describe</code>/<code>Execute</code>/<code>Sync</code>), <code>COPY IN/OUT</code> streaming, cancel, and terminate.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t2" data-phase="3"><label for="p3-t2"><span class="tag">[P0]</span> Implement <code>src/fastpath/</code>: detect and compile prepared PK <code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>UPSERT</code>, <code>TTL</code> expiry, and atomic counter queries into direct shard micro-ops bypassing planner/executor allocation.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t3" data-phase="3"><label for="p3-t3"><span class="tag">[P0]</span> Implement <code>src/sql/</code>: lexer, recursive-descent parser, AST, and versioned <code>SQLSTATE</code> errors for core DDL (<code>CREATE/ALTER/DROP TABLE, INDEX, VIEW</code>) and DML (<code>SELECT</code>, <code>INSERT/UPDATE/DELETE ... RETURNING</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t4" data-phase="3"><label for="p3-t4"><span class="tag">[P0]</span> Support core types &amp; constraints: <code>bool</code>, <code>int2/4/8</code>, <code>numeric</code>, <code>text/varchar</code>, <code>bytea</code>, <code>date/time/timestamp(tz)</code>, <code>uuid</code> (<code>uuidv7()</code>), <code>jsonb</code>, basic arrays, <code>PRIMARY KEY</code>, <code>UNIQUE</code>, <code>FOREIGN KEY</code>, <code>CHECK</code>, <code>NOT NULL</code>, <code>DEFAULT</code>, and table mode syntax (<code>CACHE</code>/<code>TURBO</code>/<code>STRICT</code> + <code>TTL</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t5" data-phase="3"><label for="p3-t5"><span class="tag">[P0]</span> Implement <code>src/catalog/</code>: system tables stored inside the engine itself plus minimal tested <code>pg_catalog</code> and <code>information_schema</code> introspection views.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t6" data-phase="3"><label for="p3-t6"><span class="tag">[P0]</span> Implement <code>src/plan/</code> &amp; <code>src/exec/</code>: cost-based planner (index vs seq scan, join order, plan cache) and <code>ArenaSlice</code>-backed batch operators (<code>INNER/LEFT JOIN</code>, <code>GROUP BY</code>/<code>HAVING</code>, aggregates, <code>ORDER BY</code>, <code>LIMIT/OFFSET</code>, non-recursive CTEs, <code>UNION [ALL]</code>, basic subqueries, <code>EXPLAIN</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t7" data-phase="3"><label for="p3-t7"><span class="tag">[P1]</span> Enforce per-query row/byte/time budgets (<code>statement_timeout</code>, <code>lock_timeout</code>, <code>work_mem</code>) checked cleanly between operator batches with deterministic cancellation.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-t8" data-phase="3"><label for="p3-t8"><span class="tag">[P1]</span> Add compatibility matrix doc &amp; CI driver test harness exercising Spid3r <code>db.matrix</code>, <code>psql</code>, <code>psycopg</code>, <code>pgx</code>, <code>node-postgres</code>, and JDBC against the compiled binary.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-g1" data-phase="3"><label for="p3-g1"><span class="tag">[GATE]</span> All 6 drivers pass the published v1.0 SQL subset suite cleanly; unsupported syntax fails deterministically at parse time with explicit <code>SQLSTATE</code> (never silently misbehaves).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p3-g2" data-phase="3"><label for="p3-g2"><span class="tag">[GATE]</span> Prepared <code>FastPath</code> PK benchmark achieves &ge; 5x lower p50 latency and &ge; 4x higher throughput than the full SQL planner path on the same table.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 4 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-4" data-phase="4">
+        <label for="phase-4">
+          <h3><span class="tag">[P1]</span> Phase 4 — YSBASE Console (Dogfooded Spid3r Web &amp; Desktop Admin UI)</h3>
+          <p class="phase-goal">Separate Spid3r HTTP app communicating strictly over <code>pgwire v3</code> — zero backdoor engine access.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p4-t1" data-phase="4"><label for="p4-t1"><span class="tag">[P1]</span> Build <code>src/console/main.matrix</code> using Spid3r <code>http.matrix</code>, <code>web.matrix</code>, and <code>db.matrix</code> (bundled zero-CDN static HTML/CSS/JS UI, loopback <code>127.0.0.1:8080</code> default).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t2" data-phase="4"><label for="p4-t2"><span class="tag">[P1]</span> Implement SQL worksheet with multi-statement execution, history, cancel, <code>EXPLAIN</code> plan + fast-path indicator, paged result grid, and CSV/JSON export.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t3" data-phase="4"><label for="p4-t3"><span class="tag">[P1]</span> Implement schema browser &amp; structure/data editors (tables, durability mode, TTL policy, indexes, constraints, PK-guarded row editing showing generated SQL before apply).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t4" data-phase="4"><label for="p4-t4"><span class="tag">[P1]</span> Implement live status view: active sessions, shard memory vs cap, WAL/checkpoint stats, 16 KiB page-cache hit rate, Bloom filter skip rate, and replication lag.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t5" data-phase="4"><label for="p4-t5"><span class="tag">[P1]</span> Harden console auth: per-user mapping to YSBASE roles (never owner), <code>HttpOnly; SameSite=Strict</code> cookies, CSRF tokens, strict CSP, login rate limit/lockout, and explicit TLS flag for non-loopback binds.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t6" data-phase="4"><label for="p4-t6"><span class="tag">[P2]</span> Add optional native desktop wrapper mode via <code>spid3r gui src/console/main.matrix</code> (single-file bundle via <code>spid3r-gui</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-g1" data-phase="4"><label for="p4-g1"><span class="tag">[GATE]</span> Full create/index/insert/query/edit/drop workflow passes through browser &amp; <code>pgwire</code>; unauthenticated, CSRF-less, and cross-role requests fail closed with zero bypasses.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 5 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-5" data-phase="5">
+        <label for="phase-5">
+          <h3><span class="tag">[P1]</span> Phase 5 — Enterprise Security, Multi-Tenant RLS, Encryption &amp; Audit Chain</h3>
+          <p class="phase-goal">Enforce identity, least privilege, data protection, and tamper-evident evidence inside the engine and console.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p5-t1" data-phase="5"><label for="p5-t1"><span class="tag">[P1]</span> Enforce TLS 1.3 transport in <code>src/auth/tls.matrix</code> (reject plaintext connections unless explicitly configured for loopback dev).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t2" data-phase="5"><label for="p5-t2"><span class="tag">[P1]</span> Implement <code>SCRAM-SHA-256</code> (RFC 5802 / 7677 verifier-only storage) plus 256-bit hashed service enrollment keys and per-role connection caps.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t3" data-phase="5"><label for="p5-t3"><span class="tag">[P1]</span> Implement RBAC roles, default-deny <code>PUBLIC</code> schema/database privileges, <code>NOLOGIN</code> owner roles, and schema/table/column privilege enforcement at plan time.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t4" data-phase="5"><label for="p5-t4"><span class="tag">[P1]</span> Implement planner-injected <code>ENABLE/FORCE ROW LEVEL SECURITY</code> (including views, subqueries, and <code>WITH CHECK</code>) using transaction-scoped <code>SET LOCAL app.tenant_id</code> (missing value denies all rows).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t5" data-phase="5"><label for="p5-t5"><span class="tag">[P1]</span> Implement <code>src/crypto/</code>: optional AES-256-GCM per-page/WAL encryption with <code>key_version</code> header, online background key rotation, master-key file permissions (mode <code>0600</code>), and client SDK envelope field-encryption + HMAC blind-index + crypto-shredding helpers.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t6" data-phase="5"><label for="p5-t6"><span class="tag">[P1]</span> Implement <code>src/audit/</code>: append-only SHA-256 hash-chained audit segments recording statement fingerprints (never parameter/row values), role, tenant, and request ID, sealed with Ed25519-signed Merkle checkpoints.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t7" data-phase="5"><label for="p5-t7"><span class="tag">[P1]</span> Wire console Roles, Grants, RLS policy editor + tenant-isolation tester, and Audit Chain checkpoint verifier UI.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-g1" data-phase="5"><label for="p5-g1"><span class="tag">[GATE]</span> Automated cross-tenant RLS test suite proves zero cross-tenant leakage across <code>SELECT</code>, <code>FastPath</code>, <code>JOIN</code>, views, subqueries, <code>UPDATE</code>, and <code>DELETE</code> (including missing <code>app.tenant_id</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-g2" data-phase="5"><label for="p5-g2"><span class="tag">[GATE]</span> Audit tamper test (modifying 1 byte in an older segment) fails Ed25519 Merkle checkpoint verification; live key rotation runs under write load with zero plaintext spills or client errors.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 6 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-6" data-phase="6">
+        <label for="phase-6">
+          <h3><span class="tag">[P1]</span> Phase 6 — High Availability, WAL Shipping, Fencing, Backup &amp; PITR</h3>
+          <p class="phase-goal">Prove RPO 0 in-region durability, split-brain safety, encrypted offsite backups, and tested point-in-time recovery.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p6-t1" data-phase="6"><label for="p6-t1"><span class="tag">[P1]</span> Implement <code>src/repl/</code>: TLS-encrypted WAL streaming from primary to synchronous standby (ack before <code>STRICT</code> commit returns) and asynchronous read replicas with lag metrics (LSN + seconds).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t2" data-phase="6"><label for="p6-t2"><span class="tag">[P1]</span> Implement monotonic <code>fencing_epoch</code> in manifest + write path plus witness/lease tie-breaker so a partitioned old primary refuses stale writes immediately.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t3" data-phase="6"><label for="p6-t3"><span class="tag">[P1]</span> Implement runbook-assisted <code>ysbase promote</code>, replica catch-up, and old-primary rebuild-as-standby flow (no silent auto-failover until drills mature).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t4" data-phase="6"><label for="p6-t4"><span class="tag">[P1]</span> Implement <code>src/backup/</code>: full + incremental segment backups from checkpoint manifest and continuous encrypted WAL archiving.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t5" data-phase="6"><label for="p6-t5"><span class="tag">[P1]</span> Implement standalone append-only remote backup receiver (separate TLS credential, cannot read/delete existing archives, receives both encrypted backups and audit segments).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-t6" data-phase="6"><label for="p6-t6"><span class="tag">[P1]</span> Implement PITR restore (<code>ysbase restore --to-time / --to-lsn</code>) verifying CRC32 on every page/WAL record and running automated table checksum validation.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-g1" data-phase="6"><label for="p6-g1"><span class="tag">[GATE]</span> Two-instance failover &amp; network-partition drill under active writes passes with <strong>RPO 0</strong>, measured in-region RTO &le; 15 min, and zero split-brain writes.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p6-g2" data-phase="6"><label for="p6-g2"><span class="tag">[GATE]</span> Clean isolated PITR restore recovers exact row counts and checksums from full + incremental + archived WAL; receiver rejects delete/overwrite attempts.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 7 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-7" data-phase="7">
+        <label for="phase-7">
+          <h3><span class="tag">[P1]</span> Phase 7 — Scale, Partitioning, Backpressure &amp; Benchmarks vs Redis / PostgreSQL</h3>
+          <p class="phase-goal">Prove enterprise tail latency, graceful overload behavior, fuzz resilience, and honest head-to-head numbers.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p7-t1" data-phase="7"><label for="p7-t1"><span class="tag">[P1]</span> Implement declarative <code>RANGE</code> (time) and <code>HASH(tenant_id)</code> partitioning in catalog &amp; planner with verified partition pruning (<code>EXPLAIN</code>) and instant file-drop retention.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-t2" data-phase="7"><label for="p7-t2"><span class="tag">[P1]</span> Implement admission control &amp; backpressure in <code>src/ops/</code>: global connection cap, per-tenant QPS/memory quotas, queue depth limits, and clean overload <code>SQLSTATE</code> shedding.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-t3" data-phase="7"><label for="p7-t3"><span class="tag">[P1]</span> Implement scrape-only metrics endpoint (ops network), slow-query fingerprint log (zero parameters), and disk/WAL/compaction watermark alerts (70% warn, 85% critical).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-t4" data-phase="7"><label for="p7-t4"><span class="tag">[P1]</span> Build reproducible benchmark harness (<code>benchmarks/</code>) comparing YSBASE (<code>CACHE</code>, <code>TURBO</code>, <code>STRICT</code>) vs Redis and PostgreSQL 16/18 on identical hardware (reporting throughput, p50, p95, p99, RSS, cold-start, and error rate across working-set-in-RAM and 5x-RAM datasets).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-t5" data-phase="7"><label for="p7-t5"><span class="tag">[P1]</span> Fuzz <code>pgwire</code> framing, SQL lexer/parser, plan IR, WAL decoder, <code>16 KiB</code> page decoder, and Bloom filter reader with saved regression corpora.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-t6" data-phase="7"><label for="p7-t6"><span class="tag">[P2]</span> Document honest win/loss matrix (publishing workloads where Redis or PostgreSQL 18 still lead) and run a 24-hour soak test at 2x peak OLTP load.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-g1" data-phase="7"><label for="p7-g1"><span class="tag">[GATE]</span> Benchmark report published with reproducible scripts; overload test sheds cleanly under 5x connection burst without OOM crash or latency collapse.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p7-g2" data-phase="7"><label for="p7-g2"><span class="tag">[GATE]</span> 24-hour fuzz + 24-hour soak finish with zero panics, zero CRC failures, zero memory leaks, and zero cross-tenant regressions.</label></li>
+      </ul>
+    </div>
+
+    <!-- PHASE 8 -->
+    <div class="phase">
+      <div class="phase-header">
+        <input type="checkbox" class="phase-cb" id="phase-8" data-phase="8">
+        <label for="phase-8">
+          <h3><span class="tag">[P2]</span> Phase 8 — YamOS Integration (<code>x86_64-unknown-yamos</code> AOT, <code>YamRing</code>, <code>HugePage SHM</code> &amp; <code>pg16d</code> Replacement)</h3>
+          <p class="phase-goal">Swap in the Stage 2 <code>platform</code> adapter without rewriting engine logic; follow <code>YamOS/AGENTS.md</code> 4-step sync rules for any PAL edits.</p>
+        </label>
+      </div>
+      <ul class="phase-list">
+        <li><input type="checkbox" class="task-cb" id="p8-t1" data-phase="8"><label for="p8-t1"><span class="tag">[P2]</span> Add minimal binary <code>IoBuf</code> PAL bindings in YamOS (if missing): binary <code>aes256_gcm</code> (no hex allocation), positional <code>pread</code>/<code>pwrite</code>, and TLS peer-cert accessor for optional mTLS (updating <code>spid3r/AGENTS.md</code> &amp; <code>.agents/rules/yamos-protected-surface.md</code> per <code>YamOS/AGENTS.md</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t2" data-phase="8"><label for="p8-t2"><span class="tag">[P2]</span> Implement <code>src/platform/yamos.matrix</code> over <code>import "yamos"</code>: YamFS files, <code>YamRing</code> zero-copy socket loop (<code>yamring_submit_recv_iobuf</code> / <code>send_iobuf</code>), mbedTLS TLS 1.3, and clock/CSPRNG.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t3" data-phase="8"><label for="p8-t3"><span class="tag">[P2]</span> Add optional zero-copy local IPC transport over <code>2 MiB HugePage SHM</code> (<code>yamos_shm_*</code>) for co-located YamOS apps (<code>YamWeb</code>, daemons).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t4" data-phase="8"><label for="p8-t4"><span class="tag">[P2]</span> Wire YamOS cooperative memory control: <code>yamos_mem_pressure_subscribe</code> + <code>yamos_psi_mem_some_us</code>/<code>io_some_us</code> + <code>yamos_madvise</code> shrinking page cache / LRU <code>CACHE</code> tables before cgroup OOM kills.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t5" data-phase="8"><label for="p8-t5"><span class="tag">[P2]</span> Wire YamOS security anchors: <code>TPM 2.0</code> PCR-sealed master-key release, <code>yamos_audit_log</code> external Merkle root anchoring into <code>/var/log/audit.yamlog</code>, and minimal <code>YamGraph</code> capability drop + <code>YamFilter</code> rules.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t6" data-phase="8"><label for="p8-t6"><span class="tag">[P2]</span> Compile AOT binary via <code>spid3r build src/main.matrix --target x86_64-unknown-yamos --sysroot &lt;sysroot&gt; --release -o build/ysbased</code> with <code>SEC-B</code> Ed25519 runtime pinning enabled; package via signed <code>ypkg3</code> + <code>yamd</code> DAG service unit.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t7" data-phase="8"><label for="p8-t7"><span class="tag">[P2]</span> Re-run full YSBASE test suite (storage, crash-recovery, MVCC, RLS, audit, driver matrix, console) on booted YamOS QEMU/hardware and measure Stage 2 platform gates (WAL fsync, binary AES-GCM, <code>YamRing</code> QPS, cgroup RSS).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-t8" data-phase="8"><label for="p8-t8"><span class="tag">[P2]</span> Implement cutover &amp; schema-import path from SQLite-backed <code>pg16d</code> (<code>:5432</code>) to YSBASE with rollback option; deploy YSBASE Console strictly on loopback / ops network.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-g1" data-phase="8"><label for="p8-g1"><span class="tag">[GATE]</span> Desktop vs YamOS parity passes 100% with zero engine code changes outside <code>src/platform/</code>; signed <code>ypkg3</code> installs and starts cleanly under <code>yamd</code> with <code>SEC-B</code> verification.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p8-g2" data-phase="8"><label for="p8-g2"><span class="tag">[GATE]</span> Stage 2 YamOS benchmarks + 24-hour soak + failover/restore/key-rotation game day signed off; <code>pg16d</code> replacement verified under YamWeb/full-stack load.</label></li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <span>YSBASE Implementation Plan | Minimal Monochrome Tracker | Storage key: <code>ysbase_implementation_plan_v1</code></span>
+  </footer>
+
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var STORAGE_KEY = 'ysbase_implementation_plan_v1';
+  var phaseBoxes = Array.prototype.slice.call(document.querySelectorAll('.phase-cb'));
+  var taskBoxes = Array.prototype.slice.call(document.querySelectorAll('.task-cb'));
+  var allBoxes = phaseBoxes.concat(taskBoxes);
+  var counterEl = document.getElementById('progress-counter');
+  var resetBtn = document.getElementById('reset-btn');
+
+  // Capture HTML default checked states before reading localStorage
+  var defaults = {};
+  allBoxes.forEach(function (cb) {
+    defaults[cb.id] = cb.hasAttribute('checked');
+  });
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === 'object') ? parsed : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveState() {
+    try {
+      var state = {};
+      taskBoxes.forEach(function (cb) {
+        state[cb.id] = cb.checked;
+      });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {
+      // Ignore storage quota/privacy errors
+    }
+  }
+
+  function setLabelStyle(cb) {
+    var label = document.querySelector('label[for="' + cb.id + '"]');
+    if (!label) return;
+    if (cb.checked) {
+      label.classList.add('is-checked');
+    } else {
+      label.classList.remove('is-checked');
+    }
+  }
+
+  function syncPhase(phaseId) {
+    var pcb = document.getElementById('phase-' + phaseId);
+    if (!pcb) return;
+    var children = taskBoxes.filter(function (cb) {
+      return cb.getAttribute('data-phase') === String(phaseId);
+    });
+    if (children.length === 0) return;
+    var checkedCount = children.filter(function (cb) { return cb.checked; }).length;
+    if (checkedCount === 0) {
+      pcb.checked = false;
+      pcb.indeterminate = false;
+    } else if (checkedCount === children.length) {
+      pcb.checked = true;
+      pcb.indeterminate = false;
+    } else {
+      pcb.checked = false;
+      pcb.indeterminate = true;
+    }
+    setLabelStyle(pcb);
+  }
+
+  function updateCounter() {
+    var totalTasks = taskBoxes.length;
+    var doneTasks = taskBoxes.filter(function (cb) { return cb.checked; }).length;
+    var totalPhases = phaseBoxes.length;
+    var donePhases = phaseBoxes.filter(function (cb) {
+      return cb.checked && !cb.indeterminate;
+    }).length;
+    counterEl.textContent = 'Completed: ' + doneTasks + ' / ' + totalTasks + ' tasks (' + donePhases + ' / ' + totalPhases + ' phases)';
+  }
+
+  function applyInitial() {
+    var saved = loadState();
+    taskBoxes.forEach(function (cb) {
+      if (saved && Object.prototype.hasOwnProperty.call(saved, cb.id)) {
+        cb.checked = !!saved[cb.id];
+      } else {
+        cb.checked = !!defaults[cb.id];
+      }
+      setLabelStyle(cb);
+    });
+    phaseBoxes.forEach(function (pcb) {
+      syncPhase(pcb.getAttribute('data-phase'));
+    });
+    updateCounter();
+  }
+
+  phaseBoxes.forEach(function (pcb) {
+    pcb.addEventListener('change', function () {
+      var phaseId = pcb.getAttribute('data-phase');
+      var target = pcb.checked;
+      pcb.indeterminate = false;
+      taskBoxes.forEach(function (cb) {
+        if (cb.getAttribute('data-phase') === phaseId) {
+          cb.checked = target;
+          setLabelStyle(cb);
+        }
+      });
+      setLabelStyle(pcb);
+      saveState();
+      updateCounter();
+    });
+  });
+
+  taskBoxes.forEach(function (cb) {
+    cb.addEventListener('change', function () {
+      setLabelStyle(cb);
+      syncPhase(cb.getAttribute('data-phase'));
+      saveState();
+      updateCounter();
+    });
+  });
+
+  resetBtn.addEventListener('click', function () {
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+    taskBoxes.forEach(function (cb) {
+      cb.checked = false;
+      setLabelStyle(cb);
+    });
+    phaseBoxes.forEach(function (pcb) {
+      syncPhase(pcb.getAttribute('data-phase'));
+    });
+    updateCounter();
+  });
+
+  applyInitial();
+})();
+</script>
+</body>
+</html>

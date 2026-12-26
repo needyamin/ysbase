@@ -1,0 +1,478 @@
+// src/memtier/table.matrix
+// Flat typed columnar storage (list<int>, list<float>, packed null bitsets)
+// plus a ping-pong off-heap IoBuf varlen slab indexed by slot_id (Zero-GC).
+
+import "platform/mod" as platform;
+
+public let COL_INT = 1;
+public let COL_FLOAT = 2;
+public let COL_BYTES = 3;
+
+public let SLOT_FREE = 0;
+public let SLOT_LIVE = 1;
+public let SLOT_DEAD = 2;
+
+fn mt_make_int_list(n: int, init_val: int) -> list<int> {
+    let xs: list<int> = [];
+    let i = 0;
+    while i < n {
+        xs.push(init_val);
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn mt_make_float_list(n: int, init_val: float) -> list<float> {
+    let xs: list<float> = [];
+    let i = 0;
+    while i < n {
+        xs.push(init_val);
+        i = i + 1;
+    }
+    return xs;
+}
+
+// Ping-pong off-heap IoBuf varlen byte slab. Compaction copies live varlen
+// entries from active -> inactive buffer with zero heap allocations.
+public class VarSlab {
+    private let _slab_a;
+    private let _slab_b;
+    private let _active_is_a: bool;
+    private let _cursor: int;
+    private let _cap: int;
+    private let _compactions: int;
+
+    fn new(cap: int) {
+        let safe_cap = cap;
+        if safe_cap < 64 {
+            safe_cap = 64;
+        }
+        self._slab_a = platform.alloc_iobuf(safe_cap);
+        self._slab_b = platform.alloc_iobuf(safe_cap);
+        self._active_is_a = true;
+        self._cursor = 0;
+        self._cap = safe_cap;
+        self._compactions = 0;
+    }
+
+    public fn cap(self) -> int {
+        return self._cap;
+    }
+
+    public fn used(self) -> int {
+        return self._cursor;
+    }
+
+    public fn compactions(self) -> int {
+        return self._compactions;
+    }
+
+    public fn active_buf(self) {
+        if self._active_is_a {
+            return self._slab_a;
+        }
+        return self._slab_b;
+    }
+
+    public fn inactive_buf(self) {
+        if self._active_is_a {
+            return self._slab_b;
+        }
+        return self._slab_a;
+    }
+
+    public fn alloc_write_bytes(self, src, src_off: int, n: int) -> int {
+        if n < 0 or self._cursor + n > self._cap {
+            return -1;
+        }
+        let off = self._cursor;
+        if n > 0 {
+            let dst = self.active_buf();
+            dst.copy_from(src, src_off, off, n);
+        }
+        self._cursor = self._cursor + n;
+        return off;
+    }
+
+    public fn alloc_write_u64(self, val: int) -> int {
+        if self._cursor + 8 > self._cap {
+            return -1;
+        }
+        let off = self._cursor;
+        let dst = self.active_buf();
+        dst.write_u64_le(off, val);
+        self._cursor = self._cursor + 8;
+        return off;
+    }
+
+    public fn read_u64(self, off: int) -> int {
+        let buf = self.active_buf();
+        return buf.read_u64_le(off);
+    }
+
+    public fn read_slice(self, off: int, length: int) {
+        let buf = self.active_buf();
+        return buf.slice(off, length);
+    }
+
+    public fn read_var_bytes(self, off: int, length: int) {
+        let sl = self.read_slice(off, length);
+        return sl.to_bytes();
+    }
+
+    public fn swap_and_set_cursor(self, new_cursor: int) {
+        self._active_is_a = not self._active_is_a;
+        self._cursor = new_cursor;
+        self._compactions = self._compactions + 1;
+    }
+
+    public fn swap_and_reset(self) {
+        self.swap_and_set_cursor(0);
+    }
+}
+
+public class MemTable {
+    private let _n_int_cols: int;
+    private let _n_float_cols: int;
+    private let _n_var_cols: int;
+    private let _max_slots: int;
+    private let _int_cols;
+    private let _float_cols;
+    private let _var_offs;
+    private let _var_lens;
+    private let _null_bits: list<int>;
+    private let _slot_state: list<int>;
+    private let _slot_pk: list<int>;
+    private let _slot_xmin: list<int>;
+    private let _slot_xmax: list<int>;
+    private let _slot_prev_ver: list<int>;
+    private let _slot_expire_ms: list<int>;
+    private let _free_slots: list<int>;
+    private let _free_top: int;
+    private let _next_fresh: int;
+    private let _live_count: int;
+    private let _slab;
+
+    fn new(n_int_cols: int, n_float_cols: int, n_var_cols: int, max_slots: int, slab_cap: int) {
+        let cap = max_slots;
+        if cap < 1 {
+            cap = 1;
+        }
+        self._n_int_cols = n_int_cols;
+        self._n_float_cols = n_float_cols;
+        self._n_var_cols = n_var_cols;
+        self._max_slots = cap;
+
+        let icols = [];
+        let i = 0;
+        while i < n_int_cols {
+            icols.push(mt_make_int_list(cap, 0));
+            i = i + 1;
+        }
+        self._int_cols = icols;
+
+        let fcols = [];
+        i = 0;
+        while i < n_float_cols {
+            fcols.push(mt_make_float_list(cap, 0.0));
+            i = i + 1;
+        }
+        self._float_cols = fcols;
+
+        let voffs = [];
+        let vlens = [];
+        i = 0;
+        while i < n_var_cols {
+            voffs.push(mt_make_int_list(cap, 0));
+            vlens.push(mt_make_int_list(cap, 0));
+            i = i + 1;
+        }
+        self._var_offs = voffs;
+        self._var_lens = vlens;
+
+        self._null_bits = mt_make_int_list(cap, 0);
+        self._slot_state = mt_make_int_list(cap, SLOT_FREE);
+        self._slot_pk = mt_make_int_list(cap, 0);
+        self._slot_xmin = mt_make_int_list(cap, 0);
+        self._slot_xmax = mt_make_int_list(cap, 0);
+        self._slot_prev_ver = mt_make_int_list(cap, -1);
+        self._slot_expire_ms = mt_make_int_list(cap, 0);
+        self._free_slots = mt_make_int_list(cap, -1);
+        self._free_top = 0;
+        self._next_fresh = 0;
+        self._live_count = 0;
+        self._slab = VarSlab(slab_cap);
+    }
+
+    public fn capacity(self) -> int {
+        return self._max_slots;
+    }
+
+    public fn live_count(self) -> int {
+        return self._live_count;
+    }
+
+    public fn slab_compactions(self) -> int {
+        return self._slab.compactions();
+    }
+
+    public fn slab_used(self) -> int {
+        return self._slab.used();
+    }
+
+    public fn slab_cap(self) -> int {
+        return self._slab.cap();
+    }
+
+    public fn alloc_slot(self, pk: int, xmin: int) -> int {
+        let slot = -1;
+        if self._free_top > 0 {
+            self._free_top = self._free_top - 1;
+            slot = self._free_slots[self._free_top];
+        } else if self._next_fresh < self._max_slots {
+            slot = self._next_fresh;
+            self._next_fresh = self._next_fresh + 1;
+        } else {
+            return -1;
+        }
+        self._slot_state[slot] = SLOT_LIVE;
+        self._slot_pk[slot] = pk;
+        self._slot_xmin[slot] = xmin;
+        self._slot_xmax[slot] = 0;
+        self._slot_prev_ver[slot] = -1;
+        self._slot_expire_ms[slot] = 0;
+        self._null_bits[slot] = 0;
+
+        let c = 0;
+        while c < self._n_var_cols {
+            let vo = self._var_offs[c];
+            let vl = self._var_lens[c];
+            vo[slot] = 0;
+            vl[slot] = 0;
+            c = c + 1;
+        }
+        self._live_count = self._live_count + 1;
+        return slot;
+    }
+
+    public fn free_slot(self, slot: int) {
+        if slot < 0 or slot >= self._max_slots {
+            return;
+        }
+        if self._slot_state[slot] == SLOT_FREE {
+            return;
+        }
+        self._slot_state[slot] = SLOT_FREE;
+        self._slot_pk[slot] = 0;
+        self._slot_xmin[slot] = 0;
+        self._slot_xmax[slot] = 0;
+        self._slot_prev_ver[slot] = -1;
+        self._slot_expire_ms[slot] = 0;
+        self._null_bits[slot] = 0;
+        let c = 0;
+        while c < self._n_var_cols {
+            let vl = self._var_lens[c];
+            vl[slot] = 0;
+            c = c + 1;
+        }
+        self._free_slots[self._free_top] = slot;
+        self._free_top = self._free_top + 1;
+        self._live_count = self._live_count - 1;
+    }
+
+    public fn state(self, slot: int) -> int {
+        return self._slot_state[slot];
+    }
+
+    public fn set_state(self, slot: int, st: int) {
+        self._slot_state[slot] = st;
+    }
+
+    public fn pk(self, slot: int) -> int {
+        return self._slot_pk[slot];
+    }
+
+    public fn xmin(self, slot: int) -> int {
+        return self._slot_xmin[slot];
+    }
+
+    public fn xmax(self, slot: int) -> int {
+        return self._slot_xmax[slot];
+    }
+
+    public fn prev_ver(self, slot: int) -> int {
+        return self._slot_prev_ver[slot];
+    }
+
+    public fn set_xmin(self, slot: int, xmin: int) {
+        self._slot_xmin[slot] = xmin;
+    }
+
+    public fn set_xmax(self, slot: int, xmax: int) {
+        self._slot_xmax[slot] = xmax;
+    }
+
+    public fn set_prev_ver(self, slot: int, prev: int) {
+        self._slot_prev_ver[slot] = prev;
+    }
+
+    public fn set_mvcc(self, slot: int, xmin: int, xmax: int, prev_ver: int) {
+        self._slot_xmin[slot] = xmin;
+        self._slot_xmax[slot] = xmax;
+        self._slot_prev_ver[slot] = prev_ver;
+    }
+
+    public fn expire_ms(self, slot: int) -> int {
+        return self._slot_expire_ms[slot];
+    }
+
+    public fn set_expire_ms(self, slot: int, ms: int) {
+        self._slot_expire_ms[slot] = ms;
+    }
+
+    public fn set_int(self, slot: int, col: int, val: int) {
+        let col_arr = self._int_cols[col];
+        col_arr[slot] = val;
+    }
+
+    public fn get_int(self, slot: int, col: int) -> int {
+        let col_arr = self._int_cols[col];
+        return col_arr[slot];
+    }
+
+    public fn set_float(self, slot: int, col: int, val: float) {
+        let col_arr = self._float_cols[col];
+        col_arr[slot] = val;
+    }
+
+    public fn get_float(self, slot: int, col: int) -> float {
+        let col_arr = self._float_cols[col];
+        return col_arr[slot];
+    }
+
+    public fn set_null(self, slot: int, col_bit: int, is_null_flag: bool) {
+        if col_bit < 0 or col_bit > 61 {
+            return;
+        }
+        let bit = 1 << col_bit;
+        let cur = self._null_bits[slot];
+        if is_null_flag {
+            self._null_bits[slot] = cur | bit;
+        } else {
+            if (cur & bit) != 0 {
+                self._null_bits[slot] = cur ^ bit;
+            }
+        }
+    }
+
+    public fn is_null(self, slot: int, col_bit: int) -> bool {
+        if col_bit < 0 or col_bit > 61 {
+            return false;
+        }
+        let bit = 1 << col_bit;
+        return (self._null_bits[slot] & bit) != 0;
+    }
+
+    public fn compact_var_slab(self) -> int {
+        let src = self._slab.active_buf();
+        let dst = self._slab.inactive_buf();
+        let cap = self._slab.cap();
+        let out_cursor = 0;
+        let limit = self._next_fresh;
+        let s = 0;
+        while s < limit {
+            if self._slot_state[s] == SLOT_LIVE {
+                let c = 0;
+                while c < self._n_var_cols {
+                    let vl = self._var_lens[c];
+                    let length = vl[s];
+                    if length > 0 {
+                        let vo = self._var_offs[c];
+                        let old_off = vo[s];
+                        if out_cursor + length > cap {
+                            return -1;
+                        }
+                        dst.copy_from(src, old_off, out_cursor, length);
+                        vo[s] = out_cursor;
+                        out_cursor = out_cursor + length;
+                    }
+                    c = c + 1;
+                }
+            }
+            s = s + 1;
+        }
+        self._slab.swap_and_set_cursor(out_cursor);
+        return out_cursor;
+    }
+
+    public fn set_var_bytes(self, slot: int, col: int, src, src_off: int, n: int) -> bool {
+        let vo = self._var_offs[col];
+        let vl = self._var_lens[col];
+        // Clear existing length first so compaction does not copy overwritten bytes.
+        vl[slot] = 0;
+        let off = self._slab.alloc_write_bytes(src, src_off, n);
+        if off < 0 {
+            let new_cur = self.compact_var_slab();
+            if new_cur < 0 {
+                return false;
+            }
+            off = self._slab.alloc_write_bytes(src, src_off, n);
+            if off < 0 {
+                return false;
+            }
+        }
+        vo[slot] = off;
+        vl[slot] = n;
+        return true;
+    }
+
+    public fn set_var_u64(self, slot: int, col: int, val: int) -> bool {
+        let vo = self._var_offs[col];
+        let vl = self._var_lens[col];
+        vl[slot] = 0;
+        let off = self._slab.alloc_write_u64(val);
+        if off < 0 {
+            let new_cur = self.compact_var_slab();
+            if new_cur < 0 {
+                return false;
+            }
+            off = self._slab.alloc_write_u64(val);
+            if off < 0 {
+                return false;
+            }
+        }
+        vo[slot] = off;
+        vl[slot] = 8;
+        return true;
+    }
+
+    public fn get_var_slice(self, slot: int, col: int) {
+        let vo = self._var_offs[col];
+        let vl = self._var_lens[col];
+        return self._slab.read_slice(vo[slot], vl[slot]);
+    }
+
+    public fn get_var_bytes(self, slot: int, col: int) {
+        let vo = self._var_offs[col];
+        let vl = self._var_lens[col];
+        return self._slab.read_var_bytes(vo[slot], vl[slot]);
+    }
+
+    public fn get_var_u64(self, slot: int, col: int) -> int {
+        let vo = self._var_offs[col];
+        return self._slab.read_u64(vo[slot]);
+    }
+
+    public fn get_var_len(self, slot: int, col: int) -> int {
+        let vl = self._var_lens[col];
+        return vl[slot];
+    }
+}
+
+public fn var_slab_new(cap: int) {
+    return VarSlab(cap);
+}
+
+public fn mem_table_new(n_int_cols: int, n_float_cols: int, n_var_cols: int, max_slots: int, slab_cap: int) {
+    return MemTable(n_int_cols, n_float_cols, n_var_cols, max_slots, slab_cap);
+}

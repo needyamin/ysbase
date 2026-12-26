@@ -1,0 +1,6 @@
+// src/ops/mod.matrix
+// YSBASE metrics, slow-query fingerprints, admission control, PSI (Phase 7).
+
+public fn module_info() {
+    return map("module", "ops", "phase", 7, "status", "stub");
+}

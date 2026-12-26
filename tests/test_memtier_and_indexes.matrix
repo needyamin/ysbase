@@ -1,0 +1,218 @@
+// tests/test_memtier_and_indexes.matrix
+// Differential test suite for Phase 1 memtier & indexes (tree, vm, AOT):
+//   - MemTable typed int/float/varlen/null bitsets & slot recycling
+//   - VarSlab ping-pong off-heap compaction under 5,000+ overwrites
+//   - RobinHoodIndex (0 & negative keys, auto-resize, max_cap, unique, delete)
+//   - BTreeIndex (composite keys, splits, ASC/DESC range scans, delete, invariants)
+
+import "memtier/table" as memtable;
+import "index/hash" as hidx;
+import "index/btree" as bidx;
+
+fn test_memtable_and_varslab_compaction() {
+    let tbl = memtable.mem_table_new(3, 2, 1, 64, 1024);
+    assert_eq(tbl.capacity(), 64);
+    assert_eq(tbl.live_count(), 0);
+
+    let s0 = tbl.alloc_slot(100, 1);
+    let s1 = tbl.alloc_slot(101, 1);
+    assert_eq(s0, 0);
+    assert_eq(s1, 1);
+    assert_eq(tbl.live_count(), 2);
+
+    // Typed int, float, and null bitsets (columns 0..10)
+    tbl.set_int(s0, 0, -42);
+    tbl.set_int(s0, 2, 9999999);
+    tbl.set_float(s0, 0, 3.25);
+    tbl.set_float(s0, 1, -12.5);
+    assert_eq(tbl.get_int(s0, 0), -42);
+    assert_eq(tbl.get_int(s0, 2), 9999999);
+    assert_eq(tbl.get_float(s0, 0), 3.25);
+    assert_eq(tbl.get_float(s0, 1), -12.5);
+
+    tbl.set_null(s0, 0, true);
+    tbl.set_null(s0, 10, true);
+    assert(tbl.is_null(s0, 0));
+    assert(not tbl.is_null(s0, 1));
+    assert(tbl.is_null(s0, 10));
+    tbl.set_null(s0, 0, false);
+    assert(not tbl.is_null(s0, 0));
+    assert(tbl.is_null(s0, 10));
+
+    // Slot recycling
+    tbl.free_slot(s0);
+    assert_eq(tbl.live_count(), 1);
+    let s_reused = tbl.alloc_slot(102, 2);
+    assert_eq(s_reused, s0);
+    assert_eq(tbl.live_count(), 2);
+    assert(not tbl.is_null(s_reused, 10));
+
+    // Varlen byte slice + ping-pong compaction under 5,000+ overwrites
+    let payload = bytes("YSBASE_VAR_PAYLOAD_16B!!");
+    assert(tbl.set_var_bytes(s1, 0, payload, 0, 16));
+    assert_eq(tbl.get_var_len(s1, 0), 16);
+    let sl = tbl.get_var_slice(s1, 0);
+    assert_eq(len(sl), 16);
+    assert_eq(sl.to_bytes().utf8(), "YSBASE_VAR_PAYLO");
+
+    // 5,000 overwrites of s_reused u64 inside 1024 B slab => forces >= 35 compactions!
+    let i = 0;
+    while i < 5000 {
+        assert(tbl.set_var_u64(s_reused, 0, i * 13 + 7));
+        i = i + 1;
+    }
+    assert(tbl.slab_compactions() >= 1);
+    assert_eq(tbl.get_var_u64(s_reused, 0), 4999 * 13 + 7);
+    // s1's bytes MUST remain intact across every ping-pong compaction!
+    assert_eq(tbl.get_var_slice(s1, 0).to_bytes().utf8(), "YSBASE_VAR_PAYLO");
+}
+
+fn test_robin_hood_index() {
+    let idx = hidx.hash_index_new(32, 4096);
+    assert_eq(idx.capacity(), 32);
+
+    // Insert 2,000 keys including 0 and negative keys (triggers resize 32 -> 4096)
+    let i = -500;
+    while i < 1500 {
+        let r = idx.put(i, i + 1000);
+        assert(r.is_ok());
+        assert_eq(r.unwrap(), true);
+        i = i + 1;
+    }
+    assert_eq(idx.count(), 2000);
+    assert_eq(idx.capacity(), 4096);
+    assert(idx.resizes() >= 6);
+
+    // Verify all hits including 0 and negatives
+    i = -500;
+    while i < 1500 {
+        assert_eq(idx.get(i), i + 1000);
+        i = i + 1;
+    }
+    assert_eq(idx.get(99999), -1);
+
+    // Unique violation check
+    let dup = idx.put_unique(0, 42);
+    assert(dup.is_err());
+    assert_eq(dup.unwrap_err(), "unique_violation");
+
+    // Backward-shift delete even keys + verify + reinsert
+    i = -500;
+    while i < 1500 {
+        if (i & 1) == 0 {
+            assert_eq(idx.delete(i), i + 1000);
+        }
+        i = i + 1;
+    }
+    assert_eq(idx.count(), 1000);
+    i = -500;
+    while i < 1500 {
+        if (i & 1) == 0 {
+            assert_eq(idx.get(i), -1);
+        } else {
+            assert_eq(idx.get(i), i + 1000);
+        }
+        i = i + 1;
+    }
+    i = -500;
+    while i < 1500 {
+        if (i & 1) == 0 {
+            assert_eq(idx.put_raw(i, i + 2000), 1);
+        }
+        i = i + 1;
+    }
+    assert_eq(idx.count(), 2000);
+    assert_eq(idx.get(0), 2000);
+
+    // Enforce max_cap error cleanly
+    let capped = hidx.hash_index_new(16, 16);
+    let c = 0;
+    while c < 16 {
+        assert(capped.put(c, c).is_ok());
+        c = c + 1;
+    }
+    let over = capped.put(999, 999);
+    assert(over.is_err());
+    assert_eq(over.unwrap_err(), "index_memory_cap");
+}
+
+fn test_btree_index() {
+    // 1. Unique composite index (600 keys triggering multi-level splits)
+    let bt = bidx.btree_index_new(true, 256);
+    let i = 0;
+    while i < 600 {
+        // Scrambled insertion order to stress leaf & internal splits
+        let k1 = ((i * 73) % 600) / 10;
+        let k2 = (i * 73) % 600;
+        let r = bt.insert(k1, k2, k2 + 1000);
+        assert(r.is_ok());
+        i = i + 1;
+    }
+    assert_eq(bt.count(), 600);
+    assert(bt.node_count() > 20);
+    assert(bt.verify_invariants());
+
+    // Duplicate check
+    let dup = bt.insert(0, 0, 9999);
+    assert(dup.is_err());
+    assert_eq(dup.unwrap_err(), "unique_violation");
+
+    // Point lookups
+    assert_eq(bt.get(0, 0), 1000);
+    assert_eq(bt.get(59, 599), 1599);
+    assert_eq(bt.get(99, 999), -1);
+
+    // ASC range scan
+    let asc = bt.range_scan(10, 100, 12, 125, false, 0);
+    assert_eq(len(asc), 26);
+    assert_eq(asc[0], 1100);
+    assert_eq(asc[25], 1125);
+
+    // ASC with limit
+    let asc_lim = bt.range_scan(10, 100, 12, 125, false, 5);
+    assert_eq(len(asc_lim), 5);
+    assert_eq(asc_lim[4], 1104);
+
+    // DESC range scan
+    let desc = bt.range_scan(10, 100, 12, 125, true, 0);
+    assert_eq(len(desc), 26);
+    assert_eq(desc[0], 1125);
+    assert_eq(desc[25], 1100);
+
+    // Delete 150 entries and re-verify invariants
+    i = 0;
+    while i < 600 {
+        if (i % 4) == 0 {
+            let k1 = i / 10;
+            assert(bt.delete(k1, i, i + 1000));
+        }
+        i = i + 1;
+    }
+    assert_eq(bt.count(), 450);
+    assert(bt.verify_invariants());
+    assert_eq(bt.get(0, 0), -1);
+    assert_eq(bt.get(0, 1), 1001);
+
+    // 2. Non-unique composite index with duplicate keys
+    let nu = bidx.btree_index_new(false, 64);
+    let j = 0;
+    while j < 50 {
+        assert(nu.insert(7, 42, j).is_ok());
+        j = j + 1;
+    }
+    assert_eq(nu.count(), 50);
+    assert(nu.verify_invariants());
+    let all_dups = nu.range_scan(7, 42, 7, 42, false, 0);
+    assert_eq(len(all_dups), 50);
+    assert(nu.delete(7, 42, 25));
+    assert_eq(nu.count(), 49);
+    assert(nu.verify_invariants());
+}
+
+fn main() -> int {
+    test_memtable_and_varslab_compaction();
+    test_robin_hood_index();
+    test_btree_index();
+    println("MEMTIER_AND_INDEXES_OK");
+    return 0;
+}

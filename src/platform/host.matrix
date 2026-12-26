@@ -1,0 +1,511 @@
+// src/platform/host.matrix
+// Stage 1 portable host platform adapter (Windows / Linux / macOS) backed by
+// Spid3r v1.7.5 general-purpose standard library natives.
+//
+// This is one of the ONLY files allowed to call raw OS/file/net/TLS/poller/
+// CSPRNG natives. All YSBASE engine code must go through src/platform/mod.matrix.
+
+// ------------------------------------------------------------------ metadata
+
+public fn host_platform_name() -> string {
+    return "host-stage1";
+}
+
+public fn host_max_bytes_limit() -> int {
+    return 16777216;
+}
+
+// ----------------------------------------------------------- off-heap buffers
+
+public fn host_alloc_iobuf(cap: int) {
+    return iobuf(cap);
+}
+
+public fn host_alloc_arena(cap: int) {
+    return arena_slice(cap);
+}
+
+public fn host_gc_stats() {
+    return gc_stats();
+}
+
+public fn host_gc_collect() {
+    return gc_collect();
+}
+
+// --------------------------------------------------------------------- clocks
+
+public fn host_mono_ns() -> int {
+    return now_ns();
+}
+
+public fn host_mono_us() -> int {
+    return now_us();
+}
+
+public fn host_mono_ms() -> int {
+    return now();
+}
+
+public fn host_unix_time_s() -> int {
+    return unix_time();
+}
+
+public fn host_unix_time_ms() -> int {
+    return unix_ms();
+}
+
+// ----------------------------------------------------------- CSPRNG & crypto
+
+public fn host_csprng_bytes(n: int) {
+    return random_bytes(n);
+}
+
+public fn host_csprng_int(lo: int, hi: int) -> int {
+    return random_int(lo, hi);
+}
+
+public fn host_aead_seal(key, nonce, aad, plaintext) {
+    return aead_aes256_gcm_seal(key, nonce, aad, plaintext);
+}
+
+public fn host_aead_open(key, nonce, aad, ct_and_tag) {
+    return aead_aes256_gcm_open(key, nonce, aad, ct_and_tag);
+}
+
+public fn host_constant_time_eq(a, b) -> bool {
+    return constant_time_eq(a, b);
+}
+
+// --------------------------------------------------- checksums & compression
+
+public fn host_crc32(buf, off: int, length: int) -> int {
+    return crc32(buf, off, length);
+}
+
+public fn host_crc32c(buf, off: int, length: int) -> int {
+    return crc32c(buf, off, length);
+}
+
+public fn host_zlib_compress(buf, off: int, length: int) {
+    return zlib_compress(buf, off, length);
+}
+
+public fn host_zlib_decompress(buf, off: int, length: int) {
+    return unzlib(buf, off, length);
+}
+
+public fn host_deflate(buf, off: int, length: int) {
+    return deflate(buf, off, length);
+}
+
+public fn host_inflate(buf, off: int, length: int) {
+    return inflate(buf, off, length);
+}
+
+// --------------------------------------------------------- direct file / FD IO
+
+public fn host_file_open(path: string, mode: string) {
+    return file_open(path, mode);
+}
+
+public fn host_file_close(fd: int) {
+    return file_close(fd);
+}
+
+public fn host_file_pread(fd: int, offset: int, buf, buf_off: int, length: int) {
+    return file_pread(fd, offset, buf, buf_off, length);
+}
+
+public fn host_file_pwrite(fd: int, offset: int, buf, src_off: int, length: int) {
+    return file_pwrite(fd, offset, buf, src_off, length);
+}
+
+public fn host_file_write(fd: int, buf, src_off: int, length: int) {
+    return file_write(fd, buf, src_off, length);
+}
+
+public fn host_file_read(fd: int, max_bytes: int) {
+    return file_read(fd, max_bytes);
+}
+
+public fn host_file_seek(fd: int, pos: int, whence: int) {
+    return file_seek(fd, pos, whence);
+}
+
+public fn host_file_flush(fd: int) {
+    return file_flush(fd);
+}
+
+public fn host_file_fsync(fd: int) {
+    return file_fsync(fd);
+}
+
+public fn host_file_fdatasync(fd: int) {
+    return file_fdatasync(fd);
+}
+
+public fn host_file_truncate(fd: int, size: int) {
+    return file_truncate(fd, size);
+}
+
+public fn host_dir_fsync(path: string) {
+    return dir_fsync(path);
+}
+
+public fn host_file_exists(path: string) -> bool {
+    return file_exists(path);
+}
+
+public fn host_file_size(path: string) {
+    return file_size(path);
+}
+
+public fn host_file_delete(path: string) {
+    return file_delete(path);
+}
+
+public fn host_dir_create(path: string) {
+    return dir_create(path);
+}
+
+public fn host_rename(src: string, dst: string) {
+    return rename(src, dst);
+}
+
+public fn host_write_atomic(path: string, text: string) {
+    return write_file_atomic(path, text);
+}
+
+public fn host_fs_stat(path: string) {
+    return fs_stat(path);
+}
+
+// ------------------------------------------------- per-worker OS handle pool
+
+// Each worker acquires its own OS file handle from the pool so Windows
+// `FileExt::seek_read`/`seek_write` cursor updates never collide across
+// concurrent workers sharing one handle.
+public class FdPool {
+    private let _path: string;
+    private let _mode: string;
+    private let _max_handles: int;
+    private let _mu;
+
+    fn new(path: string, mode: string, max_handles: int) {
+        self._path = path;
+        self._mode = mode;
+        if max_handles < 1 {
+            self._max_handles = 1;
+        } else {
+            self._max_handles = max_handles;
+        }
+        let state = map("idle", [], "open_count", 0, "closed", false);
+        self._mu = mutex(state);
+    }
+
+    public fn path(self) -> string {
+        return self._path;
+    }
+
+    public fn open_count(self) -> int {
+        let st = self._mu.lock();
+        let cnt = st["open_count"];
+        self._mu.unlock();
+        return cnt;
+    }
+
+    public fn idle_count(self) -> int {
+        let st = self._mu.lock();
+        let cnt = len(st["idle"]);
+        self._mu.unlock();
+        return cnt;
+    }
+
+    public fn acquire(self) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return err("fd_pool: pool is closed");
+        }
+        let idle = st["idle"];
+        if len(idle) > 0 {
+            let h = idle.pop();
+            self._mu.unlock();
+            return ok(h);
+        }
+        if st["open_count"] >= self._max_handles {
+            self._mu.unlock();
+            return err("fd_pool: exhausted max_handles");
+        }
+        let open_res = file_open(self._path, self._mode);
+        if open_res.is_err() {
+            self._mu.unlock();
+            return open_res;
+        }
+        st.set("open_count", st["open_count"] + 1);
+        self._mu.unlock();
+        return open_res;
+    }
+
+    public fn release(self, fd: int) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            st.set("open_count", st["open_count"] - 1);
+            self._mu.unlock();
+            return file_close(fd);
+        }
+        let idle = st["idle"];
+        idle.push(fd);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn pread_iobuf(self, offset: int, buf, buf_off: int, length: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_pread(fd, offset, buf, buf_off, length);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn pwrite_iobuf(self, offset: int, buf, src_off: int, length: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_pwrite(fd, offset, buf, src_off, length);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn fdatasync(self) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_fdatasync(fd);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn fsync(self) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_fsync(fd);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn truncate(self, size: int) {
+        let acq = self.acquire();
+        if acq.is_err() {
+            return acq;
+        }
+        let fd = acq.unwrap();
+        let res = file_truncate(fd, size);
+        let _rel = self.release(fd);
+        return res;
+    }
+
+    public fn close_all(self) {
+        let st = self._mu.lock();
+        st.set("closed", true);
+        let idle = st["idle"];
+        let to_close = [];
+        while len(idle) > 0 {
+            to_close.push(idle.pop());
+        }
+        let remaining = st["open_count"] - len(to_close);
+        st.set("open_count", remaining);
+        self._mu.unlock();
+        let i = 0;
+        let first_err = "";
+        while i < len(to_close) {
+            let r = file_close(to_close[i]);
+            if r.is_err() and first_err == "" {
+                first_err = string(r.unwrap_err());
+            }
+            i += 1;
+        }
+        if first_err != "" {
+            return err(first_err);
+        }
+        return ok(len(to_close));
+    }
+}
+
+public fn host_fd_pool_new(path: string, mode: string, max_handles: int) {
+    return FdPool(path, mode, max_handles);
+}
+
+// ------------------------------------------------------------ key-file ACLs
+
+fn host_is_windows_canonical(canon: string) -> bool {
+    if len(canon) >= 2 and canon.slice(1, 2) == ":" {
+        return true;
+    }
+    if len(canon) >= 2 and canon.slice(0, 2) == "\\\\" {
+        return true;
+    }
+    return false;
+}
+
+public fn host_check_key_file_acl(path: string) {
+    let st_res = fs_stat(path);
+    if st_res.is_err() {
+        return err("key_acl: cannot stat '" + path + "': " + string(st_res.unwrap_err()));
+    }
+    let st = st_res.unwrap();
+    if st["is_symlink"] {
+        return err("key_acl: key file must not be a symlink");
+    }
+    if not st["is_file"] {
+        return err("key_acl: key path must be a regular file");
+    }
+    if st["size"] <= 0 {
+        return err("key_acl: key file is empty");
+    }
+    let mode = st["mode"];
+    let canon = "";
+    if st["canonical_path"] != null {
+        canon = string(st["canonical_path"]);
+    }
+    let os_name = env("OS");
+    let is_win = host_is_windows_canonical(canon);
+    if not is_win and os_name.is_some() {
+        let os_s = string(os_name.unwrap()).lower();
+        if os_s.contains("windows") {
+            is_win = true;
+        }
+    }
+    if is_win {
+        // Spid3r's fs_stat synthesizes POSIX mode 0o666/0o444 on Windows; NTFS
+        // ACL enforcement is managed by the OS security descriptor.
+        return ok(map(
+            "platform", "windows",
+            "mode", mode,
+            "size", st["size"],
+            "strict_posix_0600", false,
+            "note", "Windows NTFS ACLs apply; fs_stat reports synthetic mode"
+        ));
+    }
+    if (mode & 63) != 0 {
+        return err("key_acl: key file permissions too open (expected 0600 or stricter, got mode " + string(mode) + ")");
+    }
+    return ok(map(
+        "platform", "posix",
+        "mode", mode,
+        "size", st["size"],
+        "strict_posix_0600", true
+    ));
+}
+
+public fn host_write_key_file(path: string, key_bytes) {
+    if len(key_bytes) <= 0 {
+        return err("write_key_file: key material must be non-empty");
+    }
+    let wr = write_bytes(path, key_bytes);
+    if wr.is_err() {
+        return wr;
+    }
+    return host_check_key_file_acl(path);
+}
+
+// --------------------------------------------------------- TCP / TLS / Poller
+
+public fn host_tcp_listen(addr: string) {
+    return tcp_listen(addr);
+}
+
+public fn host_tcp_listen_opts(addr: string, opts) {
+    return tcp_listen_opts(addr, opts);
+}
+
+public fn host_tcp_accept(listener: int) {
+    return tcp_accept(listener);
+}
+
+public fn host_tcp_accept_timeout(listener: int, timeout_ms: int) {
+    return tcp_accept_timeout(listener, timeout_ms);
+}
+
+public fn host_tcp_connect(addr: string) {
+    return tcp_connect(addr);
+}
+
+public fn host_tcp_read_into(conn: int, buf, off: int, max_len: int) {
+    return tcp_read_into(conn, buf, off, max_len);
+}
+
+public fn host_tcp_write_from(conn: int, buf, off: int, length: int) {
+    return tcp_write_from(conn, buf, off, length);
+}
+
+public fn host_tcp_close(handle: int) {
+    return tcp_close(handle);
+}
+
+public fn host_tcp_set_nodelay(conn: int, enabled: bool) {
+    return tcp_set_nodelay(conn, enabled);
+}
+
+public fn host_tcp_set_timeout(conn: int, timeout_ms: int) {
+    return tcp_set_timeout(conn, timeout_ms);
+}
+
+public fn host_tcp_local_addr(handle: int) {
+    return tcp_local_addr(handle);
+}
+
+public fn host_tcp_peer_addr(conn: int) {
+    return tcp_peer_addr(conn);
+}
+
+public fn host_tls_listen(cert_path: string, key_pass, bind_addr: string, opts) {
+    return tls_listen(cert_path, key_pass, bind_addr, opts);
+}
+
+public fn host_tls_accept(listener: int, timeout_ms: int) {
+    return tls_accept(listener, timeout_ms);
+}
+
+public fn host_tls_accept_upgrade(conn: int, cert_path: string, key_pass, opts) {
+    return tls_accept_upgrade(conn, cert_path, key_pass, opts);
+}
+
+public fn host_tls_peer_cert(conn: int) {
+    return tls_peer_cert(conn);
+}
+
+public fn host_poller_open() {
+    return poller_open();
+}
+
+public fn host_poller_add(pid: int, sock: int, events) {
+    return poller_add(pid, sock, events);
+}
+
+public fn host_poller_mod(pid: int, sock: int, events) {
+    return poller_mod(pid, sock, events);
+}
+
+public fn host_poller_del(pid: int, sock: int) {
+    return poller_del(pid, sock);
+}
+
+public fn host_poller_wait(pid: int, timeout_ms: int, max_events: int) {
+    return poller_wait(pid, timeout_ms, max_events);
+}
+
+public fn host_poller_close(pid: int) {
+    return poller_close(pid);
+}

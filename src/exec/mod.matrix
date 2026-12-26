@@ -1,0 +1,6 @@
+// src/exec/mod.matrix
+// YSBASE ArenaSlice batch operators, work_mem & statement_timeout (Phase 3).
+
+public fn module_info() {
+    return map("module", "exec", "phase", 3, "status", "stub");
+}

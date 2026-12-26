@@ -1,6 +1,13 @@
-# YSBASE
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/ysbase-logo-dark.svg">
+    <img alt="YSBASE — Memory-First Hybrid SQL Engine" src="assets/ysbase-logo.svg" width="440">
+  </picture>
+</p>
 
-A memory-first hybrid relational database engine built in [Spid3r](https://github.com/needyamin/spid3r) — designed for sub-millisecond hot lookups, shard-per-core MVCC, and durable group-commit storage.
+<p align="center">
+  A memory-first hybrid relational database engine built in <a href="https://github.com/needyamin/spid3r">Spid3r</a> &mdash; sub-millisecond hot lookups, shard-per-core MVCC, and durable group-commit storage.
+</p>
 
 ---
 
@@ -12,6 +19,7 @@ YSBASE puts hot cache tables, atomic counters, and ACID relational tables behind
 - **Fast indexes:** Open-addressed Robin-Hood hash index (`O(1)` PK/unique lookups, backward-shift delete) and composite slot-based B+Tree (`ASC`/`DESC` range scans).
 - **Per-table durability modes:** Designed for `STRICT` (sync WAL, RPO 0), `TURBO` (group-async flush), and `CACHE` (RAM + hierarchical TTL wheel + bounded LRU eviction) in one schema.
 - **Shard-per-core MVCC:** `u64 commit_seq` snapshots (`READ COMMITTED` / `REPEATABLE READ`), dead-version reclamation, lock-free atomic counters, and a deadlock-free 2PC coordinator using canonical shard-lock ordering.
+- **YSBASE Studio desktop Console:** Built-in zero-CDN SQL workbench, schema/data browser, visual table designer, Security Center, and live Monitor (light/dark/system themes) over `pgwire v3` — available as both a standalone web server (`ysbase-console.exe`) and a single-file desktop app (`ysbase-console-desktop.exe` using `window.spid3r.invoke` IPC).
 - **Strict portability boundary:** Every OS, file, network, TLS, poller, clock, and CSPRNG call lives inside `src/platform/`, enforced by CI lint.
 
 ---
@@ -36,6 +44,7 @@ spid3r bundle src/console/desktop.matrix --target desktop --single-file --stub <
 .\build\ysbased.exe status
 .\build\ysbased.exe serve --listen 127.0.0.1:5432
 .\build\ysbase-console.exe --listen 127.0.0.1:8080 --db 127.0.0.1:5432
+.\build\ysbase-console-desktop.exe   # connects to 127.0.0.1:5432 via desktop IPC
 ```
 
 Default dev Console accounts (role-mapped, owner/superuser logins blocked; default passwords match usernames): `admin`/`admin` (`ys_admin`), `editor`/`editor` (`ys_editor`), `analyst`/`analyst` (`ys_readonly`). Override passwords via `--admin-pass` / `--editor-pass` / `--analyst-pass` or `YSBASE_CONSOLE_*_PASS`. Non-loopback binds require `--tls-cert <pkcs12_path>`.
@@ -80,6 +89,7 @@ python tools/run_phase1_soak.py
 ## Project Layout
 
 ```text
+assets/                  # Permanent brand logo assets (SVG, PNG, multi-size ICO)
 src/
 ├── main.matrix          # CLI entrypoint (version, status, serve, verify, help)
 ├── platform/            # Sole OS/I/O boundary (mod, host, yamos stub)
@@ -93,7 +103,7 @@ src/
 ├── plan/                # Cost-based planner, plan cache, EXPLAIN
 ├── exec/                # QueryBudget (ArenaSlice/timeouts/work_mem) & batch executor
 ├── wire/                # pgwire v3 framing (1 MiB cap) & TCP server
-├── console/             # YSBASE Console (zero-backdoor HTTP/TLS UI + Security tab + desktop wrapper)
+├── console/             # YSBASE Studio Console (zero-backdoor pgwire v3 web + desktop IPC UI, ui/ui_css/ui_js)
 ├── auth/                # TLS 1.3 policy, SCRAM-SHA-256, enrollment keys, RBAC
 ├── crypto/              # KeyRing (0600 ACL + HKDF), AES-256-GCM page/WAL enc, rotation, envelope & blind index
 ├── audit/               # SQL fingerprinting, SHA-256 hash chain, Ed25519 Merkle checkpoints
@@ -120,7 +130,7 @@ tools/                   # Boundary linter & external RSS soak monitor
 | **Phase 1 Soak** — `50M` ops (`4` shards, `MODE_CACHE`) | **`380,802 ops/s`** · `4.88M` LRU evictions · `1,016` slab compactions · `0` GC pauses · **`-0.05 MiB` RSS drift** (`14.62 MiB` peak) |
 | **Phase 2 Kill-9 Crash & Verify** | `wal_storm`, `checkpoint_storm`, `compact_storm`: **`0` lost `STRICT` txns** (`0–6 ms` replay) · cold lookup = exact **`1 × 16 KiB`** page · bit-flips caught by `ysbased verify` |
 | **Phase 3 FastPath vs Full SQL** | Full SQL: `10,742 ops/s` (`p50 93.8 us`) · **FastPath: `547,511 ops/s` (`p50 1.9 us`)** → **`49.0x` lower p50, `51.0x` higher throughput** |
-| **Phase 4 Console E2E** | Zero backdoor imports · strict CSP (`unsafe-inline` denied) · `HttpOnly; SameSite=Strict` + CSRF + `429` lockout · non-loopback TLS guard · `ys_readonly`/`ys_editor`/`ys_admin` isolation · full DDL/DML/EXPLAIN/export/PK-guard/status/cancel → **`PASS`** |
+| **Phase 4 Console E2E** | Zero backdoor imports (`9` files) · strict CSP (`unsafe-inline` denied, zero CDN/inline styles) · `HttpOnly; SameSite=Strict` + CSRF + `429` lockout · non-loopback TLS guard · `ys_readonly`/`ys_editor`/`ys_admin` isolation · desktop IPC Studio workbench (gutter, formatter, snippets, visual table designer, Security & Monitor dashboards) → **`PASS`** |
 | **Phase 5 Security, RLS, Crypto & Audit** | TLS 1.3 (`28000`) · RFC 7677 `SCRAM-SHA-256` (`28P01`) · `NOLOGIN` owner + conn cap (`53300`) · `PUBLIC` default-deny + column grants (`42501`) · **zero cross-tenant RLS leaks** (SELECT/FastPath/JOIN/view/subquery/UPDATE/DELETE/unset) · live AES-256-GCM key rotation (`v1→v2→v3`) · crypto-shred · **1-byte audit tamper caught** by Ed25519 Merkle → **`PASS`** |
 | **Phase 6 HA Failover, Backup & PITR** | Live TCP WAL streaming (sync ACK **RPO 0**, async lag) · partition drill + `promote` (**`rto_ms 3–6 ms`**, **`57P03 FENCED`**, 0 split-brain) · rebuild-as-standby exact checksum · encrypted full + inc + WAL archive + PITR (`--to-lsn`/`--to-time`) · 1-byte tamper rejected · append-only receiver (`401`/`201`/`409`/`403`) → **`PASS`** |
 
@@ -130,7 +140,7 @@ tools/                   # Boundary linter & external RSS soak monitor
 - [x] **Phase 1** — Zero-GC `MemTable`/`VarSlab`, Robin-Hood & B+Tree indexes, TTL/LRU/atomics, MVCC, shards, 2PC
 - [x] **Phase 2** — Group-commit WAL, `16 KiB` / `2 MiB` paged segments, Bloom filters, `PageCache`, `MANIFEST`, crash recovery & `ysbased verify`
 - [~] **Phase 3** — `pgwire v3`, 0-planner FastPath (`49x` p50), SQL v1.0, Catalog, Planner & Budgets *(external drivers `psql`/`psycopg`/`pgx`/`pg`/JDBC pending install)*
-- [x] **Phase 4** — YSBASE Console UI (`ysbase-console.exe` + `ysbase-console-desktop.exe`, strictly over `pgwire v3`)
+- [x] **Phase 4** — YSBASE Studio Console (`ysbase-console.exe` + `ysbase-console-desktop.exe`, strictly over `pgwire v3` + desktop IPC)
 - [x] **Phase 5** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, AES-256-GCM rotation, Ed25519 audit chain
 - [x] **Phase 6** — WAL streaming, fencing epoch, failover/rebuild, encrypted backups, append-only receiver & PITR
 - [ ] **Phase 7** — Partitioning, backpressure, fuzzing & benchmarks vs Redis / PostgreSQL

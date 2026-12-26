@@ -4,6 +4,18 @@ version = "0.1.0"
 entry = "src/main.matrix"
 description = "YSBASE - Memory-first hybrid relational database engine built on Spid3r"
 spid3r = ">=1.7.5"
+icon = "assets/ysbase-icon.png"
 
 [bin]
 ysbased = "src/main.matrix"
+
+[app]
+product_name = "YSBASE Studio"
+identifier = "dev.ysbase.console"
+icon = "assets/ysbase-icon.png"
+width = 1280
+height = 820
+min_width = 960
+min_height = 640
+theme = "system"
+copyright = "YSBASE"

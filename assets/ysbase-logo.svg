@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="YSBASE - Memory-First Hybrid SQL Engine">
+  <defs>
+    <linearGradient id="ysw-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F1D40"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="ysw-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ysw-r1" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ysw-r2" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(14,14) scale(0.258)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ysw-bg)"/>
+    <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#93C5FD" stroke-opacity="0.35" stroke-width="3.5"/>
+    <polygon points="256,102 386,177 256,250 126,177" fill="url(#ysw-top)"/>
+    <polygon points="256,140 320,177 256,214 192,177" fill="#FFFFFF" opacity="0.92"/>
+    <polygon points="116,195 244,269 244,336 116,262" fill="#FFFFFF"/>
+    <polygon points="116,286 244,360 244,412 116,338" fill="#E2E8F0"/>
+    <polygon points="396,195 268,269 268,336 396,262" fill="url(#ysw-r1)"/>
+    <polygon points="396,286 268,360 268,412 396,338" fill="url(#ysw-r2)"/>
+  </g>
+  <text x="174" y="88" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="4" fill="#0F172A">YS<tspan fill="#2563EB">BASE</tspan></text>
+  <text x="177" y="122" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="3.5" fill="#64748B">MEMORY-FIRST HYBRID SQL ENGINE</text>
+</svg>

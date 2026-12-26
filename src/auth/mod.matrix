@@ -2,5 +2,5 @@
 // YSBASE TLS 1.3 accept, SCRAM-SHA-256, enrollment keys, RBAC (Phase 5).
 
 public fn module_info() {
-    return map("module", "auth", "phase", 5, "status", "stub");
+    return map("module", "auth", "phase", 5, "status", "ready");
 }

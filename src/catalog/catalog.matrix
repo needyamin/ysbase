@@ -9,6 +9,8 @@ import "index/btree" as bidx;
 import "memtier/cache" as cache;
 import "sql/error" as sqlerr;
 import "sql/types" as sqltypes;
+import "auth/rbac" as rbac_mod;
+import "audit/chain" as audit_mod;
 
 public let TMODE_STRICT = "STRICT";
 public let TMODE_TURBO = "TURBO";
@@ -37,6 +39,9 @@ public class TableStore {
     private let _lru;
     private let _ttl_wheel;
     private let _cache_max_rows: int;
+    private let _rls_enabled: bool;
+    private let _rls_forced: bool;
+    private let _policies;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -117,6 +122,49 @@ public class TableStore {
         self._cache_max_rows = 65536;
         self._lru = cache.lru_list_new(self._cache_max_rows, self._cache_max_rows);
         self._ttl_wheel = cache.ttl_wheel_new(self._cache_max_rows, platform.mono_ms());
+        self._rls_enabled = false;
+        self._rls_forced = false;
+        self._policies = [];
+    }
+
+    public fn rls_enabled(self) -> bool { return self._rls_enabled; }
+    public fn set_rls_enabled(self, v: bool) { self._rls_enabled = v; }
+    public fn rls_forced(self) -> bool { return self._rls_forced; }
+    public fn set_rls_forced(self, v: bool) { self._rls_forced = v; }
+    public fn policies(self) { return self._policies; }
+
+    public fn add_policy(self, pol) {
+        let pn = string(pol["name"]).lower();
+        let i = 0;
+        while i < len(self._policies) {
+            if string(self._policies[i]["name"]).lower() == pn {
+                return err(sqlerr.sql_err("42710", "policy '" + pn + "' already exists on '" + self._name + "'"));
+            }
+            i = i + 1;
+        }
+        self._policies.push(pol);
+        return ok(true);
+    }
+
+    public fn drop_policy(self, name: string, if_exists: bool) {
+        let pn = name.lower();
+        let out = [];
+        let found = false;
+        let i = 0;
+        while i < len(self._policies) {
+            if string(self._policies[i]["name"]).lower() == pn {
+                found = true;
+            } else {
+                out.push(self._policies[i]);
+            }
+            i = i + 1;
+        }
+        if not found {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "policy '" + pn + "' does not exist on '" + self._name + "'"));
+        }
+        self._policies = out;
+        return ok(true);
     }
 
     public fn name(self) -> string { return self._name; }
@@ -564,6 +612,9 @@ public class Catalog {
     private let _indexes;
     private let _schema_version: int;
     private let _next_oid: int;
+    private let _telemetry;
+    private let _rbac;
+    private let _audit;
 
     fn new() {
         self._tables = map();
@@ -571,6 +622,38 @@ public class Catalog {
         self._indexes = map();
         self._schema_version = 1;
         self._next_oid = 16384;
+        self._telemetry = null;
+        self._rbac = rbac_mod.rbac_registry_new();
+        self._audit = null;
+    }
+
+    public fn rbac(self) { return self._rbac; }
+    public fn audit(self) { return self._audit; }
+    public fn set_audit(self, a) { self._audit = a; }
+
+    public fn set_telemetry(self, tel) {
+        self._telemetry = tel;
+    }
+
+    public fn telemetry(self) {
+        return self._telemetry;
+    }
+
+    public fn cancel_session_pid(self, target_pid: int) -> bool {
+        if self._telemetry == null {
+            return false;
+        }
+        let smu = self._telemetry["sessions_mu"];
+        let pk = string(target_pid);
+        let found = false;
+        let sm = smu.lock();
+        if sm.has(pk) {
+            let entry = sm[pk];
+            entry["cancel"].store(1);
+            found = true;
+        }
+        smu.unlock();
+        return found;
     }
 
     public fn schema_version(self) -> int { return self._schema_version; }
@@ -728,7 +811,7 @@ public class Catalog {
         let full = tn;
         if sc != "" { full = sc + "." + tn; }
 
-        if full == "pg_catalog.pg_tables" or full == "pg_tables" or full == "ys_tables" {
+        if full == "pg_catalog.pg_tables" or full == "pg_tables" {
             let cols = [
                 map("name", "schemaname", "oid", sqltypes.OID_TEXT),
                 map("name", "tablename", "oid", sqltypes.OID_TEXT),
@@ -740,6 +823,33 @@ public class Catalog {
             for k in self._tables.keys() {
                 let t = self._tables[k];
                 rows.push(["public", t.name(), "ysbase", t.mode(), t.ttl_ms()]);
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_tables" {
+            let cols = [
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "tablename", "oid", sqltypes.OID_TEXT),
+                map("name", "tableowner", "oid", sqltypes.OID_TEXT),
+                map("name", "mode", "oid", sqltypes.OID_TEXT),
+                map("name", "ttl_ms", "oid", sqltypes.OID_INT8),
+                map("name", "live_rows", "oid", sqltypes.OID_INT8),
+                map("name", "pk_column", "oid", sqltypes.OID_TEXT),
+                map("name", "index_count", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let pk_name = "";
+                if t.pk_col_idx() >= 0 {
+                    pk_name = t.cols()[t.pk_col_idx()]["name"];
+                }
+                let idx_cnt = 0;
+                let idxs = t.indexes();
+                for ik in idxs.keys() {
+                    if idxs[ik] != null { idx_cnt = idx_cnt + 1; }
+                }
+                rows.push(["public", t.name(), "ysbase", t.mode(), t.ttl_ms(), t.live_count(), pk_name, idx_cnt]);
             }
             return ok(map("cols", cols, "rows", rows));
         }
@@ -799,7 +909,7 @@ public class Catalog {
             let cols = [map("name", "datname", "oid", sqltypes.OID_TEXT)];
             return ok(map("cols", cols, "rows", [["ysbase"], ["postgres"]]));
         }
-        if full == "pg_catalog.pg_index" or full == "pg_index" or full == "ys_indexes" {
+        if full == "pg_catalog.pg_index" or full == "pg_index" {
             let cols = [
                 map("name", "indexname", "oid", sqltypes.OID_TEXT),
                 map("name", "tablename", "oid", sqltypes.OID_TEXT),
@@ -814,6 +924,66 @@ public class Catalog {
                     if ix != null {
                         rows.push([ix["name"], t.name(), ix["unique"]]);
                     }
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_indexes" {
+            let cols = [
+                map("name", "indexname", "oid", sqltypes.OID_TEXT),
+                map("name", "tablename", "oid", sqltypes.OID_TEXT),
+                map("name", "indisunique", "oid", sqltypes.OID_BOOL),
+                map("name", "columns", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let idxs = t.indexes();
+                for ik in idxs.keys() {
+                    let ix = idxs[ik];
+                    if ix != null {
+                        rows.push([ix["name"], t.name(), ix["unique"], ix["col_names"].join(",")]);
+                    }
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_constraints" {
+            let cols = [
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_type", "oid", sqltypes.OID_TEXT),
+                map("name", "detail", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["is_pk"] {
+                        rows.push([t.name(), "PRIMARY KEY", c["name"]]);
+                    }
+                    if c["is_unique"] and not c["is_pk"] {
+                        rows.push([t.name(), "UNIQUE", c["name"]]);
+                    }
+                    if c["not_null"] and not c["is_pk"] {
+                        rows.push([t.name(), "NOT NULL", c["name"]]);
+                    }
+                    ci = ci + 1;
+                }
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    rows.push([t.name(), "FOREIGN KEY", fk["col"] + " -> " + fk["ref_table"] + "(" + fk["ref_col"] + ")"]);
+                    fi = fi + 1;
+                }
+                let chks = t.checks();
+                let hi = 0;
+                while hi < len(chks) {
+                    rows.push([t.name(), "CHECK", "expression constraint #" + string(hi + 1)]);
+                    hi = hi + 1;
                 }
             }
             return ok(map("cols", cols, "rows", rows));
@@ -833,7 +1003,7 @@ public class Catalog {
             }
             return ok(map("cols", cols, "rows", rows));
         }
-        if full == "information_schema.columns" or full == "ys_columns" {
+        if full == "information_schema.columns" {
             let cols = [
                 map("name", "table_schema", "oid", sqltypes.OID_TEXT),
                 map("name", "table_name", "oid", sqltypes.OID_TEXT),
@@ -857,6 +1027,163 @@ public class Catalog {
             }
             return ok(map("cols", cols, "rows", rows));
         }
+        if full == "ys_columns" {
+            let cols = [
+                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "column_name", "oid", sqltypes.OID_TEXT),
+                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT),
+                map("name", "is_nullable", "oid", sqltypes.OID_TEXT),
+                map("name", "is_pk", "oid", sqltypes.OID_BOOL),
+                map("name", "is_unique", "oid", sqltypes.OID_BOOL),
+                map("name", "default_expr", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    let nul = "YES";
+                    if c["not_null"] { nul = "NO"; }
+                    let def_s = "";
+                    if c["default_expr"] != null {
+                        let dex = c["default_expr"];
+                        if dex["node"] == "lit" and dex["val"] != null { def_s = string(dex["val"]); }
+                        else if dex["node"] == "call" { def_s = string(dex["name"]) + "()"; }
+                    }
+                    rows.push(["public", t.name(), c["name"], ci + 1, sqltypes.type_name_from_oid(c["oid"]), nul, c["is_pk"], c["is_unique"], def_s]);
+                    ci = ci + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_stat_activity" or full == "pg_stat_activity" or full == "ys_sessions" {
+            let cols = [
+                map("name", "pid", "oid", sqltypes.OID_INT4),
+                map("name", "usename", "oid", sqltypes.OID_TEXT),
+                map("name", "role", "oid", sqltypes.OID_TEXT),
+                map("name", "state", "oid", sqltypes.OID_TEXT),
+                map("name", "query", "oid", sqltypes.OID_TEXT),
+                map("name", "started_ms", "oid", sqltypes.OID_INT8),
+                map("name", "client_addr", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            if self._telemetry != null {
+                let smu = self._telemetry["sessions_mu"];
+                let sm = smu.lock();
+                for pk in sm.keys() {
+                    let e = sm[pk];
+                    rows.push([
+                        int(pk),
+                        e["user"],
+                        e["role"],
+                        e["state"],
+                        e["query"],
+                        e["started_ms"],
+                        e["client_addr"]
+                    ]);
+                }
+                smu.unlock();
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_status" {
+            let cols = [
+                map("name", "active_sessions", "oid", sqltypes.OID_INT4),
+                map("name", "tables_count", "oid", sqltypes.OID_INT4),
+                map("name", "total_rows", "oid", sqltypes.OID_INT8),
+                map("name", "shard_mem_bytes", "oid", sqltypes.OID_INT8),
+                map("name", "shard_mem_cap_bytes", "oid", sqltypes.OID_INT8),
+                map("name", "gc_live_cells", "oid", sqltypes.OID_INT8),
+                map("name", "gc_minor", "oid", sqltypes.OID_INT8),
+                map("name", "gc_full", "oid", sqltypes.OID_INT8),
+                map("name", "wal_records", "oid", sqltypes.OID_INT8),
+                map("name", "wal_bytes", "oid", sqltypes.OID_INT8),
+                map("name", "checkpoint_lsn", "oid", sqltypes.OID_INT8),
+                map("name", "checkpoints_completed", "oid", sqltypes.OID_INT8),
+                map("name", "page_cache_hits", "oid", sqltypes.OID_INT8),
+                map("name", "page_cache_misses", "oid", sqltypes.OID_INT8),
+                map("name", "page_cache_hit_rate", "oid", sqltypes.OID_FLOAT8),
+                map("name", "bloom_checks", "oid", sqltypes.OID_INT8),
+                map("name", "bloom_skips", "oid", sqltypes.OID_INT8),
+                map("name", "bloom_skip_rate", "oid", sqltypes.OID_FLOAT8),
+                map("name", "plan_cache_hits", "oid", sqltypes.OID_INT8),
+                map("name", "plan_cache_misses", "oid", sqltypes.OID_INT8),
+                map("name", "fastpath_execs", "oid", sqltypes.OID_INT8),
+                map("name", "sql_execs", "oid", sqltypes.OID_INT8),
+                map("name", "repl_role", "oid", sqltypes.OID_TEXT),
+                map("name", "repl_lag_lsn", "oid", sqltypes.OID_INT8),
+                map("name", "repl_lag_ms", "oid", sqltypes.OID_INT8),
+                map("name", "uptime_ms", "oid", sqltypes.OID_INT8)
+            ];
+            let tbl_cnt = 0;
+            let total_rows = 0;
+            let mem_bytes = 0;
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                tbl_cnt = tbl_cnt + 1;
+                let lr = t.live_count();
+                total_rows = total_rows + lr;
+                mem_bytes = mem_bytes + lr * (t.col_count() * 64 + 128);
+            }
+            let gs = platform.gc_stats();
+            let active_s = 0;
+            let wal_rec = 0;
+            let wal_b = 0;
+            let ck_lsn = 0;
+            let ck_cnt = 0;
+            let pc_h = 0;
+            let pc_m = 0;
+            let bl_c = 0;
+            let bl_s = 0;
+            let pl_h = 0;
+            let pl_m = 0;
+            let fp_e = 0;
+            let sq_e = 0;
+            let uptime = 0;
+            if self._telemetry != null {
+                let smu = self._telemetry["sessions_mu"];
+                let sm = smu.lock();
+                active_s = len(sm.keys());
+                smu.unlock();
+                wal_rec = self._telemetry["wal_records"].load();
+                wal_b = self._telemetry["wal_bytes"].load();
+                ck_lsn = self._telemetry["checkpoint_lsn"].load();
+                ck_cnt = self._telemetry["checkpoints_completed"].load();
+                pc_h = self._telemetry["page_cache_hits"].load();
+                pc_m = self._telemetry["page_cache_misses"].load();
+                bl_c = self._telemetry["bloom_checks"].load();
+                bl_s = self._telemetry["bloom_skips"].load();
+                fp_e = self._telemetry["fastpath_execs"].load();
+                sq_e = self._telemetry["sql_execs"].load();
+                uptime = platform.mono_ms() - self._telemetry["start_ms"];
+                if self._telemetry.has("planner") and self._telemetry["planner"] != null {
+                    pl_h = self._telemetry["planner"].hits();
+                    pl_m = self._telemetry["planner"].misses();
+                }
+            }
+            let pc_rate = 100.0;
+            if pc_h + pc_m > 0 {
+                pc_rate = (float(pc_h) * 100.0) / float(pc_h + pc_m);
+            }
+            let bl_rate = 100.0;
+            if bl_c > 0 {
+                bl_rate = (float(bl_s) * 100.0) / float(bl_c);
+            }
+            let cap_bytes = 268435456;
+            return ok(map("cols", cols, "rows", [[
+                active_s, tbl_cnt, total_rows, mem_bytes, cap_bytes,
+                gs["live_cells"], gs["minor_collections"], gs["full_collections"],
+                wal_rec, wal_b, ck_lsn, ck_cnt,
+                pc_h, pc_m, pc_rate,
+                bl_c, bl_s, bl_rate,
+                pl_h, pl_m, fp_e, sq_e,
+                "standalone-primary", 0, 0, uptime
+            ]]));
+        }
         if full == "information_schema.views" or full == "ys_views" {
             let cols = [
                 map("name", "table_schema", "oid", sqltypes.OID_TEXT),
@@ -867,6 +1194,112 @@ public class Catalog {
                 rows.push(["public", vk]);
             }
             return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_roles" {
+            let cols = [
+                map("name", "rolname", "oid", sqltypes.OID_TEXT),
+                map("name", "can_login", "oid", sqltypes.OID_BOOL),
+                map("name", "is_owner", "oid", sqltypes.OID_BOOL),
+                map("name", "is_superuser", "oid", sqltypes.OID_BOOL),
+                map("name", "conn_limit", "oid", sqltypes.OID_INT4),
+                map("name", "active_conns", "oid", sqltypes.OID_INT4),
+                map("name", "has_scram", "oid", sqltypes.OID_BOOL)
+            ];
+            let rows = [];
+            let rlist = self._rbac.list_roles();
+            let i = 0;
+            while i < len(rlist) {
+                let r = rlist[i];
+                rows.push([r["rolname"], r["can_login"], r["is_owner"], r["is_superuser"], r["conn_limit"], r["active_conns"], r["has_scram"]]);
+                i = i + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_grants" {
+            let cols = [
+                map("name", "grantee", "oid", sqltypes.OID_TEXT),
+                map("name", "object_type", "oid", sqltypes.OID_TEXT),
+                map("name", "object_name", "oid", sqltypes.OID_TEXT),
+                map("name", "privilege", "oid", sqltypes.OID_TEXT),
+                map("name", "column_name", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            let glist = self._rbac.list_grants();
+            let i = 0;
+            while i < len(glist) {
+                let g = glist[i];
+                rows.push([g["grantee"], g["object_type"], g["object_name"], g["privilege"], g["column_name"]]);
+                i = i + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_rls_policies" {
+            let cols = [
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "rls_enabled", "oid", sqltypes.OID_BOOL),
+                map("name", "rls_forced", "oid", sqltypes.OID_BOOL),
+                map("name", "policy_name", "oid", sqltypes.OID_TEXT),
+                map("name", "cmd", "oid", sqltypes.OID_TEXT),
+                map("name", "role", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let pols = t.policies();
+                if len(pols) == 0 and t.rls_enabled() {
+                    rows.push([t.name(), t.rls_enabled(), t.rls_forced(), "", "NONE", ""]);
+                } else {
+                    let pi = 0;
+                    while pi < len(pols) {
+                        let p = pols[pi];
+                        rows.push([t.name(), t.rls_enabled(), t.rls_forced(), p["name"], p["cmd"], p["role"]]);
+                        pi = pi + 1;
+                    }
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_audit_checkpoints" {
+            let cols = [
+                map("name", "checkpoint_id", "oid", sqltypes.OID_INT4),
+                map("name", "first_seq", "oid", sqltypes.OID_INT4),
+                map("name", "last_seq", "oid", sqltypes.OID_INT4),
+                map("name", "leaf_count", "oid", sqltypes.OID_INT4),
+                map("name", "merkle_root", "oid", sqltypes.OID_TEXT),
+                map("name", "signature", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            if self._audit != null {
+                let cps = self._audit.list_checkpoints();
+                let i = 0;
+                while i < len(cps) {
+                    let c = cps[i];
+                    rows.push([c["checkpoint_id"], c["first_seq"], c["last_seq"], c["leaf_count"], c["merkle_root"], c["signature"]]);
+                    i = i + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_audit_status" {
+            let cols = [
+                map("name", "enabled", "oid", sqltypes.OID_BOOL),
+                map("name", "ok", "oid", sqltypes.OID_BOOL),
+                map("name", "segments_checked", "oid", sqltypes.OID_INT4),
+                map("name", "entries_checked", "oid", sqltypes.OID_INT4),
+                map("name", "checkpoints_checked", "oid", sqltypes.OID_INT4),
+                map("name", "error_summary", "oid", sqltypes.OID_TEXT),
+                map("name", "pubkey_hex", "oid", sqltypes.OID_TEXT)
+            ];
+            if self._audit == null {
+                return ok(map("cols", cols, "rows", [[false, true, 0, 0, 0, "audit disabled", ""]]));
+            }
+            let vr = audit_mod.verify_audit_dir(self._audit.audit_dir(), self._audit.pubkey_hex());
+            let esum = "";
+            if len(vr["errors"]) > 0 { esum = vr["errors"].join("; "); }
+            return ok(map("cols", cols, "rows", [[
+                true, vr["ok"], vr["segments_checked"], vr["entries_checked"],
+                vr["checkpoints_checked"], esum, self._audit.pubkey_hex()
+            ]]));
         }
         return ok(null);
     }

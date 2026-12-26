@@ -185,6 +185,14 @@ public fn host_list_dir(path: string) {
     return list_dir(path);
 }
 
+public fn host_read_bytes(path: string) {
+    return read_bytes(path);
+}
+
+public fn host_write_bytes(path: string, data) {
+    return write_bytes(path, data);
+}
+
 // ------------------------------------------------- per-worker OS handle pool
 
 // Each worker acquires its own OS file handle from the pool so Windows

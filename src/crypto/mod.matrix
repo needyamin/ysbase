@@ -2,5 +2,5 @@
 // YSBASE AES-256-GCM envelope, HMAC blind index, key rotation (Phase 5).
 
 public fn module_info() {
-    return map("module", "crypto", "phase", 5, "status", "stub");
+    return map("module", "crypto", "phase", 5, "status", "ready");
 }

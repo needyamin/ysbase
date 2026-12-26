@@ -38,7 +38,10 @@ fn lx_is_keyword(up: string) -> bool {
         "RECURSIVE", "OVER", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION",
         "ISOLATION", "LEVEL", "READ", "COMMITTED", "REPEATABLE", "LOCAL", "SHOW",
         "COPY", "STDIN", "STDOUT", "EXTENSION", "FUNCTION", "PROCEDURE", "TRIGGER",
-        "CAST", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "CHARACTER", "DOUBLE", "CURRENT_TIMESTAMP"
+        "CAST", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "CHARACTER", "DOUBLE", "CURRENT_TIMESTAMP",
+        "ROLE", "LOGIN", "NOLOGIN", "PASSWORD", "CONNECTION", "GRANT", "REVOKE", "SCHEMA",
+        "USAGE", "PUBLIC", "ENABLE", "DISABLE", "FORCE", "NO", "ROW", "LEVEL", "SECURITY",
+        "POLICY", "FOR", "USING", "PRIVILEGES", "FROM"
     ];
     let i = 0;
     while i < len(kws) {

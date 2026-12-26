@@ -996,13 +996,200 @@ class Parser {
                 if sr.is_err() { return sr; }
                 return ok(map("stmt", "create_view", "view", tr.unwrap()["table"], "query", sr.unwrap(), "or_replace", _or_rep));
             }
+            if self.eat_kw("ROLE") {
+                let rnr = self.expect_ident();
+                if rnr.is_err() { return rnr; }
+                let can_login = true;
+                let password = "";
+                let conn_limit = -1;
+                while true {
+                    if self.eat_kw("LOGIN") { can_login = true; }
+                    else if self.eat_kw("NOLOGIN") { can_login = false; }
+                    else if self.eat_kw("PASSWORD") {
+                        let pt = self.advance();
+                        password = string(pt["val"]);
+                    } else if self.eat_kw("CONNECTION") {
+                        let _lm = self.expect_kw("LIMIT");
+                        let lt = self.advance();
+                        conn_limit = int(lt["val"]);
+                    } else {
+                        break;
+                    }
+                }
+                return ok(map("stmt", "create_role", "role", rnr.unwrap(), "can_login", can_login, "password", password, "conn_limit", conn_limit));
+            }
+            if self.eat_kw("POLICY") {
+                let pnr = self.expect_ident();
+                if pnr.is_err() { return pnr; }
+                let _on = self.expect_kw("ON");
+                let tr = self.parse_table_ref();
+                if tr.is_err() { return tr; }
+                let cmd = "ALL";
+                if self.eat_kw("FOR") {
+                    let ct = self.advance();
+                    cmd = string(ct["val"]).upper();
+                }
+                let role = "public";
+                if self.eat_kw("TO") {
+                    let rt = self.expect_ident();
+                    if rt.is_err() { return rt; }
+                    role = rt.unwrap();
+                }
+                let using_expr = null;
+                let check_expr = null;
+                if self.eat_kw("USING") {
+                    let _lp = self.expect_sym("(");
+                    let ur = self.parse_expr();
+                    if ur.is_err() { return ur; }
+                    let _rp = self.expect_sym(")");
+                    using_expr = ur.unwrap();
+                }
+                if self.eat_kw("WITH") {
+                    let _ck = self.expect_kw("CHECK");
+                    let _lp = self.expect_sym("(");
+                    let cr = self.parse_expr();
+                    if cr.is_err() { return cr; }
+                    let _rp = self.expect_sym(")");
+                    check_expr = cr.unwrap();
+                }
+                return ok(map(
+                    "stmt", "create_policy",
+                    "policy", pnr.unwrap(),
+                    "table", tr.unwrap()["table"],
+                    "cmd", cmd,
+                    "role", role,
+                    "using_expr", using_expr,
+                    "check_expr", check_expr
+                ));
+            }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported CREATE target '" + self.peek()["val"] + "'"));
         }
+        if self.eat_kw("GRANT") or self.eat_kw("REVOKE") {
+            let is_grant = self._toks[self._pos - 1]["val"] == "GRANT";
+            let stmt_k = "revoke";
+            if is_grant { stmt_k = "grant"; }
+            let privs = [];
+            let first_p = self.expect_ident();
+            if first_p.is_err() { return first_p; }
+            let fp_up = first_p.unwrap().upper();
+            if fp_up == "ALL" {
+                let _pv = self.eat_kw("PRIVILEGES");
+                privs.push(map("priv", "ALL", "cols", []));
+            } else {
+                let pcols = [];
+                if self.is_sym("(") {
+                    let cr = self.parse_ident_list_parens();
+                    if cr.is_err() { return cr; }
+                    pcols = cr.unwrap();
+                }
+                privs.push(map("priv", fp_up, "cols", pcols));
+                while self.eat_sym(",") {
+                    let np = self.expect_ident();
+                    if np.is_err() { return np; }
+                    let npcols = [];
+                    if self.is_sym("(") {
+                        let cr2 = self.parse_ident_list_parens();
+                        if cr2.is_err() { return cr2; }
+                        npcols = cr2.unwrap();
+                    }
+                    privs.push(map("priv", np.unwrap().upper(), "cols", npcols));
+                }
+            }
+            if self.eat_kw("ON") {
+                let obj_type = "table";
+                if self.eat_kw("SCHEMA") {
+                    obj_type = "schema";
+                } else {
+                    let _t = self.eat_kw("TABLE");
+                }
+                let onr = self.parse_table_ref();
+                if onr.is_err() { return onr; }
+                let obj_name = onr.unwrap()["table"];
+                if is_grant { let _to = self.expect_kw("TO"); }
+                else { let _fr = self.expect_kw("FROM"); }
+                let gr = self.expect_ident();
+                if gr.is_err() { return gr; }
+                return ok(map(
+                    "stmt", stmt_k,
+                    "object_type", obj_type,
+                    "object_name", obj_name,
+                    "privs", privs,
+                    "grantee", gr.unwrap()
+                ));
+            }
+            // Role membership grant: GRANT <parent_role> TO <member_role>
+            if is_grant and self.eat_kw("TO") {
+                let mr = self.expect_ident();
+                if mr.is_err() { return mr; }
+                return ok(map(
+                    "stmt", "grant",
+                    "object_type", "role",
+                    "object_name", privs[0]["priv"].lower(),
+                    "privs", [],
+                    "grantee", mr.unwrap()
+                ));
+            }
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "GRANT/REVOKE requires ON <object> or TO <role>"));
+        }
         if self.eat_kw("ALTER") {
+            if self.eat_kw("ROLE") {
+                let rnr = self.expect_ident();
+                if rnr.is_err() { return rnr; }
+                let has_login = false;
+                let can_login = true;
+                let password = "";
+                let has_limit = false;
+                let conn_limit = -1;
+                while true {
+                    if self.eat_kw("LOGIN") { has_login = true; can_login = true; }
+                    else if self.eat_kw("NOLOGIN") { has_login = true; can_login = false; }
+                    else if self.eat_kw("PASSWORD") {
+                        let pt = self.advance();
+                        password = string(pt["val"]);
+                    } else if self.eat_kw("CONNECTION") {
+                        let _lm = self.expect_kw("LIMIT");
+                        let lt = self.advance();
+                        has_limit = true;
+                        conn_limit = int(lt["val"]);
+                    } else {
+                        break;
+                    }
+                }
+                return ok(map(
+                    "stmt", "alter_role", "role", rnr.unwrap(),
+                    "has_login", has_login, "can_login", can_login,
+                    "password", password, "has_limit", has_limit, "conn_limit", conn_limit
+                ));
+            }
             let _tk = self.expect_kw("TABLE");
             let tr = self.parse_table_ref();
             if tr.is_err() { return tr; }
             let tname = tr.unwrap()["table"];
+            if self.eat_kw("ENABLE") {
+                let _rw = self.expect_kw("ROW");
+                let _lv = self.expect_kw("LEVEL");
+                let _sc = self.expect_kw("SECURITY");
+                return ok(map("stmt", "alter_table", "table", tname, "action", "enable_rls"));
+            }
+            if self.eat_kw("DISABLE") {
+                let _rw = self.expect_kw("ROW");
+                let _lv = self.expect_kw("LEVEL");
+                let _sc = self.expect_kw("SECURITY");
+                return ok(map("stmt", "alter_table", "table", tname, "action", "disable_rls"));
+            }
+            if self.eat_kw("FORCE") {
+                let _rw = self.expect_kw("ROW");
+                let _lv = self.expect_kw("LEVEL");
+                let _sc = self.expect_kw("SECURITY");
+                return ok(map("stmt", "alter_table", "table", tname, "action", "force_rls"));
+            }
+            if self.eat_kw("NO") {
+                let _fc = self.expect_kw("FORCE");
+                let _rw = self.expect_kw("ROW");
+                let _lv = self.expect_kw("LEVEL");
+                let _sc = self.expect_kw("SECURITY");
+                return ok(map("stmt", "alter_table", "table", tname, "action", "no_force_rls"));
+            }
             if self.eat_kw("ADD") {
                 let _c = self.eat_kw("COLUMN");
                 let cnr = self.expect_ident();
@@ -1047,6 +1234,23 @@ class Parser {
                 if tr.is_err() { return tr; }
                 return ok(map("stmt", "drop_view", "view", tr.unwrap()["table"], "if_exists", ie));
             }
+            if self.eat_kw("ROLE") {
+                let ie = false;
+                if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); ie = true; }
+                let nr = self.expect_ident();
+                if nr.is_err() { return nr; }
+                return ok(map("stmt", "drop_role", "role", nr.unwrap(), "if_exists", ie));
+            }
+            if self.eat_kw("POLICY") {
+                let ie = false;
+                if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); ie = true; }
+                let pnr = self.expect_ident();
+                if pnr.is_err() { return pnr; }
+                let _on = self.expect_kw("ON");
+                let tr = self.parse_table_ref();
+                if tr.is_err() { return tr; }
+                return ok(map("stmt", "drop_policy", "policy", pnr.unwrap(), "table", tr.unwrap()["table"], "if_exists", ie));
+            }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported DROP target '" + self.peek()["val"] + "'"));
         }
         if self.eat_kw("BEGIN") {
@@ -1090,7 +1294,13 @@ class Parser {
         if self.eat_kw("SHOW") {
             let key = self.expect_ident();
             if key.is_err() { return key; }
-            return ok(map("stmt", "show", "name", key.unwrap()));
+            let kname = key.unwrap();
+            if self.eat_sym(".") {
+                let k2 = self.expect_ident();
+                if k2.is_err() { return k2; }
+                kname = kname + "." + k2.unwrap();
+            }
+            return ok(map("stmt", "show", "name", kname));
         }
         if self.eat_kw("COPY") {
             let tr = self.parse_table_ref();

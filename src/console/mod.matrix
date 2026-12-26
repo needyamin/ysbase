@@ -2,5 +2,5 @@
 // YSBASE standalone console UI communicating strictly over pgwire v3 (Phase 4).
 
 public fn module_info() {
-    return map("module", "console", "phase", 4, "status", "stub");
+    return map("module", "console", "phase", 4, "status", "ready");
 }

@@ -1,0 +1,739 @@
+// src/console/pgclient.matrix
+// Pure pgwire v3 client layer for YSBASE Console.
+// Communicates strictly via Spid3r stdlib `db.matrix` over TCP/pgwire v3.
+// Zero direct imports of YSBASE engine internals.
+
+import "db" as db;
+import "platform/mod" as platform;
+
+public fn is_safe_ident(name: string) -> bool {
+    let s = name.trim();
+    let n = len(s);
+    if n == 0 or n > 64 {
+        return false;
+    }
+    let raw = bytes(s);
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(raw, 0, 0, n);
+    let i = 0;
+    while i < n {
+        let c = buf.get(i);
+        let is_alpha = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+        let is_digit = c >= 48 and c <= 57;
+        if i == 0 and not is_alpha {
+            return false;
+        }
+        if not is_alpha and not is_digit {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+public fn sql_quote_lit(val) -> string {
+    if val == null {
+        return "NULL";
+    }
+    let t = type_of(val);
+    if t == "int" or t == "float" {
+        return string(val);
+    }
+    if t == "bool" {
+        if val { return "TRUE"; }
+        return "FALSE";
+    }
+    let s = string(val).replace("'", "''");
+    return "'" + s + "'";
+}
+
+// Split SQL text into statements while respecting quotes and comments.
+public fn split_sql_statements(sql_text: string) {
+    let raw = bytes(sql_text);
+    let n = len(raw);
+    if n == 0 {
+        return [];
+    }
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(raw, 0, 0, n);
+    let out = [];
+    let start = 0;
+    let i = 0;
+    let in_sq = false;
+    let in_dq = false;
+    let in_lc = false;
+    let in_bc = false;
+
+    while i < n {
+        let c = buf.get(i);
+        let nxt = 0;
+        if i + 1 < n { nxt = buf.get(i + 1); }
+
+        if in_lc {
+            if c == 10 { in_lc = false; }
+            i = i + 1;
+            continue;
+        }
+        if in_bc {
+            if c == 42 and nxt == 47 {
+                in_bc = false;
+                i = i + 2;
+                continue;
+            }
+            i = i + 1;
+            continue;
+        }
+        if in_sq {
+            if c == 39 {
+                if nxt == 39 {
+                    i = i + 2;
+                    continue;
+                }
+                in_sq = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if in_dq {
+            if c == 34 {
+                if nxt == 34 {
+                    i = i + 2;
+                    continue;
+                }
+                in_dq = false;
+            }
+            i = i + 1;
+            continue;
+        }
+        if c == 45 and nxt == 45 {
+            in_lc = true;
+            i = i + 2;
+            continue;
+        }
+        if c == 47 and nxt == 42 {
+            in_bc = true;
+            i = i + 2;
+            continue;
+        }
+        if c == 39 {
+            in_sq = true;
+            i = i + 1;
+            continue;
+        }
+        if c == 34 {
+            in_dq = true;
+            i = i + 1;
+            continue;
+        }
+        if c == 59 { // ';'
+            let seg = buf.slice(start, i - start).to_bytes().utf8().trim();
+            if seg != "" {
+                out.push(seg);
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if start < n {
+        let tail = buf.slice(start, n - start).to_bytes().utf8().trim();
+        if tail != "" {
+            out.push(tail);
+        }
+    }
+    return out;
+}
+
+public fn connect_role(db_addr: string, role: string) {
+    let dsn = "postgres://" + role + "@" + db_addr + "/ysbase?sslmode=disable";
+    return db.db_connect(dsn, map("timeout_ms", 15000));
+}
+
+fn stmt_returns_rows(stmt: string) -> bool {
+    let up = stmt.trim().upper();
+    return up.starts_with("SELECT") or up.starts_with("WITH") or up.starts_with("EXPLAIN") or up.starts_with("SHOW") or up.contains("RETURNING");
+}
+
+fn rows_to_grid(rows, page: int, page_size: int) {
+    let cols = [];
+    let total = len(rows);
+    if total > 0 {
+        let r0 = rows[0];
+        if type_of(r0) == "map" {
+            for k in r0.keys() {
+                cols.push(string(k));
+            }
+        }
+    }
+    let p = page;
+    if p < 1 { p = 1; }
+    let ps = page_size;
+    if ps < 1 { ps = 50; }
+    if ps > 500 { ps = 500; }
+    let start = (p - 1) * ps;
+    let end_i = start + ps;
+    if end_i > total { end_i = total; }
+
+    let paged_rows = [];
+    let i = start;
+    while i < end_i {
+        let rm = rows[i];
+        let arr = [];
+        let ci = 0;
+        while ci < len(cols) {
+            let ck = cols[ci];
+            if rm.has(ck) {
+                arr.push(rm[ck]);
+            } else {
+                arr.push(null);
+            }
+            ci = ci + 1;
+        }
+        paged_rows.push(arr);
+        i = i + 1;
+    }
+    return map(
+        "cols", cols,
+        "rows", paged_rows,
+        "total_rows", total,
+        "page", p,
+        "page_size", ps
+    );
+}
+
+public fn exec_worksheet(db_addr: string, role: string, sql_text: string, page: int, page_size: int, on_pid = null) {
+    let stmts = split_sql_statements(sql_text);
+    if len(stmts) == 0 {
+        return err("no SQL statements to execute");
+    }
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let t0 = platform.mono_ms();
+    let pid = 0;
+    let pid_res = conn.query("SELECT pg_backend_pid() AS pid");
+    if pid_res.is_ok() {
+        let pr = pid_res.unwrap();
+        if len(pr) > 0 and pr[0].has("pid") {
+            pid = int(pr[0]["pid"]);
+        }
+    }
+    if on_pid != null and pid > 0 {
+        on_pid(pid);
+    }
+
+    let results = [];
+    let total_rows_last = 0;
+    let si = 0;
+    while si < len(stmts) {
+        let st = stmts[si];
+        let st_t0 = platform.mono_ms();
+        let is_query = stmt_returns_rows(st);
+        if is_query {
+            let qr = conn.query(st);
+            let elapsed = platform.mono_ms() - st_t0;
+            if qr.is_err() {
+                let em = string(qr.unwrap_err());
+                if on_pid != null { on_pid(0); }
+                let _cl = conn.close();
+                return err(em);
+            }
+            let raw_rows = qr.unwrap();
+            let grid = rows_to_grid(raw_rows, page, page_size);
+            total_rows_last = grid["total_rows"];
+            // Check FastPath eligibility for SELECT queries (read-only EXPLAIN)
+            let fp_elig = false;
+            let plan_lines = [];
+            let up_st = st.trim().upper();
+            if up_st.starts_with("SELECT") {
+                let xr = conn.query("EXPLAIN " + st);
+                if xr.is_ok() {
+                    let xrows = xr.unwrap();
+                    let xi = 0;
+                    while xi < len(xrows) {
+                        if xrows[xi].has("QUERY PLAN") {
+                            let ln = string(xrows[xi]["QUERY PLAN"]);
+                            plan_lines.push(ln);
+                            if ln.contains("FastPath Eligible: yes") {
+                                fp_elig = true;
+                            }
+                        }
+                        xi = xi + 1;
+                    }
+                }
+            }
+            results.push(map(
+                "sql", st,
+                "kind", "rows",
+                "cols", grid["cols"],
+                "rows", grid["rows"],
+                "total_rows", grid["total_rows"],
+                "page", grid["page"],
+                "page_size", grid["page_size"],
+                "elapsed_ms", elapsed,
+                "fastpath_eligible", fp_elig,
+                "plan_lines", plan_lines
+            ));
+        } else {
+            let er = conn.exec(st);
+            let elapsed = platform.mono_ms() - st_t0;
+            if er.is_err() {
+                let em = string(er.unwrap_err());
+                if on_pid != null { on_pid(0); }
+                let _cl = conn.close();
+                return err(em);
+            }
+            results.push(map(
+                "sql", st,
+                "kind", "command",
+                "cols", [],
+                "rows", [],
+                "total_rows", 0,
+                "page", 1,
+                "page_size", page_size,
+                "elapsed_ms", elapsed,
+                "fastpath_eligible", false,
+                "plan_lines", []
+            ));
+        }
+        si = si + 1;
+    }
+
+    if on_pid != null { on_pid(0); }
+    let _cl = conn.close();
+    let total_elapsed = platform.mono_ms() - t0;
+    return ok(map(
+        "backend_pid", pid,
+        "elapsed_ms", total_elapsed,
+        "stmt_count", len(stmts),
+        "total_rows", total_rows_last,
+        "results", results
+    ));
+}
+
+public fn run_explain(db_addr: string, role: string, sql_text: string) {
+    let stmts = split_sql_statements(sql_text);
+    if len(stmts) == 0 {
+        return err("no SQL statement provided");
+    }
+    let target = stmts[0];
+    let q = target;
+    if not target.trim().upper().starts_with("EXPLAIN") {
+        q = "EXPLAIN " + target;
+    }
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let qr = conn.query(q);
+    let _cl = conn.close();
+    if qr.is_err() {
+        return err(string(qr.unwrap_err()));
+    }
+    let rows = qr.unwrap();
+    let lines = [];
+    let fp_elig = false;
+    let i = 0;
+    while i < len(rows) {
+        if rows[i].has("QUERY PLAN") {
+            let ln = string(rows[i]["QUERY PLAN"]);
+            lines.push(ln);
+            if ln.contains("FastPath Eligible: yes") {
+                fp_elig = true;
+            }
+        }
+        i = i + 1;
+    }
+    return ok(map(
+        "sql", target,
+        "lines", lines,
+        "fastpath_eligible", fp_elig
+    ));
+}
+
+public fn cancel_backend_pid(db_addr: string, role: string, target_pid: int) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let qr = conn.query("SELECT pg_cancel_backend(" + string(target_pid) + ") AS canceled");
+    let _cl = conn.close();
+    if qr.is_err() {
+        return err(string(qr.unwrap_err()));
+    }
+    let rows = qr.unwrap();
+    let ok_flag = false;
+    if len(rows) > 0 and rows[0].has("canceled") {
+        ok_flag = bool(rows[0]["canceled"]);
+    }
+    return ok(map("pid", target_pid, "canceled", ok_flag));
+}
+
+public fn fetch_schema(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+
+    let tables = [];
+    let tr = conn.query("SELECT schemaname, tablename, tableowner, mode, ttl_ms, live_rows, pk_column, index_count FROM ys_tables");
+    if tr.is_ok() {
+        tables = tr.unwrap();
+    }
+    let columns = [];
+    let colr = conn.query("SELECT table_schema, table_name, column_name, ordinal_position, data_type, is_nullable, is_pk, is_unique, default_expr FROM ys_columns");
+    if colr.is_ok() {
+        columns = colr.unwrap();
+    }
+    let indexes = [];
+    let ir = conn.query("SELECT indexname, tablename, indisunique, columns FROM ys_indexes");
+    if ir.is_ok() {
+        indexes = ir.unwrap();
+    }
+    let constraints = [];
+    let conr = conn.query("SELECT table_name, constraint_type, detail FROM ys_constraints");
+    if conr.is_ok() {
+        constraints = conr.unwrap();
+    }
+    let views = [];
+    let vr = conn.query("SELECT table_schema, table_name FROM ys_views");
+    if vr.is_ok() {
+        views = vr.unwrap();
+    }
+    let _cl = conn.close();
+
+    return ok(map(
+        "tables", tables,
+        "columns", columns,
+        "indexes", indexes,
+        "constraints", constraints,
+        "views", views
+    ));
+}
+
+public fn fetch_table_meta(db_addr: string, role: string, table_name: string) {
+    if not is_safe_ident(table_name) {
+        return err("invalid table name");
+    }
+    let sr = fetch_schema(db_addr, role);
+    if sr.is_err() { return sr; }
+    let sc = sr.unwrap();
+    let tbls = sc["tables"];
+    let found = null;
+    let lc = table_name.lower();
+    let i = 0;
+    while i < len(tbls) {
+        if string(tbls[i]["tablename"]).lower() == lc {
+            found = tbls[i];
+            break;
+        }
+        i = i + 1;
+    }
+    if found == null {
+        return err("table '" + table_name + "' does not exist");
+    }
+    let cols = [];
+    let all_cols = sc["columns"];
+    let ci = 0;
+    while ci < len(all_cols) {
+        if string(all_cols[ci]["table_name"]).lower() == lc {
+            cols.push(all_cols[ci]);
+        }
+        ci = ci + 1;
+    }
+    return ok(map("table", found, "columns", cols));
+}
+
+public fn fetch_table_rows(db_addr: string, role: string, table_name: string, page: int, page_size: int) {
+    if not is_safe_ident(table_name) {
+        return err("invalid table name");
+    }
+    let mr = fetch_table_meta(db_addr, role, table_name);
+    if mr.is_err() { return mr; }
+    let meta = mr.unwrap();
+    let col_defs = meta["columns"];
+    let col_names = [];
+    let i = 0;
+    while i < len(col_defs) {
+        col_names.push(string(col_defs[i]["column_name"]));
+        i = i + 1;
+    }
+    let p = page;
+    if p < 1 { p = 1; }
+    let ps = page_size;
+    if ps < 1 { ps = 50; }
+    if ps > 500 { ps = 500; }
+    let off = (p - 1) * ps;
+
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let total = 0;
+    let cntr = conn.query("SELECT COUNT(*) AS cnt FROM " + table_name);
+    if cntr.is_ok() {
+        let crows = cntr.unwrap();
+        if len(crows) > 0 and crows[0].has("cnt") {
+            total = int(crows[0]["cnt"]);
+        }
+    }
+    let qr = conn.query("SELECT * FROM " + table_name + " LIMIT " + string(ps) + " OFFSET " + string(off));
+    let _cl = conn.close();
+    if qr.is_err() {
+        return err(string(qr.unwrap_err()));
+    }
+    let raw_rows = qr.unwrap();
+    let rows = [];
+    let ri = 0;
+    while ri < len(raw_rows) {
+        let rm = raw_rows[ri];
+        let arr = [];
+        let ci = 0;
+        while ci < len(col_names) {
+            let ck = col_names[ci];
+            if rm.has(ck) { arr.push(rm[ck]); }
+            else { arr.push(null); }
+            ci = ci + 1;
+        }
+        rows.push(arr);
+        ri = ri + 1;
+    }
+    return ok(map(
+        "table", meta["table"],
+        "column_defs", col_defs,
+        "cols", col_names,
+        "rows", rows,
+        "total_rows", total,
+        "page", p,
+        "page_size", ps
+    ));
+}
+
+public fn build_pk_row_sql(op: string, table_name: string, pk_col: string, pk_val, col_vals) {
+    if not is_safe_ident(table_name) {
+        return err("invalid table name");
+    }
+    let l_op = op.lower().trim();
+    if l_op == "insert" {
+        if col_vals == null or type_of(col_vals) != "map" {
+            return err("insert requires values object");
+        }
+        let cnames = [];
+        let lits = [];
+        for k in col_vals.keys() {
+            if not is_safe_ident(string(k)) {
+                return err("invalid column name '" + string(k) + "'");
+            }
+            cnames.push(string(k));
+            lits.push(sql_quote_lit(col_vals[k]));
+        }
+        if len(cnames) == 0 {
+            return err("insert requires at least one column");
+        }
+        return ok("INSERT INTO " + table_name + " (" + cnames.join(", ") + ") VALUES (" + lits.join(", ") + ")");
+    }
+    if pk_col == "" or not is_safe_ident(pk_col) {
+        return err("PK guard: table '" + table_name + "' has no PRIMARY KEY; row edit/delete is disabled");
+    }
+    if pk_val == null or string(pk_val) == "" {
+        return err("PK guard: missing primary key value for '" + pk_col + "'");
+    }
+    if l_op == "update" {
+        if col_vals == null or type_of(col_vals) != "map" {
+            return err("update requires values object");
+        }
+        let sets = [];
+        for k in col_vals.keys() {
+            let kn = string(k);
+            if not is_safe_ident(kn) {
+                return err("invalid column name '" + kn + "'");
+            }
+            if kn.lower() != pk_col.lower() {
+                sets.push(kn + " = " + sql_quote_lit(col_vals[k]));
+            }
+        }
+        if len(sets) == 0 {
+            return err("update requires at least one non-PK column");
+        }
+        return ok("UPDATE " + table_name + " SET " + sets.join(", ") + " WHERE " + pk_col + " = " + sql_quote_lit(pk_val));
+    }
+    if l_op == "delete" {
+        return ok("DELETE FROM " + table_name + " WHERE " + pk_col + " = " + sql_quote_lit(pk_val));
+    }
+    return err("unsupported row operation '" + op + "'");
+}
+
+public fn fetch_status(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let status_row = map();
+    let sr = conn.query("SELECT * FROM ys_status");
+    if sr.is_ok() {
+        let rows = sr.unwrap();
+        if len(rows) > 0 {
+            status_row = rows[0];
+        }
+    }
+    let sessions = [];
+    let actr = conn.query("SELECT pid, usename, role, state, query, started_ms, client_addr FROM pg_catalog.pg_stat_activity");
+    if actr.is_ok() {
+        sessions = actr.unwrap();
+    }
+    let _cl = conn.close();
+    return ok(map("status", status_row, "sessions", sessions));
+}
+
+fn csv_escape_cell(v) -> string {
+    if v == null {
+        return "";
+    }
+    let s = string(v);
+    if s.contains(",") or s.contains("\"") or s.contains("\n") or s.contains("\r") {
+        return "\"" + s.replace("\"", "\"\"") + "\"";
+    }
+    return s;
+}
+
+public fn format_csv(cols, rows) -> string {
+    let lines = [];
+    let hdr = [];
+    let ci = 0;
+    while ci < len(cols) {
+        hdr.push(csv_escape_cell(cols[ci]));
+        ci = ci + 1;
+    }
+    lines.push(hdr.join(","));
+    let ri = 0;
+    while ri < len(rows) {
+        let r = rows[ri];
+        let cells = [];
+        let j = 0;
+        while j < len(r) {
+            cells.push(csv_escape_cell(r[j]));
+            j = j + 1;
+        }
+        lines.push(cells.join(","));
+        ri = ri + 1;
+    }
+    return lines.join("\r\n") + "\r\n";
+}
+
+// ------------------------------------------------------------ Phase 5 Security
+
+public fn fetch_roles_and_grants(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let roles = [];
+    let rr = conn.query("SELECT rolname, can_login, is_owner, is_superuser, conn_limit, active_conns, has_scram FROM ys_roles");
+    if rr.is_ok() { roles = rr.unwrap(); }
+    let grants = [];
+    let gr = conn.query("SELECT grantee, object_type, object_name, privilege, column_name FROM ys_grants");
+    if gr.is_ok() { grants = gr.unwrap(); }
+    let _cl = conn.close();
+    return ok(map("roles", roles, "grants", grants));
+}
+
+public fn fetch_rls_policies(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let policies = [];
+    let pr = conn.query("SELECT table_name, rls_enabled, rls_forced, policy_name, cmd, role FROM ys_rls_policies");
+    if pr.is_ok() { policies = pr.unwrap(); }
+    let _cl = conn.close();
+    return ok(map("policies", policies));
+}
+
+public fn test_rls_isolation(db_addr: string, role: string, table_name: string, tenant_a: string, tenant_b: string) {
+    if not is_safe_ident(table_name) {
+        return err("invalid table name");
+    }
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+
+    // 1. Tenant A isolated transaction
+    let _b1 = conn.exec("BEGIN");
+    let _s1 = conn.exec("SET LOCAL app.tenant_id = " + sql_quote_lit(tenant_a));
+    let ra = conn.query("SELECT * FROM " + table_name);
+    let _c1 = conn.exec("COMMIT");
+    let rows_a = [];
+    if ra.is_ok() { rows_a = ra.unwrap(); }
+
+    // 2. Tenant B isolated transaction
+    let _b2 = conn.exec("BEGIN");
+    let _s2 = conn.exec("SET LOCAL app.tenant_id = " + sql_quote_lit(tenant_b));
+    let rb = conn.query("SELECT * FROM " + table_name);
+    let _c2 = conn.exec("COMMIT");
+    let rows_b = [];
+    if rb.is_ok() { rows_b = rb.unwrap(); }
+
+    // 3. Unset tenant_id (must return 0 rows under default-deny RLS)
+    let _b3 = conn.exec("BEGIN");
+    let ru = conn.query("SELECT * FROM " + table_name);
+    let _c3 = conn.exec("COMMIT");
+    let rows_u = [];
+    if ru.is_ok() { rows_u = ru.unwrap(); }
+
+    let _cl = conn.close();
+    return ok(map(
+        "table", table_name,
+        "tenant_a", tenant_a,
+        "tenant_a_count", len(rows_a),
+        "tenant_b", tenant_b,
+        "tenant_b_count", len(rows_b),
+        "unset_count", len(rows_u)
+    ));
+}
+
+public fn fetch_audit_status(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let status = map();
+    let sr = conn.query("SELECT enabled, ok, segments_checked, entries_checked, checkpoints_checked, error_summary, pubkey_hex FROM ys_audit_status");
+    if sr.is_ok() and len(sr.unwrap()) > 0 {
+        status = sr.unwrap()[0];
+    }
+    let cps = [];
+    let cpr = conn.query("SELECT checkpoint_id, first_seq, last_seq, leaf_count, merkle_root, signature FROM ys_audit_checkpoints");
+    if cpr.is_ok() { cps = cpr.unwrap(); }
+    let _cl = conn.close();
+    return ok(map("status", status, "checkpoints", cps));
+}
+
+public fn seal_audit_checkpoint(db_addr: string, role: string) {
+    let cr = connect_role(db_addr, role);
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let qr = conn.query("SELECT ys_audit_seal() AS sealed");
+    let _cl = conn.close();
+    if qr.is_err() {
+        return err(string(qr.unwrap_err()));
+    }
+    let rows = qr.unwrap();
+    let sealed = false;
+    if len(rows) > 0 and rows[0].has("sealed") {
+        sealed = bool(rows[0]["sealed"]);
+    }
+    return ok(map("sealed", sealed));
+}

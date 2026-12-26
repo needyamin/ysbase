@@ -1,0 +1,472 @@
+// src/auth/rbac.matrix
+// RBAC role registry with NOLOGIN owner roles, default-deny PUBLIC privileges,
+// per-role connection caps, role inheritance, and plan-time schema/table/column
+// privilege checks (Phase 5).
+
+import "sql/error" as sqlerr;
+import "auth/scram" as scram;
+
+public class RbacRegistry {
+    private let _mu;
+
+    fn new() {
+        let roles = map();
+        roles.set("ysbase_owner", map(
+            "name", "ysbase_owner", "can_login", false, "is_owner", true, "is_superuser", false,
+            "can_ddl", true, "conn_limit", 0, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+        roles.set("ysbase", map(
+            "name", "ysbase", "can_login", true, "is_owner", false, "is_superuser", true,
+            "can_ddl", true, "conn_limit", -1, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+        roles.set("ys_admin", map(
+            "name", "ys_admin", "can_login", true, "is_owner", false, "is_superuser", false,
+            "can_ddl", true, "conn_limit", 32, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+        roles.set("ys_editor", map(
+            "name", "ys_editor", "can_login", true, "is_owner", false, "is_superuser", false,
+            "can_ddl", false, "conn_limit", 64, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+        roles.set("ys_readonly", map(
+            "name", "ys_readonly", "can_login", true, "is_owner", false, "is_superuser", false,
+            "can_ddl", false, "conn_limit", 128, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+        // PUBLIC pseudo-role: strictly default-deny (no default grants).
+        roles.set("public", map(
+            "name", "public", "can_login", false, "is_owner", false, "is_superuser", false,
+            "can_ddl", false, "conn_limit", 0, "active_conns", 0, "scram_verifier", "", "members", []
+        ));
+
+        let state = map(
+            "roles", roles,
+            "schema_grants", map(),
+            "table_grants", map(),
+            "col_grants", map()
+        );
+        self._mu = mutex(state);
+    }
+
+    public fn create_role(self, name: string, can_login: bool, password: string, conn_limit: int) {
+        let rn = name.lower().trim();
+        if rn == "" {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "role name cannot be empty"));
+        }
+        let ver = "";
+        if password != "" {
+            let vr = scram.scram_make_verifier(password, scram.SCRAM_DEFAULT_ITERS);
+            if vr.is_err() { return vr; }
+            ver = vr.unwrap();
+        }
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if roles.has(rn) {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("42710", "role '" + rn + "' already exists"));
+        }
+        roles.set(rn, map(
+            "name", rn,
+            "can_login", can_login,
+            "is_owner", false,
+            "is_superuser", false,
+            "can_ddl", false,
+            "conn_limit", conn_limit,
+            "active_conns", 0,
+            "scram_verifier", ver,
+            "members", []
+        ));
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn alter_role(self, name: string, has_login: bool, can_login: bool, password: string, has_limit: bool, conn_limit: int) {
+        let rn = name.lower().trim();
+        let ver = "";
+        if password != "" {
+            let vr = scram.scram_make_verifier(password, scram.SCRAM_DEFAULT_ITERS);
+            if vr.is_err() { return vr; }
+            ver = vr.unwrap();
+        }
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if not roles.has(rn) {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("42704", "role '" + rn + "' does not exist"));
+        }
+        let r = roles[rn];
+        if has_login { r.set("can_login", can_login); }
+        if password != "" { r.set("scram_verifier", ver); }
+        if has_limit { r.set("conn_limit", conn_limit); }
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn drop_role(self, name: string, if_exists: bool) {
+        let rn = name.lower().trim();
+        if rn == "ysbase" or rn == "ysbase_owner" or rn == "public" {
+            return err(sqlerr.sql_err("42501", "cannot drop protected role '" + rn + "'"));
+        }
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if not roles.has(rn) {
+            self._mu.unlock();
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "role '" + rn + "' does not exist"));
+        }
+        let nr = map();
+        for k in roles.keys() {
+            if k != rn { nr.set(k, roles[k]); }
+        }
+        st.set("roles", nr);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn get_role(self, name: string) {
+        let rn = name.lower().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        let out = null;
+        if roles.has(rn) {
+            let r = roles[rn];
+            out = map(
+                "name", r["name"],
+                "can_login", r["can_login"],
+                "is_owner", r["is_owner"],
+                "is_superuser", r["is_superuser"],
+                "can_ddl", r["can_ddl"],
+                "conn_limit", r["conn_limit"],
+                "active_conns", r["active_conns"],
+                "scram_verifier", r["scram_verifier"]
+            );
+        }
+        self._mu.unlock();
+        return out;
+    }
+
+    public fn set_scram_verifier(self, name: string, verifier: string) -> bool {
+        let rn = name.lower().trim();
+        let ok_f = false;
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if roles.has(rn) {
+            roles[rn].set("scram_verifier", verifier);
+            ok_f = true;
+        }
+        self._mu.unlock();
+        return ok_f;
+    }
+
+    public fn list_roles(self) {
+        let out = [];
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        for k in roles.keys() {
+            let r = roles[k];
+            out.push(map(
+                "rolname", r["name"],
+                "can_login", r["can_login"],
+                "is_owner", r["is_owner"],
+                "is_superuser", r["is_superuser"],
+                "conn_limit", r["conn_limit"],
+                "active_conns", r["active_conns"],
+                "has_scram", r["scram_verifier"] != ""
+            ));
+        }
+        self._mu.unlock();
+        return out;
+    }
+
+    public fn acquire_conn(self, name: string) {
+        let rn = name.lower().trim();
+        if rn == "" { rn = "ysbase"; }
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if not roles.has(rn) {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("28000", "role '" + rn + "' does not exist"));
+        }
+        let r = roles[rn];
+        if not r["can_login"] {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("28000", "role '" + rn + "' is not permitted to log in (NOLOGIN)"));
+        }
+        let lim = int(r["conn_limit"]);
+        let act = int(r["active_conns"]);
+        if lim >= 0 and act >= lim {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("53300", "too many connections for role '" + rn + "' (limit " + string(lim) + ")"));
+        }
+        r.set("active_conns", act + 1);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn release_conn(self, name: string) {
+        let rn = name.lower().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if roles.has(rn) {
+            let act = int(roles[rn]["active_conns"]);
+            if act > 0 {
+                roles[rn].set("active_conns", act - 1);
+            }
+        }
+        self._mu.unlock();
+    }
+
+    fn _grant_in_map(self, m, key: string, priv: string) {
+        let lp = priv.upper().trim();
+        if not m.has(key) {
+            m.set(key, map(lp, true));
+        } else {
+            m[key].set(lp, true);
+        }
+    }
+
+    fn _revoke_in_map(self, m, key: string, priv: string) {
+        let lp = priv.upper().trim();
+        if m.has(key) {
+            let pm = m[key];
+            if lp == "ALL" or lp == "ALL PRIVILEGES" {
+                m.set(key, map());
+            } else {
+                let np = map();
+                for k in pm.keys() {
+                    if k != lp { np.set(k, pm[k]); }
+                }
+                m.set(key, np);
+            }
+        }
+    }
+
+    public fn grant_schema(self, schema_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + schema_name.lower();
+        self._grant_in_map(st["schema_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn revoke_schema(self, schema_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + schema_name.lower();
+        self._revoke_in_map(st["schema_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn grant_table(self, table_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + table_name.lower();
+        self._grant_in_map(st["table_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn revoke_table(self, table_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + table_name.lower();
+        self._revoke_in_map(st["table_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn grant_column(self, table_name: string, col_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + table_name.lower() + "|" + col_name.lower();
+        self._grant_in_map(st["col_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn revoke_column(self, table_name: string, col_name: string, priv: string, role_name: string) {
+        let st = self._mu.lock();
+        let key = role_name.lower() + "|" + table_name.lower() + "|" + col_name.lower();
+        self._revoke_in_map(st["col_grants"], key, priv);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn grant_role(self, parent_role: string, member_role: string) {
+        let pr = parent_role.lower().trim();
+        let mr = member_role.lower().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if not roles.has(pr) or not roles.has(mr) {
+            self._mu.unlock();
+            return err(sqlerr.sql_err("42704", "role does not exist"));
+        }
+        let mlist = roles[pr]["members"];
+        let exists = false;
+        let i = 0;
+        while i < len(mlist) {
+            if mlist[i] == mr { exists = true; break; }
+            i = i + 1;
+        }
+        if not exists { mlist.push(mr); }
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    fn _effective_roles_locked(self, roles, role_name: string) {
+        let out = [role_name, "public"];
+        for pk in roles.keys() {
+            let mems = roles[pk]["members"];
+            let i = 0;
+            while i < len(mems) {
+                if mems[i] == role_name {
+                    out.push(pk);
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+        return out;
+    }
+
+    fn _has_priv_in(self, m, key: string, want_priv: string) -> bool {
+        if not m.has(key) { return false; }
+        let pm = m[key];
+        if pm.has("ALL") or pm.has("ALL PRIVILEGES") { return true; }
+        return pm.has(want_priv);
+    }
+
+    public fn check_schema_priv(self, role_name: string, schema_name: string, priv: string) {
+        let rn = role_name.lower().trim();
+        if rn == "" or rn == "ysbase" or rn == "ys_admin" {
+            return ok(true);
+        }
+        let wp = priv.upper().trim();
+        let sn = schema_name.lower().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if roles.has(rn) and (roles[rn]["is_superuser"] or roles[rn]["is_owner"]) {
+            self._mu.unlock();
+            return ok(true);
+        }
+        let eff = self._effective_roles_locked(roles, rn);
+        let sg = st["schema_grants"];
+        let allowed = false;
+        let i = 0;
+        while i < len(eff) {
+            if self._has_priv_in(sg, eff[i] + "|" + sn, wp) {
+                allowed = true;
+                break;
+            }
+            i = i + 1;
+        }
+        self._mu.unlock();
+        if allowed { return ok(true); }
+        return err(sqlerr.sql_err("42501", "insufficient_privilege: permission denied for schema '" + sn + "' (" + wp + ") for role '" + rn + "'"));
+    }
+
+    public fn check_table_priv(self, role_name: string, table_name: string, priv: string) {
+        let rn = role_name.lower().trim();
+        // Built-in compatibility roles retain Phase 3/4 behavior unless restricted.
+        if rn == "" or rn == "ysbase" or rn == "ys_admin" {
+            return ok(true);
+        }
+        let wp = priv.upper().trim();
+        if rn == "ys_editor" and (wp == "SELECT" or wp == "INSERT" or wp == "UPDATE" or wp == "DELETE") {
+            return ok(true);
+        }
+        if rn == "ys_readonly" and wp == "SELECT" {
+            return ok(true);
+        }
+        let tn = table_name.lower().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        if roles.has(rn) and (roles[rn]["is_superuser"] or roles[rn]["is_owner"]) {
+            self._mu.unlock();
+            return ok(true);
+        }
+        let eff = self._effective_roles_locked(roles, rn);
+        let tg = st["table_grants"];
+        let allowed = false;
+        let i = 0;
+        while i < len(eff) {
+            if self._has_priv_in(tg, eff[i] + "|" + tn, wp) {
+                allowed = true;
+                break;
+            }
+            i = i + 1;
+        }
+        self._mu.unlock();
+        if allowed { return ok(true); }
+        return err(sqlerr.sql_err("42501", "insufficient_privilege: permission denied for table '" + tn + "' (" + wp + ") for role '" + rn + "'"));
+    }
+
+    public fn check_columns_priv(self, role_name: string, table_name: string, priv: string, col_names) {
+        let tbl_chk = self.check_table_priv(role_name, table_name, priv);
+        if tbl_chk.is_ok() {
+            return ok(true);
+        }
+        if len(col_names) == 0 {
+            return tbl_chk;
+        }
+        let rn = role_name.lower().trim();
+        let tn = table_name.lower().trim();
+        let wp = priv.upper().trim();
+        let st = self._mu.lock();
+        let roles = st["roles"];
+        let eff = self._effective_roles_locked(roles, rn);
+        let cg = st["col_grants"];
+        let all_ok = true;
+        let ci = 0;
+        while ci < len(col_names) {
+            let cn = string(col_names[ci]).lower();
+            let col_ok = false;
+            let ri = 0;
+            while ri < len(eff) {
+                if self._has_priv_in(cg, eff[ri] + "|" + tn + "|" + cn, wp) {
+                    col_ok = true;
+                    break;
+                }
+                ri = ri + 1;
+            }
+            if not col_ok {
+                all_ok = false;
+                break;
+            }
+            ci = ci + 1;
+        }
+        self._mu.unlock();
+        if all_ok { return ok(true); }
+        return err(sqlerr.sql_err("42501", "insufficient_privilege: column-level " + wp + " denied on '" + tn + "' for role '" + rn + "'"));
+    }
+
+    public fn list_grants(self) {
+        let out = [];
+        let st = self._mu.lock();
+        let sg = st["schema_grants"];
+        for k in sg.keys() {
+            let parts = k.split("|");
+            let pm = sg[k];
+            for p in pm.keys() {
+                out.push(map("grantee", parts[0], "object_type", "schema", "object_name", parts[1], "privilege", p, "column_name", ""));
+            }
+        }
+        let tg = st["table_grants"];
+        for k in tg.keys() {
+            let parts = k.split("|");
+            let pm = tg[k];
+            for p in pm.keys() {
+                out.push(map("grantee", parts[0], "object_type", "table", "object_name", parts[1], "privilege", p, "column_name", ""));
+            }
+        }
+        let cg = st["col_grants"];
+        for k in cg.keys() {
+            let parts = k.split("|");
+            let pm = cg[k];
+            for p in pm.keys() {
+                out.push(map("grantee", parts[0], "object_type", "column", "object_name", parts[1], "privilege", p, "column_name", parts[2]));
+            }
+        }
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn rbac_registry_new() {
+    return RbacRegistry();
+}

@@ -1,0 +1,206 @@
+// src/crypto/page_enc.matrix
+// Optional AES-256-GCM per-page & per-WAL-frame encryption with versioned
+// headers, AAD binding, and online zero-downtime key rotation.
+//
+// Binary envelope:
+//   [0..4]   u32 magic 0x5953454E ("YSEN", LE)
+//   [4..8]   u32 key_version (LE)
+//   [8..20]  12-byte CSPRNG nonce
+//   [20..]   AES-256-GCM ciphertext + 16-byte authentication tag
+
+import "platform/mod" as platform;
+
+public let ENC_MAGIC = 1498629454; // 0x5953454E ("YSEN")
+public let ENC_HDR_SIZE = 20;
+public let ENC_TAG_SIZE = 16;
+
+fn pe_seal(keyring, aad_str: string, plaintext) {
+    let kp = keyring.active_key_pair();
+    let kv = int(kp["version"]);
+    let key = kp["key"];
+    let nr = platform.csprng_bytes(12);
+    if nr.is_err() { return nr; }
+    let nonce = nr.unwrap();
+    let aad = bytes(aad_str + ":v" + string(kv));
+    let sr = platform.aead_seal(key, nonce, aad, plaintext);
+    if sr.is_err() {
+        return sr;
+    }
+    let ct = sr.unwrap();
+    let total = ENC_HDR_SIZE + len(ct);
+    let buf = platform.alloc_iobuf(total);
+    buf.write_u32_le(0, ENC_MAGIC);
+    buf.write_u32_le(4, kv);
+    buf.copy_from(nonce, 0, 8, 12);
+    if len(ct) > 0 {
+        buf.copy_from(ct, 0, ENC_HDR_SIZE, len(ct));
+    }
+    return ok(buf.slice(0, total).to_bytes());
+}
+
+fn pe_open(keyring, aad_str: string, enc_bytes) {
+    let total = len(enc_bytes);
+    if total < ENC_HDR_SIZE + ENC_TAG_SIZE {
+        return err("encrypted frame truncated");
+    }
+    let buf = platform.alloc_iobuf(total);
+    buf.copy_from(enc_bytes, 0, 0, total);
+    let magic = buf.read_u32_le(0);
+    if magic != ENC_MAGIC {
+        return err("encrypted frame bad magic");
+    }
+    let kv = buf.read_u32_le(4);
+    let key = keyring.key_for_version(kv);
+    if key == null {
+        return err("missing decryption key version " + string(kv));
+    }
+    let nonce = buf.slice(8, 12).to_bytes();
+    let ct_len = total - ENC_HDR_SIZE;
+    let ct = buf.slice(ENC_HDR_SIZE, ct_len).to_bytes();
+    let aad = bytes(aad_str + ":v" + string(kv));
+    let opr = platform.aead_open(key, nonce, aad, ct);
+    if opr.is_err() {
+        return err("AES-256-GCM authentication failed (tampered ciphertext or wrong AAD)");
+    }
+    return ok(map("key_version", kv, "plaintext", opr.unwrap()));
+}
+
+public fn encrypt_page(keyring, seg_id: int, page_idx: int, plaintext_bytes) {
+    return pe_seal(keyring, "page:" + string(seg_id) + ":" + string(page_idx), plaintext_bytes);
+}
+
+public fn decrypt_page(keyring, seg_id: int, page_idx: int, enc_bytes) {
+    return pe_open(keyring, "page:" + string(seg_id) + ":" + string(page_idx), enc_bytes);
+}
+
+public fn encrypt_wal_frame(keyring, lsn: int, plaintext_bytes) {
+    return pe_seal(keyring, "wal:" + string(lsn), plaintext_bytes);
+}
+
+public fn decrypt_wal_frame(keyring, lsn: int, enc_bytes) {
+    return pe_open(keyring, "wal:" + string(lsn), enc_bytes);
+}
+
+public fn peek_key_version(enc_bytes) -> int {
+    if len(enc_bytes) < ENC_HDR_SIZE {
+        return -1;
+    }
+    let buf = platform.alloc_iobuf(ENC_HDR_SIZE);
+    buf.copy_from(enc_bytes, 0, 0, ENC_HDR_SIZE);
+    if buf.read_u32_le(0) != ENC_MAGIC {
+        return -1;
+    }
+    return buf.read_u32_le(4);
+}
+
+// Thread-safe encrypted page store supporting concurrent reads/writes during
+// online background key rotation. Every stored page has the YSEN envelope;
+// plaintext never touches the backing map or disk.
+public class EncryptedPageStore {
+    private let _mu;
+    private let _keyring;
+
+    fn new(keyring) {
+        self._keyring = keyring;
+        self._mu = mutex(map());
+    }
+
+    public fn put_page(self, seg_id: int, page_idx: int, plaintext_bytes) {
+        let er = encrypt_page(self._keyring, seg_id, page_idx, plaintext_bytes);
+        if er.is_err() { return er; }
+        let k = string(seg_id) + ":" + string(page_idx);
+        let st = self._mu.lock();
+        st.set(k, map("seg_id", seg_id, "page_idx", page_idx, "blob", er.unwrap()));
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn get_page(self, seg_id: int, page_idx: int) {
+        let k = string(seg_id) + ":" + string(page_idx);
+        let st = self._mu.lock();
+        let entry = null;
+        if st.has(k) {
+            entry = st[k];
+        }
+        self._mu.unlock();
+        if entry == null {
+            return err("page not found: " + k);
+        }
+        return decrypt_page(self._keyring, seg_id, page_idx, entry["blob"]);
+    }
+
+    public fn raw_blob(self, seg_id: int, page_idx: int) {
+        let k = string(seg_id) + ":" + string(page_idx);
+        let st = self._mu.lock();
+        let out = null;
+        if st.has(k) {
+            out = st[k]["blob"];
+        }
+        self._mu.unlock();
+        return out;
+    }
+
+    // Re-encrypts every page older than keyring.active_version() online.
+    public fn rotate_all_online(self) {
+        let target_v = self._keyring.active_version();
+        let keys_snapshot = [];
+        let st = self._mu.lock();
+        for k in st.keys() {
+            keys_snapshot.push(k);
+        }
+        self._mu.unlock();
+
+        let re_encrypted = 0;
+        let i = 0;
+        while i < len(keys_snapshot) {
+            let k = keys_snapshot[i];
+            let st2 = self._mu.lock();
+            let entry = null;
+            if st2.has(k) { entry = st2[k]; }
+            self._mu.unlock();
+            if entry != null {
+                let blob = entry["blob"];
+                let cur_v = peek_key_version(blob);
+                if cur_v > 0 and cur_v < target_v {
+                    let dr = decrypt_page(self._keyring, entry["seg_id"], entry["page_idx"], blob);
+                    if dr.is_err() { return dr; }
+                    let er = encrypt_page(self._keyring, entry["seg_id"], entry["page_idx"], dr.unwrap()["plaintext"]);
+                    if er.is_err() { return er; }
+                    let st3 = self._mu.lock();
+                    // Only replace if no newer concurrent write overwrote this page.
+                    if st3.has(k) and peek_key_version(st3[k]["blob"]) == cur_v {
+                        st3.set(k, map("seg_id", entry["seg_id"], "page_idx", entry["page_idx"], "blob", er.unwrap()));
+                        re_encrypted = re_encrypted + 1;
+                    }
+                    self._mu.unlock();
+                }
+            }
+            i = i + 1;
+        }
+        return ok(re_encrypted);
+    }
+
+    public fn page_count(self) -> int {
+        let st = self._mu.lock();
+        let n = len(st.keys());
+        self._mu.unlock();
+        return n;
+    }
+
+    public fn min_key_version(self) -> int {
+        let mv = 0;
+        let st = self._mu.lock();
+        for k in st.keys() {
+            let v = peek_key_version(st[k]["blob"]);
+            if mv == 0 or (v > 0 and v < mv) {
+                mv = v;
+            }
+        }
+        self._mu.unlock();
+        return mv;
+    }
+}
+
+public fn encrypted_page_store_new(keyring) {
+    return EncryptedPageStore(keyring);
+}

@@ -15,3 +15,4 @@ Project: **YSBASE** (`C:\Users\needyamin\OneDrive\Desktop\YSBASE`), a database t
 - Never fake passing tests or hide failures (`|| true`).
 - Do not commit or push without explicit owner instruction.
 - Follow the owner's minimal monochrome checkbox-driven HTML plan style whenever asked to create a `plan.html`.
+- **Spid3r Language Bug Tracking (`bug.html`):** If you encounter any genuine Spid3r programming language issue (compiler, semantic checker, VM/AOT codegen, stdlib, CLI, `spid3r gui`, or `spid3r bundle`) while building `YSBASE` or `YamBase`, create or update `C:\Users\needyamin\OneDrive\Desktop\spid3r\bug.html` (minimal monochrome checkbox-driven HTML) with bug ID, severity (`[P0]`/`[P1]`/`[P2]`), Spid3r version, minimal reproducer, expected vs actual behavior, and workaround. Do not edit Spid3r source unless explicitly asked.

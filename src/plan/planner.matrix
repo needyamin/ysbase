@@ -64,6 +64,12 @@ public class Planner {
                 let tname = fr["table"];
                 let tbl = catalog.get_table(tname);
                 if tbl != null {
+                    if tbl.rls_enabled() {
+                        let mode_s = "ENABLE";
+                        if tbl.rls_forced() { mode_s = "FORCE"; }
+                        plan.set("rls_enforced", true);
+                        plan.set("rls_note", "RLS Policy (" + mode_s + ") on " + tname);
+                    }
                     let est = tbl.live_count();
                     plan.set("table", tname);
                     plan.set("est_rows", est);
@@ -153,6 +159,9 @@ public class Planner {
         let jo = plan["join_order"];
         if len(jo) > 1 {
             lines.push("  -> JoinOrder: " + jo.join(" -> "));
+        }
+        if plan.has("rls_enforced") and plan["rls_enforced"] {
+            lines.push("  -> " + string(plan["rls_note"]));
         }
         lines.push("  -> FastPath Eligible: " + fp_flag);
         return lines;

@@ -23,10 +23,22 @@ Requires **Spid3r v1.7.5+**. *(If `spid3r` on your `PATH` is older, invoke the v
 ### Build & Run
 
 ```powershell
+# Build database server & Console
 spid3r build src/main.matrix --release -o build/ysbased.exe
+spid3r build src/console/main.matrix --release -o build/ysbase-console.exe
+
+# Optional native desktop Console wrapper (single-file bundle via spid3r-gui)
+spid3r gui src/console/desktop.matrix --dry-run
+spid3r bundle src/console/desktop.matrix --target desktop --single-file --stub <spid3r-gui.exe> -o build/ysbase-console-desktop.exe
+
+# Run
 .\build\ysbased.exe version
 .\build\ysbased.exe status
+.\build\ysbased.exe serve --listen 127.0.0.1:5432
+.\build\ysbase-console.exe --listen 127.0.0.1:8080 --db 127.0.0.1:5432
 ```
+
+Default dev Console accounts (role-mapped, owner/superuser logins blocked): `admin` (`ys_admin`), `editor` (`ys_editor`), `analyst` (`ys_readonly`). Override passwords via `--admin-pass` / `--editor-pass` / `--analyst-pass` or `YSBASE_CONSOLE_*_PASS`. Non-loopback binds require `--tls-cert <pkcs12_path>`.
 
 ### Verify & Test
 
@@ -81,7 +93,11 @@ src/
 ├── plan/                # Cost-based planner, plan cache, EXPLAIN
 ├── exec/                # QueryBudget (ArenaSlice/timeouts/work_mem) & batch executor
 ├── wire/                # pgwire v3 framing (1 MiB cap) & TCP server
-└── ...                  # Stubs ready for Phases 4–8 (console, auth, crypto, audit, repl, backup, ops)
+├── console/             # YSBASE Console (zero-backdoor HTTP/TLS UI + Security tab + desktop wrapper)
+├── auth/                # TLS 1.3 policy, SCRAM-SHA-256, enrollment keys, RBAC
+├── crypto/              # KeyRing (0600 ACL + HKDF), AES-256-GCM page/WAL enc, rotation, envelope & blind index
+├── audit/               # SQL fingerprinting, SHA-256 hash chain, Ed25519 Merkle checkpoints
+└── ...                  # Stubs ready for Phases 6–8 (repl, backup, ops)
 tests/                   # Differential suites (tree / vm / AOT)
 benchmarks/              # Phase 0 spikes (S1–S3) & Phase 1 50M-op soak
 docs/adr/                # Architecture decision records (ADR-001 through ADR-004)
@@ -92,7 +108,7 @@ tools/                   # Boundary linter & external RSS soak monitor
 
 ## Progress & Measured Benchmarks
 
-**Status:** Phases **0–2** complete and gated · Phase **3** implemented (`p3-t1`–`p3-t8` & `p3-g2` PASS; `p3-g1` awaits external `psql`/`psycopg`/`pgx`/`pg`/JDBC binaries) · Phases **4–8** planned (see [implementation_plan.html](implementation_plan.html)).
+**Status:** Phases **0–2, 4 & 5** complete and gated · Phase **3** implemented (`p3-t1`–`p3-t8` & `p3-g2` PASS; `p3-g1` awaits external `psql`/`psycopg`/`pgx`/`pg`/JDBC binaries) · Phases **6–8** planned (see [implementation_plan.html](implementation_plan.html)).
 
 | Suite | Key Measured Result |
 | :--- | :--- |
@@ -102,6 +118,8 @@ tools/                   # Boundary linter & external RSS soak monitor
 | **Phase 1 Soak** — `50M` ops (`4` shards, `MODE_CACHE`) | **`380,802 ops/s`** · `4.88M` LRU evictions · `1,016` slab compactions · `0` GC pauses · **`-0.05 MiB` RSS drift** (`14.62 MiB` peak) |
 | **Phase 2 Kill-9 Crash & Verify** | `wal_storm`, `checkpoint_storm`, `compact_storm`: **`0` lost `STRICT` txns** (`0–6 ms` replay) · cold lookup = exact **`1 × 16 KiB`** page · bit-flips caught by `ysbased verify` |
 | **Phase 3 FastPath vs Full SQL** | Full SQL: `10,742 ops/s` (`p50 93.8 us`) · **FastPath: `547,511 ops/s` (`p50 1.9 us`)** → **`49.0x` lower p50, `51.0x` higher throughput** |
+| **Phase 4 Console E2E** | Zero backdoor imports · strict CSP (`unsafe-inline` denied) · `HttpOnly; SameSite=Strict` + CSRF + `429` lockout · non-loopback TLS guard · `ys_readonly`/`ys_editor`/`ys_admin` isolation · full DDL/DML/EXPLAIN/export/PK-guard/status/cancel → **`PASS`** |
+| **Phase 5 Security, RLS, Crypto & Audit** | TLS 1.3 (`28000`) · RFC 7677 `SCRAM-SHA-256` (`28P01`) · `NOLOGIN` owner + conn cap (`53300`) · `PUBLIC` default-deny + column grants (`42501`) · **zero cross-tenant RLS leaks** (SELECT/FastPath/JOIN/view/subquery/UPDATE/DELETE/unset) · live AES-256-GCM key rotation (`v1→v2→v3`) · crypto-shred · **1-byte audit tamper caught** by Ed25519 Merkle → **`PASS`** |
 
 ### Roadmap
 
@@ -109,8 +127,8 @@ tools/                   # Boundary linter & external RSS soak monitor
 - [x] **Phase 1** — Zero-GC `MemTable`/`VarSlab`, Robin-Hood & B+Tree indexes, TTL/LRU/atomics, MVCC, shards, 2PC
 - [x] **Phase 2** — Group-commit WAL, `16 KiB` / `2 MiB` paged segments, Bloom filters, `PageCache`, `MANIFEST`, crash recovery & `ysbased verify`
 - [~] **Phase 3** — `pgwire v3`, 0-planner FastPath (`49x` p50), SQL v1.0, Catalog, Planner & Budgets *(external drivers `psql`/`psycopg`/`pgx`/`pg`/JDBC pending install)*
-- [ ] **Phase 4** — YSBASE Console UI (strictly over `pgwire v3`)
-- [ ] **Phase 5** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, encryption, audit chain
+- [x] **Phase 4** — YSBASE Console UI (`ysbase-console.exe` + `ysbase-console-desktop.exe`, strictly over `pgwire v3`)
+- [x] **Phase 5** — TLS 1.3, SCRAM-SHA-256, RBAC, `FORCE RLS`, AES-256-GCM rotation, Ed25519 audit chain
 - [ ] **Phase 6** — Replication, fencing, backup, PITR
 - [ ] **Phase 7** — Partitioning, backpressure, fuzzing & benchmarks vs Redis / PostgreSQL
 - [ ] **Phase 8** — YamOS Stage 2 adapter (`YamRing`, `HugePage SHM`, TPM 2.0, `pg16d` replacement)

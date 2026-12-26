@@ -1,0 +1,592 @@
+// src/console/server.matrix
+// YSBASE Console HTTP/TLS server (Phase 4).
+// Uses Spid3r stdlib http.matrix, web.matrix, and console/pgclient (db.matrix).
+// ZERO imports of YSBASE storage/catalog/exec internals — strictly pgwire v3.
+
+import "http" as http;
+import "web" as web;
+import "console/auth" as cauth;
+import "console/pgclient" as pgc;
+import "console/ui" as ui;
+
+public let CONSOLE_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+
+public fn is_loopback_addr(addr: string) -> bool {
+    let a = addr.trim().lower();
+    if a.starts_with("127.0.0.1:") or a.starts_with("localhost:") or a.starts_with("[::1]:") {
+        return true;
+    }
+    return a == "127.0.0.1" or a == "localhost" or a == "::1";
+}
+
+fn req_remote_ip(req) -> string {
+    if req.has("remote") and req["remote"] != null {
+        let r = string(req["remote"]);
+        let col = r.index_of(":");
+        if col > 0 { return r.slice(0, col); }
+        return r;
+    }
+    return "unknown";
+}
+
+fn parse_body_json(req) {
+    if not req.has("body") or req["body"] == null {
+        return err("empty request body");
+    }
+    let b = string(req["body"]).trim();
+    if b == "" {
+        return ok(map());
+    }
+    try {
+        let v = json_parse(b);
+        if type_of(v) != "map" {
+            return err("JSON body must be an object");
+        }
+        return ok(v);
+    } catch (e) {
+        return err("invalid JSON body: " + string(e));
+    }
+}
+
+fn apply_security_headers(res, req_path: string, is_tls: bool) {
+    web.response_set_header(res, "Content-Security-Policy", CONSOLE_CSP);
+    web.response_set_header(res, "X-Content-Type-Options", "nosniff");
+    web.response_set_header(res, "X-Frame-Options", "DENY");
+    web.response_set_header(res, "Referrer-Policy", "no-referrer");
+    if req_path.starts_with("/api/") {
+        web.response_set_header(res, "Cache-Control", "no-store");
+    }
+    if is_tls {
+        web.response_set_header(res, "Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+    }
+    return res;
+}
+
+fn js_asset_response(body: string) {
+    return http.http_response(200, map("content-type", "application/javascript; charset=utf-8"), body);
+}
+
+fn css_asset_response(body: string) {
+    return http.http_response(200, map("content-type", "text/css; charset=utf-8"), body);
+}
+
+fn header_ci(req, lower_name: string) -> string {
+    if not req.has("headers") or type_of(req["headers"]) != "map" {
+        return "";
+    }
+    let h = req["headers"];
+    for k in h.keys() {
+        if string(k).lower() == lower_name {
+            return string(h[k]).trim();
+        }
+    }
+    return "";
+}
+
+fn origin_host_of(origin_url: string) -> string {
+    let s = origin_url.trim().lower();
+    let sep = s.index_of("://");
+    if sep >= 0 {
+        s = s.slice(sep + 3, len(s));
+    }
+    let slash = s.index_of("/");
+    if slash >= 0 {
+        s = s.slice(0, slash);
+    }
+    return s;
+}
+
+fn verify_same_origin(req) -> bool {
+    let sfs = header_ci(req, "sec-fetch-site").lower();
+    if sfs == "cross-site" {
+        return false;
+    }
+    let origin = header_ci(req, "origin");
+    if origin != "" {
+        let host = header_ci(req, "host").lower();
+        if host == "" or origin_host_of(origin) != host {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn require_auth_and_csrf(auth, req, is_mutating: bool) {
+    let sess = auth.get_session(req);
+    if sess == null {
+        return map("ok", false, "res", web.json_response(401, map("error", "authentication required")));
+    }
+    if is_mutating {
+        if not verify_same_origin(req) {
+            return map("ok", false, "res", web.json_response(403, map("error", "cross-origin request blocked")));
+        }
+        if not auth.verify_csrf(req, sess) {
+            return map("ok", false, "res", web.json_response(403, map("error", "invalid or missing CSRF token")));
+        }
+    }
+    return map("ok", true, "session", sess);
+}
+
+fn err_status_for_pg(msg: string) -> int {
+    let l = msg.lower();
+    if l.contains("insufficient_privilege") or l.contains("42501") {
+        return 403;
+    }
+    if l.contains("pk guard") or l.contains("invalid") {
+        return 400;
+    }
+    return 400;
+}
+
+public fn build_console_app(cfg) {
+    let db_addr = cfg["db_addr"];
+    let is_tls = cfg["is_tls"];
+    let auth = cauth.console_auth_new(
+        cfg["admin_pass"],
+        cfg["editor_pass"],
+        cfg["analyst_pass"],
+        cfg["max_attempts"],
+        cfg["lockout_ms"]
+    );
+    let app = web.web_app();
+
+    // Strict security headers on every response.
+    app.use_next(fn(req, next) {
+        let res = next(req);
+        let p = "";
+        if req.has("path") { p = string(req["path"]); }
+        return apply_security_headers(res, p, is_tls);
+    });
+
+    // Public bundled zero-CDN UI assets.
+    app.get("/", fn(req) {
+        let _r = req;
+        return web.html_response(200, ui.index_html());
+    });
+    app.get("/assets/app.css", fn(req) {
+        let _r = req;
+        return css_asset_response(ui.app_css());
+    });
+    app.get("/assets/app.js", fn(req) {
+        let _r = req;
+        return js_asset_response(ui.app_js());
+    });
+    app.get("/api/health", fn(req) {
+        let _r = req;
+        return web.json_response(200, map("ok", true, "service", "ysbase-console", "db_addr", db_addr));
+    });
+
+    // Authentication routes.
+    app.post("/api/auth/login", fn(req) {
+        let br = parse_body_json(req);
+        if br.is_err() {
+            return web.json_response(400, map("error", string(br.unwrap_err())));
+        }
+        let body = br.unwrap();
+        let uname = "";
+        let pwd = "";
+        if body.has("username") and body["username"] != null { uname = string(body["username"]); }
+        if body.has("password") and body["password"] != null { pwd = string(body["password"]); }
+        if uname.trim() == "" or pwd == "" {
+            return web.json_response(400, map("error", "username and password are required"));
+        }
+        let lr = auth.login(uname, pwd, req_remote_ip(req));
+        if not lr["ok"] {
+            let err_res = web.json_response(lr["status"], map("error", lr["error"]));
+            if lr.has("retry_after") {
+                web.response_set_header(err_res, "Retry-After", string(lr["retry_after"]));
+            }
+            return err_res;
+        }
+        let sess = lr["session"];
+        let ok_res = web.json_response(200, map(
+            "username", sess["username"],
+            "role", sess["role"],
+            "csrf_token", sess["csrf_token"],
+            "db_addr", db_addr
+        ));
+        web.response_add_header(ok_res, "set-cookie", cauth.make_session_cookie(sess["sid"], is_tls, 28800));
+        return ok_res;
+    });
+
+    app.get("/api/auth/me", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        return web.json_response(200, map(
+            "username", sess["username"],
+            "role", sess["role"],
+            "csrf_token", sess["csrf_token"],
+            "db_addr", db_addr
+        ));
+    });
+
+    app.post("/api/auth/logout", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        auth.logout(ar["session"]["sid"]);
+        let res = web.json_response(200, map("ok", true));
+        web.response_add_header(res, "set-cookie", cauth.make_clear_session_cookie(is_tls));
+        return res;
+    });
+
+    // SQL worksheet routes.
+    app.post("/api/query", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let sql_text = "";
+        if body.has("sql") and body["sql"] != null { sql_text = string(body["sql"]).trim(); }
+        if sql_text == "" { return web.json_response(400, map("error", "sql is required")); }
+        let page = 1;
+        let page_size = 50;
+        if body.has("page") and body["page"] != null { page = int(body["page"]); }
+        if body.has("page_size") and body["page_size"] != null { page_size = int(body["page_size"]); }
+
+        let qr = pgc.exec_worksheet(db_addr, sess["role"], sql_text, page, page_size, fn(pid) {
+            auth.set_active_pid(sess["sid"], pid);
+        });
+        if qr.is_err() {
+            let em = string(qr.unwrap_err());
+            auth.append_history(sess["sid"], sql_text, "err", 0, 0);
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        let data = qr.unwrap();
+        auth.append_history(sess["sid"], sql_text, "ok", int(data["elapsed_ms"]), int(data["total_rows"]));
+        return web.json_response(200, data);
+    });
+
+    app.post("/api/explain", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let sql_text = "";
+        if body.has("sql") and body["sql"] != null { sql_text = string(body["sql"]).trim(); }
+        if sql_text == "" { return web.json_response(400, map("error", "sql is required")); }
+        let xr = pgc.run_explain(db_addr, sess["role"], sql_text);
+        if xr.is_err() {
+            let em = string(xr.unwrap_err());
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        return web.json_response(200, xr.unwrap());
+    });
+
+    app.post("/api/query/cancel", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        let target_pid = auth.get_active_pid(sess["sid"]);
+        let br = parse_body_json(req);
+        if br.is_ok() {
+            let body = br.unwrap();
+            if body.has("pid") and body["pid"] != null {
+                target_pid = int(body["pid"]);
+            }
+        }
+        if target_pid <= 0 {
+            return web.json_response(200, map("pid", 0, "canceled", false));
+        }
+        let cr = pgc.cancel_backend_pid(db_addr, sess["role"], target_pid);
+        if cr.is_err() {
+            let em = string(cr.unwrap_err());
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        return web.json_response(200, cr.unwrap());
+    });
+
+    app.get("/api/history", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        return web.json_response(200, map("history", auth.get_history(ar["session"]["sid"])));
+    });
+
+    app.post("/api/export", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let fmt = "csv";
+        if body.has("format") and body["format"] != null { fmt = string(body["format"]).lower(); }
+        let cols = [];
+        let rows = [];
+        if body.has("cols") and type_of(body["cols"]) == "list" { cols = body["cols"]; }
+        if body.has("rows") and type_of(body["rows"]) == "list" { rows = body["rows"]; }
+        if fmt == "json" {
+            let objs = [];
+            let ri = 0;
+            while ri < len(rows) {
+                let r = rows[ri];
+                let o = map();
+                let ci = 0;
+                while ci < len(cols) and ci < len(r) {
+                    o.set(string(cols[ci]), r[ci]);
+                    ci = ci + 1;
+                }
+                objs.push(o);
+                ri = ri + 1;
+            }
+            return web.json_response(200, map("format", "json", "content", json_write(objs)));
+        }
+        return web.json_response(200, map("format", "csv", "content", pgc.format_csv(cols, rows)));
+    });
+
+    // Schema browser & PK-guarded data editor.
+    app.get("/api/schema", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let sr = pgc.fetch_schema(db_addr, ar["session"]["role"]);
+        if sr.is_err() {
+            return web.json_response(500, map("error", string(sr.unwrap_err())));
+        }
+        return web.json_response(200, sr.unwrap());
+    });
+
+    app.get("/api/table/:name/rows", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let tname = "";
+        if req.has("params") and req["params"].has("name") { tname = string(req["params"]["name"]); }
+        let page = 1;
+        let page_size = 50;
+        if req.has("query") and type_of(req["query"]) == "map" {
+            if req["query"].has("page") { page = int(req["query"]["page"]); }
+            if req["query"].has("page_size") { page_size = int(req["query"]["page_size"]); }
+        }
+        let rr = pgc.fetch_table_rows(db_addr, ar["session"]["role"], tname, page, page_size);
+        if rr.is_err() {
+            let em = string(rr.unwrap_err());
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        return web.json_response(200, rr.unwrap());
+    });
+
+    app.post("/api/table/preview-row-sql", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let tname = "";
+        let op = "";
+        let pk_col = "";
+        let pk_val = null;
+        let vals = null;
+        if body.has("table") and body["table"] != null { tname = string(body["table"]); }
+        if body.has("op") and body["op"] != null { op = string(body["op"]); }
+        if body.has("pk_col") and body["pk_col"] != null { pk_col = string(body["pk_col"]); }
+        if body.has("pk_val") { pk_val = body["pk_val"]; }
+        if body.has("values") { vals = body["values"]; }
+
+        // Server-side PK guard: verify table's actual primary key via pgwire catalog.
+        let mr = pgc.fetch_table_meta(db_addr, ar["session"]["role"], tname);
+        if mr.is_err() {
+            return web.json_response(400, map("error", string(mr.unwrap_err())));
+        }
+        let actual_pk = string(mr.unwrap()["table"]["pk_column"]);
+        if op.lower() != "insert" {
+            if actual_pk == "" {
+                return web.json_response(400, map("error", "PK guard: table '" + tname + "' has no PRIMARY KEY"));
+            }
+            pk_col = actual_pk;
+        }
+        let sql_r = pgc.build_pk_row_sql(op, tname, pk_col, pk_val, vals);
+        if sql_r.is_err() {
+            return web.json_response(400, map("error", string(sql_r.unwrap_err())));
+        }
+        return web.json_response(200, map("sql", sql_r.unwrap(), "pk_column", actual_pk));
+    });
+
+    app.post("/api/table/apply-row-sql", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        if not cauth.role_can_dml(sess["role"]) {
+            return web.json_response(403, map("error", "insufficient_privilege: role '" + sess["role"] + "' cannot edit rows"));
+        }
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let tname = "";
+        let op = "";
+        let pk_val = null;
+        let vals = null;
+        if body.has("table") and body["table"] != null { tname = string(body["table"]); }
+        if body.has("op") and body["op"] != null { op = string(body["op"]); }
+        if body.has("pk_val") { pk_val = body["pk_val"]; }
+        if body.has("values") { vals = body["values"]; }
+
+        let mr = pgc.fetch_table_meta(db_addr, sess["role"], tname);
+        if mr.is_err() {
+            return web.json_response(400, map("error", string(mr.unwrap_err())));
+        }
+        let actual_pk = string(mr.unwrap()["table"]["pk_column"]);
+        if op.lower() != "insert" and actual_pk == "" {
+            return web.json_response(400, map("error", "PK guard: table '" + tname + "' has no PRIMARY KEY"));
+        }
+        let sql_r = pgc.build_pk_row_sql(op, tname, actual_pk, pk_val, vals);
+        if sql_r.is_err() {
+            return web.json_response(400, map("error", string(sql_r.unwrap_err())));
+        }
+        let gen_sql = sql_r.unwrap();
+        let qr = pgc.exec_worksheet(db_addr, sess["role"], gen_sql, 1, 50, null);
+        if qr.is_err() {
+            let em = string(qr.unwrap_err());
+            auth.append_history(sess["sid"], gen_sql, "err", 0, 0);
+            return web.json_response(err_status_for_pg(em), map("error", em, "sql", gen_sql));
+        }
+        auth.append_history(sess["sid"], gen_sql, "ok", int(qr.unwrap()["elapsed_ms"]), 0);
+        return web.json_response(200, map("ok", true, "sql", gen_sql));
+    });
+
+    app.post("/api/ddl/apply", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        if not cauth.role_can_ddl(sess["role"]) {
+            return web.json_response(403, map("error", "insufficient_privilege: role '" + sess["role"] + "' cannot execute DDL"));
+        }
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let sql_text = "";
+        if body.has("sql") and body["sql"] != null { sql_text = string(body["sql"]).trim(); }
+        if sql_text == "" { return web.json_response(400, map("error", "sql is required")); }
+        let qr = pgc.exec_worksheet(db_addr, sess["role"], sql_text, 1, 50, null);
+        if qr.is_err() {
+            let em = string(qr.unwrap_err());
+            auth.append_history(sess["sid"], sql_text, "err", 0, 0);
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        auth.append_history(sess["sid"], sql_text, "ok", int(qr.unwrap()["elapsed_ms"]), 0);
+        return web.json_response(200, map("ok", true, "sql", sql_text));
+    });
+
+    // Live telemetry status route.
+    app.get("/api/status", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let sr = pgc.fetch_status(db_addr, ar["session"]["role"]);
+        if sr.is_err() {
+            return web.json_response(500, map("error", string(sr.unwrap_err())));
+        }
+        return web.json_response(200, sr.unwrap());
+    });
+
+    // Phase 5 Security UI routes (strictly over pgwire v3).
+    app.get("/api/security/roles", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let rr = pgc.fetch_roles_and_grants(db_addr, ar["session"]["role"]);
+        if rr.is_err() { return web.json_response(500, map("error", string(rr.unwrap_err()))); }
+        return web.json_response(200, rr.unwrap());
+    });
+
+    app.get("/api/security/rls", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let rr = pgc.fetch_rls_policies(db_addr, ar["session"]["role"]);
+        if rr.is_err() { return web.json_response(500, map("error", string(rr.unwrap_err()))); }
+        return web.json_response(200, rr.unwrap());
+    });
+
+    app.post("/api/security/rls/test", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let br = parse_body_json(req);
+        if br.is_err() { return web.json_response(400, map("error", string(br.unwrap_err()))); }
+        let body = br.unwrap();
+        let tname = "";
+        let ta = "";
+        let tb = "";
+        if body.has("table") and body["table"] != null { tname = string(body["table"]).trim(); }
+        if body.has("tenant_a") and body["tenant_a"] != null { ta = string(body["tenant_a"]); }
+        if body.has("tenant_b") and body["tenant_b"] != null { tb = string(body["tenant_b"]); }
+        if tname == "" { return web.json_response(400, map("error", "table is required")); }
+        let tr = pgc.test_rls_isolation(db_addr, ar["session"]["role"], tname, ta, tb);
+        if tr.is_err() { return web.json_response(400, map("error", string(tr.unwrap_err()))); }
+        return web.json_response(200, tr.unwrap());
+    });
+
+    app.get("/api/security/audit", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let ar2 = pgc.fetch_audit_status(db_addr, ar["session"]["role"]);
+        if ar2.is_err() { return web.json_response(500, map("error", string(ar2.unwrap_err()))); }
+        return web.json_response(200, ar2.unwrap());
+    });
+
+    app.post("/api/security/audit/seal", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, true);
+        if not ar["ok"] { return ar["res"]; }
+        let sess = ar["session"];
+        if not cauth.role_can_ddl(sess["role"]) {
+            return web.json_response(403, map("error", "insufficient_privilege: role '" + sess["role"] + "' cannot seal audit checkpoints"));
+        }
+        let sr = pgc.seal_audit_checkpoint(db_addr, sess["role"]);
+        if sr.is_err() {
+            let em = string(sr.unwrap_err());
+            return web.json_response(err_status_for_pg(em), map("error", em));
+        }
+        return web.json_response(200, sr.unwrap());
+    });
+
+    return app;
+}
+
+public fn bind_console_server(cfg) {
+    let listen_addr = cfg["listen_addr"];
+    let tls_cert = cfg["tls_cert"];
+    let tls_pass = cfg["tls_pass"];
+    let is_tls = tls_cert != "";
+
+    if not is_loopback_addr(listen_addr) and not is_tls {
+        return err("refusing to bind non-loopback address '" + listen_addr + "' without --tls-cert <pkcs12_path>");
+    }
+
+    let app = null;
+    try {
+        app = build_console_app(map(
+            "db_addr", cfg["db_addr"],
+            "is_tls", is_tls,
+            "admin_pass", cfg["admin_pass"],
+            "editor_pass", cfg["editor_pass"],
+            "analyst_pass", cfg["analyst_pass"],
+            "max_attempts", cfg["max_attempts"],
+            "lockout_ms", cfg["lockout_ms"]
+        ));
+    } catch (e) {
+        return err("failed to initialize console auth/app: " + string(e));
+    }
+
+    let srv = new http.HttpServer();
+    srv.logging = false;
+    srv.opts.set("reactor", false);
+    srv.opts.set("access_log", false);
+
+    // Bridge all requests through WebApp so wrapping middleware & Set-Cookie list work uniformly.
+    let handler = fn(req) {
+        return app.handle(req);
+    };
+    srv.route("*", "/", handler);
+    srv.route("*", "/*", handler);
+
+    let real_addr = "";
+    try {
+        if is_tls {
+            real_addr = srv.bind_tls(tls_cert, tls_pass, listen_addr);
+        } else {
+            real_addr = srv.bind(listen_addr);
+        }
+    } catch (e) {
+        return err("failed to bind console on '" + listen_addr + "': " + string(e));
+    }
+
+    return ok(map("server", srv, "addr", real_addr, "is_tls", is_tls));
+}

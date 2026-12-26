@@ -75,6 +75,38 @@ public fn wr_send_auth_ok(conn: int) {
     return wr_send_msg(conn, 82, p, 4); // 'R'
 }
 
+// AuthenticationSASL (type 10): lists supported SASL mechanism ("SCRAM-SHA-256").
+public fn wr_send_auth_sasl(conn: int, mech: string) {
+    let mb = bytes(mech);
+    let plen = 4 + len(mb) + 2;
+    let p = platform.alloc_iobuf(plen);
+    p.write_u32_be(0, 10);
+    p.copy_from(mb, 0, 4, len(mb));
+    p.set(4 + len(mb), 0);
+    p.set(5 + len(mb), 0);
+    return wr_send_msg(conn, 82, p, plen);
+}
+
+// AuthenticationSASLContinue (type 11).
+public fn wr_send_auth_sasl_continue(conn: int, data: string) {
+    let db = bytes(data);
+    let plen = 4 + len(db);
+    let p = platform.alloc_iobuf(plen);
+    p.write_u32_be(0, 11);
+    if len(db) > 0 { p.copy_from(db, 0, 4, len(db)); }
+    return wr_send_msg(conn, 82, p, plen);
+}
+
+// AuthenticationSASLFinal (type 12).
+public fn wr_send_auth_sasl_final(conn: int, data: string) {
+    let db = bytes(data);
+    let plen = 4 + len(db);
+    let p = platform.alloc_iobuf(plen);
+    p.write_u32_be(0, 12);
+    if len(db) > 0 { p.copy_from(db, 0, 4, len(db)); }
+    return wr_send_msg(conn, 82, p, plen);
+}
+
 public fn wr_send_param_status(conn: int, key: string, val: string) {
     let kb = bytes(key);
     let vb = bytes(val);

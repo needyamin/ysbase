@@ -2,5 +2,5 @@
 // YSBASE SHA-256 hash chain, Ed25519 Merkle checkpoints, external anchor (Phase 5).
 
 public fn module_info() {
-    return map("module", "audit", "phase", 5, "status", "stub");
+    return map("module", "audit", "phase", 5, "status", "ready");
 }

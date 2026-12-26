@@ -57,7 +57,7 @@ public fn try_compile_fastpath(stmt, catalog) {
         let fr = stmt["from"];
         if fr == null or fr["kind"] != "table" or fr["schema"] != "" { return null; }
         let tbl = catalog.get_table(fr["table"]);
-        if tbl == null or not tbl.pk_is_int() { return null; }
+        if tbl == null or not tbl.pk_is_int() or tbl.rls_enabled() { return null; }
         let pk_ci = tbl.pk_col_idx();
         let pk_name = tbl.cols()[pk_ci]["name"];
         let pk_spec = fp_extract_pk_eq(stmt["where"], pk_name);
@@ -101,7 +101,7 @@ public fn try_compile_fastpath(stmt, catalog) {
 
     if kind == "update" {
         let tbl = catalog.get_table(stmt["table"]);
-        if tbl == null or not tbl.pk_is_int() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
+        if tbl == null or not tbl.pk_is_int() or tbl.rls_enabled() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
         if len(tbl.indexes()) > 0 { return null; }
         let pk_ci = tbl.pk_col_idx();
         let pk_name = tbl.cols()[pk_ci]["name"];
@@ -155,7 +155,7 @@ public fn try_compile_fastpath(stmt, catalog) {
 
     if kind == "delete" {
         let tbl = catalog.get_table(stmt["table"]);
-        if tbl == null or not tbl.pk_is_int() { return null; }
+        if tbl == null or not tbl.pk_is_int() or tbl.rls_enabled() { return null; }
         let pk_ci = tbl.pk_col_idx();
         let pk_name = tbl.cols()[pk_ci]["name"];
         let pk_spec = fp_extract_pk_eq(stmt["where"], pk_name);
@@ -170,7 +170,7 @@ public fn try_compile_fastpath(stmt, catalog) {
 
     if kind == "insert" {
         let tbl = catalog.get_table(stmt["table"]);
-        if tbl == null or not tbl.pk_is_int() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
+        if tbl == null or not tbl.pk_is_int() or tbl.rls_enabled() or len(tbl.fks()) > 0 or len(tbl.checks()) > 0 { return null; }
         if len(stmt["rows"]) != 1 or len(stmt["returning"]) > 0 { return null; }
         let in_cols = stmt["cols"];
         if len(in_cols) != tbl.col_count() { return null; }

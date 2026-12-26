@@ -1,0 +1,129 @@
+// src/crypto/envelope.matrix
+// Client SDK helpers: per-tenant envelope field encryption (AES-256-GCM),
+// keyed HMAC-SHA256 blind indexes, and irreversible tenant crypto-shredding.
+
+import "platform/mod" as platform;
+
+public class TenantKeyVault {
+    private let _keyring;
+    private let _mu;
+
+    fn new(keyring) {
+        self._keyring = keyring;
+        self._mu = mutex(map());
+    }
+
+    public fn provision_tenant(self, tenant_id: string) {
+        let tid = tenant_id.trim();
+        if tid == "" {
+            return err("tenant_id cannot be empty");
+        }
+        let rr = platform.csprng_bytes(32);
+        if rr.is_err() { return rr; }
+        let dek = rr.unwrap();
+        let nr = platform.csprng_bytes(12);
+        if nr.is_err() { return nr; }
+        let nonce = nr.unwrap();
+        let kek = self._keyring.kek_copy();
+        let aad = bytes("tenant-dek:" + tid);
+        let wr = platform.aead_seal(kek, nonce, aad, dek);
+        if wr.is_err() { return wr; }
+        let st = self._mu.lock();
+        st.set(tid, map("nonce_b64", nonce.to_base64(), "wrapped_b64", wr.unwrap().to_base64()));
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    fn _unwrap_tenant_dek(self, tenant_id: string) {
+        let tid = tenant_id.trim();
+        let st = self._mu.lock();
+        let rec = null;
+        if st.has(tid) {
+            rec = st[tid];
+        }
+        self._mu.unlock();
+        if rec == null {
+            return err("tenant key missing or crypto-shredded for '" + tid + "'");
+        }
+        let kek = self._keyring.kek_copy();
+        let nonce = bytes().from_base64(rec["nonce_b64"]);
+        let wrapped = bytes().from_base64(rec["wrapped_b64"]);
+        let aad = bytes("tenant-dek:" + tid);
+        return platform.aead_open(kek, nonce, aad, wrapped);
+    }
+
+    public fn field_encrypt(self, tenant_id: string, field_name: string, plaintext: string) {
+        let dr = self._unwrap_tenant_dek(tenant_id);
+        if dr.is_err() { return dr; }
+        let dek = dr.unwrap();
+        let nr = platform.csprng_bytes(12);
+        if nr.is_err() { return nr; }
+        let nonce = nr.unwrap();
+        let aad = bytes(tenant_id.trim() + ":" + field_name);
+        let sr = platform.aead_seal(dek, nonce, aad, bytes(plaintext));
+        if sr.is_err() { return sr; }
+        let env = map(
+            "v", 1,
+            "tid", tenant_id.trim(),
+            "alg", "AES-256-GCM",
+            "nonce", nonce.to_base64(),
+            "ct", sr.unwrap().to_base64()
+        );
+        return ok(json_write(env));
+    }
+
+    public fn field_decrypt(self, tenant_id: string, field_name: string, env_json: string) {
+        let dr = self._unwrap_tenant_dek(tenant_id);
+        if dr.is_err() { return dr; }
+        let dek = dr.unwrap();
+        let env = null;
+        try {
+            env = json_parse(env_json);
+        } catch (e) {
+            return err("invalid field envelope JSON: " + string(e));
+        }
+        if type_of(env) != "map" or not env.has("nonce") or not env.has("ct") {
+            return err("malformed field envelope");
+        }
+        if string(env["tid"]) != tenant_id.trim() {
+            return err("envelope tenant mismatch");
+        }
+        let nonce = bytes().from_base64(string(env["nonce"]));
+        let ct = bytes().from_base64(string(env["ct"]));
+        let aad = bytes(tenant_id.trim() + ":" + field_name);
+        let opr = platform.aead_open(dek, nonce, aad, ct);
+        if opr.is_err() {
+            return err("field decryption failed (tampered or wrong key)");
+        }
+        return ok(opr.unwrap().utf8());
+    }
+
+    public fn blind_index(self, tenant_id: string, field_name: string, value: string) {
+        let dr = self._unwrap_tenant_dek(tenant_id);
+        if dr.is_err() { return dr; }
+        let dek = dr.unwrap();
+        let subkey = hkdf_sha256_bytes(dek, bytes("ysbase-blind-idx"), bytes(field_name), 32);
+        return ok(hmac_sha256(subkey, value.trim().lower()));
+    }
+
+    public fn crypto_shred_tenant(self, tenant_id: string) -> bool {
+        let tid = tenant_id.trim();
+        let removed = false;
+        let st = self._mu.lock();
+        let rebuilt = map();
+        for k in st.keys() {
+            if k == tid {
+                removed = true;
+            } else {
+                rebuilt.set(k, st[k]);
+            }
+        }
+        self._mu.set(rebuilt);
+        self._mu.unlock();
+        return removed;
+    }
+}
+
+public fn tenant_key_vault_new(keyring) {
+    return TenantKeyVault(keyring);
+}

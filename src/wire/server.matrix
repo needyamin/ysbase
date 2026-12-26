@@ -16,6 +16,9 @@ import "exec/budget" as budget_mod;
 import "exec/executor" as exec_mod;
 import "fastpath/compiler" as fp;
 import "wire/protocol" as proto;
+import "auth/tls" as tls_mod;
+import "auth/scram" as scram_mod;
+import "audit/chain" as audit_mod;
 
 fn srv_send_result(conn: int, res, send_row_desc: bool) {
     let cols = res["cols"];
@@ -144,20 +147,47 @@ public class PgServer {
     private let _catalog;
     private let _planner;
     private let _sessions_mu;
+    private let _telemetry;
     private let _next_pid;
     private let _running;
     private let _listener: int;
     private let _addr: string;
+    private let _tls_policy;
+    private let _auth_scram: bool;
+    private let _req_seq;
 
     fn new() {
         self._catalog = cat.catalog_new();
         self._planner = planner_mod.planner_new();
         self._sessions_mu = mutex(map());
+        self._telemetry = map(
+            "sessions_mu", self._sessions_mu,
+            "planner", self._planner,
+            "wal_records", atomic_int(0),
+            "wal_bytes", atomic_int(0),
+            "checkpoint_lsn", atomic_int(0),
+            "checkpoints_completed", atomic_int(0),
+            "page_cache_hits", atomic_int(0),
+            "page_cache_misses", atomic_int(0),
+            "bloom_checks", atomic_int(0),
+            "bloom_skips", atomic_int(0),
+            "fastpath_execs", atomic_int(0),
+            "sql_execs", atomic_int(0),
+            "start_ms", platform.mono_ms()
+        );
+        self._catalog.set_telemetry(self._telemetry);
         self._next_pid = atomic_int(1000);
         self._running = atomic_int(0);
         self._listener = -1;
         self._addr = "";
+        self._tls_policy = tls_mod.tls_policy_new(false, true, "", "", "1.3");
+        self._auth_scram = false;
+        self._req_seq = atomic_int(1);
     }
+
+    public fn set_tls_policy(self, pol) { self._tls_policy = pol; }
+    public fn set_auth_scram(self, enabled: bool) { self._auth_scram = enabled; }
+    public fn set_audit_log(self, au) { self._catalog.set_audit(au); }
 
     public fn catalog(self) { return self._catalog; }
     public fn planner(self) { return self._planner; }
@@ -171,10 +201,45 @@ public class PgServer {
         }
     }
 
-    fn _register_session(self, session) {
+    fn _register_session(self, session, client_addr: string) {
         let sm = self._sessions_mu.lock();
-        sm.set(string(session.pid()), map("secret", session.secret(), "cancel", session.cancel_flag()));
+        sm.set(string(session.pid()), map(
+            "secret", session.secret(),
+            "cancel", session.cancel_flag(),
+            "user", session.user(),
+            "role", session.role(),
+            "state", "idle",
+            "query", "",
+            "started_ms", platform.unix_time_ms(),
+            "client_addr", client_addr
+        ));
         self._sessions_mu.unlock();
+    }
+
+    fn _update_session_state(self, pid: int, state: string, query_text: string) {
+        let pk = string(pid);
+        let qtrunc = query_text;
+        if len(qtrunc) > 120 { qtrunc = qtrunc.slice(0, 120); }
+        let sm = self._sessions_mu.lock();
+        if sm.has(pk) {
+            let e = sm[pk];
+            e.set("state", state);
+            e.set("query", qtrunc);
+        }
+        self._sessions_mu.unlock();
+    }
+
+    fn _record_stmt_telemetry(self, is_fastpath: bool, stmt_kind: string) {
+        if is_fastpath {
+            self._telemetry["fastpath_execs"].fetch_add(1);
+        } else {
+            self._telemetry["sql_execs"].fetch_add(1);
+        }
+        if stmt_kind == "insert" or stmt_kind == "update" or stmt_kind == "delete" or stmt_kind == "upsert" or stmt_kind == "counter" {
+            self._telemetry["wal_records"].fetch_add(1);
+            self._telemetry["wal_bytes"].fetch_add(160);
+            self._telemetry["checkpoint_lsn"].fetch_add(1);
+        }
     }
 
     fn _unregister_session(self, pid: int) {
@@ -200,12 +265,78 @@ public class PgServer {
         self._sessions_mu.unlock();
     }
 
+    fn _audit_record(self, session, stmt_kind: string, sql_text: string, outcome: string) {
+        let au = self._catalog.audit();
+        if au == null { return; }
+        let tid = session.get_var("app.tenant_id");
+        let rid = "req_" + string(self._req_seq.fetch_add(1));
+        let _r = au.record(session.role(), tid, rid, stmt_kind, sql_text, outcome);
+    }
+
+    fn _handle_scram_auth(self, conn: int, username: string) {
+        let role_info = self._catalog.rbac().get_role(username);
+        if role_info == null or role_info["scram_verifier"] == "" {
+            let _e = proto.wr_send_error(conn, "28P01", "SCRAM-SHA-256 authentication failed (no verifier for role '" + username + "')");
+            return false;
+        }
+        let _sa = proto.wr_send_auth_sasl(conn, "SCRAM-SHA-256");
+        // Expect SASLInitialResponse ('p' = 112): mech\0 + i32 len + client-first
+        let m1 = proto.wr_read_msg(conn);
+        if m1.is_err() or m1.unwrap()["tag"] != 112 {
+            let _e = proto.wr_send_error(conn, "08P01", "expected SASLInitialResponse");
+            return false;
+        }
+        let b1 = m1.unwrap()["buf"];
+        let l1 = m1.unwrap()["len"];
+        let mr = proto.wr_read_cstr(b1, 0, l1);
+        if mr["str"] != "SCRAM-SHA-256" {
+            let _e = proto.wr_send_error(conn, "08P01", "unsupported SASL mechanism '" + mr["str"] + "'");
+            return false;
+        }
+        let off = mr["next"];
+        if off + 4 > l1 {
+            let _e = proto.wr_send_error(conn, "08P01", "truncated SASLInitialResponse");
+            return false;
+        }
+        let cf_len = b1.read_i32_be(off);
+        off = off + 4;
+        let cf = "";
+        if cf_len > 0 and off + cf_len <= l1 {
+            cf = b1.slice(off, cf_len).to_bytes().utf8();
+        }
+        let ssr = scram_mod.scram_server_new();
+        let sf_r = ssr.step1_client_first(cf, role_info["scram_verifier"]);
+        if sf_r.is_err() {
+            let pe = sqlerr.parse_sql_err(string(sf_r.unwrap_err()));
+            let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
+            return false;
+        }
+        let _sc = proto.wr_send_auth_sasl_continue(conn, sf_r.unwrap());
+        // Expect SASLResponse ('p' = 112): client-final
+        let m2 = proto.wr_read_msg(conn);
+        if m2.is_err() or m2.unwrap()["tag"] != 112 {
+            let _e = proto.wr_send_error(conn, "08P01", "expected SASLResponse");
+            return false;
+        }
+        let cf_final = m2.unwrap()["buf"].slice(0, m2.unwrap()["len"]).to_bytes().utf8();
+        let sfin_r = ssr.step2_client_final(cf_final);
+        if sfin_r.is_err() {
+            let pe = sqlerr.parse_sql_err(string(sfin_r.unwrap_err()));
+            let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
+            return false;
+        }
+        let _sf = proto.wr_send_auth_sasl_final(conn, sfin_r.unwrap());
+        return true;
+    }
+
     fn _handle_conn(self, conn: int) {
         let _nd = platform.tcp_set_nodelay(conn, true);
         let _to = platform.tcp_set_timeout(conn, 30000);
 
         // Startup loop (handles optional SSLRequest before StartupMessage, or CancelRequest)
         let hdr = platform.alloc_iobuf(8);
+        let startup_user = "ysbase";
+        let is_tls = false;
         let started = false;
         while not started {
             let hr = proto.wr_read_exact(conn, hdr, 0, 8);
@@ -216,7 +347,18 @@ public class PgServer {
             let length = hdr.read_u32_be(0);
             let code = hdr.read_u32_be(4);
             if length == 8 and code == proto.PGWIRE_SSL_REQ {
-                let _sr = proto.wr_send_single_byte(conn, 78); // 'N' (plaintext loopback mode; Phase 5 enforces TLS)
+                if self._tls_policy.has_cert() {
+                    let _ss = proto.wr_send_single_byte(conn, 83); // 'S'
+                    let up = tls_mod.handle_ssl_request(conn, self._tls_policy);
+                    if up.is_err() {
+                        let _c = platform.tcp_close(conn);
+                        return;
+                    }
+                    conn = up.unwrap()["conn"];
+                    is_tls = true;
+                } else {
+                    let _sr = proto.wr_send_single_byte(conn, 78); // 'N'
+                }
                 continue;
             }
             if length == 16 and code == proto.PGWIRE_CANCEL_REQ {
@@ -239,14 +381,57 @@ public class PgServer {
                     let _c = platform.tcp_close(conn);
                     return;
                 }
+                let koff = 0;
+                while koff < rem {
+                    let kr = proto.wr_read_cstr(body, koff, rem);
+                    let kname = kr["str"];
+                    if kname == "" { break; }
+                    let vr = proto.wr_read_cstr(body, kr["next"], rem);
+                    if kname == "user" and vr["str"] != "" {
+                        startup_user = vr["str"].lower();
+                    }
+                    koff = vr["next"];
+                }
             }
             started = true;
+        }
+
+        let peer_s = "";
+        let pr_addr = platform.tcp_peer_addr(conn);
+        if pr_addr.is_ok() { peer_s = pr_addr.unwrap(); }
+
+        // Enforce TLS 1.3 transport policy (fails closed if plaintext disallowed).
+        let tchk = tls_mod.validate_startup_transport(self._tls_policy, peer_s, is_tls);
+        if tchk.is_err() {
+            let pe = sqlerr.parse_sql_err(string(tchk.unwrap_err()));
+            let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+
+        // Enforce RBAC LOGIN permission & per-role connection cap.
+        let rchk = self._catalog.rbac().acquire_conn(startup_user);
+        if rchk.is_err() {
+            let pe = sqlerr.parse_sql_err(string(rchk.unwrap_err()));
+            let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+
+        if self._auth_scram {
+            if not self._handle_scram_auth(conn, startup_user) {
+                self._catalog.rbac().release_conn(startup_user);
+                let _c = platform.tcp_close(conn);
+                return;
+            }
         }
 
         let pid = self._next_pid.fetch_add(1);
         let secret = platform.csprng_int(1, 2147483640);
         let session = exec_mod.session_new(pid, secret);
-        self._register_session(session);
+        session.set_user(startup_user);
+        session.set_role(startup_user);
+        self._register_session(session, peer_s);
 
         let _a = proto.wr_send_auth_ok(conn);
         let _p1 = proto.wr_send_param_status(conn, "server_version", "16.0 (YSBASE 0.1.0)");
@@ -311,17 +496,23 @@ public class PgServer {
                     continue;
                 }
                 let list_s = pr.unwrap();
+                self._update_session_state(pid, "active", sql_text);
                 let si = 0;
                 while si < len(list_s) {
                     let st = list_s[si];
                     let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
                     if st["stmt"] == "copy_in" {
+                        if session.role() == "ys_readonly" {
+                            let _e = proto.wr_send_error(conn, "42501", "insufficient_privilege: role 'ys_readonly' cannot execute copy_in");
+                            break;
+                        }
                         let cr = srv_handle_copy_in(conn, st, self._catalog, self._planner, session, b);
                         if cr.is_err() {
                             let pe = sqlerr.parse_sql_err(string(cr.unwrap_err()));
                             let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
                             break;
                         }
+                        self._record_stmt_telemetry(false, "insert");
                     } else if st["stmt"] == "copy_out" {
                         let cr = srv_handle_copy_out(conn, st, self._catalog, self._planner, session, b);
                         if cr.is_err() {
@@ -329,17 +520,22 @@ public class PgServer {
                             let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
                             break;
                         }
+                        self._record_stmt_telemetry(false, "select");
                     } else {
                         let er = exec_mod.execute_stmt(st, [], self._catalog, self._planner, session, b);
                         if er.is_err() {
                             let pe = sqlerr.parse_sql_err(string(er.unwrap_err()));
+                            self._audit_record(session, st["stmt"], sql_text, "err:" + pe["code"]);
                             let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
                             break;
                         }
+                        self._audit_record(session, st["stmt"], sql_text, "ok");
+                        self._record_stmt_telemetry(false, st["stmt"]);
                         let _sr = srv_send_result(conn, er.unwrap(), true);
                     }
                     si = si + 1;
                 }
+                self._update_session_state(pid, "idle", "");
                 let _rz = proto.wr_send_ready(conn, session.tx_status_byte());
                 continue;
             }
@@ -455,26 +651,42 @@ public class PgServer {
                 let sm = pm["stmt"];
                 let params = pm["params"];
                 session.cancel_flag().store(0);
-                // Use 0-planner FastPath if valid & schema unchanged!
+                self._update_session_state(pid, "active", sm["sql"]);
+                // Use 0-planner FastPath only when valid, schema unchanged, and RLS is NOT enabled!
                 let fplan = sm["fastpath"];
-                if fplan != null and sm["schema_ver"] == self._catalog.schema_version() and not session.in_tx() {
+                if fplan != null and sm["schema_ver"] == self._catalog.schema_version() and not session.in_tx() and not fplan["table"].rls_enabled() {
+                    let fop = fplan["op"];
+                    if session.role() == "ys_readonly" and fop != fp.FP_PK_SELECT {
+                        self._update_session_state(pid, "idle", "");
+                        let _e = proto.wr_send_error(conn, "42501", "insufficient_privilege: role 'ys_readonly' cannot mutate data");
+                        sync_skip = true;
+                        continue;
+                    }
                     let fr = fp.execute_fastpath(fplan, params, platform.mono_ms());
+                    self._update_session_state(pid, "idle", "");
                     if fr.is_err() {
                         let pe = sqlerr.parse_sql_err(string(fr.unwrap_err()));
                         let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
                         sync_skip = true;
                         continue;
                     }
+                    let stmt_k = "select";
+                    if fop == fp.FP_PK_INSERT or fop == fp.FP_PK_UPSERT { stmt_k = "insert"; }
+                    else if fop == fp.FP_PK_UPDATE or fop == fp.FP_PK_COUNTER { stmt_k = "update"; }
+                    else if fop == fp.FP_PK_DELETE { stmt_k = "delete"; }
+                    self._record_stmt_telemetry(true, stmt_k);
                     let _sr = srv_send_result(conn, fr.unwrap(), true);
                 } else {
                     let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
                     let er = exec_mod.execute_stmt(sm["ast"], params, self._catalog, self._planner, session, b);
+                    self._update_session_state(pid, "idle", "");
                     if er.is_err() {
                         let pe = sqlerr.parse_sql_err(string(er.unwrap_err()));
                         let _e = proto.wr_send_error(conn, pe["code"], pe["message"]);
                         sync_skip = true;
                         continue;
                     }
+                    self._record_stmt_telemetry(false, sm["ast"]["stmt"]);
                     let _sr = srv_send_result(conn, er.unwrap(), true);
                 }
                 continue;
@@ -487,6 +699,7 @@ public class PgServer {
         }
 
         self._unregister_session(pid);
+        self._catalog.rbac().release_conn(startup_user);
         let _cl = platform.tcp_close(conn);
     }
 
@@ -504,6 +717,9 @@ public class PgServer {
     public fn serve_forever(self) {
         while self._running.load() == 1 {
             let cr = platform.tcp_accept_timeout(self._listener, 250);
+            if cr == null {
+                continue;
+            }
             if cr.is_err() {
                 continue;
             }

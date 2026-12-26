@@ -1,0 +1,298 @@
+// src/auth/scram.matrix
+// RFC 5802 / 7677 SCRAM-SHA-256 authentication (verifier-only storage)
+// plus 256-bit hashed service enrollment keys.
+// Uses IoBuf byte ops for XOR so BUG-002 (bytes[i] typing) is avoided.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+public let SCRAM_DEFAULT_ITERS = 4096;
+
+fn sc_bytes_xor32(a, b) {
+    let ba = platform.alloc_iobuf(32);
+    let bb = platform.alloc_iobuf(32);
+    let out = platform.alloc_iobuf(32);
+    ba.copy_from(a, 0, 0, 32);
+    bb.copy_from(b, 0, 0, 32);
+    let i = 0;
+    while i < 32 {
+        out.set(i, ba.get(i) ^ bb.get(i));
+        i = i + 1;
+    }
+    return out.slice(0, 32).to_bytes();
+}
+
+fn sc_parse_kv(msg: string) {
+    let out = map();
+    let parts = msg.split(",");
+    let i = 0;
+    while i < len(parts) {
+        let p = parts[i];
+        let eq = p.index_of("=");
+        if eq > 0 {
+            let k = p.slice(0, eq);
+            let v = p.slice(eq + 1, len(p));
+            out.set(k, v);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sc_strip_gs2(client_first: string) -> string {
+    // Format: n,,n=user,r=nonce  (or y,,... or p=...,,...)
+    let c1 = client_first.index_of(",");
+    if c1 < 0 { return ""; }
+    let after1 = client_first.slice(c1 + 1, len(client_first));
+    let c2 = after1.index_of(",");
+    if c2 < 0 { return ""; }
+    return after1.slice(c2 + 1, len(after1));
+}
+
+public fn scram_make_verifier(password: string, iterations: int) {
+    let iters = iterations;
+    if iters < 1 { iters = SCRAM_DEFAULT_ITERS; }
+    let sr = platform.csprng_bytes(16);
+    if sr.is_err() {
+        return sr;
+    }
+    let salt = sr.unwrap();
+    let salted_hex = pbkdf2_sha256(password, salt, iters);
+    let salted = bytes().from_hex(salted_hex);
+    let client_key = hmac_sha256_bytes(salted, bytes("Client Key"));
+    let stored_key = sha256_bytes(client_key);
+    let server_key = hmac_sha256_bytes(salted, bytes("Server Key"));
+    let verifier = "SCRAM-SHA-256$" + string(iters) + ":" + salt.to_base64() + "$" + stored_key.to_base64() + ":" + server_key.to_base64();
+    return ok(verifier);
+}
+
+public fn scram_parse_verifier(verifier: string) {
+    let s = verifier.trim();
+    if not s.starts_with("SCRAM-SHA-256$") {
+        return err("invalid SCRAM-SHA-256 verifier prefix");
+    }
+    let rest = s.slice(14, len(s));
+    let d_idx = rest.index_of("$");
+    if d_idx <= 0 { return err("malformed SCRAM verifier (missing $)"); }
+    let p1 = rest.slice(0, d_idx);
+    let p2 = rest.slice(d_idx + 1, len(rest));
+    let c1 = p1.index_of(":");
+    if c1 <= 0 { return err("malformed SCRAM verifier (missing salt)"); }
+    let c2 = p2.index_of(":");
+    if c2 <= 0 { return err("malformed SCRAM verifier (missing server key)"); }
+    let iters = int(p1.slice(0, c1));
+    let salt_b64 = p1.slice(c1 + 1, len(p1));
+    let stored_b64 = p2.slice(0, c2);
+    let server_b64 = p2.slice(c2 + 1, len(p2));
+    return ok(map(
+        "iters", iters,
+        "salt_b64", salt_b64,
+        "stored_key", bytes().from_base64(stored_b64),
+        "server_key", bytes().from_base64(server_b64)
+    ));
+}
+
+public class ScramServer {
+    private let _client_first_bare: string;
+    private let _server_first: string;
+    private let _nonce: string;
+    private let _stored_key;
+    private let _server_key;
+    private let _step1_done: bool;
+
+    fn new() {
+        self._client_first_bare = "";
+        self._server_first = "";
+        self._nonce = "";
+        self._stored_key = null;
+        self._server_key = null;
+        self._step1_done = false;
+    }
+
+    public fn step1_client_first(self, client_first: string, verifier: string) {
+        let vr = scram_parse_verifier(verifier);
+        if vr.is_err() {
+            return err(sqlerr.sql_err("28P01", "invalid server SCRAM verifier"));
+        }
+        let v = vr.unwrap();
+        let bare = sc_strip_gs2(client_first);
+        if bare == "" {
+            return err(sqlerr.sql_err("08P01", "malformed SCRAM client-first message"));
+        }
+        let kv = sc_parse_kv(bare);
+        if not kv.has("r") or kv["r"] == "" {
+            return err(sqlerr.sql_err("08P01", "SCRAM client-first missing nonce"));
+        }
+        let nr = platform.csprng_bytes(18);
+        if nr.is_err() { return nr; }
+        let full_nonce = kv["r"] + nr.unwrap().to_base64();
+        let s_first = "r=" + full_nonce + ",s=" + v["salt_b64"] + ",i=" + string(v["iters"]);
+
+        self._client_first_bare = bare;
+        self._server_first = s_first;
+        self._nonce = full_nonce;
+        self._stored_key = v["stored_key"];
+        self._server_key = v["server_key"];
+        self._step1_done = true;
+        return ok(s_first);
+    }
+
+    public fn step2_client_final(self, client_final: string) {
+        if not self._step1_done {
+            return err(sqlerr.sql_err("08P01", "SCRAM step2 called before step1"));
+        }
+        let p_idx = client_final.index_of(",p=");
+        if p_idx <= 0 {
+            return err(sqlerr.sql_err("08P01", "SCRAM client-final missing proof"));
+        }
+        let cf_without_proof = client_final.slice(0, p_idx);
+        let proof_b64 = client_final.slice(p_idx + 3, len(client_final));
+        let kv = sc_parse_kv(cf_without_proof);
+        if not kv.has("r") or not platform.constant_time_eq(bytes(kv["r"]), bytes(self._nonce)) {
+            return err(sqlerr.sql_err("28P01", "SCRAM-SHA-256 authentication failed (nonce mismatch)"));
+        }
+        let client_proof = bytes().from_base64(proof_b64);
+        if len(client_proof) != 32 {
+            return err(sqlerr.sql_err("28P01", "SCRAM-SHA-256 authentication failed (bad proof length)"));
+        }
+        let auth_msg = self._client_first_bare + "," + self._server_first + "," + cf_without_proof;
+        let client_sig = hmac_sha256_bytes(self._stored_key, bytes(auth_msg));
+        let client_key = sc_bytes_xor32(client_proof, client_sig);
+        let recovered_stored = sha256_bytes(client_key);
+        if not platform.constant_time_eq(recovered_stored, self._stored_key) {
+            return err(sqlerr.sql_err("28P01", "SCRAM-SHA-256 authentication failed"));
+        }
+        let server_sig = hmac_sha256_bytes(self._server_key, bytes(auth_msg));
+        return ok("v=" + server_sig.to_base64());
+    }
+}
+
+public fn scram_server_new() {
+    return ScramServer();
+}
+
+// Client-side helpers (for tests & internal tooling).
+public fn scram_client_first(username: string, cnonce_b64: string) -> string {
+    return "n,,n=" + username + ",r=" + cnonce_b64;
+}
+
+public fn scram_client_final(client_first: string, server_first: string, password: string) {
+    let bare = sc_strip_gs2(client_first);
+    let skv = sc_parse_kv(server_first);
+    if not skv.has("r") or not skv.has("s") or not skv.has("i") {
+        return err("malformed server-first message");
+    }
+    let salt = bytes().from_base64(skv["s"]);
+    let iters = int(skv["i"]);
+    let salted = bytes().from_hex(pbkdf2_sha256(password, salt, iters));
+    let client_key = hmac_sha256_bytes(salted, bytes("Client Key"));
+    let stored_key = sha256_bytes(client_key);
+    let server_key = hmac_sha256_bytes(salted, bytes("Server Key"));
+
+    let cf_wo_proof = "c=biws,r=" + skv["r"];
+    let auth_msg = bare + "," + server_first + "," + cf_wo_proof;
+    let client_sig = hmac_sha256_bytes(stored_key, bytes(auth_msg));
+    let proof = sc_bytes_xor32(client_key, client_sig);
+    let server_sig = hmac_sha256_bytes(server_key, bytes(auth_msg));
+    return ok(map(
+        "client_final", cf_wo_proof + ",p=" + proof.to_base64(),
+        "expected_server_sig", "v=" + server_sig.to_base64()
+    ));
+}
+
+public fn scram_verify_server_final(server_final: string, expected: string) -> bool {
+    if len(server_final) != len(expected) {
+        return false;
+    }
+    return platform.constant_time_eq(bytes(server_final), bytes(expected));
+}
+
+// -----------------------------------------------------------------------------
+// 256-bit Hashed Service Enrollment Keys (stores SHA-256 hash only)
+// -----------------------------------------------------------------------------
+
+public class EnrollKeyStore {
+    private let _mu;
+    private let _seq;
+
+    fn new() {
+        self._mu = mutex(map());
+        self._seq = atomic_int(1);
+    }
+
+    public fn issue_key(self, role: string, label: string, ttl_s: int) {
+        let rr = platform.csprng_bytes(32);
+        if rr.is_err() { return rr; }
+        let raw_token = "ysbk_" + rr.unwrap().to_hex();
+        let token_hash = sha256(raw_token);
+        let key_id = "ek_" + string(self._seq.fetch_add(1));
+        let now_s = platform.unix_time_s();
+        let exp_s = 0;
+        if ttl_s > 0 { exp_s = now_s + ttl_s; }
+        let st = self._mu.lock();
+        st.set(key_id, map(
+            "id", key_id,
+            "role", role.lower(),
+            "label", label,
+            "token_hash", token_hash,
+            "created_s", now_s,
+            "expires_s", exp_s,
+            "revoked", false
+        ));
+        self._mu.unlock();
+        // Plaintext token returned ONCE at issuance; only hash is persisted.
+        return ok(map("id", key_id, "token", raw_token, "role", role.lower(), "expires_s", exp_s));
+    }
+
+    public fn verify_key(self, raw_token: string, now_s: int) {
+        let cand_hash = sha256(raw_token);
+        let matched = null;
+        let st = self._mu.lock();
+        for kid in st.keys() {
+            let rec = st[kid];
+            if platform.constant_time_eq(bytes(cand_hash), bytes(rec["token_hash"])) {
+                if not rec["revoked"] and (rec["expires_s"] == 0 or rec["expires_s"] > now_s) {
+                    matched = map("id", rec["id"], "role", rec["role"], "label", rec["label"]);
+                }
+                break;
+            }
+        }
+        self._mu.unlock();
+        if matched == null {
+            return err(sqlerr.sql_err("28P01", "invalid, expired, or revoked enrollment key"));
+        }
+        return ok(matched);
+    }
+
+    public fn revoke_key(self, key_id: string) -> bool {
+        let ok_flag = false;
+        let st = self._mu.lock();
+        if st.has(key_id) {
+            st[key_id].set("revoked", true);
+            ok_flag = true;
+        }
+        self._mu.unlock();
+        return ok_flag;
+    }
+
+    public fn list_keys(self) {
+        let out = [];
+        let st = self._mu.lock();
+        for kid in st.keys() {
+            let r = st[kid];
+            out.push(map(
+                "id", r["id"],
+                "role", r["role"],
+                "label", r["label"],
+                "expires_s", r["expires_s"],
+                "revoked", r["revoked"]
+            ));
+        }
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn enroll_key_store_new() {
+    return EnrollKeyStore();
+}

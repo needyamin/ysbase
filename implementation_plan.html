@@ -629,42 +629,42 @@
     <!-- PHASE 4 -->
     <div class="phase">
       <div class="phase-header">
-        <input type="checkbox" class="phase-cb" id="phase-4" data-phase="4">
+        <input type="checkbox" class="phase-cb" id="phase-4" data-phase="4" checked>
         <label for="phase-4">
           <h3><span class="tag">[P1]</span> Phase 4 — YSBASE Console (Dogfooded Spid3r Web &amp; Desktop Admin UI)</h3>
           <p class="phase-goal">Separate Spid3r HTTP app communicating strictly over <code>pgwire v3</code> — zero backdoor engine access.</p>
         </label>
       </div>
       <ul class="phase-list">
-        <li><input type="checkbox" class="task-cb" id="p4-t1" data-phase="4"><label for="p4-t1"><span class="tag">[P1]</span> Build <code>src/console/main.matrix</code> using Spid3r <code>http.matrix</code>, <code>web.matrix</code>, and <code>db.matrix</code> (bundled zero-CDN static HTML/CSS/JS UI, loopback <code>127.0.0.1:8080</code> default).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-t2" data-phase="4"><label for="p4-t2"><span class="tag">[P1]</span> Implement SQL worksheet with multi-statement execution, history, cancel, <code>EXPLAIN</code> plan + fast-path indicator, paged result grid, and CSV/JSON export.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-t3" data-phase="4"><label for="p4-t3"><span class="tag">[P1]</span> Implement schema browser &amp; structure/data editors (tables, durability mode, TTL policy, indexes, constraints, PK-guarded row editing showing generated SQL before apply).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-t4" data-phase="4"><label for="p4-t4"><span class="tag">[P1]</span> Implement live status view: active sessions, shard memory vs cap, WAL/checkpoint stats, 16 KiB page-cache hit rate, Bloom filter skip rate, and replication lag.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-t5" data-phase="4"><label for="p4-t5"><span class="tag">[P1]</span> Harden console auth: per-user mapping to YSBASE roles (never owner), <code>HttpOnly; SameSite=Strict</code> cookies, CSRF tokens, strict CSP, login rate limit/lockout, and explicit TLS flag for non-loopback binds.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-t6" data-phase="4"><label for="p4-t6"><span class="tag">[P2]</span> Add optional native desktop wrapper mode via <code>spid3r gui src/console/main.matrix</code> (single-file bundle via <code>spid3r-gui</code>).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p4-g1" data-phase="4"><label for="p4-g1"><span class="tag">[GATE]</span> Full create/index/insert/query/edit/drop workflow passes through browser &amp; <code>pgwire</code>; unauthenticated, CSRF-less, and cross-role requests fail closed with zero bypasses.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t1" data-phase="4" checked><label for="p4-t1"><span class="tag">[P1]</span> Build <code>src/console/main.matrix</code> using Spid3r <code>http.matrix</code>, <code>web.matrix</code>, and <code>db.matrix</code> (bundled zero-CDN static HTML/CSS/JS UI, loopback <code>127.0.0.1:8080</code> default).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t2" data-phase="4" checked><label for="p4-t2"><span class="tag">[P1]</span> Implement SQL worksheet with multi-statement execution, history, cancel, <code>EXPLAIN</code> plan + fast-path indicator, paged result grid, and CSV/JSON export.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t3" data-phase="4" checked><label for="p4-t3"><span class="tag">[P1]</span> Implement schema browser &amp; structure/data editors (tables, durability mode, TTL policy, indexes, constraints, PK-guarded row editing showing generated SQL before apply).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t4" data-phase="4" checked><label for="p4-t4"><span class="tag">[P1]</span> Implement live status view: active sessions, shard memory vs cap, WAL/checkpoint stats, 16 KiB page-cache hit rate, Bloom filter skip rate, and replication lag.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t5" data-phase="4" checked><label for="p4-t5"><span class="tag">[P1]</span> Harden console auth: per-user mapping to YSBASE roles (never owner), <code>HttpOnly; SameSite=Strict</code> cookies, CSRF tokens, strict CSP, login rate limit/lockout, and explicit TLS flag for non-loopback binds.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-t6" data-phase="4" checked><label for="p4-t6"><span class="tag">[P2]</span> Add optional native desktop wrapper mode via <code>spid3r gui src/console/main.matrix</code> (single-file bundle via <code>spid3r-gui</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p4-g1" data-phase="4" checked><label for="p4-g1"><span class="tag">[GATE]</span> Full create/index/insert/query/edit/drop workflow passes through browser &amp; <code>pgwire</code>; unauthenticated, CSRF-less, and cross-role requests fail closed with zero bypasses.</label></li>
       </ul>
     </div>
 
     <!-- PHASE 5 -->
     <div class="phase">
       <div class="phase-header">
-        <input type="checkbox" class="phase-cb" id="phase-5" data-phase="5">
+        <input type="checkbox" class="phase-cb" id="phase-5" data-phase="5" checked>
         <label for="phase-5">
           <h3><span class="tag">[P1]</span> Phase 5 — Enterprise Security, Multi-Tenant RLS, Encryption &amp; Audit Chain</h3>
           <p class="phase-goal">Enforce identity, least privilege, data protection, and tamper-evident evidence inside the engine and console.</p>
         </label>
       </div>
       <ul class="phase-list">
-        <li><input type="checkbox" class="task-cb" id="p5-t1" data-phase="5"><label for="p5-t1"><span class="tag">[P1]</span> Enforce TLS 1.3 transport in <code>src/auth/tls.matrix</code> (reject plaintext connections unless explicitly configured for loopback dev).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t2" data-phase="5"><label for="p5-t2"><span class="tag">[P1]</span> Implement <code>SCRAM-SHA-256</code> (RFC 5802 / 7677 verifier-only storage) plus 256-bit hashed service enrollment keys and per-role connection caps.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t3" data-phase="5"><label for="p5-t3"><span class="tag">[P1]</span> Implement RBAC roles, default-deny <code>PUBLIC</code> schema/database privileges, <code>NOLOGIN</code> owner roles, and schema/table/column privilege enforcement at plan time.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t4" data-phase="5"><label for="p5-t4"><span class="tag">[P1]</span> Implement planner-injected <code>ENABLE/FORCE ROW LEVEL SECURITY</code> (including views, subqueries, and <code>WITH CHECK</code>) using transaction-scoped <code>SET LOCAL app.tenant_id</code> (missing value denies all rows).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t5" data-phase="5"><label for="p5-t5"><span class="tag">[P1]</span> Implement <code>src/crypto/</code>: optional AES-256-GCM per-page/WAL encryption with <code>key_version</code> header, online background key rotation, master-key file permissions (mode <code>0600</code>), and client SDK envelope field-encryption + HMAC blind-index + crypto-shredding helpers.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t6" data-phase="5"><label for="p5-t6"><span class="tag">[P1]</span> Implement <code>src/audit/</code>: append-only SHA-256 hash-chained audit segments recording statement fingerprints (never parameter/row values), role, tenant, and request ID, sealed with Ed25519-signed Merkle checkpoints.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-t7" data-phase="5"><label for="p5-t7"><span class="tag">[P1]</span> Wire console Roles, Grants, RLS policy editor + tenant-isolation tester, and Audit Chain checkpoint verifier UI.</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-g1" data-phase="5"><label for="p5-g1"><span class="tag">[GATE]</span> Automated cross-tenant RLS test suite proves zero cross-tenant leakage across <code>SELECT</code>, <code>FastPath</code>, <code>JOIN</code>, views, subqueries, <code>UPDATE</code>, and <code>DELETE</code> (including missing <code>app.tenant_id</code>).</label></li>
-        <li><input type="checkbox" class="task-cb" id="p5-g2" data-phase="5"><label for="p5-g2"><span class="tag">[GATE]</span> Audit tamper test (modifying 1 byte in an older segment) fails Ed25519 Merkle checkpoint verification; live key rotation runs under write load with zero plaintext spills or client errors.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t1" data-phase="5" checked><label for="p5-t1"><span class="tag">[P1]</span> Enforce TLS 1.3 transport in <code>src/auth/tls.matrix</code> (reject plaintext connections unless explicitly configured for loopback dev).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t2" data-phase="5" checked><label for="p5-t2"><span class="tag">[P1]</span> Implement <code>SCRAM-SHA-256</code> (RFC 5802 / 7677 verifier-only storage) plus 256-bit hashed service enrollment keys and per-role connection caps.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t3" data-phase="5" checked><label for="p5-t3"><span class="tag">[P1]</span> Implement RBAC roles, default-deny <code>PUBLIC</code> schema/database privileges, <code>NOLOGIN</code> owner roles, and schema/table/column privilege enforcement at plan time.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t4" data-phase="5" checked><label for="p5-t4"><span class="tag">[P1]</span> Implement planner-injected <code>ENABLE/FORCE ROW LEVEL SECURITY</code> (including views, subqueries, and <code>WITH CHECK</code>) using transaction-scoped <code>SET LOCAL app.tenant_id</code> (missing value denies all rows).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t5" data-phase="5" checked><label for="p5-t5"><span class="tag">[P1]</span> Implement <code>src/crypto/</code>: optional AES-256-GCM per-page/WAL encryption with <code>key_version</code> header, online background key rotation, master-key file permissions (mode <code>0600</code>), and client SDK envelope field-encryption + HMAC blind-index + crypto-shredding helpers.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t6" data-phase="5" checked><label for="p5-t6"><span class="tag">[P1]</span> Implement <code>src/audit/</code>: append-only SHA-256 hash-chained audit segments recording statement fingerprints (never parameter/row values), role, tenant, and request ID, sealed with Ed25519-signed Merkle checkpoints.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-t7" data-phase="5" checked><label for="p5-t7"><span class="tag">[P1]</span> Wire console Roles, Grants, RLS policy editor + tenant-isolation tester, and Audit Chain checkpoint verifier UI.</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-g1" data-phase="5" checked><label for="p5-g1"><span class="tag">[GATE]</span> Automated cross-tenant RLS test suite proves zero cross-tenant leakage across <code>SELECT</code>, <code>FastPath</code>, <code>JOIN</code>, views, subqueries, <code>UPDATE</code>, and <code>DELETE</code> (including missing <code>app.tenant_id</code>).</label></li>
+        <li><input type="checkbox" class="task-cb" id="p5-g2" data-phase="5" checked><label for="p5-g2"><span class="tag">[GATE]</span> Audit tamper test (modifying 1 byte in an older segment) fails Ed25519 Merkle checkpoint verification; live key rotation runs under write load with zero plaintext spills or client errors.</label></li>
       </ul>
     </div>
 

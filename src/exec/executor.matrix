@@ -11,15 +11,20 @@ import "fastpath/compiler" as fp;
 public class Session {
     private let _pid: int;
     private let _secret: int;
+    private let _user: string;
+    private let _role: string;
     private let _in_tx: bool;
     private let _tx_iso: string;
     private let _undo;
     private let _vars;
+    private let _tx_vars;
     private let _cancel_flag;
 
     fn new(pid: int, secret: int) {
         self._pid = pid;
         self._secret = secret;
+        self._user = "ysbase";
+        self._role = "ysbase";
         self._in_tx = false;
         self._tx_iso = "READ COMMITTED";
         self._undo = [];
@@ -33,11 +38,16 @@ public class Session {
             "DateStyle", "ISO, MDY",
             "integer_datetimes", "on"
         );
+        self._tx_vars = map();
         self._cancel_flag = atomic_int(0);
     }
 
     public fn pid(self) -> int { return self._pid; }
     public fn secret(self) -> int { return self._secret; }
+    public fn user(self) -> string { return self._user; }
+    public fn set_user(self, u: string) { self._user = u; }
+    public fn role(self) -> string { return self._role; }
+    public fn set_role(self, r: string) { self._role = r; }
     public fn in_tx(self) -> bool { return self._in_tx; }
     public fn set_in_tx(self, v: bool) { self._in_tx = v; }
     public fn tx_iso(self) -> string { return self._tx_iso; }
@@ -47,10 +57,27 @@ public class Session {
     public fn push_undo(self, rec) { self._undo.push(rec); }
     public fn cancel_flag(self) { return self._cancel_flag; }
     public fn set_var(self, k: string, v: string) { self._vars.set(k.lower(), v); }
+    public fn set_tx_var(self, k: string, v: string) { self._tx_vars.set(k.lower(), v); }
+    public fn clear_tx_vars(self) { self._tx_vars = map(); }
     public fn get_var(self, k: string) -> string {
         let lk = k.lower();
+        if self._tx_vars.has(lk) { return string(self._tx_vars[lk]); }
         if self._vars.has(lk) { return string(self._vars[lk]); }
         return "";
+    }
+    public fn get_setting_or_null(self, k: string) {
+        let lk = k.lower();
+        if self._tx_vars.has(lk) {
+            let tv = string(self._tx_vars[lk]);
+            if tv == "" { return null; }
+            return tv;
+        }
+        if self._vars.has(lk) {
+            let sv = string(self._vars[lk]);
+            if sv == "" { return null; }
+            return sv;
+        }
+        return null;
     }
     public fn stmt_timeout_ms(self) -> int {
         try { return int(self.get_var("statement_timeout")); } catch (e) { let _e = e; return 30000; }
@@ -157,7 +184,40 @@ fn ex_eval_func(name: string, vals, params, catalog, planner, session, budget, c
     if name == "version" { return ok("PostgreSQL 16.0 (YSBASE 0.1.0)"); }
     if name == "current_database" { return ok("ysbase"); }
     if name == "current_schema" { return ok("public"); }
-    if name == "current_user" { return ok("ysbase"); }
+    if name == "current_user" { return ok(session.user()); }
+    if name == "current_setting" and len(vals) >= 1 {
+        let sname = string(vals[0]);
+        let missing_ok = false;
+        if len(vals) >= 2 and vals[1] == true { missing_ok = true; }
+        let sval = session.get_setting_or_null(sname);
+        if sval == null {
+            if missing_ok { return ok(null); }
+            return ok(null);
+        }
+        return ok(sval);
+    }
+    if name == "ys_audit_seal" {
+        let r = session.role();
+        if r != "ysbase" and r != "ys_admin" and r != "" {
+            return err(sqlerr.sql_err("42501", "insufficient_privilege: role '" + r + "' cannot seal audit checkpoints"));
+        }
+        let au = catalog.audit();
+        if au == null {
+            return ok(false);
+        }
+        let sr = au.seal_checkpoint();
+        if sr.is_err() { return sr; }
+        return ok(sr.unwrap() != null);
+    }
+    if name == "pg_backend_pid" { return ok(session.pid()); }
+    if name == "pg_cancel_backend" and len(vals) == 1 {
+        let r = session.role();
+        if r == "ys_readonly" or r == "ys_editor" {
+            return err(sqlerr.sql_err("42501", "insufficient_privilege: role '" + r + "' cannot cancel backends"));
+        }
+        let target_pid = int(vals[0]);
+        return ok(catalog.cancel_session_pid(target_pid));
+    }
     if name == "lower" and len(vals) == 1 {
         if vals[0] == null { return ok(null); }
         return ok(string(vals[0]).lower());
@@ -525,6 +585,99 @@ fn ex_merge_envs(left_env, right_env) {
     return out;
 }
 
+fn ex_rls_applies(tbl, session, catalog) -> bool {
+    if not tbl.rls_enabled() {
+        return false;
+    }
+    if tbl.rls_forced() {
+        return true;
+    }
+    let role_info = catalog.rbac().get_role(session.role());
+    if role_info != null and (role_info["is_owner"] or role_info["is_superuser"]) {
+        return false;
+    }
+    return true;
+}
+
+fn ex_policy_matches(pol, cmd: string, role: string) -> bool {
+    let pcmd = string(pol["cmd"]).upper();
+    if pcmd != "ALL" and pcmd != cmd {
+        return false;
+    }
+    let prole = string(pol["role"]).lower();
+    if prole == "public" or prole == role.lower() {
+        return true;
+    }
+    return false;
+}
+
+fn ex_eval_rls_expr(tbl, row, cmd: string, use_check: bool, params, catalog, planner, session, budget, ctes) {
+    if not ex_rls_applies(tbl, session, catalog) {
+        return ok(true);
+    }
+    let pols = tbl.policies();
+    let env = ex_make_env_from_row(tbl.name(), tbl.cols(), row);
+    let matched_any = false;
+    let allowed = false;
+    let i = 0;
+    while i < len(pols) {
+        let p = pols[i];
+        if ex_policy_matches(p, cmd, session.role()) {
+            matched_any = true;
+            let expr = p["using_expr"];
+            if use_check {
+                expr = p["check_expr"];
+                if expr == null { expr = p["using_expr"]; }
+            }
+            if expr != null {
+                let er = ex_eval_expr(expr, env, params, catalog, planner, session, budget, ctes);
+                if er.is_err() { return er; }
+                if er.unwrap() == true {
+                    allowed = true;
+                    break;
+                }
+            } else {
+                // Policy with explicit NULL expression denies (default-deny).
+            }
+        }
+        i = i + 1;
+    }
+    if not matched_any {
+        return ok(false);
+    }
+    return ok(allowed);
+}
+
+fn ex_collect_stmt_cols(stmt, tbl) {
+    let out = [];
+    let tcols = tbl.cols();
+    let sk = stmt["stmt"];
+    if sk == "select" {
+        let projs = stmt["projections"];
+        let i = 0;
+        while i < len(projs) {
+            let pe = projs[i]["expr"];
+            if pe["node"] == "star" {
+                let c = 0;
+                while c < len(tcols) { out.push(tcols[c]["name"]); c = c + 1; }
+                return out;
+            }
+            if pe["node"] == "col" {
+                out.push(pe["name"]);
+            }
+            i = i + 1;
+        }
+    } else if sk == "update" {
+        let sets = stmt["sets"];
+        let i = 0;
+        while i < len(sets) {
+            out.push(sets[i]["col"]);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
 fn ex_load_source(src_schema: string, src_table: string, alias: string, params, catalog, planner, session, budget, ctes) {
     let use_alias = alias;
     if use_alias == "" { use_alias = src_table; }
@@ -549,18 +702,28 @@ fn ex_load_source(src_schema: string, src_table: string, alias: string, params, 
         let vm = vr.unwrap();
         return ok(map("cols", vm["cols"], "rows", vm["rows"], "alias", use_alias));
     }
-    // 4. User TableStore
+    // 4. User TableStore (with plan-time RBAC check & RLS USING injection)
     let tbl = catalog.get_table(src_table);
     if tbl == null {
         return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + src_table + "' does not exist"));
     }
     let now_ms = platform.mono_ms();
+    let rls_on = ex_rls_applies(tbl, session, catalog);
     let rows = [];
     let rc = tbl.row_capacity();
     let s = 0;
     while s < rc {
         if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
-            rows.push(tbl.row_at(s));
+            let r = tbl.row_at(s);
+            if rls_on {
+                let rr = ex_eval_rls_expr(tbl, r, "SELECT", false, params, catalog, planner, session, budget, ctes);
+                if rr.is_err() { return rr; }
+                if rr.unwrap() == true {
+                    rows.push(r);
+                }
+            } else {
+                rows.push(r);
+            }
         }
         if (s & 63) == 63 {
             let br = budget.check_batch(len(rows), len(rows) * 128);
@@ -700,9 +863,18 @@ fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) 
                         }
                         let slot = tbl.pk_lookup_slot(int(vr.unwrap()), platform.mono_ms());
                         if slot >= 0 {
-                            let use_al = fr["alias"];
-                            if use_al == "" { use_al = fr["table"]; }
-                            envs.push(ex_make_env_from_row(use_al, src_cols, tbl.row_at(slot)));
+                            let hit_r = tbl.row_at(slot);
+                            let rls_ok = true;
+                            if ex_rls_applies(tbl, session, catalog) {
+                                let rr = ex_eval_rls_expr(tbl, hit_r, "SELECT", false, params, catalog, planner, session, budget, ctes);
+                                if rr.is_err() { return rr; }
+                                rls_ok = (rr.unwrap() == true);
+                            }
+                            if rls_ok {
+                                let use_al = fr["alias"];
+                                if use_al == "" { use_al = fr["table"]; }
+                                envs.push(ex_make_env_from_row(use_al, src_cols, hit_r));
+                            }
                         }
                         pk_hit_done = true;
                     }
@@ -1108,12 +1280,159 @@ fn ex_build_returning(ret_items, tbl, row, params, catalog, planner, session, bu
     return ok(map("cols", out_cols, "vals", out_vals));
 }
 
+fn ex_check_role_perm(session, stmt_kind: string, stmt) {
+    let role = session.role();
+    if role == "ysbase" or role == "" {
+        return ok(true);
+    }
+    if stmt_kind == "set" {
+        let vn = string(stmt["name"]).lower();
+        if vn == "role" or vn == "session_authorization" or vn == "is_superuser" {
+            return err(sqlerr.sql_err("42501", "insufficient_privilege: role '" + role + "' cannot change " + vn));
+        }
+        return ok(true);
+    }
+    if role == "ys_readonly" {
+        if stmt_kind == "select" or stmt_kind == "union" or stmt_kind == "explain" or stmt_kind == "show" or stmt_kind == "begin" or stmt_kind == "commit" or stmt_kind == "rollback" or stmt_kind == "copy_out" {
+            return ok(true);
+        }
+        return err(sqlerr.sql_err("42501", "insufficient_privilege: role 'ys_readonly' cannot execute " + stmt_kind));
+    }
+    if role == "ys_editor" {
+        if stmt_kind == "create_table" or stmt_kind == "drop_table" or stmt_kind == "alter_table" or stmt_kind == "create_index" or stmt_kind == "drop_index" or stmt_kind == "create_view" or stmt_kind == "drop_view" {
+            return err(sqlerr.sql_err("42501", "insufficient_privilege: role 'ys_editor' cannot execute " + stmt_kind));
+        }
+        return ok(true);
+    }
+    if role == "ys_admin" {
+        return ok(true);
+    }
+    // Custom roles: reject admin/DDL ops unless explicitly allowed; table/column
+    // privileges are enforced at plan time via catalog.rbac().
+    if stmt_kind == "create_role" or stmt_kind == "alter_role" or stmt_kind == "drop_role" or stmt_kind == "grant" or stmt_kind == "revoke" or stmt_kind == "create_policy" or stmt_kind == "drop_policy" {
+        return err(sqlerr.sql_err("42501", "insufficient_privilege: role '" + role + "' cannot execute " + stmt_kind));
+    }
+    return ok(true);
+}
+
+fn ex_check_table_rbac(stmt, catalog, session) {
+    let role = session.role();
+    if role == "" or role == "ysbase" or role == "ys_admin" {
+        return ok(true);
+    }
+    let sk = stmt["stmt"];
+    if sk == "select" {
+        let fr = stmt["from"];
+        if fr != null and fr["kind"] == "table" and fr["schema"] == "" {
+            let tname = fr["table"];
+            let tbl = catalog.get_table(tname);
+            if tbl != null {
+                let cols = ex_collect_stmt_cols(stmt, tbl);
+                return catalog.rbac().check_columns_priv(role, tname, "SELECT", cols);
+            }
+        }
+    } else if sk == "insert" {
+        return catalog.rbac().check_table_priv(role, stmt["table"], "INSERT");
+    } else if sk == "update" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl != null {
+            let cols = ex_collect_stmt_cols(stmt, tbl);
+            return catalog.rbac().check_columns_priv(role, stmt["table"], "UPDATE", cols);
+        }
+        return catalog.rbac().check_table_priv(role, stmt["table"], "UPDATE");
+    } else if sk == "delete" {
+        return catalog.rbac().check_table_priv(role, stmt["table"], "DELETE");
+    } else if sk == "create_table" or sk == "drop_table" or sk == "alter_table" or sk == "create_index" or sk == "drop_index" or sk == "create_view" or sk == "drop_view" {
+        return catalog.rbac().check_schema_priv(role, "public", "CREATE");
+    }
+    return ok(true);
+}
+
 public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
     if stmt == null {
         return ok(map("cols", [], "rows", [], "tag", "", "fastpath", false));
     }
     let sk = stmt["stmt"];
+    let rp = ex_check_role_perm(session, sk, stmt);
+    if rp.is_err() { return rp; }
+    let rbp = ex_check_table_rbac(stmt, catalog, session);
+    if rbp.is_err() { return rbp; }
     let now_ms = platform.mono_ms();
+
+    if sk == "create_role" {
+        let cr = catalog.rbac().create_role(stmt["role"], stmt["can_login"], stmt["password"], stmt["conn_limit"]);
+        if cr.is_err() { return cr; }
+        return ok(map("cols", [], "rows", [], "tag", "CREATE ROLE", "fastpath", false));
+    }
+    if sk == "alter_role" {
+        let ar = catalog.rbac().alter_role(stmt["role"], stmt["has_login"], stmt["can_login"], stmt["password"], stmt["has_limit"], stmt["conn_limit"]);
+        if ar.is_err() { return ar; }
+        return ok(map("cols", [], "rows", [], "tag", "ALTER ROLE", "fastpath", false));
+    }
+    if sk == "drop_role" {
+        let dr = catalog.rbac().drop_role(stmt["role"], stmt["if_exists"]);
+        if dr.is_err() { return dr; }
+        return ok(map("cols", [], "rows", [], "tag", "DROP ROLE", "fastpath", false));
+    }
+    if sk == "grant" or sk == "revoke" {
+        let is_g = (sk == "grant");
+        let ot = stmt["object_type"];
+        let on = stmt["object_name"];
+        let gr = stmt["grantee"];
+        let rb = catalog.rbac();
+        if ot == "role" {
+            let rr = rb.grant_role(on, gr);
+            if rr.is_err() { return rr; }
+        } else {
+            let privs = stmt["privs"];
+            let pi = 0;
+            while pi < len(privs) {
+                let pe = privs[pi];
+                let pv = pe["priv"];
+                let pcols = pe["cols"];
+                if ot == "schema" {
+                    if is_g { let _r = rb.grant_schema(on, pv, gr); }
+                    else { let _r = rb.revoke_schema(on, pv, gr); }
+                } else if len(pcols) > 0 {
+                    let ci = 0;
+                    while ci < len(pcols) {
+                        if is_g { let _r = rb.grant_column(on, pcols[ci], pv, gr); }
+                        else { let _r = rb.revoke_column(on, pcols[ci], pv, gr); }
+                        ci = ci + 1;
+                    }
+                } else {
+                    if is_g { let _r = rb.grant_table(on, pv, gr); }
+                    else { let _r = rb.revoke_table(on, pv, gr); }
+                }
+                pi = pi + 1;
+            }
+        }
+        let tag = "REVOKE";
+        if is_g { tag = "GRANT"; }
+        return ok(map("cols", [], "rows", [], "tag", tag, "fastpath", false));
+    }
+    if sk == "create_policy" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + stmt["table"] + "' does not exist")); }
+        let pr = tbl.add_policy(map(
+            "name", stmt["policy"],
+            "cmd", stmt["cmd"],
+            "role", stmt["role"],
+            "using_expr", stmt["using_expr"],
+            "check_expr", stmt["check_expr"]
+        ));
+        if pr.is_err() { return pr; }
+        catalog.bump_schema();
+        return ok(map("cols", [], "rows", [], "tag", "CREATE POLICY", "fastpath", false));
+    }
+    if sk == "drop_policy" {
+        let tbl = catalog.get_table(stmt["table"]);
+        if tbl == null { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + stmt["table"] + "' does not exist")); }
+        let pr = tbl.drop_policy(stmt["policy"], stmt["if_exists"]);
+        if pr.is_err() { return pr; }
+        catalog.bump_schema();
+        return ok(map("cols", [], "rows", [], "tag", "DROP POLICY", "fastpath", false));
+    }
 
     if sk == "begin" {
         session.set_in_tx(true);
@@ -1124,6 +1443,7 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
     if sk == "commit" {
         session.set_in_tx(false);
         session.clear_undo();
+        session.clear_tx_vars();
         return ok(map("cols", [], "rows", [], "tag", "COMMIT", "fastpath", false));
     }
     if sk == "rollback" {
@@ -1145,10 +1465,15 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         }
         session.set_in_tx(false);
         session.clear_undo();
+        session.clear_tx_vars();
         return ok(map("cols", [], "rows", [], "tag", "ROLLBACK", "fastpath", false));
     }
     if sk == "set" {
-        session.set_var(stmt["name"], stmt["value"]);
+        if stmt["local"] {
+            session.set_tx_var(stmt["name"], stmt["value"]);
+        } else {
+            session.set_var(stmt["name"], stmt["value"]);
+        }
         return ok(map("cols", [], "rows", [], "tag", "SET", "fastpath", false));
     }
     if sk == "show" {
@@ -1188,6 +1513,15 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
             } else if act == "drop_column" {
                 let dr = tbl.drop_column(stmt["col"]);
                 if dr.is_err() { return dr; }
+            } else if act == "enable_rls" {
+                tbl.set_rls_enabled(true);
+            } else if act == "disable_rls" {
+                tbl.set_rls_enabled(false);
+            } else if act == "force_rls" {
+                tbl.set_rls_enabled(true);
+                tbl.set_rls_forced(true);
+            } else if act == "no_force_rls" {
+                tbl.set_rls_forced(false);
             }
             catalog.bump_schema();
         }
@@ -1270,6 +1604,13 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
             }
 
             let val_res = ex_validate_row(tbl, row, -1, catalog, params, planner, session, budget, now_ms);
+            if val_res.is_ok() and ex_rls_applies(tbl, session, catalog) {
+                let rls_c = ex_eval_rls_expr(tbl, row, "INSERT", true, params, catalog, planner, session, budget, map());
+                if rls_c.is_err() { return rls_c; }
+                if rls_c.unwrap() != true {
+                    return err(sqlerr.sql_err("42501", "new row violates row-level security policy for table '" + tbl.name() + "'"));
+                }
+            }
             if val_res.is_err() {
                 let pe = sqlerr.parse_sql_err(string(val_res.unwrap_err()));
                 if pe["code"] == sqlerr.ERR_UNIQUE and oc != null {
@@ -1351,6 +1692,17 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                     hit = (wr.unwrap() == true);
                 }
                 if hit {
+                    let rls_u_ok = true;
+                    if ex_rls_applies(tbl, session, catalog) {
+                        let ru = ex_eval_rls_expr(tbl, old_r, "UPDATE", false, params, catalog, planner, session, budget, map());
+                        if ru.is_err() { return ru; }
+                        rls_u_ok = (ru.unwrap() == true);
+                    }
+                    if not rls_u_ok {
+                        hit = false;
+                    }
+                }
+                if hit {
                     let new_r = [];
                     let ci = 0;
                     while ci < len(old_r) { new_r.push(old_r[ci]); ci = ci + 1; }
@@ -1369,6 +1721,13 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                     }
                     let vr = ex_validate_row(tbl, new_r, s, catalog, params, planner, session, budget, now_ms);
                     if vr.is_err() { return vr; }
+                    if ex_rls_applies(tbl, session, catalog) {
+                        let rc_chk = ex_eval_rls_expr(tbl, new_r, "UPDATE", true, params, catalog, planner, session, budget, map());
+                        if rc_chk.is_err() { return rc_chk; }
+                        if rc_chk.unwrap() != true {
+                            return err(sqlerr.sql_err("42501", "new row violates row-level security policy for table '" + tbl.name() + "'"));
+                        }
+                    }
                     if session.in_tx() {
                         session.push_undo(map("kind", "update", "table", tbl.name(), "slot", s, "old_row", old_r));
                     }
@@ -1411,7 +1770,15 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
                     hit = (wr.unwrap() == true);
                 }
                 if hit {
-                    to_del.push(s);
+                    let rls_d_ok = true;
+                    if ex_rls_applies(tbl, session, catalog) {
+                        let rd = ex_eval_rls_expr(tbl, r, "DELETE", false, params, catalog, planner, session, budget, map());
+                        if rd.is_err() { return rd; }
+                        rls_d_ok = (rd.unwrap() == true);
+                    }
+                    if rls_d_ok {
+                        to_del.push(s);
+                    }
                 }
             }
             if (s & 63) == 63 {

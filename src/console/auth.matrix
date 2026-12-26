@@ -1,0 +1,373 @@
+// src/console/auth.matrix
+// Authentication, role mapping, session store, CSRF verification, and login
+// rate-limiting/lockout for YSBASE Console.
+//
+// Security invariants:
+//   - Console users NEVER map to database owner/superuser roles.
+//   - Passwords stored as salted SHA-256 hashes, verified via constant_time_eq.
+//   - Session IDs & CSRF tokens are 256-bit CSPRNG values from platform layer.
+//   - Cookies are HttpOnly; SameSite=Strict (and Secure when serving TLS).
+//   - Rolling-window login failure limiter triggers temporary 429 lockout.
+
+import "platform/mod" as platform;
+import "web" as web;
+
+let FORBIDDEN_ROLES = [
+    "owner",
+    "ysbase_owner",
+    "postgres",
+    "superuser",
+    "root",
+    "ysbase"
+];
+
+public fn is_forbidden_owner_role(role: string) -> bool {
+    let lr = role.lower().trim();
+    let i = 0;
+    while i < len(FORBIDDEN_ROLES) {
+        if lr == FORBIDDEN_ROLES[i] {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn hash_password(salt: string, password: string) -> string {
+    return sha256(salt + ":" + password);
+}
+
+public fn is_valid_console_role(role: string) -> bool {
+    let lr = role.lower().trim();
+    if is_forbidden_owner_role(lr) {
+        return false;
+    }
+    return lr == "ys_admin" or lr == "ys_editor" or lr == "ys_readonly";
+}
+
+public fn role_can_dml(role: string) -> bool {
+    let lr = role.lower();
+    return lr == "ys_admin" or lr == "ys_editor";
+}
+
+public fn role_can_ddl(role: string) -> bool {
+    return role.lower() == "ys_admin";
+}
+
+public fn make_session_cookie(sid: string, is_tls: bool, max_age_s: int) -> string {
+    let opts = map(
+        "http_only", true,
+        "same_site", "Strict",
+        "path", "/",
+        "secure", is_tls,
+        "max_age", max_age_s
+    );
+    return web.cookie("ysbase_sid", sid, opts);
+}
+
+public fn make_clear_session_cookie(is_tls: bool) -> string {
+    let opts = map(
+        "http_only", true,
+        "same_site", "Strict",
+        "path", "/",
+        "secure", is_tls,
+        "max_age", 0
+    );
+    return web.cookie("ysbase_sid", "", opts);
+}
+
+public fn csprng_hex(n: int) {
+    let r = platform.csprng_bytes(n);
+    if r.is_err() {
+        return r;
+    }
+    return ok(r.unwrap().to_hex());
+}
+
+public class ConsoleAuth {
+    private let _users;
+    private let _sessions_mu;
+    private let _attempts_mu;
+    private let _session_ttl_ms: int;
+    private let _max_attempts: int;
+    private let _window_ms: int;
+    private let _lockout_ms: int;
+
+    fn new(admin_pass: string, editor_pass: string, analyst_pass: string, max_attempts: int, lockout_ms: int) {
+        let sa_r = csprng_hex(16);
+        if sa_r.is_err() { throw string(sa_r.unwrap_err()); }
+        let se_r = csprng_hex(16);
+        if se_r.is_err() { throw string(se_r.unwrap_err()); }
+        let sr_r = csprng_hex(16);
+        if sr_r.is_err() { throw string(sr_r.unwrap_err()); }
+        let salt_a = sa_r.unwrap();
+        let salt_e = se_r.unwrap();
+        let salt_r = sr_r.unwrap();
+        let users = map();
+        users.set("admin", map(
+            "username", "admin",
+            "role", "ys_admin",
+            "salt", salt_a,
+            "hash", hash_password(salt_a, admin_pass)
+        ));
+        users.set("editor", map(
+            "username", "editor",
+            "role", "ys_editor",
+            "salt", salt_e,
+            "hash", hash_password(salt_e, editor_pass)
+        ));
+        users.set("analyst", map(
+            "username", "analyst",
+            "role", "ys_readonly",
+            "salt", salt_r,
+            "hash", hash_password(salt_r, analyst_pass)
+        ));
+        self._users = users;
+        self._sessions_mu = mutex(map());
+        self._attempts_mu = mutex(map());
+        self._session_ttl_ms = 28800000; // 8 hours
+        let ma = max_attempts;
+        if ma < 1 { ma = 5; }
+        let lo = lockout_ms;
+        if lo < 1000 { lo = 60000; }
+        self._max_attempts = ma;
+        self._window_ms = 60000;
+        self._lockout_ms = lo;
+    }
+
+    public fn _check_lockout(self, key: string, now_ms: int) -> int {
+        let am = self._attempts_mu.lock();
+        let retry_ms = 0;
+        if am.has(key) {
+            let rec = am[key];
+            if rec["locked_until"] > now_ms {
+                retry_ms = rec["locked_until"] - now_ms;
+            }
+        }
+        self._attempts_mu.unlock();
+        return retry_ms;
+    }
+
+    public fn _record_failure(self, key: string, now_ms: int) -> int {
+        let am = self._attempts_mu.lock();
+        let count = 1;
+        let window_start = now_ms;
+        let locked_until = 0;
+        if am.has(key) {
+            let rec = am[key];
+            if now_ms - rec["window_start"] <= self._window_ms {
+                window_start = rec["window_start"];
+                count = rec["count"] + 1;
+            }
+        }
+        if count >= self._max_attempts {
+            locked_until = now_ms + self._lockout_ms;
+        }
+        am.set(key, map("count", count, "window_start", window_start, "locked_until", locked_until));
+        self._attempts_mu.unlock();
+        if locked_until > now_ms {
+            return locked_until - now_ms;
+        }
+        return 0;
+    }
+
+    public fn _clear_failures(self, key: string) {
+        let am = self._attempts_mu.lock();
+        let rebuilt = map();
+        for k in am.keys() {
+            if k != key {
+                rebuilt.set(k, am[k]);
+            }
+        }
+        self._attempts_mu.set(rebuilt);
+        self._attempts_mu.unlock();
+    }
+
+    public fn login(self, username: string, password: string, remote_ip: string) {
+        let uname = username.trim().lower();
+        let now_ms = platform.unix_time_ms();
+        let key = uname + "|" + remote_ip;
+
+        // Explicitly block any attempt to authenticate as a DB owner/superuser role.
+        if is_forbidden_owner_role(uname) {
+            return map("ok", false, "status", 403, "error", "owner/superuser login via console is forbidden");
+        }
+
+        let locked_ms = self._check_lockout(key, now_ms);
+        if locked_ms > 0 {
+            let retry_s = (locked_ms + 999) / 1000;
+            if retry_s < 1 { retry_s = 1; }
+            return map("ok", false, "status", 429, "error", "too many failed attempts; account temporarily locked", "retry_after", retry_s);
+        }
+
+        if not self._users.has(uname) {
+            let lock_now = self._record_failure(key, now_ms);
+            if lock_now > 0 {
+                let retry_s = (lock_now + 999) / 1000;
+                return map("ok", false, "status", 429, "error", "too many failed attempts; account temporarily locked", "retry_after", retry_s);
+            }
+            return map("ok", false, "status", 401, "error", "invalid username or password");
+        }
+
+        let u = self._users[uname];
+        let cand_hash = hash_password(u["salt"], password);
+        if not platform.constant_time_eq(bytes(cand_hash), bytes(u["hash"])) {
+            let lock_now = self._record_failure(key, now_ms);
+            if lock_now > 0 {
+                let retry_s = (lock_now + 999) / 1000;
+                return map("ok", false, "status", 429, "error", "too many failed attempts; account temporarily locked", "retry_after", retry_s);
+            }
+            return map("ok", false, "status", 401, "error", "invalid username or password");
+        }
+
+        let role = u["role"];
+        if not is_valid_console_role(role) {
+            return map("ok", false, "status", 403, "error", "user role is not permitted for console access");
+        }
+
+        self._clear_failures(key);
+        let sid_r = csprng_hex(32);
+        if sid_r.is_err() {
+            return map("ok", false, "status", 500, "error", "CSPRNG unavailable");
+        }
+        let csrf_r = csprng_hex(32);
+        if csrf_r.is_err() {
+            return map("ok", false, "status", 500, "error", "CSPRNG unavailable");
+        }
+        let sid = sid_r.unwrap();
+        let csrf = csrf_r.unwrap();
+        let sess = map(
+            "sid", sid,
+            "csrf_token", csrf,
+            "username", u["username"],
+            "role", role,
+            "created_ms", now_ms,
+            "expires_ms", now_ms + self._session_ttl_ms,
+            "history", [],
+            "active_pid", 0
+        );
+        let sm = self._sessions_mu.lock();
+        sm.set(sid, sess);
+        self._sessions_mu.unlock();
+        return map("ok", true, "status", 200, "session", sess);
+    }
+
+    public fn get_session(self, req) {
+        let cookies = web.parse_cookies(req);
+        if not cookies.has("ysbase_sid") {
+            return null;
+        }
+        let sid = string(cookies["ysbase_sid"]).trim();
+        if sid == "" {
+            return null;
+        }
+        let now_ms = platform.unix_time_ms();
+        let sm = self._sessions_mu.lock();
+        let found = null;
+        if sm.has(sid) {
+            let s = sm[sid];
+            if s["expires_ms"] > now_ms {
+                found = s;
+            }
+        }
+        self._sessions_mu.unlock();
+        return found;
+    }
+
+    public fn logout(self, sid: string) {
+        if sid == "" { return; }
+        let sm = self._sessions_mu.lock();
+        let rebuilt = map();
+        for k in sm.keys() {
+            if k != sid {
+                rebuilt.set(k, sm[k]);
+            }
+        }
+        self._sessions_mu.set(rebuilt);
+        self._sessions_mu.unlock();
+    }
+
+    public fn verify_csrf(self, req, session) -> bool {
+        if session == null or not req.has("headers") {
+            return false;
+        }
+        let h = req["headers"];
+        let got = "";
+        if h.has("x-csrf-token") {
+            got = string(h["x-csrf-token"]).trim();
+        } else if h.has("X-CSRF-Token") {
+            got = string(h["X-CSRF-Token"]).trim();
+        }
+        if got == "" {
+            return false;
+        }
+        let expected = string(session["csrf_token"]);
+        if len(got) != len(expected) {
+            return false;
+        }
+        return platform.constant_time_eq(bytes(got), bytes(expected));
+    }
+
+    public fn set_active_pid(self, sid: string, pid: int) {
+        let sm = self._sessions_mu.lock();
+        if sm.has(sid) {
+            sm[sid].set("active_pid", pid);
+        }
+        self._sessions_mu.unlock();
+    }
+
+    public fn get_active_pid(self, sid: string) -> int {
+        let pid = 0;
+        let sm = self._sessions_mu.lock();
+        if sm.has(sid) {
+            pid = int(sm[sid]["active_pid"]);
+        }
+        self._sessions_mu.unlock();
+        return pid;
+    }
+
+    public fn append_history(self, sid: string, sql_text: string, status: string, elapsed_ms: int, row_count: int) {
+        let sm = self._sessions_mu.lock();
+        if sm.has(sid) {
+            let hist = sm[sid]["history"];
+            let entry = map(
+                "sql", sql_text,
+                "status", status,
+                "elapsed_ms", elapsed_ms,
+                "row_count", row_count,
+                "ts_ms", platform.unix_time_ms()
+            );
+            hist.push(entry);
+            // Cap history ring to last 100 entries
+            if len(hist) > 100 {
+                let trimmed = [];
+                let i = len(hist) - 100;
+                while i < len(hist) {
+                    trimmed.push(hist[i]);
+                    i = i + 1;
+                }
+                sm[sid].set("history", trimmed);
+            }
+        }
+        self._sessions_mu.unlock();
+    }
+
+    public fn get_history(self, sid: string) {
+        let out = [];
+        let sm = self._sessions_mu.lock();
+        if sm.has(sid) {
+            let hist = sm[sid]["history"];
+            let i = len(hist) - 1;
+            while i >= 0 {
+                out.push(hist[i]);
+                i = i - 1;
+            }
+        }
+        self._sessions_mu.unlock();
+        return out;
+    }
+}
+
+public fn console_auth_new(admin_pass: string, editor_pass: string, analyst_pass: string, max_attempts: int, lockout_ms: int) {
+    return ConsoleAuth(admin_pass, editor_pass, analyst_pass, max_attempts, lockout_ms);
+}

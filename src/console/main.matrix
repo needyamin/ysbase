@@ -1,0 +1,104 @@
+// src/console/main.matrix
+// Standalone YSBASE Console web server entrypoint (Phase 4).
+// Communicates with ysbased strictly over pgwire v3.
+// Defaults to loopback 127.0.0.1:8080; non-loopback binds REQUIRE --tls-cert.
+
+import "console/server" as csrv;
+
+fn print_help() {
+    println("ysbase-console - YSBASE web admin console (Phase 4, pgwire v3 only)");
+    println("");
+    println("USAGE:");
+    println("    ysbase-console [options]");
+    println("");
+    println("OPTIONS:");
+    println("    --listen <host:port>        Bind address (default: 127.0.0.1:8080)");
+    println("    --db <host:port>            ysbased pgwire v3 address (default: 127.0.0.1:5432)");
+    println("    --tls-cert <pkcs12_path>    PKCS#12 cert/key (REQUIRED for non-loopback binds)");
+    println("    --tls-pass <password>       Passphrase for --tls-cert");
+    println("    --admin-pass <password>     Override default admin password");
+    println("    --editor-pass <password>    Override default editor password");
+    println("    --analyst-pass <password>   Override default analyst password");
+    println("    --max-login-attempts <n>    Failed logins before lockout (default: 5)");
+    println("    --lockout-ms <ms>           Lockout duration in ms (default: 60000)");
+    println("    --help                      Show this help message");
+}
+
+fn env_or(name: string, dflt: string) -> string {
+    let v = env(name);
+    if v.is_some() and string(v.unwrap()) != "" {
+        return string(v.unwrap());
+    }
+    return dflt;
+}
+
+fn main() -> int {
+    let argv = args();
+    let listen_addr = "127.0.0.1:8080";
+    let db_addr = "127.0.0.1:5432";
+    let tls_cert = "";
+    let tls_pass = "";
+    let admin_pass = env_or("YSBASE_CONSOLE_ADMIN_PASS", "ysbase-admin-dev");
+    let editor_pass = env_or("YSBASE_CONSOLE_EDITOR_PASS", "ysbase-editor-dev");
+    let analyst_pass = env_or("YSBASE_CONSOLE_ANALYST_PASS", "ysbase-analyst-dev");
+    let max_attempts = 5;
+    let lockout_ms = 60000;
+
+    let i = 0;
+    while i < len(argv) {
+        let a = argv[i];
+        if a == "--help" or a == "-h" {
+            print_help();
+            return 0;
+        } else if a == "--listen" and i + 1 < len(argv) {
+            listen_addr = argv[i + 1]; i = i + 2;
+        } else if a == "--db" and i + 1 < len(argv) {
+            db_addr = argv[i + 1]; i = i + 2;
+        } else if a == "--tls-cert" and i + 1 < len(argv) {
+            tls_cert = argv[i + 1]; i = i + 2;
+        } else if a == "--tls-pass" and i + 1 < len(argv) {
+            tls_pass = argv[i + 1]; i = i + 2;
+        } else if a == "--admin-pass" and i + 1 < len(argv) {
+            admin_pass = argv[i + 1]; i = i + 2;
+        } else if a == "--editor-pass" and i + 1 < len(argv) {
+            editor_pass = argv[i + 1]; i = i + 2;
+        } else if a == "--analyst-pass" and i + 1 < len(argv) {
+            analyst_pass = argv[i + 1]; i = i + 2;
+        } else if a == "--max-login-attempts" and i + 1 < len(argv) {
+            max_attempts = int(argv[i + 1]); i = i + 2;
+        } else if a == "--lockout-ms" and i + 1 < len(argv) {
+            lockout_ms = int(argv[i + 1]); i = i + 2;
+        } else {
+            println("ysbase-console: unknown option '" + a + "'");
+            return 2;
+        }
+    }
+
+    if not csrv.is_loopback_addr(listen_addr) and tls_cert == "" {
+        println("ysbase-console: non-loopback bind '" + listen_addr + "' requires --tls-cert <pkcs12_path>");
+        return 2;
+    }
+
+    let br = csrv.bind_console_server(map(
+        "listen_addr", listen_addr,
+        "db_addr", db_addr,
+        "tls_cert", tls_cert,
+        "tls_pass", tls_pass,
+        "admin_pass", admin_pass,
+        "editor_pass", editor_pass,
+        "analyst_pass", analyst_pass,
+        "max_attempts", max_attempts,
+        "lockout_ms", lockout_ms
+    ));
+    if br.is_err() {
+        println("ysbase-console: " + string(br.unwrap_err()));
+        return 1;
+    }
+    let info = br.unwrap();
+    let scheme = "http";
+    if info["is_tls"] { scheme = "https"; }
+    println("YSBASE_CONSOLE_LISTENING " + scheme + "://" + info["addr"]);
+    let srv = info["server"];
+    let _sc = srv.serve(-1);
+    return 0;
+}

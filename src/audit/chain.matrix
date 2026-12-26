@@ -1,0 +1,434 @@
+// src/audit/chain.matrix
+// Append-only SHA-256 hash-chained audit segments recording statement
+// fingerprints (NEVER parameter/row values), sealed with Ed25519-signed
+// Merkle checkpoints. Any 1-byte modification in an older segment fails
+// both hash-chain and Ed25519 Merkle checkpoint verification.
+
+import "platform/mod" as platform;
+
+public let GENESIS_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
+
+// Replaces single-quoted literals, numeric literals, and $N parameters with '?'
+// so raw secret/parameter/row values are NEVER persisted in audit logs.
+public fn fingerprint_sql(sql_text: string) {
+    let raw = bytes(sql_text);
+    let n = len(raw);
+    let buf = platform.alloc_iobuf(n);
+    if n > 0 {
+        buf.copy_from(raw, 0, 0, n);
+    }
+    let parts = [];
+    let i = 0;
+    let last_ws = true;
+    while i < n {
+        let c = buf.get(i);
+        // Whitespace collapse
+        if c == 32 or c == 9 or c == 10 or c == 13 {
+            if not last_ws {
+                parts.push(" ");
+                last_ws = true;
+            }
+            i = i + 1;
+            continue;
+        }
+        // Single-quoted literal -> ?
+        if c == 39 {
+            i = i + 1;
+            while i < n {
+                if buf.get(i) == 39 {
+                    if i + 1 < n and buf.get(i + 1) == 39 {
+                        i = i + 2;
+                        continue;
+                    }
+                    i = i + 1;
+                    break;
+                }
+                i = i + 1;
+            }
+            parts.push("?");
+            last_ws = false;
+            continue;
+        }
+        // $N parameter -> ?
+        if c == 36 and i + 1 < n and buf.get(i + 1) >= 48 and buf.get(i + 1) <= 57 {
+            i = i + 1;
+            while i < n and buf.get(i) >= 48 and buf.get(i) <= 57 {
+                i = i + 1;
+            }
+            parts.push("?");
+            last_ws = false;
+            continue;
+        }
+        // Standalone numeric literal -> ?
+        let prev_is_ident = false;
+        if not last_ws and len(parts) > 0 {
+            let lp = parts[len(parts) - 1];
+            if len(lp) == 1 {
+                let lpb = bytes(lp);
+                let lb = platform.alloc_iobuf(1);
+                lb.copy_from(lpb, 0, 0, 1);
+                let lc = lb.get(0);
+                if (lc >= 65 and lc <= 90) or (lc >= 97 and lc <= 122) or lc == 95 {
+                    prev_is_ident = true;
+                }
+            }
+        }
+        if not prev_is_ident and c >= 48 and c <= 57 {
+            while i < n and ((buf.get(i) >= 48 and buf.get(i) <= 57) or buf.get(i) == 46) {
+                i = i + 1;
+            }
+            parts.push("?");
+            last_ws = false;
+            continue;
+        }
+        parts.push(chr(c));
+        last_ws = false;
+        i = i + 1;
+    }
+    let skel = parts.join("").trim();
+    return map("skeleton", skel, "fingerprint", sha256(skel));
+}
+
+public fn merkle_root_hex(leaves) -> string {
+    let n = len(leaves);
+    if n == 0 {
+        return sha256("");
+    }
+    let level = [];
+    let i = 0;
+    while i < n {
+        level.push(string(leaves[i]));
+        i = i + 1;
+    }
+    while len(level) > 1 {
+        let next_lv = [];
+        let j = 0;
+        while j < len(level) {
+            let left = level[j];
+            let right = left;
+            if j + 1 < len(level) {
+                right = level[j + 1];
+            }
+            next_lv.push(sha256(left + ":" + right));
+            j = j + 2;
+        }
+        level = next_lv;
+    }
+    return level[0];
+}
+
+fn au_entry_canonical(seq: int, ts_ms: int, role: string, tenant_id: string, req_id: string, stmt_kind: string, fp_hash: string, outcome: string) -> string {
+    return string(seq) + "|" + string(ts_ms) + "|" + role + "|" + tenant_id + "|" + req_id + "|" + stmt_kind + "|" + fp_hash + "|" + outcome;
+}
+
+fn au_cp_canonical(cp_id: int, first_seq: int, last_seq: int, leaf_count: int, merkle_root: string, ts_ms: int) -> string {
+    return "CP|" + string(cp_id) + "|" + string(first_seq) + "|" + string(last_seq) + "|" + string(leaf_count) + "|" + merkle_root + "|" + string(ts_ms);
+}
+
+fn au_seg_filename(seg_id: int) -> string {
+    return "audit_seg_" + string(seg_id) + ".jsonl";
+}
+
+fn au_append_line(path: string, line: string) {
+    let fr = platform.file_open(path, "a+");
+    if fr.is_err() {
+        return fr;
+    }
+    let fd = fr.unwrap();
+    let b = bytes(line + "\n");
+    let buf = platform.alloc_iobuf(len(b));
+    buf.copy_from(b, 0, 0, len(b));
+    let wr = platform.file_write(fd, buf, 0, len(b));
+    let _ds = platform.file_fdatasync(fd);
+    let _cl = platform.file_close(fd);
+    return wr;
+}
+
+fn au_sort_seg_ids(ids: list<int>) {
+    let n = len(ids);
+    let i = 0;
+    while i < n {
+        let j = i + 1;
+        while j < n {
+            if ids[j] < ids[i] {
+                let tmp = ids[i];
+                ids[i] = ids[j];
+                ids[j] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+public class AuditLog {
+    private let _dir: string;
+    private let _pubkey_hex: string;
+    private let _seckey_hex: string;
+    private let _max_entries: int;
+    private let _mu;
+
+    fn new(audit_dir: string, max_entries_per_seg: int) {
+        let _mk = platform.dir_create(audit_dir);
+        self._dir = audit_dir;
+        let kp = ed25519_keypair();
+        self._pubkey_hex = kp["public"];
+        self._seckey_hex = kp["secret"];
+        let _wp = platform.write_atomic(audit_dir + "/audit_pubkey.hex", self._pubkey_hex);
+        let me = max_entries_per_seg;
+        if me < 1 { me = 100; }
+        self._max_entries = me;
+        self._mu = mutex(map(
+            "seq", 1,
+            "seg_id", 1,
+            "seg_entries", 0,
+            "prev_hash", GENESIS_HASH,
+            "unsealed_leaves", [],
+            "unsealed_first_seq", 0,
+            "unsealed_last_seq", 0,
+            "next_cp_id", 1,
+            "checkpoints", []
+        ));
+    }
+
+    public fn audit_dir(self) -> string { return self._dir; }
+    public fn pubkey_hex(self) -> string { return self._pubkey_hex; }
+
+    public fn record(self, role: string, tenant_id: string, req_id: string, stmt_kind: string, sql_text: string, outcome: string) {
+        let fp = fingerprint_sql(sql_text);
+        let fp_hash = fp["fingerprint"];
+        let ts_ms = platform.unix_time_ms();
+
+        let st = self._mu.lock();
+        let seq = int(st["seq"]);
+        let seg_id = int(st["seg_id"]);
+        let prev_hash = string(st["prev_hash"]);
+        let canon = au_entry_canonical(seq, ts_ms, role, tenant_id, req_id, stmt_kind, fp_hash, outcome);
+        let entry_hash = sha256(prev_hash + "|" + canon);
+
+        let rec = map(
+            "seq", seq,
+            "ts_ms", ts_ms,
+            "role", role,
+            "tenant_id", tenant_id,
+            "req_id", req_id,
+            "stmt_kind", stmt_kind,
+            "fingerprint", fp_hash,
+            "outcome", outcome,
+            "prev_hash", prev_hash,
+            "entry_hash", entry_hash
+        );
+        let spath = self._dir + "/" + au_seg_filename(seg_id);
+        let wr = au_append_line(spath, json_write(rec));
+        if wr.is_err() {
+            self._mu.unlock();
+            return wr;
+        }
+        st.set("seq", seq + 1);
+        st.set("prev_hash", entry_hash);
+        let leaves = st["unsealed_leaves"];
+        if len(leaves) == 0 {
+            st.set("unsealed_first_seq", seq);
+        }
+        leaves.push(entry_hash);
+        st.set("unsealed_last_seq", seq);
+        let sc = int(st["seg_entries"]) + 1;
+        if sc >= self._max_entries {
+            st.set("seg_id", seg_id + 1);
+            st.set("seg_entries", 0);
+        } else {
+            st.set("seg_entries", sc);
+        }
+        self._mu.unlock();
+        return ok(rec);
+    }
+
+    public fn seal_checkpoint(self) {
+        let st = self._mu.lock();
+        let leaves = st["unsealed_leaves"];
+        if len(leaves) == 0 {
+            self._mu.unlock();
+            return ok(null);
+        }
+        let cp_id = int(st["next_cp_id"]);
+        let first_seq = int(st["unsealed_first_seq"]);
+        let last_seq = int(st["unsealed_last_seq"]);
+        let leaf_count = len(leaves);
+        let root = merkle_root_hex(leaves);
+        let ts_ms = platform.unix_time_ms();
+        let canon = au_cp_canonical(cp_id, first_seq, last_seq, leaf_count, root, ts_ms);
+        let sig_hex = ed25519_sign(self._seckey_hex, canon);
+        let cp = map(
+            "checkpoint_id", cp_id,
+            "first_seq", first_seq,
+            "last_seq", last_seq,
+            "leaf_count", leaf_count,
+            "merkle_root", root,
+            "ts_ms", ts_ms,
+            "signature", sig_hex
+        );
+        let cpath = self._dir + "/audit_checkpoints.jsonl";
+        let wr = au_append_line(cpath, json_write(cp));
+        if wr.is_err() {
+            self._mu.unlock();
+            return wr;
+        }
+        st["checkpoints"].push(cp);
+        st.set("next_cp_id", cp_id + 1);
+        st.set("unsealed_leaves", []);
+        st.set("unsealed_first_seq", 0);
+        st.set("unsealed_last_seq", 0);
+        // Rotate to a new segment so sealed segments stay untouched.
+        if int(st["seg_entries"]) > 0 {
+            st.set("seg_id", int(st["seg_id"]) + 1);
+            st.set("seg_entries", 0);
+        }
+        self._mu.unlock();
+        return ok(cp);
+    }
+
+    public fn list_checkpoints(self) {
+        let out = [];
+        let st = self._mu.lock();
+        let cps = st["checkpoints"];
+        let i = 0;
+        while i < len(cps) {
+            out.push(cps[i]);
+            i = i + 1;
+        }
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn audit_log_new(audit_dir: string, max_entries_per_seg: int) {
+    return AuditLog(audit_dir, max_entries_per_seg);
+}
+
+public fn verify_audit_dir(audit_dir: string, pubkey_hex: string) {
+    let errors: list<string> = [];
+    let dr = platform.list_dir(audit_dir);
+    if dr.is_err() {
+        return map("ok", false, "segments_checked", 0, "entries_checked", 0, "checkpoints_checked", 0, "errors", ["cannot list audit dir: " + string(dr.unwrap_err())]);
+    }
+    let files = dr.unwrap();
+    let seg_ids: list<int> = [];
+    let fi = 0;
+    while fi < len(files) {
+        let fn_name = string(files[fi]);
+        if fn_name.starts_with("audit_seg_") and fn_name.ends_with(".jsonl") {
+            let mid = fn_name.slice(10, len(fn_name) - 6);
+            seg_ids.push(int(mid));
+        }
+        fi = fi + 1;
+    }
+    au_sort_seg_ids(seg_ids);
+
+    let prev_hash = GENESIS_HASH;
+    let seq_to_hash = map();
+    let entries_checked = 0;
+    let si = 0;
+    while si < len(seg_ids) {
+        let spath = audit_dir + "/" + au_seg_filename(seg_ids[si]);
+        let rr = platform.read_bytes(spath);
+        if rr.is_err() {
+            errors.push("cannot read segment " + au_seg_filename(seg_ids[si]));
+            si = si + 1;
+            continue;
+        }
+        let text = rr.unwrap().utf8();
+        let lines = text.split("\n");
+        let li = 0;
+        while li < len(lines) {
+            let ln = lines[li].trim();
+            if ln == "" { li = li + 1; continue; }
+            let parsed = null;
+            try {
+                parsed = json_parse(ln);
+            } catch (e) {
+                errors.push(au_seg_filename(seg_ids[si]) + " line " + string(li + 1) + ": corrupt JSON (" + string(e) + ")");
+                li = li + 1;
+                continue;
+            }
+            entries_checked = entries_checked + 1;
+            if string(parsed["prev_hash"]) != prev_hash {
+                errors.push("hash chain broken at seq " + string(parsed["seq"]) + " in " + au_seg_filename(seg_ids[si]));
+            }
+            let canon = au_entry_canonical(
+                int(parsed["seq"]), int(parsed["ts_ms"]),
+                string(parsed["role"]), string(parsed["tenant_id"]),
+                string(parsed["req_id"]), string(parsed["stmt_kind"]),
+                string(parsed["fingerprint"]), string(parsed["outcome"])
+            );
+            let expected = sha256(string(parsed["prev_hash"]) + "|" + canon);
+            if string(parsed["entry_hash"]) != expected {
+                errors.push("entry hash tamper detected at seq " + string(parsed["seq"]) + " in " + au_seg_filename(seg_ids[si]));
+            }
+            prev_hash = string(parsed["entry_hash"]);
+            seq_to_hash.set(string(parsed["seq"]), prev_hash);
+            li = li + 1;
+        }
+        si = si + 1;
+    }
+
+    // Verify Ed25519-signed Merkle checkpoints
+    let cp_checked = 0;
+    let cpath = audit_dir + "/audit_checkpoints.jsonl";
+    if platform.file_exists(cpath) {
+        let cr = platform.read_bytes(cpath);
+        if cr.is_ok() {
+            let clines = cr.unwrap().utf8().split("\n");
+            let ci = 0;
+            while ci < len(clines) {
+                let cln = clines[ci].trim();
+                if cln == "" { ci = ci + 1; continue; }
+                let cp = null;
+                try {
+                    cp = json_parse(cln);
+                } catch (e) {
+                    errors.push("checkpoint line " + string(ci + 1) + ": corrupt JSON (" + string(e) + ")");
+                    ci = ci + 1;
+                    continue;
+                }
+                cp_checked = cp_checked + 1;
+                let fseq = int(cp["first_seq"]);
+                let lseq = int(cp["last_seq"]);
+                let leaves = [];
+                let sq = fseq;
+                while sq <= lseq {
+                    let sk = string(sq);
+                    if not seq_to_hash.has(sk) {
+                        errors.push("checkpoint " + string(cp["checkpoint_id"]) + " missing seq " + sk);
+                        break;
+                    }
+                    leaves.push(seq_to_hash[sk]);
+                    sq = sq + 1;
+                }
+                if len(leaves) == int(cp["leaf_count"]) {
+                    let calc_root = merkle_root_hex(leaves);
+                    if calc_root != string(cp["merkle_root"]) {
+                        errors.push("checkpoint " + string(cp["checkpoint_id"]) + " Merkle root mismatch");
+                    }
+                } else {
+                    errors.push("checkpoint " + string(cp["checkpoint_id"]) + " leaf count mismatch");
+                }
+                let cp_canon = au_cp_canonical(
+                    int(cp["checkpoint_id"]), fseq, lseq,
+                    int(cp["leaf_count"]), string(cp["merkle_root"]), int(cp["ts_ms"])
+                );
+                if not ed25519_verify(pubkey_hex, cp_canon, string(cp["signature"])) {
+                    errors.push("checkpoint " + string(cp["checkpoint_id"]) + " Ed25519 signature invalid");
+                }
+                ci = ci + 1;
+            }
+        }
+    }
+
+    return map(
+        "ok", len(errors) == 0,
+        "segments_checked", len(seg_ids),
+        "entries_checked", entries_checked,
+        "checkpoints_checked", cp_checked,
+        "errors", errors
+    );
+}

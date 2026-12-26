@@ -189,6 +189,14 @@ public fn list_dir(path: string) {
     return backend.host_list_dir(path);
 }
 
+public fn read_bytes(path: string) {
+    return backend.host_read_bytes(path);
+}
+
+public fn write_bytes(path: string, data) {
+    return backend.host_write_bytes(path, data);
+}
+
 // ------------------------------------------------------------ key-file ACLs
 
 public fn check_key_file_acl(path: string) {

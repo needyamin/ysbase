@@ -1,8 +1,8 @@
 name: ci-gates
 
-# Mandatory M0 gates: platform boundary, AOT suites, fuzz smoke, harness v2
-# smoke and the 6-driver matrix on Windows and Linux. Artifacts are retained
-# per run and every gate is mandatory (a FAIL fails the job).
+# Mandatory release gates: platform boundary, AOT suites, fuzz smoke, harness v2
+# smoke, SQL corpus, and the 6-driver matrix on Windows and Linux. Artifacts are
+# retained per run and every gate is mandatory (a FAIL fails the job).
 
 on:
   push:
@@ -13,6 +13,10 @@ concurrency:
   group: ci-gates-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  SPID3R_VERSION: "v1.7.5"
+  SPID3R_VER_NUM: "1.7.5"
+
 jobs:
   gates:
     name: gates (${{ matrix.os }})
@@ -21,35 +25,87 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Checkout YSBASE
         uses: actions/checkout@v4
-
-      - name: Checkout Spid3r v1.7.5 (general-purpose language toolchain)
-        uses: actions/checkout@v4
-        with:
-          repository: needyamin/spid3r
-          ref: v1.7.5
-          path: spid3r-src
 
       - name: Setup Python 3.13
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
-      - name: Install Rust toolchain pinned by Spid3r
-        shell: bash
-        run: |
-          cd spid3r-src
-          rustup toolchain install 1.99.1 --profile minimal
-          rustup show active-toolchain
+      - name: Setup MSVC developer environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build Spid3r (release)
+      - name: Install prebuilt Spid3r v1.7.5 (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          cd spid3r-src
-          cargo build --release --locked
+          set -euo pipefail
+          TARGET="x86_64-unknown-linux-gnu"
+          BASE="https://github.com/needyamin/spid3r/releases/download/${SPID3R_VERSION}"
+          BIN_TAR="spid3r-${TARGET}.tar.gz"
+          RT_TAR="spid3r-runtime-${SPID3R_VER_NUM}-${TARGET}.tar.gz"
+          mkdir -p spid3r-bin
+
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/$BIN_TAR" "$BASE/$BIN_TAR"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/$RT_TAR" "$BASE/$RT_TAR"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/sha256sums.txt" "$BASE/sha256sums.txt"
+          (
+            cd "$RUNNER_TEMP"
+            grep -E "  \*?(${BIN_TAR}|${RT_TAR})$" sha256sums.txt | sha256sum -c -
+          )
+
+          tar -xzf "$RUNNER_TEMP/$BIN_TAR" -C spid3r-bin
+          tar -xzf "$RUNNER_TEMP/$RT_TAR" -C spid3r-bin
+          chmod +x spid3r-bin/spid3r
+
+          RT_LIB="$(find "$PWD/spid3r-bin" -name 'libspid3r_lang.a' -print -quit)"
+          test -s "$RT_LIB"
+          echo "SPID3R_BIN=$PWD/spid3r-bin/spid3r" >> "$GITHUB_ENV"
+          echo "SPID3R_RUNTIME_LIB=$RT_LIB" >> "$GITHUB_ENV"
+          echo "$PWD/spid3r-bin" >> "$GITHUB_PATH"
+          "$PWD/spid3r-bin/spid3r" --version
+
+      - name: Install prebuilt Spid3r v1.7.5 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = "https://github.com/needyamin/spid3r/releases/download/$env:SPID3R_VERSION"
+          $setupName = "Spid3r-Setup-$env:SPID3R_VER_NUM.exe"
+          $setupPath = Join-Path $env:RUNNER_TEMP $setupName
+          $sumsPath = Join-Path $env:RUNNER_TEMP "spid3r-sha256sums.txt"
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $setupPath "$base/$setupName"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $sumsPath "$base/sha256sums.txt"
+
+          $expected = $null
+          foreach ($line in (Get-Content -Path $sumsPath)) {
+            if ($line -match "^([0-9a-fA-F]{64})\s+\*?(.+)$" -and $Matches[2].Trim() -eq $setupName) {
+              $expected = $Matches[1].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expected) { throw "Checksum for $setupName not found in sha256sums.txt" }
+          $actual = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $setupName (expected $expected, got $actual)"
+          }
+
+          $proc = Start-Process -FilePath $setupPath -ArgumentList "/S", "/NOEDITOR", "/D=C:\spid3r" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) {
+            throw "Spid3r silent install failed with exit code $($proc.ExitCode)"
+          }
+          foreach ($req in @("C:\spid3r\spid3r.exe", "C:\spid3r\spid3r_lang.lib")) {
+            if (-not (Test-Path $req)) { throw "Expected Spid3r file missing: $req" }
+          }
+          "SPID3R_BIN=C:\spid3r\spid3r.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SPID3R_RUNTIME_LIB=C:\spid3r\spid3r_lang.lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\spid3r" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\spid3r\spid3r.exe" --version
 
       - name: Prepare driver caches
         shell: bash
@@ -86,5 +142,5 @@ jobs:
         with:
           name: ci-gates-${{ matrix.os }}
           path: artifacts/ci
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30

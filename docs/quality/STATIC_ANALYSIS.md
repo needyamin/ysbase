@@ -1,6 +1,6 @@
 # YSBASE Static Analysis Report (M1)
 
-- **Generated (UTC):** `2026-12-28T20:47:06Z`
+- **Generated (UTC):** `2026-12-28T21:23:13Z`
 - **Spid3r:** `1.7.5`
 - **Gate:** **PASS** — blocking findings: 0
 - **ISO/IEC 5055 mapping:** reliability, security, performance efficiency and maintainability weakness categories (see §4).
@@ -41,7 +41,7 @@
 
 ## 3. Secret scan
 
-- Files scanned: **623** · findings: **0** · allowlisted test sentinels: **3**
+- Files scanned: **625** · findings: **0** · allowlisted test sentinels: **3**
 - Allowlisted: `tools/run_resp_client_matrix.py:520` (generic_secret) — ephemeral localhost RESP ACL test-server fixture password (--resp-requirepass)
 - Allowlisted: `tools/run_resp_client_matrix.py:525` (generic_secret) — ephemeral localhost RESP ACL read-only test user fixture password (--resp-ro-user)
 - Allowlisted: `tools/e2e/overload_e2e.py:223` (generic_secret) — test canary asserting zero secret leak in error paths

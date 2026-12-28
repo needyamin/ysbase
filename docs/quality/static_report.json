@@ -1,6 +1,6 @@
 {
   "schema": "ysbase.static_gate/1",
-  "generated_at_utc": "2026-12-28T20:47:06Z",
+  "generated_at_utc": "2026-12-28T21:23:13Z",
   "spid3r_version": "1.7.5",
   "thresholds": {
     "max_complexity": 200
@@ -5176,7 +5176,7 @@
     "method": "token-based decision-point count (if/while/for/and/or/match/case) + 1 per function; comments and string literals stripped"
   },
   "secrets": {
-    "files_scanned": 623,
+    "files_scanned": 625,
     "findings": [],
     "allowlisted": [
       {

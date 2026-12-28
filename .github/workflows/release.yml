@@ -1,0 +1,610 @@
+name: Release Installers
+
+# Builds native YSBASE release installers and portable archives across:
+#   - Windows x64: NSIS graphical installer (.exe), Microsoft Store (.msix),
+#                  and portable CLI archive (.zip)
+#   - macOS arm64 & x64: native .pkg installer + portable CLI archive (.tar.gz)
+#   - Linux x64 & arm64: portable CLI archive (.tar.gz)
+#
+# Uses official SHA-256-verified Spid3r v1.7.5 prebuilt toolchains on Windows
+# and Linux, and builds Spid3r v1.7.5 with LLVM 23 on macOS.
+#
+# Publishes all assets plus scripts/install.ps1, scripts/install.sh, and
+# SHA256SUMS.txt to a GitHub Release on tag push (`v*`) or manual dispatch.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag/version to build (e.g. v1.8.0)"
+        required: true
+        default: "v1.8.0"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  SPID3R_VERSION: "v1.7.5"
+  SPID3R_VER_NUM: "1.7.5"
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      vi_version: ${{ steps.meta.outputs.vi_version }}
+    steps:
+      - name: Compute normalized version strings
+        id: meta
+        shell: python3 {0}
+        run: |
+          import os, re
+
+          event = "${{ github.event_name }}"
+          raw = "${{ inputs.version }}" if event == "workflow_dispatch" else "${{ github.ref_name }}"
+          raw = raw.strip()
+          tag = raw if raw.startswith("v") else f"v{raw}"
+          version = tag[1:]
+
+          nums = re.findall(r"\d+", version.split("-")[0])
+          while len(nums) < 3:
+              nums.append("0")
+          # Microsoft Store MSIX requires the 4th version component to be 0.
+          vi_version = ".".join(nums[:3] + ["0"])
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"tag={tag}\n")
+              f.write(f"version={version}\n")
+              f.write(f"vi_version={vi_version}\n")
+          print(f"tag={tag} version={version} vi_version={vi_version}")
+
+  build-windows:
+    name: Build Windows (NSIS + MSIX + ZIP)
+    runs-on: windows-latest
+    needs: prepare
+    timeout-minutes: 60
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5 (for lightweight spid3r-gui stub)
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install NSIS and prebuilt Spid3r v1.7.5
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Find-Makensis {
+            $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($p in @(
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe",
+              "C:\ProgramData\chocolatey\bin\makensis.exe",
+              "C:\nsis\nsis-3.10\makensis.exe",
+              "C:\nsis\makensis.exe"
+            )) {
+              if (Test-Path $p) { return $p }
+            }
+            return $null
+          }
+
+          $makensis = Find-Makensis
+          if (-not $makensis) {
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+              Write-Host "Attempting choco install nsis (attempt $attempt)..."
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -eq 0) {
+                $makensis = Find-Makensis
+                if ($makensis) { break }
+              }
+              Start-Sleep -Seconds 5
+            }
+          }
+          if (-not $makensis) {
+            Write-Host "Chocolatey NSIS unavailable; trying winget..."
+            winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
+            $makensis = Find-Makensis
+          }
+          if (-not $makensis) {
+            Write-Host "Downloading portable NSIS 3.10 archive fallback..."
+            $nsisZip = Join-Path $env:RUNNER_TEMP "nsis-3.10.zip"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $nsisZip "https://sourceforge.net/projects/nsis/files/NSIS%203/3.10/nsis-3.10.zip/download"
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $nsisZip)) {
+              Expand-Archive -Force -Path $nsisZip -DestinationPath C:\nsis
+              $makensis = Find-Makensis
+            }
+          }
+          if (-not $makensis) {
+            throw "makensis.exe not found after Chocolatey, winget, and portable archive attempts."
+          }
+          (Split-Path -Parent $makensis) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Using makensis: $makensis ($(& $makensis /VERSION))"
+
+          # Download & verify official prebuilt Spid3r v1.7.5 (includes spid3r.exe, LLVM-C.dll/lib, spid3r_lang.lib).
+          $base = "https://github.com/needyamin/spid3r/releases/download/$env:SPID3R_VERSION"
+          $setupName = "Spid3r-Setup-$env:SPID3R_VER_NUM.exe"
+          $setupPath = Join-Path $env:RUNNER_TEMP $setupName
+          $sumsPath = Join-Path $env:RUNNER_TEMP "spid3r-sha256sums.txt"
+
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $setupPath "$base/$setupName"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download $setupName" }
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $sumsPath "$base/sha256sums.txt"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Spid3r sha256sums.txt" }
+
+          $expected = $null
+          foreach ($line in (Get-Content -Path $sumsPath)) {
+            if ($line -match "^([0-9a-fA-F]{64})\s+\*?(.+)$" -and $Matches[2].Trim() -eq $setupName) {
+              $expected = $Matches[1].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expected) { throw "Checksum for $setupName not found in sha256sums.txt" }
+          $actual = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for $setupName (expected $expected, got $actual)"
+          }
+          Write-Host "Spid3r $setupName SHA-256 verified."
+
+          $proc = Start-Process -FilePath $setupPath -ArgumentList "/S", "/NOEDITOR", "/D=C:\spid3r" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) {
+            throw "Spid3r silent install failed with exit code $($proc.ExitCode)"
+          }
+          foreach ($req in @("C:\spid3r\spid3r.exe", "C:\spid3r\spid3r_lang.lib", "C:\spid3r\LLVM-C.dll", "C:\spid3r\LLVM-C.lib")) {
+            if (-not (Test-Path $req)) { throw "Expected Spid3r file missing: $req" }
+          }
+          & "C:\spid3r\spid3r.exe" --version
+          "SPID3R_BIN=C:\spid3r\spid3r.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SPID3R_RUNTIME_LIB=C:\spid3r\spid3r_lang.lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\spid3r" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Rust toolchain (for lightweight spid3r-gui stub)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache spid3r-gui Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spid3r-src
+          shared-key: ysbase-spid3r-gui-win
+
+      - name: Build YSBASE binaries and Studio Desktop app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+
+          & $env:SPID3R_BIN build src\main.matrix --release -o build\ysbased.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build build\ysbased.exe" }
+
+          & $env:SPID3R_BIN build src\console\main.matrix --release -o build\ysbase-console.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build build\ysbase-console.exe" }
+
+          # Build slim LLVM-free desktop GUI stub (WebView2) and bundle YSBASE Studio Desktop.
+          Push-Location spid3r-src
+          cargo build --release --locked --bin spid3r-gui --no-default-features --features gui,tls
+          if ($LASTEXITCODE -ne 0) { throw "Spid3r gui stub build failed." }
+          Pop-Location
+
+          & $env:SPID3R_BIN bundle src\console\desktop.matrix --target desktop --single-file `
+            --stub spid3r-src\target\release\spid3r-gui.exe `
+            -o build\ysbase-console-desktop.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to bundle build\ysbase-console-desktop.exe" }
+
+          # Smoke-test compiled binaries.
+          .\build\ysbased.exe version
+          if ($LASTEXITCODE -ne 0) { throw "ysbased.exe version failed." }
+          .\build\ysbase-console.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "ysbase-console.exe --help failed." }
+          if (-not (Test-Path "build\ysbase-console-desktop.exe")) {
+            throw "build\ysbase-console-desktop.exe missing after bundle."
+          }
+
+      - name: Stage release files and build ZIP, NSIS & Microsoft Store MSIX
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME || 'ANSNEWTECH.YSBASE' }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER || 'CN=087A9974-75CB-44FC-B893-8D3999E5E5E5' }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME || 'ANSNEW TECH.' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $viVer = "${{ needs.prepare.outputs.vi_version }}"
+          $stage = Join-Path $PWD "dist\win-stage"
+          $distDir = Join-Path $PWD "dist"
+
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin"), (Join-Path $stage "docs"), (Join-Path $stage "assets"), $distDir | Out-Null
+          Copy-Item -Force "build\ysbased.exe" (Join-Path $stage "bin\ysbased.exe")
+          Copy-Item -Force "build\ysbase-console.exe" (Join-Path $stage "bin\ysbase-console.exe")
+          Copy-Item -Force "build\ysbase-console-desktop.exe" (Join-Path $stage "bin\ysbase-console-desktop.exe")
+          Copy-Item -Force "docs\dev.html" (Join-Path $stage "docs\dev.html")
+          Copy-Item -Force "assets\ysbase.ico" (Join-Path $stage "assets\ysbase.ico")
+          Copy-Item -Force "README.md" (Join-Path $stage "README.md")
+
+          # 1. Portable CLI ZIP
+          $zipOut = Join-Path $distDir "ysbase-$ver-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipOut -Force
+
+          # 2. NSIS graphical installer
+          $exeOut = Join-Path $distDir "ysbase-$ver-windows-x64-setup.exe"
+          makensis.exe `
+            "/DVERSION=$ver" `
+            "/DVI_VERSION=$viVer" `
+            "/DSTAGE_DIR=$stage" `
+            "/DROOT_DIR=$PWD" `
+            "/DOUT_FILE=$exeOut" `
+            "deploy\installers\windows\ysbase.nsi"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exeOut)) {
+            throw "NSIS build failed."
+          }
+
+          # 3. Microsoft Store MSIX package (unsigned; signed automatically by Partner Center)
+          $msixOut = Join-Path $distDir "ysbase-$ver-windows-x64.msix"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ".\deploy\installers\msix\build-msix.ps1" `
+            -Version $ver `
+            -MsixVersion $viVer `
+            -StageDir $stage `
+            -OutFile $msixOut `
+            -IdentityName $env:MSIX_IDENTITY_NAME `
+            -Publisher $env:MSIX_PUBLISHER `
+            -PublisherDisplayName $env:MSIX_PUBLISHER_DISPLAY_NAME `
+            -Arch x64
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $msixOut)) {
+            throw "MSIX build failed."
+          }
+
+          Get-Item $zipOut, $exeOut, $msixOut | Select-Object Name, Length
+
+      - name: Silent install & uninstall smoke test (NSIS)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ needs.prepare.outputs.version }}"
+          $installer = Join-Path $PWD "dist\ysbase-$ver-windows-x64-setup.exe"
+          $installDir = "C:\Program Files\YSBASE"
+
+          $proc = Start-Process -FilePath $installer -ArgumentList "/S" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) {
+            throw "Silent install failed with exit code $($proc.ExitCode)."
+          }
+
+          $installedExe = Join-Path $installDir "bin\ysbased.exe"
+          if (-not (Test-Path $installedExe)) {
+            throw "Installed binary missing: $installedExe"
+          }
+          $verOut = & $installedExe version
+          Write-Host "Installed ysbased output: $verOut"
+          if ($LASTEXITCODE -ne 0 -or ($verOut -notmatch "ysbased")) {
+            throw "Installed ysbased.exe version check failed."
+          }
+
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          if ($machinePath -notlike "*$installDir\bin*") {
+            throw "Expected '$installDir\bin' in Machine PATH, got: $machinePath"
+          }
+
+          $uninst = Join-Path $installDir "Uninstall.exe"
+          $uProc = Start-Process -FilePath $uninst -ArgumentList "/S", "_?=$installDir" -PassThru -Wait
+          if ($uProc.ExitCode -ne 0) {
+            throw "Silent uninstall failed with exit code $($uProc.ExitCode)."
+          }
+          if (Test-Path $installedExe) {
+            throw "Uninstall left $installedExe behind."
+          }
+          Remove-Item -Path $uninst -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path $installDir -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Silent install/uninstall smoke test PASSED."
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ysbase-windows-x64
+          path: |
+            dist/ysbase-*-windows-x64.zip
+            dist/ysbase-*-windows-x64-setup.exe
+            dist/ysbase-*-windows-x64.msix
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }} (.pkg + .tar.gz)
+    runs-on: ${{ matrix.os }}
+    needs: prepare
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Install LLVM 23 (macOS)
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.rust_target }}" = "x86_64-apple-darwin" ]; then
+            MAMBA_DIR="$RUNNER_TEMP/mamba"
+            PREFIX="$RUNNER_TEMP/llvm-23"
+            mkdir -p "$MAMBA_DIR"
+            curl -fsSL --retry 3 --retry-delay 5 "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+              | tar -xj -C "$MAMBA_DIR" bin/micromamba
+            "$MAMBA_DIR/bin/micromamba" create -y -p "$PREFIX" -c conda-forge --override-channels \
+              "llvmdev=23.1.*" "libllvm23=23.1.*"
+            if [ ! -e "$PREFIX/lib/libLLVM.dylib" ]; then
+              for cand in "$PREFIX/lib"/libLLVM-*.dylib "$PREFIX/lib"/libLLVM.*.dylib; do
+                if [ -e "$cand" ]; then
+                  ln -sf "$(basename "$cand")" "$PREFIX/lib/libLLVM.dylib"
+                  break
+                fi
+              done
+            fi
+          else
+            brew install llvm || brew upgrade llvm
+            PREFIX="$(brew --prefix llvm)"
+          fi
+          "$PREFIX/bin/llvm-config" --version
+          echo "LLVM_SYS_231_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "SPID3R_LLVM_LIB_DIR=$PREFIX/lib" >> "$GITHUB_ENV"
+          # Append (do not prepend) so Apple's /usr/bin/clang and /usr/bin/ar are never shadowed.
+          echo "PATH=$PATH:$PREFIX/bin" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (pinned by Spid3r)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Spid3r Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spid3r-src
+          shared-key: ysbase-spid3r-macos-${{ matrix.arch }}
+
+      - name: Build Spid3r compiler and YSBASE binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.rust_target }}" = "x86_64-apple-darwin" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=false
+            export CFLAGS="-arch x86_64"
+          fi
+
+          (cd spid3r-src && cargo build --release --locked --lib --bin spid3r --no-default-features --features native,tls)
+          SPID3R_BIN="$PWD/spid3r-src/target/release/spid3r"
+          mkdir -p build
+
+          "$SPID3R_BIN" build src/main.matrix --release -o build/ysbased
+          "$SPID3R_BIN" build src/console/main.matrix --release -o build/ysbase-console
+          chmod 0755 build/ysbased build/ysbase-console
+
+          ./build/ysbased version
+          ./build/ysbase-console --help
+
+      - name: Package .tar.gz and native macOS .pkg installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          mkdir -p dist/tar-stage/bin dist/tar-stage/docs dist/pkg-root/bin dist/pkg-root/share/ysbase
+
+          cp build/ysbased build/ysbase-console dist/tar-stage/bin/
+          cp docs/dev.html dist/tar-stage/docs/
+          cp README.md dist/tar-stage/
+          chmod 0755 dist/tar-stage/bin/ysbased dist/tar-stage/bin/ysbase-console
+          tar -czf "dist/ysbase-${VER}-macos-${ARCH}.tar.gz" -C dist/tar-stage bin docs README.md
+
+          cp build/ysbased build/ysbase-console dist/pkg-root/bin/
+          cp docs/dev.html README.md dist/pkg-root/share/ysbase/
+          chmod 0755 dist/pkg-root/bin/ysbased dist/pkg-root/bin/ysbase-console
+          pkgbuild \
+            --root dist/pkg-root \
+            --identifier dev.ysbase.cli \
+            --version "$VER" \
+            --install-location /usr/local \
+            "dist/ysbase-${VER}-macos-${ARCH}.pkg"
+
+          pkgutil --payload-files "dist/ysbase-${VER}-macos-${ARCH}.pkg"
+          ls -lh "dist/ysbase-${VER}-macos-${ARCH}.tar.gz" "dist/ysbase-${VER}-macos-${ARCH}.pkg"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ysbase-macos-${{ matrix.arch }}
+          path: |
+            dist/ysbase-*-macos-${{ matrix.arch }}.tar.gz
+            dist/ysbase-*-macos-${{ matrix.arch }}.pkg
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux ${{ matrix.arch }} (.tar.gz)
+    runs-on: ${{ matrix.os }}
+    needs: prepare
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            os: ubuntu-24.04
+            spid3r_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            spid3r_target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Install prebuilt Spid3r v1.7.5 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/needyamin/spid3r/releases/download/${SPID3R_VERSION}"
+          BIN_TAR="spid3r-${{ matrix.spid3r_target }}.tar.gz"
+          RT_TAR="spid3r-runtime-${SPID3R_VER_NUM}-${{ matrix.spid3r_target }}.tar.gz"
+          mkdir -p spid3r-bin
+
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/$BIN_TAR" "$BASE/$BIN_TAR"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/$RT_TAR" "$BASE/$RT_TAR"
+          curl -fsSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/sha256sums.txt" "$BASE/sha256sums.txt"
+
+          (
+            cd "$RUNNER_TEMP"
+            grep -E "  \*?(${BIN_TAR}|${RT_TAR})$" sha256sums.txt | sha256sum -c -
+          )
+
+          tar -xzf "$RUNNER_TEMP/$BIN_TAR" -C spid3r-bin
+          tar -xzf "$RUNNER_TEMP/$RT_TAR" -C spid3r-bin
+          chmod +x spid3r-bin/spid3r
+
+          RT_LIB="$(find "$PWD/spid3r-bin" -name 'libspid3r_lang.a' -print -quit)"
+          test -s "$RT_LIB"
+          echo "SPID3R_BIN=$PWD/spid3r-bin/spid3r" >> "$GITHUB_ENV"
+          echo "SPID3R_RUNTIME_LIB=$RT_LIB" >> "$GITHUB_ENV"
+          "$PWD/spid3r-bin/spid3r" --version
+
+      - name: Build YSBASE binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          "$SPID3R_BIN" build src/main.matrix --release -o build/ysbased
+          "$SPID3R_BIN" build src/console/main.matrix --release -o build/ysbase-console
+          chmod 0755 build/ysbased build/ysbase-console
+
+          ./build/ysbased version
+          ./build/ysbase-console --help
+
+      - name: Package .tar.gz archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          ARCH="${{ matrix.arch }}"
+          mkdir -p dist/tar-stage/bin dist/tar-stage/docs
+          cp build/ysbased build/ysbase-console dist/tar-stage/bin/
+          cp docs/dev.html dist/tar-stage/docs/
+          cp README.md dist/tar-stage/
+          chmod 0755 dist/tar-stage/bin/ysbased dist/tar-stage/bin/ysbase-console
+          tar -czf "dist/ysbase-${VER}-linux-${ARCH}.tar.gz" -C dist/tar-stage bin docs README.md
+          ls -lh "dist/ysbase-${VER}-linux-${ARCH}.tar.gz"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ysbase-linux-${{ matrix.arch }}
+          path: dist/ysbase-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [prepare, build-windows, build-macos, build-linux]
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout YSBASE scripts
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Add CLI installer scripts & generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/install.ps1 release-assets/install.ps1
+          cp scripts/install.sh release-assets/install.sh
+          chmod 0755 release-assets/install.sh
+          (
+            cd release-assets
+            LC_ALL=C sha256sum ysbase-* install.ps1 install.sh > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: "YSBASE ${{ needs.prepare.outputs.tag }}"
+          prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
+          generate_release_notes: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-assets/*
+          body: |
+            ## Install YSBASE ${{ needs.prepare.outputs.tag }}
+
+            ### Windows (Graphical Installer — NSIS)
+            Download and run **`ysbase-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe`**.
+            Installs `ysbased.exe`, `ysbase-console.exe`, `YSBASE Studio Desktop`, Start Menu shortcuts, an uninstaller, and adds YSBASE to your system `PATH`.
+
+            ### Windows (Microsoft Store Package — `.msix`)
+            **`ysbase-${{ needs.prepare.outputs.version }}-windows-x64.msix`** — unsigned Store submission package for Partner Center (`ANSNEWTECH.YSBASE`, Store ID `9MV0WR2HPVSB`). Exposes `ysbased.exe`, `ysbase-console.exe`, and `ysbase-console-desktop.exe` (`YSBASE Studio`).
+
+            ### Windows (One-Line CLI Installer)
+            ```powershell
+            irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 | iex
+            ```
+
+            ### macOS (Native `.pkg` Installer)
+            - Apple Silicon (`arm64`): download **`ysbase-${{ needs.prepare.outputs.version }}-macos-arm64.pkg`**
+            - Intel (`x64`): download **`ysbase-${{ needs.prepare.outputs.version }}-macos-x64.pkg`**
+
+            Installs `ysbased` and `ysbase-console` directly into `/usr/local/bin`.
+
+            ### macOS & Linux (One-Line CLI Installer)
+            ```sh
+            curl -fsSL https://github.com/needyamin/ysbase/releases/latest/download/install.sh | sh
+            ```
+
+            ### Quick Start After Install
+            ```sh
+            ysbased version
+            ysbased serve --data-dir ~/ysbase-data --allow-plaintext-loopback
+            psql -h 127.0.0.1 -p 5432 -U ysbase
+            ysbase-console
+            ```
+
+            Verify checksums against `SHA256SUMS.txt`.

@@ -447,6 +447,17 @@
     }
     pre code { background: transparent; border: none; padding: 0; color: inherit; font-size: inherit; }
 
+    /* Zero-CDN colorful syntax highlighting (high contrast on --code-bg) */
+    .tok-cm   { color: #64748b; font-style: italic; }
+    .tok-str  { color: #86efac; }
+    .tok-num  { color: #fdba74; }
+    .tok-kw   { color: #93c5fd; font-weight: 600; }
+    .tok-type { color: #c4b5fd; font-weight: 600; }
+    .tok-fn   { color: #67e8f9; }
+    .tok-flag { color: #fcd34d; }
+    .tok-key  { color: #f9a8d4; }
+    .tok-op   { color: #f87171; }
+
     .tbl-wrap {
       overflow-x: auto;
       margin: 12px 0 16px;
@@ -678,7 +689,72 @@
         <h2>Installation &amp; Deployment <span class="sec-tag">Windows · Linux · macOS · Docker · K8s · Ansible · Terraform</span></h2>
         <p>YSBASE compiles to standalone native binaries with zero external runtime dependencies. Choose the install method that matches your environment.</p>
 
-        <h3>Option A — Build from Source (Windows, Linux x86_64/ARM64, macOS)</h3>
+        <h3>Option A — Prebuilt Installers &amp; One-Line CLI (Recommended)</h3>
+        <p>Prebuilt binaries, graphical installers, and SHA-256 checksums (<code>SHA256SUMS.txt</code>) are published on <a href="https://github.com/needyamin/ysbase/releases/latest">GitHub Releases</a> for Windows, macOS, and Linux.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>Installer Type</th>
+              <th>Release Asset / Command</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Windows x64</strong></td>
+              <td>Graphical Installer (NSIS)</td>
+              <td><code>ysbase-&lt;ver&gt;-windows-x64-setup.exe</code> — installs <code>ysbased.exe</code>, <code>ysbase-console.exe</code>, <strong>YSBASE Studio Desktop</strong>, Start Menu shortcuts, uninstaller, and adds <code>bin\</code> to system <code>PATH</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>Windows x64</strong></td>
+              <td>Microsoft Store (<code>.msix</code>)</td>
+              <td><code>ysbase-&lt;ver&gt;-windows-x64.msix</code> — Store package (<code>ANSNEWTECH.YSBASE</code>, Store ID <code>9MV0WR2HPVSB</code>) exposing <code>ysbased.exe</code>, <code>ysbase-console.exe</code>, and <strong>YSBASE Studio</strong> via Windows App Execution Aliases.</td>
+            </tr>
+            <tr>
+              <td><strong>Windows x64</strong></td>
+              <td>CLI One-Liner (PowerShell)</td>
+              <td><code>irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 | iex</code> — verifies SHA-256, installs to <code>%LOCALAPPDATA%\YSBASE\bin</code>, updates User <code>PATH</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>macOS (Apple Silicon)</strong></td>
+              <td>Native Installer (<code>.pkg</code>)</td>
+              <td><code>ysbase-&lt;ver&gt;-macos-arm64.pkg</code> — installs <code>ysbased</code> and <code>ysbase-console</code> to <code>/usr/local/bin</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>macOS (Intel)</strong></td>
+              <td>Native Installer (<code>.pkg</code>)</td>
+              <td><code>ysbase-&lt;ver&gt;-macos-x64.pkg</code> — installs <code>ysbased</code> and <code>ysbase-console</code> to <code>/usr/local/bin</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>macOS &amp; Linux</strong></td>
+              <td>CLI One-Liner (POSIX <code>sh</code>)</td>
+              <td><code>curl -fsSL https://github.com/needyamin/ysbase/releases/latest/download/install.sh | sh</code> — detects arch (<code>arm64</code>/<code>x64</code>), verifies SHA-256, installs to <code>/usr/local/bin</code> or <code>~/.local/bin</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+        <div class="code-block">
+          <div class="code-head"><span>powershell — Windows CLI one-line install &amp; verify</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Install latest release (SHA-256 verified)
+irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 | iex
+
+# Verify &amp; start local database
+ysbased version
+ysbased serve --data-dir "$HOME\ysbase-data" --allow-plaintext-loopback</code></pre>
+        </div>
+        <div class="code-block">
+          <div class="code-head"><span>bash — macOS &amp; Linux CLI one-line install &amp; verify</span><button type="button" class="copy-btn">Copy</button></div>
+          <pre><code># Install latest release (SHA-256 verified)
+curl -fsSL https://github.com/needyamin/ysbase/releases/latest/download/install.sh | sh
+
+# Verify &amp; start local database
+ysbased version
+ysbased serve --data-dir "$HOME/ysbase-data" --allow-plaintext-loopback</code></pre>
+        </div>
+        <div class="callout">
+          <strong>Pin a version or custom folder:</strong> Set <code>$env:YSBASE_VERSION = "v1.8.0"</code> / <code>$env:YSBASE_INSTALL_DIR = "C:\tools\ysbase"</code> on Windows, or <code>YSBASE_VERSION=v1.8.0 YSBASE_INSTALL_DIR="$HOME/.local/bin"</code> on macOS/Linux before running the one-line installer.
+        </div>
+
+        <h3>Option B — Build from Source (Windows, Linux x86_64/ARM64, macOS)</h3>
         <p>Prerequisites: <strong>Git</strong>, <strong>Python 3.11+</strong> (for verification tools), and the <strong>Spid3r v1.7.5</strong> compiler toolchain (LLVM 23 AOT backend).</p>
         <div class="code-block">
           <div class="code-head"><span>bash / powershell — clone &amp; compile release binaries</span><button type="button" class="copy-btn">Copy</button></div>
@@ -703,7 +779,7 @@ spid3r bundle src/console/desktop.matrix --target desktop --single-file \
           <code>..\spid3r\target\release\spid3r.exe build src\main.matrix --release -o build\ysbased.exe</code>).
         </div>
 
-        <h3>Option B — Verify Signed LTS Release, SBOM &amp; Provenance</h3>
+        <h3>Option C — Verify Signed LTS Release, SBOM &amp; Provenance</h3>
         <p>Track <code>1.8-lts</code> ships with a 5-year support window (3 years active + 2 years security backports). Always verify checksums, manifest signature, CycloneDX 1.5 SBOM, and SLSA v1.0 provenance before deploying:</p>
         <div class="code-block">
           <div class="code-head"><span>bash — verify LTS manifest, signature, SBOM &amp; SLSA provenance</span><button type="button" class="copy-btn">Copy</button></div>
@@ -712,7 +788,7 @@ python tools/release/lts_release.py --verify
 # Policy details: docs/release/LTS_POLICY.md</code></pre>
         </div>
 
-        <h3>Option C — Docker (Distroless Container)</h3>
+        <h3>Option D — Docker (Distroless Container)</h3>
         <div class="code-block">
           <div class="code-head"><span>bash — build &amp; run distroless image</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code>docker build -f deploy/docker/Dockerfile.distroless -t ysbase:1.8-lts .
@@ -723,7 +799,7 @@ docker run -d --name ysbase \
     --data-dir /var/lib/ysbase --tls-cert /etc/ysbase/tls/server.p12 --tls-pass "$TLS_PASS"</code></pre>
         </div>
 
-        <h3>Option D — Kubernetes Operator, Helm, Bare-Metal Ansible &amp; Terraform</h3>
+        <h3>Option E — Kubernetes Operator, Helm, Bare-Metal Ansible &amp; Terraform</h3>
         <div class="code-block">
           <div class="code-head"><span>bash — deploy 9-node to 100-node production fleet</span><button type="button" class="copy-btn">Copy</button></div>
           <pre><code># 1. Kubernetes CRD + Operator (supports 1..100 replicas, quorum PDB, preStop Raft transfer)
@@ -1501,6 +1577,121 @@ python tools/rollout/shadow_parity_daemon.py --self-test</code></pre>
           tabBtns.forEach(function (b) { b.classList.toggle('active', b === btn); });
           tabPanes.forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-pane') === key); });
         });
+      });
+
+      // Zero-CDN single-pass syntax highlighter (preserves exact textContent for Copy)
+      function escHtml(s) {
+        return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      }
+
+      function detectLang(label) {
+        var l = (label || '').toLowerCase();
+        if (l.indexOf('.env') >= 0) return 'env';
+        if (l.indexOf('directory tree') >= 0) return 'tree';
+        if (l.indexOf('python') >= 0) return 'py';
+        if (l.indexOf('javascript') >= 0) return 'js';
+        if (l.indexOf('go ') === 0 || l.indexOf('go —') >= 0) return 'go';
+        if (l.indexOf('java') >= 0) return 'java';
+        if (l.indexOf('csharp') >= 0) return 'cs';
+        if (l.indexOf('sql') >= 0) return 'sql';
+        return 'sh';
+      }
+
+      function highlightByPattern(raw, pat, renderMatch) {
+        var out = '';
+        var last = 0;
+        pat.lastIndex = 0;
+        var m;
+        while ((m = pat.exec(raw)) !== null) {
+          if (m.index > last) out += escHtml(raw.slice(last, m.index));
+          out += renderMatch(m);
+          last = m.index + m[0].length;
+          if (m[0].length === 0) pat.lastIndex++;
+        }
+        if (last < raw.length) out += escHtml(raw.slice(last));
+        return out;
+      }
+
+      function highlightCode(raw, lang) {
+        var pat;
+        if (lang === 'sql') {
+          pat = /(--[^\n]*)|('(?:''|[^'])*')|(\b(?:CREATE|TABLE|INDEX|CONCURRENTLY|ALTER|ENABLE|FORCE|ROW|LEVEL|SECURITY|POLICY|USING|INSERT|INTO|VALUES|SELECT|FROM|WHERE|ORDER|BY|DESC|ASC|LIMIT|ANALYZE|EXPLAIN|BUFFERS|MODE|TTL|PRIMARY|KEY|NOT|NULL|DEFAULT|CHECK|ON|CONFLICT|DO|NOTHING|AS|AND|OR|WITH|RETURNING|UNION|INTERSECT|EXCEPT|JOIN|LEFT|RIGHT|INNER|MERGE|BEGIN|COMMIT|ROLLBACK|SET|UPDATE|DELETE)\b)|(\b(?:INT2|INT4|INT8|FLOAT8|NUMERIC|TEXT|VARCHAR|BOOL|BYTEA|JSONB|UUID|TSVECTOR|TSQUERY|VECTOR|DATE|TIMESTAMP|TIMESTAMPTZ|STRICT|TURBO|CACHE|COLUMN)\b)|(->>|->|@>|<=>|@@|::|>=|<=|<>|!=)|(\b\d+(?:\.\d+)?\b)|(\b[a-z_][a-z0-9_]*(?=\s*\())/gi;
+          return highlightByPattern(raw, pat, function (m) {
+            if (m[1]) return '<span class="tok-cm">' + escHtml(m[1]) + '</span>';
+            if (m[2]) return '<span class="tok-str">' + escHtml(m[2]) + '</span>';
+            if (m[3]) return '<span class="tok-kw">' + escHtml(m[3]) + '</span>';
+            if (m[4]) return '<span class="tok-type">' + escHtml(m[4]) + '</span>';
+            if (m[5]) return '<span class="tok-op">' + escHtml(m[5]) + '</span>';
+            if (m[6]) return '<span class="tok-num">' + escHtml(m[6]) + '</span>';
+            if (m[7]) return '<span class="tok-fn">' + escHtml(m[7]) + '</span>';
+            return escHtml(m[0]);
+          });
+        }
+        if (lang === 'env') {
+          return raw.split('\n').map(function (line) {
+            if (/^\s*#/.test(line)) return '<span class="tok-cm">' + escHtml(line) + '</span>';
+            var eq = line.indexOf('=');
+            if (eq > 0) {
+              var k = line.slice(0, eq);
+              var rest = line.slice(eq + 1);
+              var cmIdx = rest.indexOf('  #');
+              if (cmIdx >= 0) {
+                return '<span class="tok-key">' + escHtml(k) + '</span><span class="tok-op">=</span><span class="tok-str">' + escHtml(rest.slice(0, cmIdx)) + '</span><span class="tok-cm">' + escHtml(rest.slice(cmIdx)) + '</span>';
+              }
+              return '<span class="tok-key">' + escHtml(k) + '</span><span class="tok-op">=</span><span class="tok-str">' + escHtml(rest) + '</span>';
+            }
+            return escHtml(line);
+          }).join('\n');
+        }
+        if (lang === 'tree') {
+          var tpat = /([├└│─]+)|([A-Za-z0-9._-]+\/)/g;
+          return raw.split('\n').map(function (line) {
+            var ci = line.indexOf('#');
+            var head = ci >= 0 ? line.slice(0, ci) : line;
+            var cm = ci >= 0 ? '<span class="tok-cm">' + escHtml(line.slice(ci)) + '</span>' : '';
+            head = highlightByPattern(head, tpat, function (m) {
+              if (m[1]) return '<span class="tok-op">' + escHtml(m[1]) + '</span>';
+              return '<span class="tok-kw">' + escHtml(m[2]) + '</span>';
+            });
+            return head + cm;
+          }).join('\n');
+        }
+        if (lang === 'sh') {
+          pat = /(#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:''|[^'])*')|(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)|((?:^|\s)--?[a-zA-Z0-9][a-zA-Z0-9_-]*)|(\b(?:git|cd|spid3r|python|docker|kubectl|helm|ansible-playbook|terraform|psql|redis-cli|build|serve|verify|format|upgrade|rollback|backup|restore|promote|receive|resp-import|version|status|bundle|run|apply|install|init|plan)\b)|(&&|\|\||\|)|(\b\d+(?:\.\d+)?\b)/g;
+          return highlightByPattern(raw, pat, function (m) {
+            if (m[1]) return '<span class="tok-cm">' + escHtml(m[1]) + '</span>';
+            if (m[2]) return '<span class="tok-str">' + escHtml(m[2]) + '</span>';
+            if (m[3]) return '<span class="tok-key">' + escHtml(m[3]) + '</span>';
+            if (m[4]) {
+              var lead = m[4].match(/^\s*/)[0];
+              return escHtml(lead) + '<span class="tok-flag">' + escHtml(m[4].slice(lead.length)) + '</span>';
+            }
+            if (m[5]) return '<span class="tok-kw">' + escHtml(m[5]) + '</span>';
+            if (m[6]) return '<span class="tok-op">' + escHtml(m[6]) + '</span>';
+            if (m[7]) return '<span class="tok-num">' + escHtml(m[7]) + '</span>';
+            return escHtml(m[0]);
+          });
+        }
+        pat = /(\/\/[^\n]*|#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(\b(?:import|from|with|as|const|let|var|await|async|new|try|using|return|if|else|for|while|class|func|package|public|private|true|false|null|nil|none|None|True|False|SELECT|INSERT|CREATE|WHERE|FROM)\b)|(\b(?:Connection|DriverManager|PreparedStatement|ResultSet|Pool|Redis|NpgsqlConnection|String|int64|error|long|dict|list)\b)|(\b\d+(?:\.\d+)?[A-Za-z]?\b)|(\b[A-Za-z_][A-Za-z0-9_]*(?=\s*\())/g;
+        return highlightByPattern(raw, pat, function (m) {
+          if (m[1]) return '<span class="tok-cm">' + escHtml(m[1]) + '</span>';
+          if (m[2]) return '<span class="tok-str">' + escHtml(m[2]) + '</span>';
+          if (m[3]) return '<span class="tok-kw">' + escHtml(m[3]) + '</span>';
+          if (m[4]) return '<span class="tok-type">' + escHtml(m[4]) + '</span>';
+          if (m[5]) return '<span class="tok-num">' + escHtml(m[5]) + '</span>';
+          if (m[6]) return '<span class="tok-fn">' + escHtml(m[6]) + '</span>';
+          return escHtml(m[0]);
+        });
+      }
+
+      // First highlight safely from raw textContent (Copy still reads plain code.textContent)
+      Array.prototype.slice.call(document.querySelectorAll('.code-block')).forEach(function (block) {
+        var head = block.querySelector('.code-head span');
+        var code = block.querySelector('pre code');
+        if (!code) return;
+        var raw = code.textContent;
+        var lang = detectLang(head ? head.textContent : '');
+        code.innerHTML = highlightCode(raw, lang);
       });
 
       Array.prototype.slice.call(document.querySelectorAll('.copy-btn')).forEach(function (btn) {

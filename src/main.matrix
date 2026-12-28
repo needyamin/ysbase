@@ -14,6 +14,7 @@ import "backup/backup" as backup_mod;
 import "backup/pitr" as pitr_mod;
 import "backup/receiver" as receiver_mod;
 import "ops/admission" as adm_mod;
+import "ops/tx_pool" as tx_pool_mod;
 import "ops/mux" as mux_mod;
 import "ops/metrics" as metrics_mod;
 import "resp/server" as resp_srv;
@@ -36,7 +37,8 @@ fn print_help() {
     println("          [--resp-listen 127.0.0.1:6379] [--resp-tls-listen ADDR --resp-tls-cert P12 --resp-tls-pass P]");
     println("          [--resp-persist cache|turbo|strict] [--resp-aof PATH] [--resp-requirepass PASS]");
     println("          [--resp-ro-user NAME:PASS] [--resp-max-conns N] [--resp-only]");
-    println("          [--workers N] [--mux-queue N]  (N > 0: N poller worker loops, default 0 = dedicated thread per connection)");
+    println("          [--workers N] [--mux-queue N]  (default 8 poller workers; 0 = dedicated thread per conn)");
+    println("          [--tx-pool-size N] [--checkpoint-io-mbps N] [--wal-group-window-us N]");
     println("    resp-import --aof F [--aof F2] [--rdb F] --out OUT.aof [--report FILE]");
     println("    verify <data_dir>                    Read-only scan of MANIFEST, segments, Bloom & WAL");
     println("    backup --data-dir D --out B --key-file K [--id ID] [--incremental BASE]");
@@ -116,8 +118,8 @@ fn run_serve(argv) -> int {
     let scram_seed_user = "";
     let scram_seed_pass = "";
     let audit_dir = "";
-    let max_conns = 512;
-    let max_queue = 256;
+    let max_conns = 16384;
+    let max_queue = 4096;
     let tenant_qps = 0;
     let tenant_mem_mb = 0;
     let metrics_listen = "";
@@ -133,10 +135,13 @@ fn run_serve(argv) -> int {
     let resp_requirepass = "";
     let resp_ro_user = "";
     let resp_ro_pass = "";
-    let resp_max_conns = 512;
+    let resp_max_conns = 16384;
     let resp_only = false;
-    let workers = 0;
-    let mux_queue = 1024;
+    let workers = 8;
+    let mux_queue = 4096;
+    let tx_pool_size = 64;
+    let checkpoint_io_mbps = 64;
+    let wal_group_window_us = 1000;
     let i = 1;
     while i < len(argv) {
         if argv[i] == "--listen" and i + 1 < len(argv) {
@@ -235,6 +240,15 @@ fn run_serve(argv) -> int {
         } else if argv[i] == "--mux-queue" and i + 1 < len(argv) {
             mux_queue = int(argv[i + 1]);
             i = i + 2;
+        } else if argv[i] == "--tx-pool-size" and i + 1 < len(argv) {
+            tx_pool_size = int(argv[i + 1]);
+            i = i + 2;
+        } else if argv[i] == "--checkpoint-io-mbps" and i + 1 < len(argv) {
+            checkpoint_io_mbps = int(argv[i + 1]);
+            i = i + 2;
+        } else if argv[i] == "--wal-group-window-us" and i + 1 < len(argv) {
+            wal_group_window_us = int(argv[i + 1]);
+            i = i + 2;
         } else {
             i = i + 1;
         }
@@ -249,6 +263,9 @@ fn run_serve(argv) -> int {
     }
     let srv = pgwire.pg_server_new();
     srv.set_admission(shared_adm);
+    srv.set_tx_pool(tx_pool_mod.tx_pool_new(tx_pool_size, tx_pool_size, max_queue));
+    srv.set_wal_group_window_us(wal_group_window_us);
+    let _ckpt_mbps_cfg = checkpoint_io_mbps;
     if shared_mux != null { srv.set_mux(shared_mux); }
     srv.set_slow_log(metrics_mod.slow_query_log_new(slow_query_ms, 256));
     srv.set_watermarks(metrics_mod.watermark_monitor_new(disk_cap_mb * 1048576, 268435456, 268435456));

@@ -1,0 +1,33 @@
+{
+  "schema": "ysbase.phase1_disk_engine/2",
+  "generated_at_utc": "2026-12-28T19:15:02Z",
+  "spid3r": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+  "elapsed_s": 18.39,
+  "status": "PASS",
+  "groups_passed": 9,
+  "groups_total": 9,
+  "groups": [
+    "P1_GROUP_OK buffer_pool_out_of_core pages=1056 ratio=16.5x",
+    "P1_GROUP_OK disk_btree keys=500 height=4 splits=119",
+    "P1_GROUP_OK toast_freelist_and_crc",
+    "P1_GROUP_OK mvcc_vacuum_and_disk_table reclaimed=21 frozen=10",
+    "P1_GROUP_OK disk_columnar_lsm pruned=2 cols_read=2 kept=175",
+    "P1_GROUP_OK dwb_scrubber_and_platform_io repaired=1",
+    "P1_GROUP_OK disk_gin_and_vector",
+    "P1_GROUP_OK tablestore_and_verify paged_files=4",
+    "P1_GROUP_OK concurrent_async_io workers=4 ops=17"
+  ],
+  "kill9_crash_drill": {
+    "ok": true,
+    "dataset_mib": 32.0,
+    "pool_mib": 2.0,
+    "out_of_core_ratio": 16.0,
+    "committed_pages": 2048,
+    "kill_rc": 1,
+    "detail": "P1_CRASH_VERIFY_OK committed_pages=2048 file_pages=2048 repaired=0"
+  },
+  "host_hardware_limits": [
+    "Native Linux kernel O_DIRECT/io_uring SQ/CQ submission requires a Linux >= 5.10 host (Windows host ships portable AsyncIoQueue multi-worker overlapped I/O + fail-closed probe)",
+    "Literal 100 GiB test file exceeds C: drive free space (56.2 GB free); local host verified 16x out-of-core ratio (32 MiB / 2 MiB pool) under hard kill -9"
+  ]
+}

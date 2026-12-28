@@ -1,0 +1,457 @@
+// src/storage/columnar_disk.matrix
+// Persistent on-disk incremental columnar segments (.cseg) with atomic
+// manifest, tombstones, LSM-style L0 -> L1 compaction, min/max zone-map
+// pruning, and byte-range selective pread (late materialisation from disk).
+//
+// Binary .cseg layout:
+//   [0..64)      Header: magic="YSCN", version=1, level, seg_id, row_count,
+//                        col_count, meta_off(i64), meta_len(u32), hdr_crc(u32)
+//   [64..meta)   Per-column compressed blobs, each: [4B len][4B crc32c][blob bytes]
+//   [meta..end)  JSON metadata trailer + [4B trailing crc32c]
+
+import "platform/mod" as platform;
+import "storage/columnar" as colmod;
+import "exec/batch" as batch;
+
+public let CSEG_MAGIC = 1498628942; // 0x5953434E ("YSCN")
+public let CSEG_VERSION = 1;
+public let CSEG_HDR_SIZE = 64;
+public let CSEG_MANIFEST_FILE = "col_manifest.json";
+
+fn cseg_filename(level: int, seg_id: int) -> string {
+    return "col_L" + string(level) + "_" + string(seg_id) + ".cseg";
+}
+
+fn cseg_zone_allows(meta_col, op: string, val) -> bool {
+    if val == null { return false; }
+    if not bool(meta_col["has_mm"]) { return false; }
+    let vmin = meta_col["min"];
+    let vmax = meta_col["max"];
+    if op == "=" {
+        if batch.bt_cmp(val, vmin, "<") or batch.bt_cmp(val, vmax, ">") { return false; }
+        return true;
+    }
+    if op == "!=" {
+        if batch.bt_cmp(vmin, vmax, "=") and batch.bt_cmp(vmin, val, "=") { return false; }
+        return true;
+    }
+    if op == "<" { return batch.bt_cmp(vmin, val, "<"); }
+    if op == "<=" { return batch.bt_cmp(vmin, val, "<="); }
+    if op == ">" { return batch.bt_cmp(vmax, val, ">"); }
+    if op == ">=" { return batch.bt_cmp(vmax, val, ">="); }
+    return true;
+}
+
+fn cseg_write_segment_file(path: string, level: int, seg_id: int, cols, row_ids, rows) {
+    let nrows = len(rows);
+    if nrows <= 0 { return err("cseg_empty_rows"); }
+    let br = colmod.col_segment_build(cols, rows, 0, nrows);
+    if br.is_err() { return br; }
+    let seg = br.unwrap();
+    let scols = seg["cols"];
+
+    let fr = platform.file_open(path, "w+");
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+
+    let off = CSEG_HDR_SIZE;
+    let col_meta = [];
+    let ci = 0;
+    while ci < len(scols) {
+        let m = scols[ci];
+        let blob = m["blob"];
+        let blen = len(blob);
+        let bbuf = platform.alloc_iobuf(8 + blen);
+        bbuf.write_u32_le(0, blen);
+        let bcrc = 0;
+        if blen > 0 {
+            bbuf.copy_from(blob, 0, 8, blen);
+            bcrc = platform.crc32c(bbuf, 8, blen);
+        }
+        bbuf.write_u32_le(4, bcrc);
+        let wr = platform.file_pwrite(fd, off, bbuf, 0, 8 + blen);
+        if wr.is_err() or int(wr.unwrap()) != (8 + blen) {
+            let _c = platform.file_close(fd);
+            return err("cseg_blob_write_failed");
+        }
+        col_meta.push(map(
+            "ci", int(m["ci"]),
+            "name", m["name"],
+            "oid", int(m["oid"]),
+            "enc", m["enc"],
+            "off", off,
+            "len", blen,
+            "raw", int(m["raw"]),
+            "comp", int(m["comp"]),
+            "nulls", int(m["nulls"]),
+            "min", m["min"],
+            "max", m["max"],
+            "has_mm", bool(m["has_mm"])
+        ));
+        off = off + 8 + blen;
+        ci = ci + 1;
+    }
+
+    // Write row_ids as metadata list so compaction & tombstone filtering are exact.
+    let meta_obj = map("row_ids", row_ids, "cols", col_meta);
+    let meta_json = json_stringify(meta_obj);
+    let mbytes = bytes(meta_json);
+    let mlen = len(mbytes);
+    let mbuf = platform.alloc_iobuf(mlen + 4);
+    if mlen > 0 { mbuf.copy_from(mbytes, 0, 0, mlen); }
+    let mcrc = platform.crc32c(mbuf, 0, mlen);
+    mbuf.write_u32_le(mlen, mcrc);
+    let mwr = platform.file_pwrite(fd, off, mbuf, 0, mlen + 4);
+    if mwr.is_err() or int(mwr.unwrap()) != (mlen + 4) {
+        let _c = platform.file_close(fd);
+        return err("cseg_meta_write_failed");
+    }
+
+    let hbuf = platform.alloc_iobuf(CSEG_HDR_SIZE);
+    hbuf.fill(0, 0, CSEG_HDR_SIZE);
+    hbuf.write_u32_le(0, CSEG_MAGIC);
+    hbuf.write_u32_le(4, CSEG_VERSION);
+    hbuf.write_u32_le(8, level);
+    hbuf.write_u32_le(12, seg_id);
+    hbuf.write_u32_le(16, nrows);
+    hbuf.write_u32_le(20, len(scols));
+    hbuf.write_i64_le(24, off);
+    hbuf.write_u32_le(32, mlen);
+    let hcrc = platform.crc32c(hbuf, 0, CSEG_HDR_SIZE - 4);
+    hbuf.write_u32_le(CSEG_HDR_SIZE - 4, hcrc);
+    let hwr = platform.file_pwrite(fd, 0, hbuf, 0, CSEG_HDR_SIZE);
+    if hwr.is_err() or int(hwr.unwrap()) != CSEG_HDR_SIZE {
+        let _c = platform.file_close(fd);
+        return err("cseg_hdr_write_failed");
+    }
+
+    let _fl = platform.file_flush(fd);
+    let _fs = platform.file_fdatasync(fd);
+    let _cl = platform.file_close(fd);
+
+    return ok(map(
+        "seg_id", seg_id,
+        "level", level,
+        "file", cseg_filename(level, seg_id),
+        "row_count", nrows,
+        "raw_bytes", int(seg["raw_bytes"]),
+        "comp_bytes", int(seg["comp_bytes"]),
+        "cols", col_meta
+    ));
+}
+
+fn cseg_read_col_blob(fd: int, cmeta) {
+    let off = int(cmeta["off"]);
+    let blen = int(cmeta["len"]);
+    let bbuf = platform.alloc_iobuf(8 + blen);
+    let rr = platform.file_pread(fd, off, bbuf, 0, 8 + blen);
+    if rr.is_err() or int(rr.unwrap()) != (8 + blen) {
+        return err("cseg_blob_read_failed");
+    }
+    let stored_len = bbuf.read_u32_le(0);
+    let stored_crc = bbuf.read_u32_le(4);
+    if stored_len != blen { return err("cseg_blob_len_mismatch"); }
+    if blen > 0 and platform.crc32c(bbuf, 8, blen) != stored_crc {
+        return err("cseg_blob_crc_mismatch");
+    }
+    let blob = bbuf.slice(8, blen);
+    let seg_wrap = map("cols", [map(
+        "ci", int(cmeta["ci"]),
+        "oid", int(cmeta["oid"]),
+        "enc", cmeta["enc"],
+        "blob", blob
+    )]);
+    let dr = colmod.col_decode_col(seg_wrap, int(cmeta["ci"]));
+    if dr.is_err() { return dr; }
+    return ok(map("vals", dr.unwrap(), "bytes_read", 8 + blen));
+}
+
+fn cseg_read_meta(fd: int) {
+    let hbuf = platform.alloc_iobuf(CSEG_HDR_SIZE);
+    let hr = platform.file_pread(fd, 0, hbuf, 0, CSEG_HDR_SIZE);
+    if hr.is_err() or int(hr.unwrap()) != CSEG_HDR_SIZE {
+        return err("cseg_hdr_read_failed");
+    }
+    if hbuf.read_u32_le(0) != CSEG_MAGIC { return err("cseg_bad_magic"); }
+    if hbuf.read_u32_le(CSEG_HDR_SIZE - 4) != platform.crc32c(hbuf, 0, CSEG_HDR_SIZE - 4) {
+        return err("cseg_hdr_crc_mismatch");
+    }
+    let meta_off = hbuf.read_i64_le(24);
+    let meta_len = hbuf.read_u32_le(32);
+    let mbuf = platform.alloc_iobuf(meta_len + 4);
+    let mr = platform.file_pread(fd, meta_off, mbuf, 0, meta_len + 4);
+    if mr.is_err() or int(mr.unwrap()) != (meta_len + 4) {
+        return err("cseg_meta_read_failed");
+    }
+    if platform.crc32c(mbuf, 0, meta_len) != mbuf.read_u32_le(meta_len) {
+        return err("cseg_meta_crc_mismatch");
+    }
+    let txt = mbuf.slice(0, meta_len).to_bytes().utf8();
+    return ok(map("meta", json_parse(txt), "bytes_read", CSEG_HDR_SIZE + meta_len + 4));
+}
+
+public class DiskColumnarStore {
+    private let _dir: string;
+    private let _next_seg_id: int;
+    private let _segments;
+    private let _tombstones;
+    private let _compactions: int;
+
+    fn new(dir: string, next_seg_id: int, segments, tombstones, compactions: int) {
+        self._dir = dir;
+        self._next_seg_id = next_seg_id;
+        self._segments = segments;
+        self._tombstones = tombstones;
+        self._compactions = compactions;
+    }
+
+    fn _save_manifest(self) {
+        let m = map(
+            "version", 1,
+            "next_seg_id", self._next_seg_id,
+            "compactions", self._compactions,
+            "segments", self._segments,
+            "tombstones", self._tombstones
+        );
+        return platform.write_atomic(self._dir + "/" + CSEG_MANIFEST_FILE, json_stringify(m));
+    }
+
+    // Incremental O(batch) append: writes ONE new L0 .cseg file without rewriting older segments.
+    public fn append_batch(self, cols, row_ids, rows) {
+        if len(rows) == 0 { return ok(null); }
+        let sid = self._next_seg_id;
+        self._next_seg_id = self._next_seg_id + 1;
+        let path = self._dir + "/" + cseg_filename(0, sid);
+        let wr = cseg_write_segment_file(path, 0, sid, cols, row_ids, rows);
+        if wr.is_err() { return wr; }
+        let entry = wr.unwrap();
+        self._segments.push(entry);
+        let sr = self._save_manifest();
+        if sr.is_err() { return sr; }
+        return ok(entry);
+    }
+
+    public fn delete_row_id(self, row_id: int) {
+        self._tombstones.set(string(row_id), true);
+        return self._save_manifest();
+    }
+
+    // LSM compaction: merge all L0 delta segments into one compacted L1 segment,
+    // dropping tombstoned rows and removing obsolete L0 files atomically.
+    public fn compact_l0_to_l1(self, cols) {
+        let l0_segs = [];
+        let kept_segs = [];
+        let i = 0;
+        while i < len(self._segments) {
+            let s = self._segments[i];
+            if int(s["level"]) == 0 {
+                l0_segs.push(s);
+            } else {
+                kept_segs.push(s);
+            }
+            i = i + 1;
+        }
+        if len(l0_segs) == 0 {
+            return ok(map("compacted", false, "l0_merged", 0, "rows_kept", 0));
+        }
+        let all_ids = [];
+        let all_rows = [];
+        let dropped = 0;
+        i = 0;
+        while i < len(l0_segs) {
+            let s = l0_segs[i];
+            let path = self._dir + "/" + string(s["file"]);
+            let fr = platform.file_open(path, "r");
+            if fr.is_err() { return fr; }
+            let fd = fr.unwrap();
+            let mr = cseg_read_meta(fd);
+            if mr.is_err() {
+                let _c = platform.file_close(fd);
+                return mr;
+            }
+            let meta = mr.unwrap()["meta"];
+            let rids = meta["row_ids"];
+            let cmetas = meta["cols"];
+            let col_vecs = [];
+            let ci = 0;
+            while ci < len(cmetas) {
+                let dr = cseg_read_col_blob(fd, cmetas[ci]);
+                if dr.is_err() {
+                    let _c = platform.file_close(fd);
+                    return dr;
+                }
+                col_vecs.push(dr.unwrap()["vals"]);
+                ci = ci + 1;
+            }
+            let _c = platform.file_close(fd);
+            let ri = 0;
+            while ri < len(rids) {
+                let rid_s = string(rids[ri]);
+                if self._tombstones.has(rid_s) {
+                    dropped = dropped + 1;
+                } else {
+                    all_ids.push(int(rids[ri]));
+                    let row = [];
+                    let cj = 0;
+                    while cj < len(col_vecs) {
+                        row.push(col_vecs[cj][ri]);
+                        cj = cj + 1;
+                    }
+                    all_rows.push(row);
+                }
+                ri = ri + 1;
+            }
+            i = i + 1;
+        }
+
+        if len(all_rows) > 0 {
+            let new_sid = self._next_seg_id;
+            self._next_seg_id = self._next_seg_id + 1;
+            let new_path = self._dir + "/" + cseg_filename(1, new_sid);
+            let wr = cseg_write_segment_file(new_path, 1, new_sid, cols, all_ids, all_rows);
+            if wr.is_err() { return wr; }
+            kept_segs.push(wr.unwrap());
+        }
+
+        self._segments = kept_segs;
+        self._compactions = self._compactions + 1;
+        let sr = self._save_manifest();
+        if sr.is_err() { return sr; }
+
+        // Remove obsolete L0 files after manifest swap is durable.
+        i = 0;
+        while i < len(l0_segs) {
+            let _dl = platform.file_delete(self._dir + "/" + string(l0_segs[i]["file"]));
+            i = i + 1;
+        }
+        return ok(map("compacted", true, "l0_merged", len(l0_segs), "rows_kept", len(all_rows), "rows_dropped", dropped));
+    }
+
+    // Selective late-materialisation disk scan using zone-map pruning + byte-range pread.
+    public fn scan_filtered(self, pred_col_idx: int, pred_op: string, pred_val, proj_col_idxs) {
+        let out_rows = [];
+        let scanned = 0;
+        let pruned = 0;
+        let columns_read = 0;
+        let bytes_read = 0;
+
+        let si = 0;
+        while si < len(self._segments) {
+            let s = self._segments[si];
+            let cmetas = s["cols"];
+            let pmeta = cmetas[pred_col_idx];
+            if not cseg_zone_allows(pmeta, pred_op, pred_val) {
+                pruned = pruned + 1;
+                si = si + 1;
+                continue;
+            }
+            scanned = scanned + 1;
+            let fr = platform.file_open(self._dir + "/" + string(s["file"]), "r");
+            if fr.is_err() { return fr; }
+            let fd = fr.unwrap();
+
+            let mr = cseg_read_meta(fd);
+            if mr.is_err() { let _c = platform.file_close(fd); return mr; }
+            bytes_read = bytes_read + int(mr.unwrap()["bytes_read"]);
+            let rids = mr.unwrap()["meta"]["row_ids"];
+
+            // Decode filter column ONLY first.
+            let pdr = cseg_read_col_blob(fd, pmeta);
+            if pdr.is_err() { let _c = platform.file_close(fd); return pdr; }
+            let pvals = pdr.unwrap()["vals"];
+            bytes_read = bytes_read + int(pdr.unwrap()["bytes_read"]);
+            columns_read = columns_read + 1;
+
+            let decoded = map();
+            decoded.set(pred_col_idx, pvals);
+            let surviving = [];
+            let ri = 0;
+            while ri < len(pvals) {
+                if not self._tombstones.has(string(rids[ri])) {
+                    if batch.bt_cmp(pvals[ri], pred_val, pred_op) {
+                        surviving.push(ri);
+                    }
+                }
+                ri = ri + 1;
+            }
+
+            if len(surviving) > 0 {
+                let pj = 0;
+                while pj < len(proj_col_idxs) {
+                    let pci = int(proj_col_idxs[pj]);
+                    if not decoded.has(pci) {
+                        let cdr = cseg_read_col_blob(fd, cmetas[pci]);
+                        if cdr.is_err() { let _c = platform.file_close(fd); return cdr; }
+                        decoded.set(pci, cdr.unwrap()["vals"]);
+                        bytes_read = bytes_read + int(cdr.unwrap()["bytes_read"]);
+                        columns_read = columns_read + 1;
+                    }
+                    pj = pj + 1;
+                }
+                let mi = 0;
+                while mi < len(surviving) {
+                    let rix = int(surviving[mi]);
+                    let row = [];
+                    let pk = 0;
+                    while pk < len(proj_col_idxs) {
+                        row.push(decoded[int(proj_col_idxs[pk])][rix]);
+                        pk = pk + 1;
+                    }
+                    out_rows.push(row);
+                    mi = mi + 1;
+                }
+            }
+            let _c = platform.file_close(fd);
+            si = si + 1;
+        }
+        return ok(map(
+            "rows", out_rows,
+            "segments_scanned", scanned,
+            "segments_pruned", pruned,
+            "columns_read", columns_read,
+            "bytes_read_from_disk", bytes_read
+        ));
+    }
+
+    public fn stats(self) {
+        let l0 = 0;
+        let l1 = 0;
+        let rows = 0;
+        let raw_b = 0;
+        let comp_b = 0;
+        let i = 0;
+        while i < len(self._segments) {
+            let s = self._segments[i];
+            if int(s["level"]) == 0 { l0 = l0 + 1; } else { l1 = l1 + 1; }
+            rows = rows + int(s["row_count"]);
+            raw_b = raw_b + int(s["raw_bytes"]);
+            comp_b = comp_b + int(s["comp_bytes"]);
+            i = i + 1;
+        }
+        return map(
+            "l0_segments", l0,
+            "l1_segments", l1,
+            "total_segments", len(self._segments),
+            "total_rows", rows,
+            "raw_bytes", raw_b,
+            "comp_bytes", comp_b,
+            "tombstones", len(self._tombstones),
+            "compactions", self._compactions
+        );
+    }
+}
+
+public fn disk_columnar_open(dir: string) {
+    if not platform.file_exists(dir) {
+        let dc = platform.dir_create(dir);
+        if dc.is_err() { return dc; }
+    }
+    let mpath = dir + "/" + CSEG_MANIFEST_FILE;
+    if not platform.file_exists(mpath) {
+        return ok(DiskColumnarStore(dir, 1, [], map(), 0));
+    }
+    let rb = platform.read_bytes(mpath);
+    if rb.is_err() { return rb; }
+    let m = json_parse(rb.unwrap().utf8());
+    return ok(DiskColumnarStore(dir, int(m["next_seg_id"]), m["segments"], m["tombstones"], int(m["compactions"])));
+}

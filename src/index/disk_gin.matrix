@@ -1,0 +1,280 @@
+// src/index/disk_gin.matrix
+// Disk-backed 16 KiB paged GIN inverted index managed strictly through BufferPool.
+// Persists lexeme -> sorted posting list across chained CRC32C-checked 16 KiB pages
+// with meta page 0 directory (zero full-index RAM residency on open/lookup).
+//
+// Page layout (16,384 B):
+//   [0..4)     magic     = 0x5953474E ("YSGN")
+//   [4..8)     page_type (0=meta, 1=data chunk)
+//   [8..16)    next_page (i64, -1 if end)
+//   [16..20)   data_len  (u32)
+//   [20..32)   reserved
+//   [32..16380) UTF-8 JSON chunk bytes
+//   [16380..16384) CRC32C stamped/verified by BufferPool
+
+import "platform/mod" as platform;
+
+public let DGIN_MAGIC = 1498629966; // 0x5953474E ("YSGN")
+public let DGIN_HDR_SIZE = 32;
+public let DGIN_CHUNK_CAP = 16348; // 16380 - 32
+public let DGIN_TYPE_META = 0;
+public let DGIN_TYPE_DATA = 1;
+
+fn dgin_write_chain(bp, fid: int, text: string) {
+    let raw = bytes(text);
+    let total = len(raw);
+    let buf = platform.alloc_iobuf(total);
+    if total > 0 { buf.copy_from(raw, 0, 0, total); }
+
+    let first_page = -1;
+    let prev_page = -1;
+    let pos = 0;
+    let chunks = 0;
+    while pos < total or chunks == 0 {
+        let take = total - pos;
+        if take > DGIN_CHUNK_CAP { take = DGIN_CHUNK_CAP; }
+        let apr = bp.alloc_page(fid);
+        if apr.is_err() { return apr; }
+        let ap = apr.unwrap();
+        let pid = int(ap["page_id"]);
+        let f = int(ap["frame_id"]);
+        bp.frame_fill(f, 0, 16384, 0);
+        bp.frame_write_u32(f, 0, DGIN_MAGIC);
+        bp.frame_write_u32(f, 4, DGIN_TYPE_DATA);
+        bp.frame_write_i64(f, 8, -1);
+        bp.frame_write_u32(f, 16, take);
+        if take > 0 {
+            bp.frame_copy_in(f, DGIN_HDR_SIZE, buf, pos, take);
+        }
+        bp.unpin_page(f, true, 0);
+        if first_page < 0 { first_page = pid; }
+        if prev_page >= 0 {
+            let pfr = bp.pin_page(fid, prev_page);
+            if pfr.is_err() { return pfr; }
+            let pf = int(pfr.unwrap());
+            bp.frame_write_i64(pf, 8, pid);
+            bp.unpin_page(pf, true, 0);
+        }
+        prev_page = pid;
+        pos = pos + take;
+        chunks = chunks + 1;
+    }
+    return ok(map("first_page", first_page, "total_len", total));
+}
+
+fn dgin_read_chain(bp, fid: int, first_page: int, total_len: int) {
+    let out = platform.alloc_iobuf(total_len);
+    let written = 0;
+    let pid = first_page;
+    let guard = 0;
+    while pid >= 0 and guard < 65536 {
+        let fr = bp.pin_page(fid, pid);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        if bp.frame_read_u32(f, 0) != DGIN_MAGIC or bp.frame_read_u32(f, 4) != DGIN_TYPE_DATA {
+            bp.unpin_page(f, false, 0);
+            return err("disk_gin_corrupt_page");
+        }
+        let dlen = bp.frame_read_u32(f, 16);
+        let nxt = bp.frame_read_i64(f, 8);
+        if dlen > DGIN_CHUNK_CAP or (written + dlen) > total_len {
+            bp.unpin_page(f, false, 0);
+            return err("disk_gin_length_overflow");
+        }
+        if dlen > 0 {
+            bp.frame_copy_out(f, DGIN_HDR_SIZE, out, written, dlen);
+        }
+        bp.unpin_page(f, false, 0);
+        written = written + dlen;
+        pid = nxt;
+        guard = guard + 1;
+    }
+    if written != total_len { return err("disk_gin_truncated"); }
+    return ok(out.slice(0, total_len).to_bytes().utf8());
+}
+
+public class DiskGinIndex {
+    private let _bp;
+    private let _fid: int;
+    private let _dir_first: int;
+    private let _dir_len: int;
+    private let _lexeme_count: int;
+    private let _writes: int;
+
+    fn new(bp, fid: int, dir_first: int, dir_len: int, lexeme_count: int) {
+        self._bp = bp;
+        self._fid = fid;
+        self._dir_first = dir_first;
+        self._dir_len = dir_len;
+        self._lexeme_count = lexeme_count;
+        self._writes = 0;
+    }
+
+    fn _save_meta(self) {
+        let fr = self._bp.pin_page(self._fid, 0);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        self._bp.frame_write_u32(f, 0, DGIN_MAGIC);
+        self._bp.frame_write_u32(f, 4, DGIN_TYPE_META);
+        self._bp.frame_write_i64(f, 8, self._dir_first);
+        self._bp.frame_write_u32(f, 16, self._dir_len);
+        self._bp.frame_write_u32(f, 20, self._lexeme_count);
+        self._bp.unpin_page(f, true, 0);
+        return ok(true);
+    }
+
+    fn _load_dir(self) {
+        if self._dir_first < 0 or self._dir_len <= 0 {
+            return ok(map());
+        }
+        let rr = dgin_read_chain(self._bp, self._fid, self._dir_first, self._dir_len);
+        if rr.is_err() { return rr; }
+        return ok(json_parse(rr.unwrap()));
+    }
+
+    fn _store_dir(self, dir_map) {
+        let txt = json_stringify(dir_map);
+        let wr = dgin_write_chain(self._bp, self._fid, txt);
+        if wr.is_err() { return wr; }
+        let meta = wr.unwrap();
+        self._dir_first = int(meta["first_page"]);
+        self._dir_len = int(meta["total_len"]);
+        self._lexeme_count = len(dir_map.keys());
+        self._writes = self._writes + 1;
+        return self._save_meta();
+    }
+
+    public fn add(self, lexemes, slot: int) {
+        let dr = self._load_dir();
+        if dr.is_err() { return dr; }
+        let dir = dr.unwrap();
+        let dirty = false;
+        let i = 0;
+        while i < len(lexemes) {
+            let lx = string(lexemes[i]);
+            let slots = [];
+            if dir.has(lx) {
+                let pmeta = dir[lx];
+                let pr = dgin_read_chain(self._bp, self._fid, int(pmeta["p"]), int(pmeta["l"]));
+                if pr.is_err() { return pr; }
+                slots = json_parse(pr.unwrap());
+            }
+            let exists = false;
+            let j = 0;
+            while j < len(slots) {
+                if int(slots[j]) == slot { exists = true; break; }
+                j = j + 1;
+            }
+            if not exists {
+                slots.push(slot);
+                let wr = dgin_write_chain(self._bp, self._fid, json_stringify(slots));
+                if wr.is_err() { return wr; }
+                let m = wr.unwrap();
+                dir.set(lx, map("p", int(m["first_page"]), "l", int(m["total_len"])));
+                dirty = true;
+            }
+            i = i + 1;
+        }
+        if dirty {
+            return self._store_dir(dir);
+        }
+        return ok(true);
+    }
+
+    public fn remove(self, lexemes, slot: int) {
+        let dr = self._load_dir();
+        if dr.is_err() { return dr; }
+        let dir = dr.unwrap();
+        let dirty = false;
+        let i = 0;
+        while i < len(lexemes) {
+            let lx = string(lexemes[i]);
+            if dir.has(lx) {
+                let pmeta = dir[lx];
+                let pr = dgin_read_chain(self._bp, self._fid, int(pmeta["p"]), int(pmeta["l"]));
+                if pr.is_err() { return pr; }
+                let old = json_parse(pr.unwrap());
+                let kept = [];
+                let j = 0;
+                while j < len(old) {
+                    if int(old[j]) != slot { kept.push(int(old[j])); }
+                    j = j + 1;
+                }
+                if len(kept) != len(old) {
+                    dirty = true;
+                    if len(kept) == 0 {
+                        let nd = map();
+                        for k in dir.keys() {
+                            if k != lx { nd.set(k, dir[k]); }
+                        }
+                        dir = nd;
+                    } else {
+                        let wr = dgin_write_chain(self._bp, self._fid, json_stringify(kept));
+                        if wr.is_err() { return wr; }
+                        let m = wr.unwrap();
+                        dir.set(lx, map("p", int(m["first_page"]), "l", int(m["total_len"])));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if dirty {
+            return self._store_dir(dir);
+        }
+        return ok(true);
+    }
+
+    public fn lookup(self, lexeme: string) {
+        let dr = self._load_dir();
+        if dr.is_err() { return []; }
+        let dir = dr.unwrap();
+        if not dir.has(lexeme) { return []; }
+        let pmeta = dir[lexeme];
+        let pr = dgin_read_chain(self._bp, self._fid, int(pmeta["p"]), int(pmeta["l"]));
+        if pr.is_err() { return []; }
+        let raw = json_parse(pr.unwrap());
+        let out: list<int> = [];
+        let i = 0;
+        while i < len(raw) {
+            out.push(int(raw[i]));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public fn stats(self) {
+        return map(
+            "lexemes", self._lexeme_count,
+            "writes", self._writes,
+            "total_pages", self._bp.file_page_count(self._fid)
+        );
+    }
+}
+
+public fn disk_gin_open(bp, file_id: int) {
+    if bp.file_page_count(file_id) == 0 {
+        let mpr = bp.alloc_page(file_id);
+        if mpr.is_err() { return mpr; }
+        let mp = mpr.unwrap();
+        let mf = int(mp["frame_id"]);
+        bp.frame_write_u32(mf, 0, DGIN_MAGIC);
+        bp.frame_write_u32(mf, 4, DGIN_TYPE_META);
+        bp.frame_write_i64(mf, 8, -1);
+        bp.frame_write_u32(mf, 16, 0);
+        bp.frame_write_u32(mf, 20, 0);
+        bp.unpin_page(mf, true, 0);
+        return ok(DiskGinIndex(bp, file_id, -1, 0, 0));
+    }
+    let fr = bp.pin_page(file_id, 0);
+    if fr.is_err() { return fr; }
+    let f = int(fr.unwrap());
+    if bp.frame_read_u32(f, 0) != DGIN_MAGIC {
+        bp.unpin_page(f, false, 0);
+        return err("disk_gin_bad_magic");
+    }
+    let df = bp.frame_read_i64(f, 8);
+    let dl = bp.frame_read_u32(f, 16);
+    let lc = bp.frame_read_u32(f, 20);
+    bp.unpin_page(f, false, 0);
+    return ok(DiskGinIndex(bp, file_id, df, dl, lc));
+}

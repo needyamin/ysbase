@@ -162,6 +162,78 @@ public class RobinHoodIndex {
         return true;
     }
 
+    // Pre-sizes hash table to hold `expected` entries without intermediate rehashes.
+    public fn ensure_capacity(self, expected: int) {
+        let need = (expected * 10) / 7 + 16;
+        if need > self._max_cap { need = self._max_cap; }
+        let target = rh_next_pow2(need);
+        if target <= self._cap { return; }
+        let new_mask = target - 1;
+        let nkeys = rh_make_int_list(target, 0);
+        let nvals = rh_make_int_list(target, -1);
+        let ndists = rh_make_int_list(target, 0);
+        let i = 0;
+        while i < self._cap {
+            let v = self._vals[i];
+            if v != -1 {
+                let _ins = rh_insert_into(nkeys, nvals, ndists, new_mask, self._keys[i], v);
+            }
+            i = i + 1;
+        }
+        self._keys = nkeys;
+        self._vals = nvals;
+        self._dists = ndists;
+        self._cap = target;
+        self._mask = new_mask;
+        self._resizes = self._resizes + 1;
+    }
+
+    // Single-probe unique insert for bulk loaders:
+    // returns 1 (inserted), -2 (duplicate key), or -1 (memory cap).
+    public fn put_unique_raw(self, key: int, slot_id: int) -> int {
+        if slot_id < 0 { return -1; }
+        if (self._count + 1) * 10 > self._cap * 7 {
+            if not self._grow() {
+                if self._count >= self._cap { return -1; }
+            }
+        }
+        let idx = rh_mix_hash(key) & self._mask;
+        let cur_k = key;
+        let cur_v = slot_id;
+        let cur_d = 0;
+        let keys = self._keys;
+        let vals = self._vals;
+        let dists = self._dists;
+        let mask = self._mask;
+        while true {
+            let ev = vals[idx];
+            if ev == -1 {
+                keys[idx] = cur_k;
+                vals[idx] = cur_v;
+                dists[idx] = cur_d;
+                self._count = self._count + 1;
+                return 1;
+            }
+            let ek = keys[idx];
+            if ek == cur_k {
+                // Only reject duplicate if we haven't displaced keys yet.
+                if cur_k == key { return -2; }
+            }
+            let ed = dists[idx];
+            if ed < cur_d {
+                keys[idx] = cur_k;
+                vals[idx] = cur_v;
+                dists[idx] = cur_d;
+                cur_k = ek;
+                cur_v = ev;
+                cur_d = ed;
+            }
+            idx = (idx + 1) & mask;
+            cur_d = cur_d + 1;
+        }
+        return -1;
+    }
+
     // Zero-GC fast path: returns 1 (inserted), 0 (updated), or -1 (memory cap).
     public fn put_raw(self, key: int, slot_id: int) -> int {
         if slot_id < 0 {

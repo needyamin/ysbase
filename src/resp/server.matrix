@@ -19,13 +19,13 @@ import "resp/commands" as cmds;
 import "resp/aof" as aof_mod;
 import "sql/error" as sqlerr;
 
-// M2-T1: maximum pipelined commands processed in one multiplexer turn before
-// the connection yields back to the worker (bounded turn quantum).
-public let RESP_TURN_QUANTUM = 32;
+// Phase 2: maximum pipelined commands processed in one turn/batch before
+// flushing and yielding back to the worker event loop.
+public let RESP_TURN_QUANTUM = 256;
 
 public class RespServer {
     private let _store;
-    private let _mu;
+    private let _global_rw;
     private let _acl;
     private let _cmd_table;
     private let _aof;
@@ -54,12 +54,12 @@ public class RespServer {
 
     fn new() {
         self._store = store.resp_store_new();
-        self._mu = mutex(0);
+        self._global_rw = rwlock(0);
         self._acl = acl_mod.resp_acl_new("", "", "");
         self._cmd_table = cmds.resp_cmd_table();
         self._aof = null;
         self._aof_mode = "cache";
-        self._max_conns = 512;
+        self._max_conns = 16384;
         self._config = map(
             "maxmemory", "0",
             "maxmemory-policy", "noeviction",
@@ -69,7 +69,7 @@ public class RespServer {
             "timeout", "0",
             "databases", "1",
             "proto-max-bulk-len", string(rp.RESP_MAX_BULK),
-            "maxclients", "512",
+            "maxclients", "16384",
             "tcp-keepalive", "300",
             "hz", "10",
             "ysbase-persist-mode", "cache"
@@ -79,7 +79,7 @@ public class RespServer {
         self._tls_listener = -1;
         self._addr = "";
         self._tls_addr = "";
-        self._admission = adm_mod.admission_controller_new(512, 256, 0, 0);
+        self._admission = adm_mod.admission_controller_new(16384, 4096, 0, 0);
         self._adm_shared = false;
         self._resp_conns = atomic_int(0);
         self._mux = null;
@@ -175,7 +175,7 @@ public class RespServer {
     }
 
     public fn listen(self, bind_addr: string) {
-        let lr = platform.tcp_listen_opts(bind_addr, map("backlog", 512));
+        let lr = platform.tcp_listen_opts(bind_addr, map("backlog", 4096));
         if lr.is_err() { return lr; }
         self._listener = lr.unwrap();
         let ar = platform.tcp_local_addr(self._listener);
@@ -608,13 +608,13 @@ public class RespServer {
             let id_s = "";
             try { id_s = ids[ri].utf8(); } catch _e { id_s = ""; }
             if id_s == "$" {
-                let lg13 = self._mu.lock();
+                let lg13 = self._global_rw.read_lock();
                 let e = self._store.lookup(keys[ri], self._store.now_ms());
                 let last_s = "0-0";
                 if e != null and e["t"] == store.RT_STREAM {
                     last_s = string(e["v"]["last_ms"]) + "-" + string(e["v"]["last_seq"]);
                 }
-                self._mu.unlock();
+                self._global_rw.read_unlock();
                 resolved.push(bytes(last_s));
             } else {
                 resolved.push(ids[ri]);
@@ -623,9 +623,9 @@ public class RespServer {
         }
         let start_ms = platform.mono_ms();
         while true {
-            let lg14 = self._mu.lock();
+            let lg14 = self._global_rw.read_lock();
             let res = cmds.resp_xread_collect(self._store, keys, resolved, count, self._store.now_ms());
-            self._mu.unlock();
+            self._global_rw.read_unlock();
             if res["err"] != "" {
                 w.w_error(res["err"]);
                 return;
@@ -744,9 +744,10 @@ public class RespServer {
             return;
         }
 
-        // Standard path: serialise on the keyspace mutex, append AOF under it,
-        // then fdatasync outside it (STRICT) so concurrent writers coalesce.
-        let lg15 = self._mu.lock();
+        // Standard path: exclusive write lock for complex/multi-key commands,
+        // append AOF under it, then fdatasync outside it (STRICT) so concurrent
+        // writers coalesce behind AdaptiveGroupCommit.
+        let lg15 = self._global_rw.write_lock();
         let props = [];
         try {
             props = cmds.resp_exec_locked(self, c, args, name);
@@ -754,10 +755,73 @@ public class RespServer {
             w.w_error("ERR internal error");
         }
         let lsn = self._append_props(props);
-        self._mu.unlock();
+        self._global_rw.write_unlock();
         if lsn >= 0 and self._aof_mode == "strict" and self._aof != null {
             let _s = self._aof.sync_to(lsn);
         }
+    }
+
+    // Phase 2 vectored pipelined fastpath: executes a contiguous batch of
+    // GET / SET(3-arg) / PING(1-arg) / DEL(1-key) / EXISTS(1-key) under one
+    // shared _global_rw.read_lock() + per-shard rwlocks, encodes all replies
+    // directly into rc._wbuf, batches any AOF mutations into one record, and
+    // flushes once per batch.
+    fn _run_fast_batch(self, rc, c, batch) {
+        let nb = len(batch);
+        if nb == 0 { return 0; }
+        let _ta = self._total_commands.fetch_add(nb);
+        let now = self._store.now_ms();
+        let has_aof = (self._aof != null);
+        let props = [];
+        let st = self._store;
+        self._global_rw.read_lock();
+        let i = 0;
+        while i < nb {
+            let item = batch[i];
+            let op = int(item[0]);
+            if op == rp.RP_FAST_GET {
+                let gr = st.fast_get(item[1], now);
+                let status = int(gr[0]);
+                if status == 1 { rc.w_bulk_fast(gr[1]); }
+                else if status == 0 { rc.w_null_fast(); }
+                else { rc.w_error("WRONGTYPE Operation against a key holding the wrong kind of value"); }
+            } else if op == rp.RP_FAST_SET {
+                st.fast_set(item[1], item[2]);
+                rc.w_ok_fast();
+                if has_aof { props.push([bytes("SET"), item[1], item[2]]); }
+            } else if op == rp.RP_FAST_PING {
+                rc.w_pong_fast();
+            } else if op == rp.RP_FAST_DEL {
+                let dn = st.fast_del_one(item[1], now);
+                rc.w_int(dn);
+                if has_aof and dn > 0 { props.push([bytes("DEL"), item[1]]); }
+            } else if op == rp.RP_FAST_EXISTS {
+                let en = st.fast_exists_one(item[1], now);
+                rc.w_int(en);
+            }
+            i = i + 1;
+        }
+        let lsn = -1;
+        if has_aof and len(props) > 0 {
+            lsn = self._append_props(props);
+        }
+        self._global_rw.read_unlock();
+        if lsn >= 0 and self._aof_mode == "strict" and self._aof != null {
+            let _s = self._aof.sync_to(lsn);
+        }
+        if not c.is_subscribed() {
+            let _fl = rc.flush_fast();
+        } else {
+            let _fl2 = rc.flush();
+        }
+        return nb;
+    }
+
+    fn _can_fast_batch(self, c) -> bool {
+        if not c.authed() { return false; }
+        if c.in_multi() { return false; }
+        if c.is_subscribed() { return false; }
+        return self._acl.is_unrestricted(c.user());
     }
 
     // ------------------------------------------------------------- connection loop
@@ -795,6 +859,9 @@ public class RespServer {
         c.set_created_ms(platform.unix_time_ms());
         self._register_client(c);
         let closer = fn() {
+            let wc = c.watch_count();
+            if wc > 0 { self._store.note_watch_delta(-wc); }
+            c.watch_clear();
             self.unsubscribe_all(c);
             self._unregister_client(c);
             self._admission.release_conn();
@@ -813,31 +880,67 @@ public class RespServer {
             closer();
             return;
         }
-        // Fallback when no multiplexer is attached: dedicated-thread loop.
+        // Fallback when no multiplexer is attached: dedicated-thread loop with
+        // single-pass vectored pipelined fastpath.
         while self._running.load() == 1 and not c.closed() {
+            if self._can_fast_batch(c) {
+                if not rc.has_buffered_input() {
+                    let fn0 = rc.fill_blocking_once();
+                    if fn0 < 0 { break; }
+                }
+                let batch = rc.drain_fast_pipeline(RESP_TURN_QUANTUM);
+                if len(batch) > 0 {
+                    let _nb = self._run_fast_batch(rc, c, batch);
+                    if rc.write_failed() { break; }
+                    continue;
+                }
+            }
             let cmd = rc.read_command();
             let sr = self._apply_cmd(rc, c, cmd);
             if sr == "closed" { break; }
             if not rc.command_available() or rc.pending() > 32768 {
-                let _f = rc.flush();
+                if not c.is_subscribed() {
+                    let _f = rc.flush_fast();
+                } else {
+                    let _f2 = rc.flush();
+                }
                 if rc.write_failed() { break; }
             }
         }
         closer();
     }
 
-    // M2-T1/M3-T1: one multiplexer turn for a RESP connection. Processes up to
-    // RESP_TURN_QUANTUM buffered commands (pipelined bursts complete in one
-    // turn). Returns "idle" (parked in the worker poller), "busy" (more
-    // pipelined commands buffered or held by the TLS stack) or "closed".
+    // Phase 2: one multiplexer turn for a RESP connection. Drains a vectored
+    // batch of pipelined hot commands under shared sharded locks in one pass,
+    // falling back seamlessly to _apply_cmd for complex commands.
     fn _resp_turn(self, rc, c) -> string {
         if self._running.load() != 1 or c.closed() { return "closed"; }
         let n = 0;
+        if self._can_fast_batch(c) {
+            if not rc.has_buffered_input() {
+                let fn_r = rc.fill_once_known_readable();
+                if fn_r < 0 { return "closed"; }
+            }
+            let batch = rc.drain_fast_pipeline(RESP_TURN_QUANTUM);
+            if len(batch) > 0 {
+                n = self._run_fast_batch(rc, c, batch);
+                if rc.write_failed() { return "closed"; }
+                if not rc.has_buffered_input() {
+                    return "idle";
+                }
+                if n >= RESP_TURN_QUANTUM {
+                    let pm0 = rc.probe_more();
+                    if pm0 < 0 { return "closed"; }
+                    if pm0 > 0 { return "busy"; }
+                    return "idle";
+                }
+            }
+        }
         while n < RESP_TURN_QUANTUM {
             let cmd = rc.try_read_command();
             if cmd["kind"] == "again" {
                 if rc.pending() > 0 {
-                    let _f = rc.flush();
+                    if not c.is_subscribed() { let _f = rc.flush_fast(); } else { let _f2 = rc.flush(); }
                     if rc.write_failed() { return "closed"; }
                 }
                 return "idle";
@@ -846,12 +949,12 @@ public class RespServer {
             if sr == "closed" { return "closed"; }
             n = n + 1;
             if rc.pending() > 32768 {
-                let _f = rc.flush();
+                if not c.is_subscribed() { let _f3 = rc.flush_fast(); } else { let _f4 = rc.flush(); }
                 if rc.write_failed() { return "closed"; }
             }
         }
         if rc.pending() > 0 {
-            let _f = rc.flush();
+            if not c.is_subscribed() { let _f5 = rc.flush_fast(); } else { let _f6 = rc.flush(); }
             if rc.write_failed() { return "closed"; }
         }
         let pm = rc.probe_more();
@@ -896,9 +999,9 @@ public class RespServer {
         let _exp_task = spawn fn() {
             while self._running.load() == 1 {
                 sleep_ms(100);
-                let lg16 = self._mu.lock();
+                let lg16 = self._global_rw.write_lock();
                 let _n = self._store.expire_cycle(self._store.now_ms(), 200);
-                self._mu.unlock();
+                self._global_rw.write_unlock();
                 if self._aof_mode == "turbo" and self._aof != null {
                     let _s = self._aof.sync();
                 }

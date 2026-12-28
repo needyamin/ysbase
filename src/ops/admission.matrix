@@ -65,14 +65,14 @@ public class AdmissionController {
             return err(sqlerr.sql_err("53300", "too_many_connections: query queue depth limit (" + string(self._max_queue_depth) + ") exceeded"));
         }
 
-        let tid = tenant_id.trim().lower();
-        if tid == "" { tid = "__default__"; }
-        // M2 fast path: when no per-tenant quota is configured, skip the global
-        // tenant mutex entirely (avoids serialising every query across connections).
+        // M2 fast path: when no per-tenant quota is configured, skip string
+        // normalisation and the global tenant mutex entirely.
         if self._tenant_max_qps <= 0 and self._tenant_max_mem_bytes <= 0 {
             let _ad0 = self._admitted_queries.fetch_add(1);
             return ok(true);
         }
+        let tid = tenant_id.trim().lower();
+        if tid == "" { tid = "__default__"; }
         let now_s = platform.unix_time_s();
         let reject_msg = "";
 

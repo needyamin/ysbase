@@ -1,0 +1,259 @@
+// src/storage/vacuum.matrix
+// Free Space Map (FSM) and incremental online MVCC vacuum/freezer operating
+// on 16 KiB slotted heap pages through BufferPool (bounded per-batch budget,
+// zero global stop-the-world pauses).
+//
+// Shared 16 KiB slotted heap page format ("YSHP"):
+//   Header (32 B):
+//     [0..4)   magic       = 0x59534850 ("YSHP")
+//     [4..8)   slot_count  (u32)
+//     [8..12)  free_start  (u32, byte offset after header + slot dir)
+//     [12..16) free_end    (u32, byte offset of start of tuple area, grows down)
+//     [16..24) lsn         (i64)
+//     [24..32) reserved
+//   Slot directory entries at offset 32 (8 B each):
+//     [0..4)   tuple_off   (u32, 0 if dead/empty slot)
+//     [4..8)   tuple_len   (u32, 0 if dead/empty slot)
+//   Tuple header (32 B, stored at tuple_off):
+//     [0..8)   pk          (i64)
+//     [8..16)  xmin        (i64, 1=XID_FROZEN)
+//     [16..24) xmax        (i64, 0=live)
+//     [24..28) flags       (u32, 0=inline, 1=toast_ptr_json)
+//     [28..32) payload_len (u32)
+//   Trailing [16380..16384): CRC32C.
+
+import "platform/mod" as platform;
+import "txn/mvcc" as mvcc;
+
+public let HP_MAGIC = 1498630224; // 0x59534850 ("YSHP")
+public let HP_PAGE_SIZE = 16384;
+public let HP_HDR_SIZE = 32;
+public let HP_SLOT_SIZE = 8;
+public let HP_TUPLE_HDR = 32;
+public let HP_DATA_END = 16380; // leaves 4 B trailing CRC32C
+public let HP_FLAG_INLINE = 0;
+public let HP_FLAG_TOAST = 1;
+
+public class FreeSpaceMap {
+    private let _free_by_page;
+
+    fn new() {
+        self._free_by_page = map();
+    }
+
+    public fn set_free(self, page_id: int, free_bytes: int) {
+        let fb = free_bytes;
+        if fb < 0 { fb = 0; }
+        self._free_by_page.set(string(page_id), fb);
+    }
+
+    public fn get_free(self, page_id: int) -> int {
+        let k = string(page_id);
+        if not self._free_by_page.has(k) { return 0; }
+        return int(self._free_by_page[k]);
+    }
+
+    public fn find_page_with_space(self, needed_bytes: int) -> int {
+        for k in self._free_by_page.keys() {
+            if int(self._free_by_page[k]) >= needed_bytes {
+                return int(k);
+            }
+        }
+        return -1;
+    }
+
+    public fn reusable_page_count(self, min_bytes: int) -> int {
+        let c = 0;
+        for k in self._free_by_page.keys() {
+            if int(self._free_by_page[k]) >= min_bytes {
+                c = c + 1;
+            }
+        }
+        return c;
+    }
+}
+
+public fn free_space_map_new() {
+    return FreeSpaceMap();
+}
+
+// Compute contiguous free bytes on a slotted page (including slot entry cost).
+public fn hp_usable_free(bp, frame_id: int) -> int {
+    let fstart = bp.frame_read_u32(frame_id, 8);
+    let fend = bp.frame_read_u32(frame_id, 12);
+    let avail = fend - fstart - HP_SLOT_SIZE;
+    if avail < 0 { return 0; }
+    return avail;
+}
+
+public class OnlineVacuum {
+    private let _pages_scanned: int;
+    private let _tuples_reclaimed: int;
+    private let _tuples_frozen: int;
+    private let _bytes_reclaimed: int;
+
+    fn new() {
+        self._pages_scanned = 0;
+        self._tuples_reclaimed = 0;
+        self._tuples_frozen = 0;
+        self._bytes_reclaimed = 0;
+    }
+
+    public fn vacuum_heap_batch(self, bp, heap_fid: int, fsm, start_page: int, max_pages: int, vacuum_horizon: int, freeze_horizon: int, on_reclaim_toast) {
+        let total = bp.file_page_count(heap_fid);
+        let end_page = start_page + max_pages;
+        if end_page > total { end_page = total; }
+
+        let scanned = 0;
+        let reclaimed = 0;
+        let frozen = 0;
+        let bytes_freed = 0;
+
+        let pbuf = platform.alloc_iobuf(HP_PAGE_SIZE);
+        let p = start_page;
+        while p < end_page {
+            let fr = bp.pin_page(heap_fid, p);
+            if fr.is_err() {
+                p = p + 1;
+                continue;
+            }
+            let f = int(fr.unwrap());
+            let magic = bp.frame_read_u32(f, 0);
+            if magic != HP_MAGIC {
+                bp.unpin_page(f, false, 0);
+                p = p + 1;
+                continue;
+            }
+            scanned = scanned + 1;
+            let scnt = bp.frame_read_u32(f, 4);
+            let old_used = 0;
+            let new_used = 0;
+            let dirty = false;
+            let live_entries = [];
+
+            let si = 0;
+            while si < scnt {
+                let soff = HP_HDR_SIZE + si * HP_SLOT_SIZE;
+                let toff = bp.frame_read_u32(f, soff);
+                let tlen = bp.frame_read_u32(f, soff + 4);
+                if toff == 0 or tlen == 0 {
+                    live_entries.push(map("dead", true));
+                    si = si + 1;
+                    continue;
+                }
+                old_used = old_used + tlen;
+                let pk = bp.frame_read_i64(f, toff);
+                let xmin = bp.frame_read_i64(f, toff + 8);
+                let xmax = bp.frame_read_i64(f, toff + 16);
+                let flags = bp.frame_read_u32(f, toff + 24);
+                let plen = bp.frame_read_u32(f, toff + 28);
+
+                // Dead tuple: committed xmax strictly older than vacuum_horizon.
+                if xmax > 0 and xmax < vacuum_horizon {
+                    if flags == HP_FLAG_TOAST and on_reclaim_toast != null {
+                        let tbuf = platform.alloc_iobuf(plen);
+                        if plen > 0 { bp.frame_copy_out(f, toff + HP_TUPLE_HDR, tbuf, 0, plen); }
+                        let _tr = on_reclaim_toast(tbuf.slice(0, plen).to_bytes().utf8());
+                    }
+                    reclaimed = reclaimed + 1;
+                    bytes_freed = bytes_freed + tlen;
+                    dirty = true;
+                    live_entries.push(map("dead", true));
+                } else {
+                    let new_xmin = xmin;
+                    if xmin >= mvcc.XID_FIRST_NORMAL and xmin < freeze_horizon {
+                        new_xmin = mvcc.XID_FROZEN;
+                        frozen = frozen + 1;
+                        dirty = true;
+                    }
+                    let copy_buf = platform.alloc_iobuf(plen);
+                    if plen > 0 { bp.frame_copy_out(f, toff + HP_TUPLE_HDR, copy_buf, 0, plen); }
+                    new_used = new_used + tlen;
+                    live_entries.push(map(
+                        "dead", false,
+                        "pk", pk,
+                        "xmin", new_xmin,
+                        "xmax", xmax,
+                        "flags", flags,
+                        "plen", plen,
+                        "tlen", tlen,
+                        "payload", copy_buf
+                    ));
+                }
+                si = si + 1;
+            }
+
+            if dirty {
+                // Compact surviving tuples tightly at top of page (HP_DATA_END down).
+                pbuf.fill(0, 0, HP_PAGE_SIZE);
+                pbuf.write_u32_le(0, HP_MAGIC);
+                pbuf.write_u32_le(4, scnt);
+                let fstart = HP_HDR_SIZE + scnt * HP_SLOT_SIZE;
+                let fend = HP_DATA_END;
+                let idx = 0;
+                while idx < len(live_entries) {
+                    let ent = live_entries[idx];
+                    let soff2 = HP_HDR_SIZE + idx * HP_SLOT_SIZE;
+                    if bool(ent["dead"]) {
+                        pbuf.write_u32_le(soff2, 0);
+                        pbuf.write_u32_le(soff2 + 4, 0);
+                    } else {
+                        let tlen2 = int(ent["tlen"]);
+                        let plen2 = int(ent["plen"]);
+                        fend = fend - tlen2;
+                        pbuf.write_u32_le(soff2, fend);
+                        pbuf.write_u32_le(soff2 + 4, tlen2);
+                        pbuf.write_i64_le(fend, int(ent["pk"]));
+                        pbuf.write_i64_le(fend + 8, int(ent["xmin"]));
+                        pbuf.write_i64_le(fend + 16, int(ent["xmax"]));
+                        pbuf.write_u32_le(fend + 24, int(ent["flags"]));
+                        pbuf.write_u32_le(fend + 28, plen2);
+                        if plen2 > 0 {
+                            pbuf.copy_from(ent["payload"], 0, fend + HP_TUPLE_HDR, plen2);
+                        }
+                    }
+                    idx = idx + 1;
+                }
+                pbuf.write_u32_le(8, fstart);
+                pbuf.write_u32_le(12, fend);
+                bp.write_frame_from(f, pbuf, 0);
+            }
+
+            if fsm != null {
+                fsm.set_free(p, hp_usable_free(bp, f));
+            }
+            bp.unpin_page(f, dirty, 0);
+            p = p + 1;
+        }
+
+        self._pages_scanned = self._pages_scanned + scanned;
+        self._tuples_reclaimed = self._tuples_reclaimed + reclaimed;
+        self._tuples_frozen = self._tuples_frozen + frozen;
+        self._bytes_reclaimed = self._bytes_reclaimed + bytes_freed;
+
+        let reusable = 0;
+        if fsm != null { reusable = fsm.reusable_page_count(128); }
+        return map(
+            "next_page", end_page,
+            "done", end_page >= total,
+            "pages_scanned", scanned,
+            "tuples_reclaimed", reclaimed,
+            "tuples_frozen", frozen,
+            "bytes_reclaimed", bytes_freed,
+            "fsm_pages_reusable", reusable
+        );
+    }
+
+    public fn totals(self) {
+        return map(
+            "pages_scanned", self._pages_scanned,
+            "tuples_reclaimed", self._tuples_reclaimed,
+            "tuples_frozen", self._tuples_frozen,
+            "bytes_reclaimed", self._bytes_reclaimed
+        );
+    }
+}
+
+public fn online_vacuum_new() {
+    return OnlineVacuum();
+}

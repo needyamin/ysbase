@@ -1,36 +1,88 @@
 // src/ops/mux.matrix
-// M2-T1 connection multiplexer: N poller-based worker event loops.
-//
-// Model
-//   - The accept loop of a server creates a connection, performs admission and
-//     protocol setup, then calls adopt(conn, tenant, turn_fn, close_fn).
-//   - adopt() picks the least-loaded worker that still has queue capacity and
-//     enqueues the connection on that worker's bounded channel (backpressure:
-//     when every worker queue is full the connection is shed and adopt returns
-//     false; the caller rejects it).
-//   - Each worker task owns one poller_* instance. Adopted sockets are parked
-//     with read interest ("r"); poller_wait() returns ready fds and the worker
-//     invokes every ready connection's turn closure once per cycle:
-//       "idle"   -> no complete request buffered; socket stays parked
-//       "busy"   -> more buffered requests remain; connection is kept on the
-//                   worker's pending list and serviced again next cycle
-//       "closed" -> worker removes the fd from the poller and runs close_fn
-//                   (session/rbac/admission cleanup + socket close)
-//   - Fairness: ready connections are grouped by tenant and served in rotating
-//     tenant order (the starting tenant changes every cycle), so a busy tenant
-//     cannot monopolise a worker; each turn processes a bounded message
-//     quantum (PG_TURN_QUANTUM / RESP_TURN_QUANTUM) so one pipelined client
-//     cannot hold the worker indefinitely.
-//   - Stage 2 (YamOS) swaps the poller_* calls in this module for YamRing;
-//     servers depend only on adopt()/stats()/stop().
+// Phase 2 connection multiplexer: N poller-based worker event loops with:
+//   - Per-worker loopback TCP wakeup pair so adopt()/stop() wake sleeping
+//     workers in <50 us instead of waiting for poller_wait timeout.
+//   - High-capacity poller_wait(pid, wait_ms, 512) batching for 10k+ conns.
+//   - Bounded offload worker pool for blocking operations ("detach" -> run off
+//     the event loop -> re-adopt automatically on completion), eliminating
+//     head-of-line blocking on mux workers.
+//   - "wait_slot" return state when TxPool is saturated (re-queued cleanly).
+//   - Rotating tenant-fair round-robin scheduling with 2 ms turn time-slice.
 
 import "platform/mod" as platform;
+
+public let MUX_POLL_BATCH = 512;
+public let MUX_OFFLOAD_WORKERS = 8;
+public let MUX_TURN_BUDGET_MS = 2;
+
+fn mux_make_wake_pair() {
+    let lr = platform.tcp_listen("127.0.0.1:0");
+    if lr.is_err() { return null; }
+    let listener = lr.unwrap();
+    let ar = platform.tcp_local_addr(listener);
+    if ar.is_err() {
+        let _c = platform.tcp_close(listener);
+        return null;
+    }
+    let addr = ar.unwrap();
+    let cr = platform.tcp_connect(addr);
+    if cr.is_err() {
+        let _c = platform.tcp_close(listener);
+        return null;
+    }
+    let tx = cr.unwrap();
+    let acr = platform.tcp_accept_timeout(listener, 1000);
+    let _cl = platform.tcp_close(listener);
+    if acr == null or acr.is_err() {
+        let _c2 = platform.tcp_close(tx);
+        return null;
+    }
+    let rx = acr.unwrap();
+    if rx == null {
+        let _c3 = platform.tcp_close(tx);
+        return null;
+    }
+    let _nd1 = platform.tcp_set_nodelay(tx, true);
+    let _nd2 = platform.tcp_set_nodelay(rx, true);
+    let _t1 = platform.tcp_set_timeout(tx, 100);
+    let _t2 = platform.tcp_set_timeout(rx, 50);
+    let wb = platform.alloc_iobuf(1);
+    wb.set(0, 1);
+    let rb = platform.alloc_iobuf(64);
+    rb.fill(0, 0, 64);
+    return map("tx", tx, "rx", rx, "wb", wb, "rb", rb, "mu", mutex(0), "sleeping", atomic_int(0));
+}
+
+fn mux_wake_signal(pair) {
+    if pair == null { return; }
+    if pair["sleeping"].load() == 0 { return; }
+    let _g = pair["mu"].lock();
+    let _wr = platform.tcp_write_from(pair["tx"], pair["wb"], 0, 1);
+    pair["mu"].unlock();
+}
+
+fn mux_wake_drain(pair) {
+    if pair == null { return; }
+    let pr = platform.tcp_poll([pair["rx"]], 0);
+    if pr.is_err() { return; }
+    if len(pr.unwrap()["readable"]) > 0 {
+        let _rr = platform.tcp_read_into(pair["rx"], pair["rb"], 0, 64);
+    }
+}
+
+fn mux_wake_close(pair) {
+    if pair == null { return; }
+    let _c1 = platform.tcp_close(pair["tx"]);
+    let _c2 = platform.tcp_close(pair["rx"]);
+}
 
 public class ConnectionMux {
     private let _n_workers: int;
     private let _queue_cap: int;
     private let _workers;
     private let _tasks;
+    private let _offload_q;
+    private let _offload_tasks;
     private let _running;
     private let _rr_next;
     private let _stat_adopted;
@@ -38,6 +90,8 @@ public class ConnectionMux {
     private let _stat_turns;
     private let _stat_poll_wakes;
     private let _stat_closed;
+    private let _stat_detached;
+    private let _stat_wait_slot;
 
     fn new(n_workers: int, queue_cap: int) {
         if n_workers < 1 { n_workers = 1; }
@@ -47,6 +101,8 @@ public class ConnectionMux {
         self._queue_cap = queue_cap;
         self._workers = [];
         self._tasks = [];
+        self._offload_q = null;
+        self._offload_tasks = [];
         self._running = atomic_int(0);
         self._rr_next = atomic_int(0);
         self._stat_adopted = atomic_int(0);
@@ -54,6 +110,8 @@ public class ConnectionMux {
         self._stat_turns = atomic_int(0);
         self._stat_poll_wakes = atomic_int(0);
         self._stat_closed = atomic_int(0);
+        self._stat_detached = atomic_int(0);
+        self._stat_wait_slot = atomic_int(0);
     }
 
     public fn workers(self) -> int { return self._n_workers; }
@@ -63,9 +121,17 @@ public class ConnectionMux {
     public fn start(self) {
         if self._running.load() == 1 { return ok(true); }
         self._running.store(1);
+        self._offload_q = channel(1024);
         let i = 0;
         while i < self._n_workers {
-            let w = map("idx", i, "q", channel(self._queue_cap), "conns", atomic_int(0), "qdepth", atomic_int(0));
+            let wp = mux_make_wake_pair();
+            let w = map(
+                "idx", i,
+                "q", channel(self._queue_cap),
+                "conns", atomic_int(0),
+                "qdepth", atomic_int(0),
+                "wake", wp
+            );
             self._workers.push(w);
             let task = spawn fn() {
                 self._worker_loop(w);
@@ -74,12 +140,51 @@ public class ConnectionMux {
             self._tasks.push(task);
             i = i + 1;
         }
+        let oi = 0;
+        while oi < MUX_OFFLOAD_WORKERS {
+            let ot = spawn fn() {
+                self._offload_loop();
+                return 0;
+            };
+            self._offload_tasks.push(ot);
+            oi = oi + 1;
+        }
         return ok(true);
+    }
+
+    // Offloads a blocking task off the poller loop (prevents HoL blocking).
+    public fn submit_offload(self, job_fn) -> bool {
+        if self._running.load() != 1 or self._offload_q == null { return false; }
+        return self._offload_q.try_send(job_fn);
+    }
+
+    fn _offload_loop(self) {
+        let q = self._offload_q;
+        while self._running.load() == 1 {
+            let jo = q.try_recv();
+            if jo.is_some() {
+                let job = jo.unwrap();
+                try {
+                    job();
+                } catch _e {
+                    // swallow task errors so offload worker remains healthy
+                }
+            } else {
+                sleep_ms(2);
+            }
+        }
+        return 0;
     }
 
     // Adopts an established connection into the multiplexer. Returns false when
     // the mux is not running or every worker queue is full (shed).
     public fn adopt(self, conn: int, tenant: string, turn_fn, close_fn) -> bool {
+        return self.adopt_v2(conn, tenant, turn_fn, close_fn, null);
+    }
+
+    // Extended adopt supporting an optional detach_fn called on an offload
+    // worker when turn_fn returns "detach".
+    public fn adopt_v2(self, conn: int, tenant: string, turn_fn, close_fn, detach_fn) -> bool {
         if self._running.load() != 1 { return false; }
         let tn = tenant;
         if tn == "" { tn = "__default__"; }
@@ -107,9 +212,7 @@ public class ConnectionMux {
             return false;
         }
         let w = self._workers[best];
-        let item = map("conn", conn, "tenant", tn, "turn", turn_fn, "close", close_fn);
-        // Count the connection before handing it to the worker so a fast worker
-        // can never decrement below zero (close before the increment landed).
+        let item = map("conn", conn, "tenant", tn, "turn", turn_fn, "close", close_fn, "detach", detach_fn);
         let _inc = w["conns"].fetch_add(1);
         let _qd = w["qdepth"].fetch_add(1);
         let sent = w["q"].try_send(item);
@@ -119,17 +222,22 @@ public class ConnectionMux {
             let _r2 = self._stat_shed.fetch_add(1);
             return false;
         }
+        mux_wake_signal(w["wake"]);
         return true;
     }
 
-    // Worker event loop: drain inbound queue -> poll -> serve ready connections
-    // grouped by tenant (round-robin, rotating start tenant each cycle).
     fn _worker_loop(self, w) {
         let pid_r = platform.poller_open();
         if pid_r.is_err() { return false; }
         let pid = pid_r.unwrap();
         let q = w["q"];
         let conns = w["conns"];
+        let wp = w["wake"];
+        let wake_fd = -1;
+        if wp != null {
+            wake_fd = int(wp["rx"]);
+            let _wa = platform.poller_add(pid, wake_fd, "r");
+        }
         let reg = map();
         let pending = [];
         let rot = 0;
@@ -153,10 +261,59 @@ public class ConnectionMux {
             // 2. poll for readiness (no wait when buffered work is pending)
             let wait_ms = 20;
             if len(pending) > 0 { wait_ms = 0; }
-            let evs_r = platform.poller_wait(pid, wait_ms, 128);
+            if wp != null and wait_ms > 0 { wp["sleeping"].store(1); }
+            let evs_r = platform.poller_wait(pid, wait_ms, MUX_POLL_BATCH);
+            if wp != null { wp["sleeping"].store(0); }
             if evs_r.is_err() { continue; }
             let evs = evs_r.unwrap();
             if len(evs) > 0 { let _pw = self._stat_poll_wakes.fetch_add(1); }
+            // Single-event fast path: skips map/list/clock allocations on low-concurrency wakes.
+            if len(evs) == 1 and len(pending) == 0 {
+                let ev0 = evs[0];
+                let fd0 = ev0["id"];
+                if fd0 == wake_fd {
+                    mux_wake_drain(wp);
+                    continue;
+                }
+                if reg.has(fd0) {
+                    let it0 = reg[fd0];
+                    if ev0["err"] == true or ev0["hup"] == true {
+                        let _d0 = platform.poller_del(pid, fd0);
+                        reg.remove(fd0);
+                        let _c0 = conns.fetch_sub(1);
+                        it0["close"]();
+                        let _cl0 = self._stat_closed.fetch_add(1);
+                    } else if ev0["readable"] == true {
+                        let rr0 = it0["turn"]();
+                        let _st0 = self._stat_turns.fetch_add(1);
+                        if rr0 == "closed" {
+                            let _d1 = platform.poller_del(pid, fd0);
+                            reg.remove(fd0);
+                            let _c1 = conns.fetch_sub(1);
+                            it0["close"]();
+                            let _cl1 = self._stat_closed.fetch_add(1);
+                        } else if rr0 == "busy" {
+                            pending.push(it0);
+                        } else if rr0 == "wait_slot" {
+                            let _ws0 = self._stat_wait_slot.fetch_add(1);
+                            pending.push(it0);
+                        } else if rr0 == "detach" {
+                            let _d20 = platform.poller_del(pid, fd0);
+                            reg.remove(fd0);
+                            let _c20 = conns.fetch_sub(1);
+                            let _dt0 = self._stat_detached.fetch_add(1);
+                            let dfn0 = it0["detach"];
+                            if dfn0 != null and self.submit_offload(dfn0) {
+                                // offloaded
+                            } else {
+                                it0["close"]();
+                                let _cl20 = self._stat_closed.fetch_add(1);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             // 3. ready set = carried buffered work + readable fds (dedup by fd)
             let ready = pending;
             pending = [];
@@ -172,6 +329,11 @@ public class ConnectionMux {
             while ei < len(evs) {
                 let ev = evs[ei];
                 let fd = ev["id"];
+                if fd == wake_fd {
+                    mux_wake_drain(wp);
+                    ei = ei + 1;
+                    continue;
+                }
                 if reg.has(fd) {
                     let it = reg[fd];
                     if ev["err"] == true or ev["hup"] == true {
@@ -205,15 +367,12 @@ public class ConnectionMux {
                 }
                 gi = gi + 1;
             }
-            // 5. serve every ready connection once per cycle in tenant-rotated
-            //    order (fairness: the starting tenant rotates every cycle and
-            //    each turn is bounded by the connection's own message quantum,
-            //    so a busy tenant cannot monopolise the worker); connections
-            //    that still have buffered work return "busy" and are carried on
-            //    the pending list for the next cycle with a zero poll timeout.
+            // 5. serve ready connections in tenant-rotated order with a 2 ms time-slice
             let n_t = len(tlist);
             if n_t > 0 {
+                let slice_t0 = platform.mono_ms();
                 let round = 0;
+                let yielded_early = false;
                 while round < n_t {
                     let ti = (rot + round) % n_t;
                     let tn = tlist[ti];
@@ -223,6 +382,11 @@ public class ConnectionMux {
                         let it = ql[ci];
                         let fd = it["conn"];
                         if reg.has(fd) {
+                            if yielded_early {
+                                pending.push(it);
+                                ci = ci + 1;
+                                continue;
+                            }
                             let rr = it["turn"]();
                             let _st = self._stat_turns.fetch_add(1);
                             if rr == "closed" {
@@ -233,6 +397,28 @@ public class ConnectionMux {
                                 let _cl = self._stat_closed.fetch_add(1);
                             } else if rr == "busy" {
                                 pending.push(it);
+                            } else if rr == "wait_slot" {
+                                let _ws = self._stat_wait_slot.fetch_add(1);
+                                pending.push(it);
+                            } else if rr == "detach" {
+                                let _d2 = platform.poller_del(pid, fd);
+                                reg.remove(fd);
+                                let _c2 = conns.fetch_sub(1);
+                                let _dt = self._stat_detached.fetch_add(1);
+                                let dfn = it["detach"];
+                                if dfn != null {
+                                    let ok_off = self.submit_offload(dfn);
+                                    if not ok_off {
+                                        it["close"]();
+                                        let _cl2 = self._stat_closed.fetch_add(1);
+                                    }
+                                } else {
+                                    it["close"]();
+                                    let _cl3 = self._stat_closed.fetch_add(1);
+                                }
+                            }
+                            if (platform.mono_ms() - slice_t0) >= MUX_TURN_BUDGET_MS and len(ready) > 4 {
+                                yielded_early = true;
                             }
                         }
                         ci = ci + 1;
@@ -242,8 +428,7 @@ public class ConnectionMux {
                 rot = rot + 1;
             }
         }
-        // Shutdown: close every connection still registered on this worker, then
-        // drain connections that were adopted but not yet moved into the poller.
+        // Shutdown: close every registered connection and drain queued adoptions.
         for fd in reg.keys() {
             let it = reg[fd];
             let _d = platform.poller_del(pid, fd);
@@ -259,6 +444,10 @@ public class ConnectionMux {
             let _c = conns.fetch_sub(1);
             it["close"]();
             let _cl = self._stat_closed.fetch_add(1);
+        }
+        if wake_fd >= 0 {
+            let _wd = platform.poller_del(pid, wake_fd);
+            mux_wake_close(wp);
         }
         let _pc = platform.poller_close(pid);
         return true;
@@ -282,21 +471,34 @@ public class ConnectionMux {
             "turns", self._stat_turns.load(),
             "poll_wakes", self._stat_poll_wakes.load(),
             "closed", self._stat_closed.load(),
+            "detached", self._stat_detached.load(),
+            "wait_slot", self._stat_wait_slot.load(),
             "worker_conns", loads,
             "worker_queue", qds
         );
     }
 
-    // Stops the worker loops, closes parked connections and joins worker tasks.
+    // Stops worker loops + offload workers, wakes sleeping pollers, joins all.
     public fn stop(self) {
         if self._running.load() != 1 { return ok(true); }
         self._running.store(0);
+        let wi = 0;
+        while wi < len(self._workers) {
+            mux_wake_signal(self._workers[wi]["wake"]);
+            wi = wi + 1;
+        }
         let i = 0;
         while i < len(self._tasks) {
             let _j = self._tasks[i].join();
             i = i + 1;
         }
+        let oi = 0;
+        while oi < len(self._offload_tasks) {
+            let _jo = self._offload_tasks[oi].join();
+            oi = oi + 1;
+        }
         self._tasks.clear();
+        self._offload_tasks.clear();
         self._workers.clear();
         return ok(true);
     }

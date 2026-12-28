@@ -10,8 +10,15 @@ public let TX_PREPARED = 2;
 public let TX_COMMITTED = 3;
 public let TX_ABORTED = 4;
 
+// 64-bit transaction ID constants (eliminates 32-bit wraparound risk).
+public let XID_INVALID = 0;
+public let XID_FROZEN = 1;
+public let XID_FIRST_NORMAL = 2;
+public let XID_MAX_SAFE_AGE = 4611686018427387904; // 2^62
+
 // Visibility rule using signed xmin/xmax convention:
-//   xmin > 0 : committed at commit_seq = xmin
+//   xmin == 1 (XID_FROZEN): permanently frozen live tuple (visible to all snapshots)
+//   xmin > 1 : committed at commit_seq = xmin
 //   xmin < 0 : uncommitted write belonging to tx_id = -xmin
 //   xmax == 0: not deleted/superseded
 //   xmax > 0 : deleted/superseded at commit_seq = xmax
@@ -19,7 +26,9 @@ public let TX_ABORTED = 4;
 public fn mv_is_visible(xmin: int, xmax: int, tx_id: int, snap_seq: int) -> bool {
     let neg_tx = 0 - tx_id;
     // Check creation visibility
-    if xmin < 0 {
+    if xmin == XID_FROZEN {
+        // Frozen live tuple is always created prior to every active snapshot.
+    } else if xmin < 0 {
         if xmin != neg_tx {
             return false;
         }
@@ -28,8 +37,7 @@ public fn mv_is_visible(xmin: int, xmax: int, tx_id: int, snap_seq: int) -> bool
             return false;
         }
         return true;
-    }
-    if xmin == 0 or xmin > snap_seq {
+    } else if xmin == 0 or xmin > snap_seq {
         return false;
     }
     // Check deletion visibility
@@ -154,6 +162,25 @@ public class MvccManager {
         }
         self._active_mu.unlock();
         return oldest;
+    }
+
+    public fn oldest_active_xid(self) -> int {
+        return self.oldest_active_snapshot();
+    }
+
+    public fn vacuum_horizon(self) -> int {
+        return self.oldest_active_snapshot();
+    }
+
+    public fn xid_age(self, xid: int) -> int {
+        if xid <= XID_FROZEN { return 0; }
+        let cur = self._commit_seq.load();
+        if cur <= xid { return 0; }
+        return cur - xid;
+    }
+
+    public fn is_wraparound_safe(self, xid: int) -> bool {
+        return self.xid_age(xid) < XID_MAX_SAFE_AGE;
     }
 
     public fn effective_read_seq(self, tx) -> int {

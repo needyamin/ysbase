@@ -1,0 +1,629 @@
+// tests/test_disk_storage_engine.matrix
+// Phase 1 Disk-First Storage Engine & Bounded-RAM BufferPool AOT test suite.
+// Exercises out-of-core (>RAM) 16 KiB paged BufferPool, Clock-Pro eviction,
+// pin safety, DiskBTree multi-level splits, TOAST compression & free-list reuse,
+// 64-bit XID freezing & online MVCC vacuum + FSM, persistent incremental
+// columnar segments with L0->L1 LSM compaction, and DoubleWriteBuffer torn-write
+// recovery + PageScrubber bit-rot detection.
+
+import "platform/mod" as platform;
+import "platform/iouring_adapter" as iouring;
+import "storage/doublewrite" as dwb;
+import "storage/buffer_pool" as bpool;
+import "storage/toast" as toast_mod;
+import "storage/columnar_disk" as cseg;
+import "storage/paged_heap" as pheap;
+import "index/disk_btree" as dbt;
+import "index/disk_gin" as dgin;
+import "index/disk_vector" as dvec;
+import "index/vector" as vidx;
+import "catalog/catalog" as catalog;
+import "storage/verify" as verifier;
+import "storage/manifest" as mf;
+import "txn/mvcc" as mvcc;
+import "sql/types" as sqltypes;
+
+fn rm_dir_best_effort(dir: string) {
+    if not platform.file_exists(dir) { return; }
+    let ld = platform.list_dir(dir);
+    if ld.is_ok() {
+        let names = ld.unwrap();
+        let i = 0;
+        while i < len(names) {
+            let _d = platform.file_delete(dir + "/" + string(names[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn make_bytes_pattern(length: int, seed: int) {
+    let buf = platform.alloc_iobuf(length);
+    let i = 0;
+    let state = (seed * 2654435761) & 2147483647;
+    if state == 0 { state = 13579; }
+    while i < length {
+        state = ((state * 1103515245) + 12345) & 2147483647;
+        buf.set(i, (state >> 16) & 255);
+        i = i + 1;
+    }
+    return buf.slice(0, length);
+}
+
+fn make_bytes_compressible(length: int, tag: int) {
+    let buf = platform.alloc_iobuf(length);
+    let i = 0;
+    while i < length {
+        buf.set(i, 65 + ((tag + (i / 128)) % 26));
+        i = i + 1;
+    }
+    return buf.slice(0, length);
+}
+
+fn test_group1_buffer_pool_out_of_core() {
+    let dir = "build/_p1_bp_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    // 1a. Pin-safety check: 4-frame pool, pinning 5th page MUST fail closed.
+    let bp_small = bpool.buffer_pool_new(4, null);
+    assert(bp_small.register_file(1, dir + "/pin.ysd").is_ok());
+    let i = 0;
+    while i < 4 {
+        assert(bp_small.alloc_page(1).is_ok());
+        i = i + 1;
+    }
+    let fifth = bp_small.alloc_page(1);
+    assert(fifth.is_err());
+    assert(string(fifth.unwrap_err()).contains("all_pinned"));
+    // Unpin one frame -> 5th allocation now succeeds via eviction.
+    bp_small.unpin_page(0, true, 1);
+    assert(bp_small.alloc_page(1).is_ok());
+    bp_small.close_all();
+
+    // 1b. >16x out-of-core test: 1,056 pages (~16.5 MiB) through 64-frame (1 MiB) pool.
+    let total_pages = 1056;
+    let pool_frames = 64;
+    let bp = bpool.buffer_pool_new(pool_frames, null);
+    assert(bp.register_file(1, dir + "/big.ysd").is_ok());
+
+    let p = 0;
+    while p < total_pages {
+        let ar = bp.alloc_page(1);
+        assert(ar.is_ok());
+        let ap = ar.unwrap();
+        let f = int(ap["frame_id"]);
+        bp.frame_write_u32(f, 0, 1498630224);
+        bp.frame_write_i64(f, 8, p * 97 + 13);
+        bp.frame_write_u32(f, 16, p);
+        bp.unpin_page(f, true, p + 1);
+        p = p + 1;
+    }
+    let st = bp.stats();
+    assert_eq(int(st["capacity_frames"]), 64);
+    assert_eq(int(st["capacity_bytes"]), 1048576);
+    assert(int(st["evictions"]) >= (total_pages - pool_frames));
+    assert(int(st["dirty_writebacks"]) > 0);
+    assert(bp.flush_dirty().is_ok());
+    bp.close_all();
+
+    // Reopen fresh 64-frame pool from disk and verify every single page.
+    let bp2 = bpool.buffer_pool_new(pool_frames, null);
+    let rc = bp2.register_file(1, dir + "/big.ysd");
+    assert(rc.is_ok() and int(rc.unwrap()) == total_pages);
+    p = 0;
+    while p < total_pages {
+        let fr = bp2.pin_page(1, p);
+        assert(fr.is_ok());
+        let f = int(fr.unwrap());
+        assert_eq(bp2.frame_read_i64(f, 8), p * 97 + 13);
+        assert_eq(bp2.frame_read_u32(f, 16), p);
+        bp2.unpin_page(f, false, 0);
+        p = p + 1;
+    }
+    let st2 = bp2.stats();
+    assert(int(st2["disk_reads"]) >= total_pages);
+    bp2.close_all();
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK buffer_pool_out_of_core pages=1056 ratio=16.5x");
+}
+
+fn test_group2_disk_btree() {
+    let dir = "build/_p1_bt_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    let bp = bpool.buffer_pool_new(8, null); // tiny 8-frame pool forces heavy eviction
+    assert(bp.register_file(2, dir + "/idx.ysb").is_ok());
+    let btr = dbt.disk_btree_open(bp, 2, 8);
+    assert(btr.is_ok());
+    let bt = btr.unwrap();
+
+    // Insert 500 keys in scrambled order -> multi-level splits (height >= 3).
+    let i = 0;
+    while i < 500 {
+        let k = (i * 197) % 500;
+        assert(bt.put(k, 0, k * 10 + 7).is_ok());
+        i = i + 1;
+    }
+    // Overwrite test
+    assert(bt.put(42, 0, 99999).is_ok());
+    let st = bt.stats();
+    assert_eq(int(st["total_keys"]), 500);
+    assert(int(st["height"]) >= 3);
+    assert(int(st["splits"]) > 40);
+
+    // Delete every 5th key
+    i = 0;
+    while i < 500 {
+        if i % 5 == 0 {
+            assert(bt.delete(i, 0));
+        }
+        i = i + 1;
+    }
+    assert_eq(int(bt.stats()["total_keys"]), 400);
+    assert(bp.flush_dirty().is_ok());
+    bp.close_all();
+
+    // Reopen fresh from disk and verify point lookups + range scan.
+    let bp2 = bpool.buffer_pool_new(8, null);
+    assert(bp2.register_file(2, dir + "/idx.ysb").is_ok());
+    let bt2 = dbt.disk_btree_open(bp2, 2, 8).unwrap();
+    assert_eq(int(bt2.stats()["total_keys"]), 400);
+    assert_eq(bt2.get(42, 0), 99999);
+    i = 0;
+    while i < 500 {
+        let got = bt2.get(i, 0);
+        if i % 5 == 0 {
+            assert_eq(got, -1);
+        } else if i == 42 {
+            assert_eq(got, 99999);
+        } else {
+            assert_eq(got, i * 10 + 7);
+        }
+        i = i + 1;
+    }
+    let scan = bt2.range_scan(100, 120, 100);
+    assert_eq(len(scan), 16); // 100..120 (21) minus multiples of 5 (100,105,110,115,120 = 5)
+    assert_eq(int(scan[0]["k1"]), 101);
+    assert_eq(int(scan[len(scan) - 1]["k1"]), 119);
+    bp2.close_all();
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK disk_btree keys=500 height=" + string(st["height"]) + " splits=" + string(st["splits"]));
+}
+
+fn test_group3_toast_and_freelist() {
+    let dir = "build/_p1_toast_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    let bp = bpool.buffer_pool_new(8, null);
+    assert(bp.register_file(3, dir + "/toast.yst").is_ok());
+    let ts = toast_mod.toast_store_open(bp, 3).unwrap();
+
+    // Compressible 64 KiB payload -> compressed to 1 chunk
+    let big_comp = make_bytes_compressible(65536, 3);
+    let p1 = ts.toast_put(big_comp).unwrap();
+    assert(bool(p1["compressed"]));
+    assert(int(p1["stored_len"]) < 20000);
+    let g1 = ts.toast_get(p1).unwrap();
+    assert_eq(len(g1), 65536);
+    assert_eq(g1[0], big_comp[0]);
+    assert_eq(g1[65535], big_comp[65535]);
+
+    // Incompressible pseudo-random ~46.9 KiB payload -> spans 3 chunks (3 * 16256 = 48768)
+    let big_rand = make_bytes_pattern(48000, 77);
+    let p2 = ts.toast_put(big_rand).unwrap();
+    assert(not bool(p2["compressed"]));
+    assert_eq(int(p2["chunk_count"]), 3);
+    let g2 = ts.toast_get(p2).unwrap();
+    assert_eq(len(g2), 48000);
+    assert_eq(g2[12345], big_rand[12345]);
+    assert_eq(g2[47999], big_rand[47999]);
+
+    // Delete p2 -> frees 3 chunks; re-insert same size -> reuses free list, zero file growth!
+    let pages_before = int(ts.stats()["total_pages"]);
+    let freed = int(ts.toast_delete(p2).unwrap());
+    assert_eq(freed, 3);
+    let p3 = ts.toast_put(make_bytes_pattern(48000, 91)).unwrap();
+    let st = ts.stats();
+    assert_eq(int(st["total_pages"]), pages_before);
+    assert_eq(int(st["reused_chunks"]), 3);
+    assert(ts.toast_get(p3).is_ok());
+
+    // Tampered pointer CRC fails closed.
+    let bad_ptr = map(
+        "toast_id", p3["toast_id"],
+        "first_page", p3["first_page"],
+        "raw_len", p3["raw_len"],
+        "stored_len", p3["stored_len"],
+        "chunk_count", p3["chunk_count"],
+        "compressed", p3["compressed"],
+        "crc32c", int(p3["crc32c"]) ^ 255
+    );
+    assert(ts.toast_get(bad_ptr).is_err());
+
+    bp.close_all();
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK toast_freelist_and_crc");
+}
+
+fn test_group4_mvcc_vacuum_and_disk_table() {
+    let dir = "build/_p1_dt_tmp";
+    rm_dir_best_effort(dir);
+
+    // 64-bit XID helper check
+    let mm = mvcc.mvcc_manager_new();
+    let tx_old = mm.begin(mvcc.ISO_REPEATABLE_READ);
+    assert(mm.is_wraparound_safe(100));
+    assert(mvcc.mv_is_visible(mvcc.XID_FROZEN, 0, 1, 10));
+    assert(not mvcc.mv_is_visible(mvcc.XID_FROZEN, 5, 1, 10));
+    assert(mvcc.mv_is_visible(mvcc.XID_FROZEN, 15, 1, 10));
+    mm.finish_tx(tx_old.tx_id());
+
+    // Unified DiskTable: inline + TOAST + delete + online vacuum + freeze + reopen
+    let dt = pheap.disk_table_open(dir, 16, 16).unwrap();
+    let i = 0;
+    while i < 40 {
+        assert(dt.insert(i, bytes("row_payload_" + string(i)), 10 + i).is_ok());
+        i = i + 1;
+    }
+    // Insert a >2048 B TOAST row
+    let big_doc = make_bytes_compressible(8192, 5);
+    assert(dt.insert(999, big_doc, 60).is_ok());
+
+    // Delete rows 0..19 at xid=100 and TOAST row 999 at xid=101
+    i = 0;
+    while i < 20 {
+        assert(dt.delete(i, 100));
+        i = i + 1;
+    }
+    assert(dt.delete(999, 101));
+
+    // Older snapshot (snap=80) STILL sees deleted rows (MVCC isolation!)
+    let old_r = dt.get(5, 1, 80).unwrap();
+    assert(old_r != null);
+    assert_eq(old_r.to_bytes().utf8(), "row_payload_5");
+    assert(dt.get(999, 1, 80).unwrap() != null);
+
+    // Newer snapshot (snap=150) does NOT see deleted rows
+    assert(dt.get(5, 1, 150).unwrap() == null);
+    assert(dt.get(999, 1, 150).unwrap() == null);
+
+    // Online vacuum with horizon=120, freeze=40: reclaims 21 dead tuples + TOAST chunk, freezes older live rows.
+    let vr = dt.vacuum_batch(0, 64, 120, 40);
+    assert_eq(int(vr["tuples_reclaimed"]), 21);
+    assert(int(vr["tuples_frozen"]) > 0);
+    assert(int(vr["bytes_reclaimed"]) > 0);
+    assert(int(dt.toast().stats()["reclaimed_chunks"]) >= 1);
+
+    // Live rows remain 100% readable even after freezing & compaction.
+    assert(dt.flush().is_ok());
+    dt.close();
+
+    let dt2 = pheap.disk_table_open(dir, 16, 16).unwrap();
+    i = 20;
+    while i < 40 {
+        let rv = dt2.get(i, 1, 200).unwrap();
+        assert(rv != null and rv.to_bytes().utf8() == ("row_payload_" + string(i)));
+        i = i + 1;
+    }
+    dt2.close();
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK mvcc_vacuum_and_disk_table reclaimed=21 frozen=" + string(vr["tuples_frozen"]));
+}
+
+fn test_group5_disk_columnar_lsm() {
+    let dir = "build/_p1_cseg_tmp";
+    rm_dir_best_effort(dir);
+
+    let cols = [
+        map("name", "day", "oid", sqltypes.OID_INT8),
+        map("name", "val", "oid", sqltypes.OID_INT8),
+        map("name", "tag", "oid", sqltypes.OID_TEXT)
+    ];
+
+    let cs = cseg.disk_columnar_open(dir).unwrap();
+    // Append 3 separate L0 delta batches (no full rewrite!)
+    let b = 0;
+    while b < 3 {
+        let rids = [];
+        let rows = [];
+        let r = 0;
+        while r < 60 {
+            let gid = b * 60 + r;
+            let day = b * 100 + r;
+            rids.push(gid);
+            rows.push([day, gid * 10, "t_" + string(b)]);
+            r = r + 1;
+        }
+        assert(cs.append_batch(cols, rids, rows).is_ok());
+        b = b + 1;
+    }
+    assert_eq(int(cs.stats()["l0_segments"]), 3);
+
+    // Delete 5 valid rows across L0 batches via tombstones (row_ids are 0..179).
+    assert(cs.delete_row_id(10).is_ok());
+    assert(cs.delete_row_id(11).is_ok());
+    assert(cs.delete_row_id(12).is_ok());
+    assert(cs.delete_row_id(125).is_ok());
+    assert(cs.delete_row_id(130).is_ok());
+
+    // Zone-map pruned scan: day >= 200 hits ONLY batch 2 (prunes batches 0 and 1!)
+    let sr = cs.scan_filtered(0, ">=", 200, [1]).unwrap();
+    assert_eq(int(sr["segments_pruned"]), 2);
+    assert_eq(int(sr["segments_scanned"]), 1);
+    assert_eq(int(sr["columns_read"]), 2); // ONLY day + val; 'tag' blob was NEVER read from disk!
+    assert_eq(len(sr["rows"]), 58); // 60 - 2 tombstones (125, 130)
+
+    // LSM compact L0 -> L1: merges 3 L0 segments, drops 5 real tombstones (10,11,12,125,130).
+    let cr = cs.compact_l0_to_l1(cols).unwrap();
+    assert(bool(cr["compacted"]));
+    assert_eq(int(cr["l0_merged"]), 3);
+    assert_eq(int(cr["rows_kept"]), 175);
+    assert_eq(int(cr["rows_dropped"]), 5);
+    assert_eq(int(cs.stats()["l0_segments"]), 0);
+    assert_eq(int(cs.stats()["l1_segments"]), 1);
+
+    // Reopen fresh from disk manifest and verify persisted L1 data.
+    let cs2 = cseg.disk_columnar_open(dir).unwrap();
+    assert_eq(int(cs2.stats()["total_rows"]), 175);
+    let sr2 = cs2.scan_filtered(0, ">=", 200, [0, 1]).unwrap();
+    assert_eq(len(sr2["rows"]), 58);
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK disk_columnar_lsm pruned=2 cols_read=2 kept=175");
+}
+
+fn test_group6_dwb_scrubber_and_platform_io() {
+    let dir = "build/_p1_dwb_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    // Platform IO alignment & honest io_uring probe
+    let io_info = platform.io_backend_info();
+    assert(bool(io_info["direct_io_aligned"]));
+    assert_eq(int(io_info["align_bytes"]), 4096);
+    assert(platform.page_aligned_iobuf(1, 5000).is_err());
+    assert(platform.page_aligned_iobuf(1, 16384).is_ok());
+    assert(iouring.iouring_probe("windows", 11, 0).is_err());
+
+    // DWB protect -> corrupt live page (torn write / bit flip) -> PageScrubber detects -> DWB recovers!
+    let dwb_inst = dwb.dwb_open(dir, 16).unwrap();
+    let bp = bpool.buffer_pool_new(8, dwb_inst);
+    assert(bp.register_file(1, dir + "/data.ysd").is_ok());
+
+    let p0 = bp.alloc_page(1).unwrap();
+    let f0 = int(p0["frame_id"]);
+    bp.frame_write_u32(f0, 0, 1498630224);
+    bp.frame_write_i64(f0, 16, 1234567890123);
+    bp.unpin_page(f0, true, 77);
+    assert(bp.flush_dirty().is_ok());
+    assert_eq(dwb_inst.pages_protected(), 1);
+    bp.close_all();
+
+    // Inject silent bit-flip directly into live page 0 on disk!
+    let fd_r = platform.file_open(dir + "/data.ysd", "r+").unwrap();
+    let z = platform.alloc_iobuf(8);
+    z.write_i64_le(0, 9999999999999);
+    assert(platform.file_pwrite(fd_r, 16, z, 0, 8).is_ok());
+    let _fs = platform.file_fdatasync(fd_r);
+
+    // PageScrubber MUST detect exact corrupt page 0.
+    let sc = dwb.page_scrubber_new();
+    let rep = sc.scrub_file_batch(1, fd_r, 1, 0, 16);
+    assert_eq(len(rep["corrupt_pages"]), 1);
+    assert_eq(int(rep["corrupt_pages"][0]), 0);
+
+    // DWB recovery MUST restore page 0 from ysbase.dwb!
+    let reg = map("1", fd_r);
+    let rec = dwb.dwb_recover(dir, reg).unwrap();
+    assert_eq(int(rec["pages_repaired"]), 1);
+    assert_eq(int(rec["unrepairable"]), 0);
+
+    // Scrubber now passes clean and original value is restored intact!
+    let rep2 = sc.scrub_file_batch(1, fd_r, 1, 0, 16);
+    assert_eq(len(rep2["corrupt_pages"]), 0);
+    let _cl = platform.file_close(fd_r);
+
+    let bp2 = bpool.buffer_pool_new(8, null);
+    assert(bp2.register_file(1, dir + "/data.ysd").is_ok());
+    let f_check = int(bp2.pin_page(1, 0).unwrap());
+    assert_eq(bp2.frame_read_i64(f_check, 16), 1234567890123);
+    bp2.unpin_page(f_check, false, 0);
+    bp2.close_all();
+
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK dwb_scrubber_and_platform_io repaired=1");
+}
+
+fn test_group7_disk_gin_and_vector() {
+    let dir = "build/_p1_gv_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    let bp = bpool.buffer_pool_new(8, null); // tiny 8-frame pool forces disk paging
+    assert(bp.register_file(10, dir + "/gin_idx.ysg").is_ok());
+    assert(bp.register_file(11, dir + "/vec_ivf.ysv").is_ok());
+    assert(bp.register_file(12, dir + "/vec_hnsw.ysv").is_ok());
+
+    // 7a. DiskGinIndex persistence & lookup across reopen
+    let gin = dgin.disk_gin_open(bp, 10).unwrap();
+    assert(gin.add(["database", "fast", "disk"], 1).is_ok());
+    assert(gin.add(["database", "acid", "mvcc"], 2).is_ok());
+    assert(gin.add(["fast", "cache"], 3).is_ok());
+    assert(gin.remove(["fast"], 1).is_ok());
+    assert(bp.flush_dirty().is_ok());
+
+    // 7b. DiskVectorIndex IVFFlat parity
+    let ivf = vidx.ivf_new(3, 2, "l2");
+    let train_entries = [
+        [0, "[0.0,0.0,0.0]"], [1, "[0.1,0.1,0.0]"],
+        [2, "[10.0,10.0,10.0]"], [3, "[10.2,9.9,10.1]"]
+    ];
+    let _tr = vidx.ivf_train(ivf, train_entries);
+    let mem_ivf = vidx.ivf_search(ivf, "[0.05,0.05,0.0]", 2, 2);
+    assert(dvec.save_ivf_paged(bp, 11, ivf).is_ok());
+
+    // 7c. DiskVectorIndex HNSW parity
+    let hnsw = vidx.hnsw_new(3, 4, 16, "l2");
+    let ei = 0;
+    while ei < len(train_entries) {
+        let _ha = vidx.hnsw_add(hnsw, int(train_entries[ei][0]), string(train_entries[ei][1]));
+        ei = ei + 1;
+    }
+    let mem_hnsw = vidx.hnsw_search(hnsw, "[10.1,10.0,10.0]", 2, 16);
+    assert(dvec.save_hnsw_paged(bp, 12, hnsw).is_ok());
+    assert(bp.flush_dirty().is_ok());
+    bp.close_all();
+
+    // Reopen fresh 8-frame pool and verify exact parity for GIN, IVFFlat & HNSW!
+    let bp2 = bpool.buffer_pool_new(8, null);
+    assert(bp2.register_file(10, dir + "/gin_idx.ysg").is_ok());
+    assert(bp2.register_file(11, dir + "/vec_ivf.ysv").is_ok());
+    assert(bp2.register_file(12, dir + "/vec_hnsw.ysv").is_ok());
+
+    let gin2 = dgin.disk_gin_open(bp2, 10).unwrap();
+    let db_hits = gin2.lookup("database");
+    assert_eq(len(db_hits), 2);
+    let fast_hits = gin2.lookup("fast");
+    assert_eq(len(fast_hits), 1);
+    assert_eq(int(fast_hits[0]), 3);
+
+    let disk_ivf = dvec.search_ivf_paged(bp2, 11, "[0.05,0.05,0.0]", 2, 2).unwrap();
+    assert_eq(len(disk_ivf), len(mem_ivf));
+    assert_eq(int(disk_ivf[0]["slot"]), int(mem_ivf[0]["slot"]));
+    assert_eq(int(disk_ivf[1]["slot"]), int(mem_ivf[1]["slot"]));
+
+    let disk_hnsw = dvec.search_hnsw_paged(bp2, 12, "[10.1,10.0,10.0]", 2, 16).unwrap();
+    assert_eq(len(disk_hnsw), len(mem_hnsw));
+    assert_eq(int(disk_hnsw[0]["slot"]), int(mem_hnsw[0]["slot"]));
+    assert_eq(int(disk_hnsw[1]["slot"]), int(mem_hnsw[1]["slot"]));
+
+    bp2.close_all();
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK disk_gin_and_vector");
+}
+
+fn test_group8_tablestore_and_verify() {
+    let dir = "build/_p1_ts_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+
+    // Initialize a valid manifest so verify_data_dir checks both legacy & Phase 1 paged files!
+    let m0 = mf.manifest_make_state(1, 0, 1, 0, 1, 1, []);
+    assert(mf.manifest_write(dir, m0).is_ok());
+
+    let cols = [
+        map("name", "id", "oid", sqltypes.OID_INT8, "is_pk", true, "is_unique", true, "not_null", true, "default_expr", null, "fk_ref", null, "check_expr", null),
+        map("name", "body", "oid", sqltypes.OID_TEXT, "is_pk", false, "is_unique", false, "not_null", false, "default_expr", null, "fk_ref", null, "check_expr", null)
+    ];
+    let tbl = catalog.TableStore("docs_col", 500, catalog.TMODE_COLUMN, 0, cols, []);
+    assert(tbl.attach_disk_storage(dir, 16).is_ok());
+
+    // Insert inline rows + 1 wide TOAST row (>2048 B)
+    let i = 0;
+    while i < 5 {
+        assert(tbl.disk_insert_row([i, "doc_" + string(i)], 100).is_ok());
+        i = i + 1;
+    }
+    let big_str = make_bytes_compressible(4096, 1).to_bytes().utf8();
+    assert(tbl.disk_insert_row([99, big_str], 100).is_ok());
+
+    // Verify reads & TOAST roundtrip
+    let r2 = tbl.disk_get_pk(2, 100).unwrap();
+    assert(r2 != null and int(r2[0]) == 2 and string(r2[1]) == "doc_2");
+    let r99 = tbl.disk_get_pk(99, 100).unwrap();
+    assert(r99 != null and len(string(r99[1])) == 4096);
+
+    // Delete + vacuum + LSM compact L0->L1
+    assert(tbl.disk_delete_pk(1).is_ok());
+    let vr = tbl.disk_vacuum(100, 100).unwrap();
+    assert_eq(int(vr["tuples_reclaimed"]), 1);
+    let cr = tbl.disk_compact_columnar().unwrap();
+    assert(bool(cr["compacted"]));
+    assert_eq(int(cr["rows_kept"]), 5);
+    tbl.disk_flush_and_close();
+
+    // Run read-only verifier across manifest + all paged files + col_manifest.json!
+    let vrep = verifier.verify_data_dir(dir);
+    assert(bool(vrep["ok"]));
+    assert(int(vrep["paged_files_checked"]) >= 4);
+    assert(int(vrep["paged_pages_checked"]) > 0);
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK tablestore_and_verify paged_files=" + string(vrep["paged_files_checked"]));
+}
+
+fn test_group9_concurrent_async_io() {
+    let dir = "build/_p1_aio_tmp";
+    rm_dir_best_effort(dir);
+    let _dc = platform.dir_create(dir);
+    let path = dir + "/aio.ysd";
+    let fd = platform.file_open(path, "w+").unwrap();
+
+    let aio = platform.async_io_new(4, 32);
+    assert_eq(aio.worker_count(), 4);
+
+    // Issue 8 concurrent 16 KiB aligned writes
+    let bufs = [];
+    let i = 0;
+    while i < 8 {
+        let b = platform.alloc_iobuf(16384);
+        b.fill(0, 0, 16384);
+        b.write_u32_le(0, 1498630224);
+        b.write_i64_le(8, i * 1000 + 42);
+        bufs.push(b);
+        assert(aio.submit_write(i, fd, i * 16384, b, 0, 16384).is_ok());
+        i = i + 1;
+    }
+    let wdone = aio.drain(8);
+    assert_eq(len(wdone), 8);
+    i = 0;
+    while i < 8 {
+        assert(bool(wdone[i]["ok"]));
+        assert_eq(int(wdone[i]["bytes"]), 16384);
+        i = i + 1;
+    }
+    assert(aio.submit_fsync(99, fd).is_ok());
+    let fdone = aio.drain(1);
+    assert(bool(fdone[0]["ok"]));
+
+    // Unaligned write MUST fail closed.
+    assert(aio.submit_write(100, fd, 123, bufs[0], 0, 16384).is_err());
+
+    // Issue 8 concurrent 16 KiB aligned reads & verify every page byte-exact.
+    let rbufs = [];
+    i = 0;
+    while i < 8 {
+        let rb = platform.alloc_iobuf(16384);
+        rb.fill(0, 0, 16384);
+        rbufs.push(rb);
+        assert(aio.submit_read(200 + i, fd, i * 16384, rb, 0, 16384).is_ok());
+        i = i + 1;
+    }
+    let rdone = aio.drain(8);
+    assert_eq(len(rdone), 8);
+    i = 0;
+    while i < 8 {
+        assert(bool(rdone[i]["ok"]));
+        assert_eq(rbufs[i].read_i64_le(8), i * 1000 + 42);
+        i = i + 1;
+    }
+
+    aio.shutdown();
+    let _cl = platform.file_close(fd);
+    rm_dir_best_effort(dir);
+    println("P1_GROUP_OK concurrent_async_io workers=4 ops=17");
+}
+
+fn main() -> int {
+    test_group1_buffer_pool_out_of_core();
+    test_group2_disk_btree();
+    test_group3_toast_and_freelist();
+    test_group4_mvcc_vacuum_and_disk_table();
+    test_group5_disk_columnar_lsm();
+    test_group6_dwb_scrubber_and_platform_io();
+    test_group7_disk_gin_and_vector();
+    test_group8_tablestore_and_verify();
+    test_group9_concurrent_async_io();
+    println("DISK_STORAGE_ENGINE_TESTS_OK");
+    return 0;
+}

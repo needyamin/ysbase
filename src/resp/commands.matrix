@@ -435,6 +435,8 @@ fn resp_grp_conn(cx) {
     if name == "RESET" {
         c.multi_clear();
         c.set_in_multi(false);
+        let _wc0 = c.watch_count();
+        if _wc0 > 0 { st.note_watch_delta(-_wc0); }
         c.watch_clear();
         srv.unsubscribe_all(c);
         c.conn().set_proto(2);
@@ -705,6 +707,8 @@ fn resp_grp_tx(cx) {
         }
         c.multi_clear();
         c.set_in_multi(false);
+        let _wc1 = c.watch_count();
+        if _wc1 > 0 { st.note_watch_delta(-_wc1); }
         c.watch_clear();
         w.w_ok();
         return props;
@@ -718,6 +722,7 @@ fn resp_grp_tx(cx) {
         while i < argc {
             let hex = args[i].to_hex();
             let _e = st.get_hex(hex, now);
+            if not c.watched().has(hex) { st.note_watch_delta(1); }
             c.watch_add(hex, st.version_hex(hex));
             i = i + 1;
         }
@@ -725,6 +730,8 @@ fn resp_grp_tx(cx) {
         return props;
     }
     if name == "UNWATCH" {
+        let _wc2 = c.watch_count();
+        if _wc2 > 0 { st.note_watch_delta(-_wc2); }
         c.watch_clear();
         w.w_ok();
         return props;
@@ -738,6 +745,8 @@ fn resp_grp_tx(cx) {
         if c.multi_error() {
             c.multi_clear();
             c.set_in_multi(false);
+            let _wc3 = c.watch_count();
+            if _wc3 > 0 { st.note_watch_delta(-_wc3); }
             c.watch_clear();
             w.w_error("EXECABORT Transaction discarded because of previous errors.");
             return props;
@@ -751,6 +760,8 @@ fn resp_grp_tx(cx) {
         if bad {
             c.multi_clear();
             c.set_in_multi(false);
+            let _wc4 = c.watch_count();
+            if _wc4 > 0 { st.note_watch_delta(-_wc4); }
             c.watch_clear();
             w.w_null_array();
             return props;
@@ -772,6 +783,8 @@ fn resp_grp_tx(cx) {
             i = i + 1;
         }
         c.multi_clear();
+        let _wc5 = c.watch_count();
+        if _wc5 > 0 { st.note_watch_delta(-_wc5); }
         c.watch_clear();
         return props;
     }

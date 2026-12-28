@@ -1,15 +1,16 @@
 // src/resp/store.matrix
-// In-memory keyspace for YSBASE's Redis-class service (M3).
+// In-memory keyspace for YSBASE's Redis-class service (M3 / Phase 2).
 //   - Binary-safe: keys, fields, members and values are `bytes`.
-//   - The keyspace map is keyed by the lowercase hex encoding of the key bytes
-//     (injective, so binary keys round-trip exactly) and every entry keeps the
-//     original key bytes for SCAN/KEYS output.
-//   - Per-key absolute expiry in unix milliseconds with lazy expiry on every
-//     access plus an active expiry cycle driven by the server.
-//   - Per-key version counters for WATCH / EXEC optimistic locking.
-// Callers (RespServer) serialise access with the server store mutex.
+//   - Sharded across RESP_SHARDS = 64 independent rwlock-protected buckets so
+//     pipelined GET/SET workloads scale linearly across concurrent connections.
+//   - Each shard keeps keys encoded as lowercase hex (injective, exact round-trip)
+//     plus lazy/active TTL maps and WATCH version counters (skipped when no
+//     client holds an active WATCH).
 
 import "platform/mod" as platform;
+
+public let RESP_SHARDS = 64;
+public let RESP_SHARD_MASK = 63;
 
 public let RT_STRING = "string";
 public let RT_HASH = "hash";
@@ -17,6 +18,38 @@ public let RT_LIST = "list";
 public let RT_SET = "set";
 public let RT_ZSET = "zset";
 public let RT_STREAM = "stream";
+
+// Fast deterministic shard hash over a lowercase hex key string.
+public fn rp_shard_idx_hex(hex: string) -> int {
+    let n = len(hex);
+    if n == 0 { return 0; }
+    let h = 2166136261;
+    let b = bytes(hex);
+    let step = 1;
+    if n > 16 { step = 2; }
+    let i = 0;
+    while i < n {
+        h = ((h ^ int(b.get(i))) * 16777619) & 2147483647;
+        i = i + step;
+    }
+    return h & RESP_SHARD_MASK;
+}
+
+// Fast shard hash directly over raw key bytes (zero intermediate allocation).
+public fn rp_shard_idx_bytes(kb) -> int {
+    let n = len(kb);
+    if n == 0 { return 0; }
+    let h = 2166136261;
+    let i = 0;
+    while i < n and i < 24 {
+        h = ((h ^ int(kb.get(i))) * 16777619) & 2147483647;
+        i = i + 1;
+    }
+    if n > 24 {
+        h = ((h ^ int(kb.get(n - 1))) * 16777619) & 2147483647;
+    }
+    return h & RESP_SHARD_MASK;
+}
 
 // ------------------------------------------------------------------ glob match
 
@@ -132,33 +165,70 @@ public fn rp_zset_sorted(zm) {
 // ------------------------------------------------------------------- RespStore
 
 public class RespStore {
-    private let _keys;        // map key_hex -> entry
-    private let _exp;         // map key_hex -> true (keys carrying a TTL)
-    private let _ver;         // map key_hex -> int version
-    private let _ver_seq: int;
-    private let _expired_total: int;
+    private let _shards;        // list of RESP_SHARDS key maps (hex -> entry)
+    private let _exps;          // list of RESP_SHARDS expiry maps (hex -> true)
+    private let _vers;          // list of RESP_SHARDS version maps (hex -> int)
+    private let _slocks;        // list of RESP_SHARDS rwlocks for concurrent fast ops
+    private let _ver_seq;
+    private let _expired_total;
+    private let _watch_count;
+    private let _key_count;
+    private let _exp_count;
 
     fn new() {
-        self._keys = map();
-        self._exp = map();
-        self._ver = map();
-        self._ver_seq = 0;
-        self._expired_total = 0;
+        let shards = [];
+        let exps = [];
+        let vers = [];
+        let locks = [];
+        let i = 0;
+        while i < RESP_SHARDS {
+            shards.push(map());
+            exps.push(map());
+            vers.push(map());
+            locks.push(rwlock(0));
+            i = i + 1;
+        }
+        self._shards = shards;
+        self._exps = exps;
+        self._vers = vers;
+        self._slocks = locks;
+        self._ver_seq = atomic_int(0);
+        self._expired_total = atomic_int(0);
+        self._watch_count = atomic_int(0);
+        self._key_count = atomic_int(0);
+        self._exp_count = atomic_int(0);
     }
 
     public fn now_ms(self) -> int {
         return platform.unix_time_ms();
     }
 
+    public fn note_watch_delta(self, delta: int) {
+        if delta > 0 {
+            let _a = self._watch_count.fetch_add(delta);
+        } else if delta < 0 {
+            let _s = self._watch_count.fetch_sub(-delta);
+        }
+    }
+
     // ---- versions (WATCH) ----
 
-    fn _bump(self, hex: string) {
-        self._ver_seq = self._ver_seq + 1;
-        self._ver.set(hex, self._ver_seq);
+    fn _bump(self, s: int, hex: string) {
+        let seq = self._ver_seq.fetch_add(1) + 1;
+        self._vers[s].set(hex, seq);
+    }
+
+    fn _bump_if_watched(self, s: int, hex: string) {
+        if self._watch_count.load() > 0 {
+            let seq = self._ver_seq.fetch_add(1) + 1;
+            self._vers[s].set(hex, seq);
+        }
     }
 
     public fn version_hex(self, hex: string) -> int {
-        if self._ver.has(hex) { return self._ver[hex]; }
+        let s = rp_shard_idx_hex(hex);
+        let vm = self._vers[s];
+        if vm.has(hex) { return vm[hex]; }
         return 0;
     }
 
@@ -168,19 +238,29 @@ public class RespStore {
 
     // ---- lookup with lazy expiry ----
 
-    fn _drop(self, hex: string) {
-        if self._keys.has(hex) { self._keys.remove(hex); }
-        if self._exp.has(hex) { self._exp.remove(hex); }
-        self._bump(hex);
+    fn _drop(self, s: int, hex: string) {
+        let km = self._shards[s];
+        let em = self._exps[s];
+        if km.has(hex) {
+            km.remove(hex);
+            let _d = self._key_count.fetch_sub(1);
+        }
+        if em.has(hex) {
+            em.remove(hex);
+            let _d2 = self._exp_count.fetch_sub(1);
+        }
+        self._bump(s, hex);
     }
 
     public fn get_hex(self, hex: string, now: int) {
-        if not self._keys.has(hex) { return null; }
-        let e = self._keys[hex];
+        let s = rp_shard_idx_hex(hex);
+        let km = self._shards[s];
+        if not km.has(hex) { return null; }
+        let e = km[hex];
         let exp = e["exp"];
         if exp > 0 and exp <= now {
-            self._drop(hex);
-            self._expired_total = self._expired_total + 1;
+            self._drop(s, hex);
+            let _x = self._expired_total.fetch_add(1);
             return null;
         }
         return e;
@@ -202,9 +282,24 @@ public class RespStore {
 
     public fn register(self, kb, e) {
         let hex = kb.to_hex();
-        self._keys.set(hex, e);
-        if e["exp"] > 0 { self._exp.set(hex, true); } else if self._exp.has(hex) { self._exp.remove(hex); }
-        self._bump(hex);
+        let s = rp_shard_idx_hex(hex);
+        let km = self._shards[s];
+        let em = self._exps[s];
+        let existed = km.has(hex);
+        km.set(hex, e);
+        if not existed {
+            let _i = self._key_count.fetch_add(1);
+        }
+        if e["exp"] > 0 {
+            if not em.has(hex) {
+                em.set(hex, true);
+                let _ie = self._exp_count.fetch_add(1);
+            }
+        } else if em.has(hex) {
+            em.remove(hex);
+            let _de = self._exp_count.fetch_sub(1);
+        }
+        self._bump(s, hex);
     }
 
     public fn new_entry(self, kb, t: string, v) {
@@ -212,6 +307,27 @@ public class RespStore {
     }
 
     public fn put_string(self, kb, vb, exp_ms: int) {
+        let hex = kb.to_hex();
+        let s = rp_shard_idx_hex(hex);
+        let km = self._shards[s];
+        if km.has(hex) {
+            let cur = km[hex];
+            if cur["t"] == RT_STRING {
+                let had_exp = cur["exp"] > 0;
+                cur.set("v", vb);
+                cur.set("exp", exp_ms);
+                let em = self._exps[s];
+                if exp_ms > 0 and not had_exp {
+                    em.set(hex, true);
+                    let _ie = self._exp_count.fetch_add(1);
+                } else if exp_ms == 0 and had_exp {
+                    if em.has(hex) { em.remove(hex); }
+                    let _de = self._exp_count.fetch_sub(1);
+                }
+                self._bump(s, hex);
+                return cur;
+            }
+        }
         let e = self.new_entry(kb, RT_STRING, vb);
         e.set("exp", exp_ms);
         self.register(kb, e);
@@ -224,11 +340,126 @@ public class RespStore {
         return e;
     }
 
+    // ---- Sharded concurrent fast paths (caller holds _global_rw.read_lock()) ----
+
+    // Returns [status, val_bytes]: status 0=missing, 1=hit, 2=wrongtype.
+    public fn fast_get(self, kb, now: int) {
+        let hex = kb.to_hex();
+        let s = rp_shard_idx_hex(hex);
+        let lk = self._slocks[s];
+        lk.read_lock();
+        let km = self._shards[s];
+        let found = km.has(hex);
+        let res = [0, null];
+        let need_expire = false;
+        if found {
+            let e = km[hex];
+            let exp = e["exp"];
+            if exp > 0 and exp <= now {
+                need_expire = true;
+            } else if e["t"] != RT_STRING {
+                res = [2, null];
+            } else {
+                res = [1, e["v"]];
+            }
+        }
+        lk.read_unlock();
+        if need_expire {
+            lk.write_lock();
+            if self._shards[s].has(hex) {
+                let e2 = self._shards[s][hex];
+                if e2["exp"] > 0 and e2["exp"] <= now {
+                    self._drop(s, hex);
+                    let _x = self._expired_total.fetch_add(1);
+                }
+            }
+            lk.write_unlock();
+        }
+        return res;
+    }
+
+    public fn fast_set(self, kb, vb) {
+        let hex = kb.to_hex();
+        let s = rp_shard_idx_hex(hex);
+        let lk = self._slocks[s];
+        lk.write_lock();
+        let km = self._shards[s];
+        if km.has(hex) {
+            let cur = km[hex];
+            if cur["t"] == RT_STRING {
+                let had_exp = cur["exp"] > 0;
+                cur.set("v", vb);
+                cur.set("exp", 0);
+                if had_exp {
+                    let em = self._exps[s];
+                    if em.has(hex) {
+                        em.remove(hex);
+                        let _de = self._exp_count.fetch_sub(1);
+                    }
+                }
+                self._bump_if_watched(s, hex);
+                lk.write_unlock();
+                return;
+            }
+        }
+        let e = map("k", kb, "t", RT_STRING, "v", vb, "exp", 0, "ver", 0);
+        let existed = km.has(hex);
+        km.set(hex, e);
+        if not existed {
+            let _i = self._key_count.fetch_add(1);
+        }
+        let em2 = self._exps[s];
+        if em2.has(hex) {
+            em2.remove(hex);
+            let _de2 = self._exp_count.fetch_sub(1);
+        }
+        self._bump_if_watched(s, hex);
+        lk.write_unlock();
+    }
+
+    public fn fast_del_one(self, kb, now: int) -> int {
+        let hex = kb.to_hex();
+        let s = rp_shard_idx_hex(hex);
+        let lk = self._slocks[s];
+        lk.write_lock();
+        let km = self._shards[s];
+        let deleted = 0;
+        if km.has(hex) {
+            let e = km[hex];
+            let exp = e["exp"];
+            if exp > 0 and exp <= now {
+                self._drop(s, hex);
+                let _x = self._expired_total.fetch_add(1);
+            } else {
+                self._drop(s, hex);
+                deleted = 1;
+            }
+        }
+        lk.write_unlock();
+        return deleted;
+    }
+
+    public fn fast_exists_one(self, kb, now: int) -> int {
+        let hex = kb.to_hex();
+        let s = rp_shard_idx_hex(hex);
+        let lk = self._slocks[s];
+        lk.read_lock();
+        let km = self._shards[s];
+        let hit = 0;
+        if km.has(hex) {
+            let exp = km[hex]["exp"];
+            if not (exp > 0 and exp <= now) { hit = 1; }
+        }
+        lk.read_unlock();
+        return hit;
+    }
+
     // Delete a key. Returns true when a live key was removed.
     public fn del_key(self, kb, now: int) -> bool {
         let hex = kb.to_hex();
         if self.get_hex(hex, now) == null { return false; }
-        self._drop(hex);
+        let s = rp_shard_idx_hex(hex);
+        self._drop(s, hex);
         return true;
     }
 
@@ -238,14 +469,19 @@ public class RespStore {
         let hex = kb.to_hex();
         let e = self.get_hex(hex, now);
         if e == null { return false; }
+        let s = rp_shard_idx_hex(hex);
         if exp_abs_ms <= now {
-            self._drop(hex);
-            self._expired_total = self._expired_total + 1;
+            self._drop(s, hex);
+            let _x = self._expired_total.fetch_add(1);
             return true;
         }
+        let had = e["exp"] > 0;
         e.set("exp", exp_abs_ms);
-        self._exp.set(hex, true);
-        self._bump(hex);
+        if not had {
+            self._exps[s].set(hex, true);
+            let _ie = self._exp_count.fetch_add(1);
+        }
+        self._bump(s, hex);
         return true;
     }
 
@@ -254,9 +490,14 @@ public class RespStore {
         let e = self.get_hex(hex, now);
         if e == null { return false; }
         if e["exp"] == 0 { return false; }
+        let s = rp_shard_idx_hex(hex);
         e.set("exp", 0);
-        if self._exp.has(hex) { self._exp.remove(hex); }
-        self._bump(hex);
+        let em = self._exps[s];
+        if em.has(hex) {
+            em.remove(hex);
+            let _de = self._exp_count.fetch_sub(1);
+        }
+        self._bump(s, hex);
         return true;
     }
 
@@ -285,40 +526,53 @@ public class RespStore {
         return e["t"];
     }
 
-    // Active expiry cycle: drop up to `limit` expired keys. Returns count dropped.
+    // Active expiry cycle: drop up to `limit` expired keys across shards.
     public fn expire_cycle(self, now: int, limit: int) -> int {
-        if len(self._exp) == 0 { return 0; }
-        let due = [];
-        for hex in self._exp.keys() {
-            if len(due) >= limit { break; }
-            if self._keys.has(hex) {
-                let e = self._keys[hex];
-                let exp = e["exp"];
-                if exp > 0 and exp <= now { due.push(hex); }
-            } else if self._exp.has(hex) {
-                self._exp.remove(hex);
+        if self._exp_count.load() == 0 { return 0; }
+        let dropped = 0;
+        let s = 0;
+        while s < RESP_SHARDS and dropped < limit {
+            let em = self._exps[s];
+            if len(em) > 0 {
+                let km = self._shards[s];
+                let due = [];
+                for hex in em.keys() {
+                    if dropped + len(due) >= limit { break; }
+                    if km.has(hex) {
+                        let exp = km[hex]["exp"];
+                        if exp > 0 and exp <= now { due.push(hex); }
+                    } else {
+                        em.remove(hex);
+                        let _de = self._exp_count.fetch_sub(1);
+                    }
+                }
+                let i = 0;
+                while i < len(due) {
+                    let h = due[i];
+                    if km.has(h) {
+                        self._drop(s, h);
+                        let _x = self._expired_total.fetch_add(1);
+                        dropped = dropped + 1;
+                    }
+                    i = i + 1;
+                }
             }
+            s = s + 1;
         }
-        let n = 0;
-        let i = 0;
-        while i < len(due) {
-            let hex = due[i];
-            if self._keys.has(hex) {
-                self._drop(hex);
-                self._expired_total = self._expired_total + 1;
-                n = n + 1;
-            }
-            i = i + 1;
-        }
-        return n;
+        return dropped;
     }
 
     // ---- keyspace-wide ----
 
     public fn live_hex_keys(self, now: int) {
         let out = [];
-        for hex in self._keys.keys() {
-            if self.get_hex(hex, now) != null { out.push(hex); }
+        let s = 0;
+        while s < RESP_SHARDS {
+            let km = self._shards[s];
+            for hex in km.keys() {
+                if self.get_hex(hex, now) != null { out.push(hex); }
+            }
+            s = s + 1;
         }
         return out;
     }
@@ -328,15 +582,23 @@ public class RespStore {
     }
 
     public fn flush(self) {
-        for hex in self._keys.keys() {
-            self._bump(hex);
+        let s = 0;
+        while s < RESP_SHARDS {
+            let km = self._shards[s];
+            if self._watch_count.load() > 0 {
+                for hex in km.keys() {
+                    self._bump(s, hex);
+                }
+            }
+            km.clear();
+            self._exps[s].clear();
+            s = s + 1;
         }
-        self._keys.clear();
-        self._exp.clear();
+        self._key_count.store(0);
+        self._exp_count.store(0);
     }
 
-    // Cursor-based SCAN over the sorted live key set. Returns map("cursor", next,
-    // "keys", list<bytes>). cursor 0 starts a full iteration.
+    // Cursor-based SCAN over the sorted live key set.
     public fn scan(self, cursor: int, count: int, pattern: string, now: int) {
         let live = self.live_hex_keys(now).sorted();
         let i = cursor;
@@ -376,10 +638,11 @@ public class RespStore {
 
     public fn stats(self) {
         return map(
-            "keys", len(self._keys),
-            "expires", len(self._exp),
-            "expired_total", self._expired_total,
-            "version_seq", self._ver_seq
+            "keys", self._key_count.load(),
+            "expires", self._exp_count.load(),
+            "expired_total", self._expired_total.load(),
+            "version_seq", self._ver_seq.load(),
+            "shards", RESP_SHARDS
         );
     }
 }

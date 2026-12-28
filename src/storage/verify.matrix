@@ -8,6 +8,8 @@ import "platform/mod" as platform;
 import "storage/wal" as wal;
 import "storage/segment" as seg;
 import "storage/manifest" as mf;
+import "storage/doublewrite" as dwb;
+import "storage/columnar_disk" as cseg;
 
 public fn verify_data_dir(data_dir: string) {
     let errors: list<string> = [];
@@ -17,6 +19,8 @@ public fn verify_data_dir(data_dir: string) {
     let rows_checked = 0;
     let wal_files_checked = 0;
     let wal_records_checked = 0;
+    let paged_files_checked = 0;
+    let paged_pages_checked = 0;
     let manifest_gen = -1;
     let ckpt_lsn = -1;
     let fencing_epoch = -1;
@@ -192,6 +196,57 @@ public fn verify_data_dir(data_dir: string) {
         }
     }
 
+    // 4. Verify any Phase 1 paged disk-first files present in data_dir (strictly read-only).
+    let paged_names = ["heap.ysd", "pk_idx.ysb", "toast.yst", "gin_idx.ysg", "vec_idx.ysv"];
+    let scrubber = dwb.page_scrubber_new();
+    let pni = 0;
+    while pni < len(paged_names) {
+        let pname = paged_names[pni];
+        let ppath = data_dir + "/" + pname;
+        if platform.file_exists(ppath) {
+            let szr = platform.file_size(ppath);
+            if szr.is_ok() {
+                let ptotal = int(szr.unwrap()) / dwb.DWB_PAGE_SIZE;
+                let pfr = platform.file_open(ppath, "r");
+                if pfr.is_ok() {
+                    let pfd = pfr.unwrap();
+                    let srep = scrubber.scrub_file_batch(pni + 1, pfd, ptotal, 0, ptotal);
+                    let _pc = platform.file_close(pfd);
+                    paged_files_checked = paged_files_checked + 1;
+                    paged_pages_checked = paged_pages_checked + int(srep["pages_checked"]);
+                    let bad = srep["corrupt_pages"];
+                    let bi = 0;
+                    while bi < len(bad) {
+                        errors.push("paged_corrupt file=" + pname + " page=" + string(bad[bi]));
+                        bi = bi + 1;
+                    }
+                } else {
+                    errors.push("paged_open_failed file=" + pname);
+                }
+            }
+        }
+        pni = pni + 1;
+    }
+    let cm_path = data_dir + "/" + cseg.CSEG_MANIFEST_FILE;
+    if platform.file_exists(cm_path) {
+        let cmr = platform.read_bytes(cm_path);
+        if cmr.is_err() {
+            errors.push("col_manifest_read_failed");
+        } else {
+            let cm = json_parse(cmr.unwrap().utf8());
+            let csegs = cm["segments"];
+            let csi = 0;
+            while csi < len(csegs) {
+                let cf = string(csegs[csi]["file"]);
+                if not platform.file_exists(data_dir + "/" + cf) {
+                    errors.push("col_segment_missing file=" + cf);
+                }
+                csi = csi + 1;
+            }
+            paged_files_checked = paged_files_checked + 1;
+        }
+    }
+
     return map(
         "ok", len(errors) == 0,
         "manifest_gen", manifest_gen,
@@ -202,6 +257,8 @@ public fn verify_data_dir(data_dir: string) {
         "rows_checked", rows_checked,
         "wal_files_checked", wal_files_checked,
         "wal_records_checked", wal_records_checked,
+        "paged_files_checked", paged_files_checked,
+        "paged_pages_checked", paged_pages_checked,
         "errors", errors,
         "warnings", warnings,
         "format_version", fmt_version,

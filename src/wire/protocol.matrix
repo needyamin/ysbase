@@ -385,43 +385,132 @@ public fn wr_read_cstr(buf, off: int, total_len: int) {
 }
 
 // ---------------------------------------------------------------------------
-// WrStream (M2): per-connection buffered pgwire I/O.
-//   - read_msg(): refills a 16 KiB read buffer with one recv and serves every
-//     complete message already buffered; flushes pending output before blocking.
-//   - send_*(): append encoded messages to a 16 KiB write buffer; flushed on
-//     Sync/Flush, buffer-full, or before a blocking read.
-//   A Bind+Execute+Sync round trip becomes 1 recv + 1 send instead of ~10 syscalls.
+// WrStream (M2/P2): per-connection buffered pgwire I/O.
+//   - Starts compact (4 KiB read / 4 KiB write) for 10k+ connection memory
+//     efficiency and grows dynamically up to 256 KiB for large COPY / frames.
+//   - read_msg_view() returns [tag, body_off, body_len, buf] directly in _rbuf
+//     with zero copy when the frame fits in the read buffer.
+//   - try_fused_bes() detects contiguous Bind + Execute + Sync in _rbuf so the
+//     extended-query FastPath executes in zero intermediate allocations.
+//   - send_fastpath_select_1() encodes BindComplete + DataRow (text or binary
+//     directly into _wbuf) + CommandComplete + ReadyForQuery in one pass.
 // ---------------------------------------------------------------------------
+public let WR_STREAM_INIT_CAP = 4096;
 public let WR_STREAM_IO_CAP = 16384;
+public let WR_STREAM_MAX_CAP = 262144;
+
+// Writes signed 64-bit integer as ASCII digits directly into IoBuf at `off`.
+// Returns new offset. Zero heap allocation.
+public fn wr_write_i64_ascii(buf, off: int, val: int) -> int {
+    let p = off;
+    let v = val;
+    if v == 0 {
+        buf.set(p, 48);
+        return p + 1;
+    }
+    if v < 0 {
+        buf.set(p, 45);
+        p = p + 1;
+        if v == -9223372036854775808 {
+            let mn = bytes("9223372036854775808");
+            buf.copy_from(mn, 0, p, len(mn));
+            return p + len(mn);
+        }
+        v = -v;
+    }
+    let start = p;
+    while v > 0 {
+        let q = v / 10;
+        let d = v - q * 10;
+        buf.set(p, 48 + d);
+        p = p + 1;
+        v = q;
+    }
+    let lo = start;
+    let hi = p - 1;
+    while lo < hi {
+        let tmp = buf.get(lo);
+        buf.set(lo, buf.get(hi));
+        buf.set(hi, tmp);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return p;
+}
+
+// Counts ASCII decimal length of signed 64-bit int without allocating.
+public fn wr_i64_ascii_len(val: int) -> int {
+    if val == 0 { return 1; }
+    let n = 0;
+    let v = val;
+    if v < 0 {
+        n = 1;
+        if v == -9223372036854775808 { return 20; }
+        v = -v;
+    }
+    while v > 0 {
+        v = v / 10;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Parses a signed decimal ASCII integer from IoBuf [off, off + n).
+// Returns [ok(1|0), value]. Zero heap allocation.
+public fn wr_parse_i64_iobuf(buf, off: int, n: int) {
+    if n <= 0 { return [0, 0]; }
+    let i = off;
+    let end = off + n;
+    let neg = false;
+    let b0 = buf.get(i);
+    if b0 == 45 {
+        neg = true;
+        i = i + 1;
+        if i >= end { return [0, 0]; }
+    }
+    let v = 0;
+    while i < end {
+        let c = buf.get(i);
+        if c < 48 or c > 57 { return [0, 0]; }
+        let d = c - 48;
+        if v > 922337203685477580 { return [0, 0]; }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    if neg { v = -v; }
+    return [1, v];
+}
+
+// Reads a NUL-terminated string equality check directly against an ASCII byte sequence.
+fn wr_cstr_end(buf, off: int, end: int) -> int {
+    let p = off;
+    while p < end and buf.get(p) != 0 {
+        p = p + 1;
+    }
+    return p;
+}
 
 public class WrStream {
     private let _conn: int;
     private let _rbuf;
     private let _rpos: int;
     private let _rlen: int;
+    private let _rcap: int;
     private let _wbuf;
     private let _wlen: int;
     private let _cap: int;
-    // M2-T2: reusable message-body buffer. read_msg copies each message body into
-    // this buffer (grown only when a larger frame arrives) instead of allocating a
-    // fresh IoBuf per message. The returned body is valid until the next read_msg,
-    // which matches how the server processes one message at a time.
     private let _mbuf;
     private let _mbuf_cap: int;
     private let _empty_buf;
-    // M2-T1 TLS support: the native-tls stack (SChannel / OpenSSL) may consume
-    // several TLS records from the socket and return only the first record's
-    // plaintext, keeping the rest buffered internally while the raw socket is no
-    // longer readable. A short read therefore does not prove the connection has
-    // no more bytes: every TLS turn probes (1 ms timeout) before parking the fd.
     private let _is_tls: bool;
     private let _tls_maybe: bool;
     private let _restore_timeout: int;
 
     fn new(conn: int) {
         self._conn = conn;
-        self._cap = WR_STREAM_IO_CAP;
-        self._rbuf = platform.alloc_iobuf(self._cap);
+        self._rcap = WR_STREAM_INIT_CAP;
+        self._cap = WR_STREAM_INIT_CAP;
+        self._rbuf = platform.alloc_iobuf(self._rcap);
         self._wbuf = platform.alloc_iobuf(self._cap);
         self._rpos = 0;
         self._rlen = 0;
@@ -432,6 +521,37 @@ public class WrStream {
         self._is_tls = false;
         self._tls_maybe = false;
         self._restore_timeout = 30000;
+    }
+
+    fn _ensure_wcap(self, need: int) {
+        if self._wlen + need <= self._cap { return; }
+        if self._wlen > 0 {
+            let _f = self.flush();
+        }
+        if need > self._cap and self._cap < WR_STREAM_MAX_CAP {
+            let ncap = self._cap * 2;
+            while ncap < need and ncap < WR_STREAM_MAX_CAP { ncap = ncap * 2; }
+            if ncap > WR_STREAM_MAX_CAP { ncap = WR_STREAM_MAX_CAP; }
+            if ncap > self._cap {
+                self._wbuf = platform.alloc_iobuf(ncap);
+                self._cap = ncap;
+            }
+        }
+    }
+
+    fn _grow_rbuf(self, min_cap: int) {
+        if self._rcap >= WR_STREAM_MAX_CAP or min_cap <= self._rcap { return; }
+        let ncap = self._rcap * 2;
+        while ncap < min_cap and ncap < WR_STREAM_MAX_CAP { ncap = ncap * 2; }
+        if ncap > WR_STREAM_MAX_CAP { ncap = WR_STREAM_MAX_CAP; }
+        if ncap <= self._rcap { return; }
+        let nb = platform.alloc_iobuf(ncap);
+        let rem = self._rlen - self._rpos;
+        if rem > 0 { nb.copy_from(self._rbuf, self._rpos, 0, rem); }
+        self._rbuf = nb;
+        self._rpos = 0;
+        self._rlen = rem;
+        self._rcap = ncap;
     }
 
     public fn conn(self) -> int { return self._conn; }
@@ -455,12 +575,12 @@ public class WrStream {
     fn _probe_extra(self) -> int {
         if not self._is_tls { return 0; }
         let rem = self._rlen - self._rpos;
-        if self._rpos > 0 and rem < self._cap {
+        if self._rpos > 0 and rem < self._rcap {
             if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
             self._rpos = 0;
             self._rlen = rem;
         }
-        let space = self._cap - self._rlen;
+        let space = self._rcap - self._rlen;
         if space <= 0 { return 0; }
         let _t1 = platform.tcp_set_timeout(self._conn, 1);
         let rr = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, space);
@@ -473,6 +593,11 @@ public class WrStream {
         return 1;
     }
     public fn pending_out(self) -> int { return self._wlen; }
+    public fn buffered_in(self) -> int { return self._rlen - self._rpos; }
+    public fn rbuf(self) { return self._rbuf; }
+    public fn rpos(self) -> int { return self._rpos; }
+    public fn rlen(self) -> int { return self._rlen; }
+    public fn advance_rpos(self, n: int) { self._rpos = self._rpos + n; }
 
     public fn flush(self) {
         if self._wlen <= 0 { return ok(0); }
@@ -484,6 +609,9 @@ public class WrStream {
 
     public fn send_msg(self, tag_code: int, payload_buf, payload_len: int) {
         let total = 5 + payload_len;
+        if total > self._cap {
+            self._ensure_wcap(total);
+        }
         if total > self._cap {
             let fr = self.flush();
             if fr.is_err() { return fr; }
@@ -659,6 +787,369 @@ public class WrStream {
         return self.send_msg(100, p, n);
     }
 
+    // Ultra-fast single-column zero-allocation encoder for FastPath PK SELECT.
+    // Skips column loop, intermediate lists, and double string-to-bytes conversion.
+    public fn send_fastpath_select_1_col(self, row, col_idx: int, col_oid: int, rfmt: int, send_bc: bool, send_ready_idle: bool) {
+        if self._wlen + 128 > self._cap {
+            if self._wlen > 0 {
+                let fr0 = self.flush();
+                if fr0.is_err() { return fr0; }
+            }
+        }
+        let p = self._wlen;
+        let wb = self._wbuf;
+        if send_bc {
+            wb.set(p, 50);
+            wb.write_u32_be(p + 1, 4);
+            p = p + 5;
+        }
+        if row != null {
+            let v = row[col_idx];
+            if v == null {
+                wb.set(p, 68);
+                wb.write_u32_be(p + 1, 10);
+                wb.write_u16_be(p + 5, 1);
+                wb.write_i32_be(p + 7, -1);
+                p = p + 11;
+            } else if col_oid == 25 or col_oid == 1043 {
+                let sb = bytes(string(v));
+                let sl = len(sb);
+                if p + 11 + sl + 24 > self._cap {
+                    return err("row_too_big_for_fastpath");
+                }
+                wb.set(p, 68);
+                wb.write_u32_be(p + 1, 10 + sl);
+                wb.write_u16_be(p + 5, 1);
+                wb.write_u32_be(p + 7, sl);
+                if sl > 0 { wb.copy_from(sb, 0, p + 11, sl); }
+                p = p + 11 + sl;
+            } else if col_oid == 20 {
+                wb.set(p, 68);
+                wb.write_u16_be(p + 5, 1);
+                if rfmt == 1 {
+                    wb.write_u32_be(p + 1, 18);
+                    wb.write_u32_be(p + 7, 8);
+                    wb.write_i64_be(p + 11, int(v));
+                    p = p + 19;
+                } else {
+                    let dend = wr_write_i64_ascii(wb, p + 11, int(v));
+                    let dlen = dend - (p + 11);
+                    wb.write_u32_be(p + 1, 10 + dlen);
+                    wb.write_u32_be(p + 7, dlen);
+                    p = dend;
+                }
+            } else if col_oid == 23 {
+                wb.set(p, 68);
+                wb.write_u16_be(p + 5, 1);
+                if rfmt == 1 {
+                    wb.write_u32_be(p + 1, 14);
+                    wb.write_u32_be(p + 7, 4);
+                    wb.write_i32_be(p + 11, int(v));
+                    p = p + 15;
+                } else {
+                    let dend2 = wr_write_i64_ascii(wb, p + 11, int(v));
+                    let dlen2 = dend2 - (p + 11);
+                    wb.write_u32_be(p + 1, 10 + dlen2);
+                    wb.write_u32_be(p + 7, dlen2);
+                    p = dend2;
+                }
+            } else {
+                return err("use_general_encoder");
+            }
+        }
+        wb.set(p, 67);
+        wb.write_u32_be(p + 1, 13);
+        wb.set(p + 5, 83);
+        wb.set(p + 6, 69);
+        wb.set(p + 7, 76);
+        wb.set(p + 8, 69);
+        wb.set(p + 9, 67);
+        wb.set(p + 10, 84);
+        wb.set(p + 11, 32);
+        if row != null { wb.set(p + 12, 49); } else { wb.set(p + 12, 48); }
+        wb.set(p + 13, 0);
+        p = p + 14;
+        if send_ready_idle {
+            wb.set(p, 90);
+            wb.write_u32_be(p + 1, 5);
+            wb.set(p + 5, 73);
+            p = p + 6;
+        }
+        self._wlen = p;
+        return ok(true);
+    }
+
+    // Zero-allocation encoder for a single-row (or zero-row) FastPath SELECT
+    // response: [BindComplete '2'] + [DataRow 'D'] + CommandComplete 'C' + [ReadyForQuery 'Z'].
+    // Encodes INT2/INT4/INT8/BOOL/TEXT/BYTEA directly into _wbuf in text or binary format.
+    public fn send_fastpath_select_1(self, row, proj_idxs, proj_oids, res_fmts, send_bc: bool, send_ready_idle: bool) {
+        let total_max = 64;
+        if row != null {
+            let nc0 = len(proj_idxs);
+            let ci0 = 0;
+            while ci0 < nc0 {
+                let v0 = row[proj_idxs[ci0]];
+                if v0 == null {
+                    total_max = total_max + 4;
+                } else {
+                    let oid0 = int(proj_oids[ci0]);
+                    if oid0 == 20 or oid0 == 23 or oid0 == 21 or oid0 == 16 or oid0 == 701 {
+                        total_max = total_max + 28;
+                    } else {
+                        total_max = total_max + 4 + len(bytes(string(v0)));
+                    }
+                }
+                ci0 = ci0 + 1;
+            }
+        }
+        if total_max > self._cap {
+            // Fall back to standard path for oversized rows.
+            return err("row_too_big_for_fastpath");
+        }
+        if self._wlen + total_max > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let p = self._wlen;
+        let wb = self._wbuf;
+        if send_bc {
+            // '2' len=4
+            wb.set(p, 50);
+            wb.write_u32_be(p + 1, 4);
+            p = p + 5;
+        }
+        if row != null {
+            let nc = len(proj_idxs);
+            let dr_start = p;
+            wb.set(p, 68); // 'D'
+            // placeholder for u32 length at p + 1
+            wb.write_u16_be(p + 5, nc);
+            p = p + 7;
+            let ci = 0;
+            let rf_len = len(res_fmts);
+            let all_bin = (rf_len == 1 and int(res_fmts[0]) == 1);
+            while ci < nc {
+                let v = row[proj_idxs[ci]];
+                if v == null {
+                    wb.write_i32_be(p, -1);
+                    p = p + 4;
+                } else {
+                    let oid = int(proj_oids[ci]);
+                    let is_bin = all_bin or (ci < rf_len and int(res_fmts[ci]) == 1);
+                    if is_bin {
+                        if oid == 20 {
+                            wb.write_u32_be(p, 8);
+                            wb.write_i64_be(p + 4, int(v));
+                            p = p + 12;
+                        } else if oid == 23 {
+                            wb.write_u32_be(p, 4);
+                            wb.write_i32_be(p + 4, int(v));
+                            p = p + 8;
+                        } else if oid == 21 {
+                            let iv = int(v);
+                            wb.write_u32_be(p, 2);
+                            wb.write_u16_be(p + 4, iv & 65535);
+                            p = p + 6;
+                        } else if oid == 16 {
+                            wb.write_u32_be(p, 1);
+                            if v { wb.set(p + 4, 1); } else { wb.set(p + 4, 0); }
+                            p = p + 5;
+                        } else if oid == 25 or oid == 1043 {
+                            let sb = bytes(string(v));
+                            let sl = len(sb);
+                            wb.write_u32_be(p, sl);
+                            if sl > 0 { wb.copy_from(sb, 0, p + 4, sl); }
+                            p = p + 4 + sl;
+                        } else {
+                            let bb = sqltypes.format_wire_binary(v, oid);
+                            let bl = len(bb);
+                            wb.write_u32_be(p, bl);
+                            if bl > 0 { wb.copy_from(bb, 0, p + 4, bl); }
+                            p = p + 4 + bl;
+                        }
+                    } else {
+                        if oid == 20 or oid == 23 or oid == 21 {
+                            let dstart = p + 4;
+                            let dend = wr_write_i64_ascii(wb, dstart, int(v));
+                            wb.write_u32_be(p, dend - dstart);
+                            p = dend;
+                        } else if oid == 16 {
+                            wb.write_u32_be(p, 1);
+                            if v { wb.set(p + 4, 116); } else { wb.set(p + 4, 102); }
+                            p = p + 5;
+                        } else {
+                            let sb2 = bytes(string(v));
+                            let sl2 = len(sb2);
+                            wb.write_u32_be(p, sl2);
+                            if sl2 > 0 { wb.copy_from(sb2, 0, p + 4, sl2); }
+                            p = p + 4 + sl2;
+                        }
+                    }
+                }
+                ci = ci + 1;
+            }
+            wb.write_u32_be(dr_start + 1, (p - dr_start) - 1);
+        }
+        // 'C' "SELECT 1\0" (or "SELECT 0\0") — 14 bytes total
+        wb.set(p, 67);
+        wb.write_u32_be(p + 1, 13);
+        wb.set(p + 5, 83);  // S
+        wb.set(p + 6, 69);  // E
+        wb.set(p + 7, 76);  // L
+        wb.set(p + 8, 69);  // E
+        wb.set(p + 9, 67);  // C
+        wb.set(p + 10, 84); // T
+        wb.set(p + 11, 32); // ' '
+        if row != null { wb.set(p + 12, 49); } else { wb.set(p + 12, 48); }
+        wb.set(p + 13, 0);
+        p = p + 14;
+        if send_ready_idle {
+            wb.set(p, 90); // 'Z'
+            wb.write_u32_be(p + 1, 5);
+            wb.set(p + 5, 73); // 'I'
+            p = p + 6;
+        }
+        self._wlen = p;
+        return ok(true);
+    }
+
+    // Detects a contiguous Bind('B') + Execute('E') + Sync('S') triplet already
+    // buffered in _rbuf for unnamed portal "" and a 1-parameter statement.
+    // Returns null if not matched; otherwise returns:
+    //   [stmt_start, stmt_end, param_off, param_len, param_fmt, res_fmt_code, consumed_bytes]
+    // Zero heap allocation on mismatch or match! (Returns small fixed list only on match.)
+    public fn try_fused_bes(self) {
+        let pos = self._rpos;
+        let avail = self._rlen - pos;
+        // Minimum: B(>=19) + E(>=10) + S(5) = 34 bytes
+        if avail < 34 { return null; }
+        let rb = self._rbuf;
+        if rb.get(pos) != 66 { return null; } // 'B'
+        let b_len = rb.read_u32_be(pos + 1);
+        let b_total = 1 + b_len;
+        if b_len < 14 or b_total + 15 > avail { return null; }
+        let e_pos = pos + b_total;
+        if rb.get(e_pos) != 69 { return null; } // 'E'
+        let e_len = rb.read_u32_be(e_pos + 1);
+        let e_total = 1 + e_len;
+        if e_len != 9 or e_pos + e_total + 5 > self._rlen { return null; }
+        // Unnamed portal "" and max_rows == 0
+        if rb.get(e_pos + 5) != 0 or rb.read_u32_be(e_pos + 6) != 0 { return null; }
+        let s_pos = e_pos + e_total;
+        if rb.get(s_pos) != 83 or rb.read_u32_be(s_pos + 1) != 4 { return null; } // 'S' len=4
+        // Parse Bind body inside [pos + 5, e_pos)
+        let bp = pos + 5;
+        if rb.get(bp) != 0 { return null; } // require unnamed portal ""
+        bp = bp + 1;
+        let stmt_start = bp;
+        let stmt_end = wr_cstr_end(rb, stmt_start, e_pos);
+        if stmt_end >= e_pos { return null; }
+        bp = stmt_end + 1;
+        if bp + 4 > e_pos { return null; }
+        let n_fmt = rb.read_u16_be(bp); bp = bp + 2;
+        if n_fmt > 1 { return null; }
+        let pfmt = 0;
+        if n_fmt == 1 {
+            if bp + 2 > e_pos { return null; }
+            pfmt = rb.read_u16_be(bp); bp = bp + 2;
+        }
+        if bp + 2 > e_pos { return null; }
+        let n_params = rb.read_u16_be(bp); bp = bp + 2;
+        if n_params != 1 { return null; }
+        if bp + 4 > e_pos { return null; }
+        let plen = rb.read_i32_be(bp); bp = bp + 4;
+        if plen < 0 or bp + plen > e_pos { return null; }
+        let poff = bp;
+        bp = bp + plen;
+        let rfmt = 0;
+        if bp + 2 <= e_pos {
+            let n_rf = rb.read_u16_be(bp); bp = bp + 2;
+            if n_rf > 1 { return null; }
+            if n_rf == 1 {
+                if bp + 2 > e_pos { return null; }
+                rfmt = rb.read_u16_be(bp); bp = bp + 2;
+            }
+        }
+        return [stmt_start, stmt_end, poff, plen, pfmt, rfmt, (s_pos + 5) - pos];
+    }
+
+    // Zero-copy message read when the frame fits in _rbuf.
+    // Returns ok([tag, body_off, body_len, buf]).
+    public fn read_msg_view(self) {
+        if self._rlen - self._rpos < 5 and self._wlen > 0 {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        if self._rlen - self._rpos < 5 {
+            let rem = self._rlen - self._rpos;
+            if rem > 0 and self._rpos > 0 {
+                self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem);
+            }
+            self._rpos = 0;
+            self._rlen = rem;
+            while self._rlen < 5 {
+                let rr = self._sock_read(self._rbuf, self._rlen, self._rcap - self._rlen);
+                if rr.is_err() { return rr; }
+                let n = rr.unwrap();
+                if n <= 0 { return err("EOF"); }
+                self._rlen = self._rlen + n;
+            }
+        }
+        let tag = self._rbuf.get(self._rpos);
+        let msg_len = self._rbuf.read_u32_be(self._rpos + 1);
+        if msg_len < 4 or msg_len > PGWIRE_MAX_FRAME {
+            return err(sqlerr.sql_err(sqlerr.ERR_PROTOCOL, "invalid pgwire frame length: " + string(msg_len) + " (cap=" + string(PGWIRE_MAX_FRAME) + ")"));
+        }
+        let body_len = msg_len - 4;
+        let total = 5 + body_len;
+        if body_len == 0 {
+            self._rpos = self._rpos + 5;
+            return ok([tag, 0, 0, self._empty_buf]);
+        }
+        // Grow read buffer dynamically for COPY IN / large batches up to 256 KiB.
+        if total > self._rcap and total <= WR_STREAM_MAX_CAP {
+            self._grow_rbuf(total);
+        }
+        if total <= self._rcap {
+            let avail = self._rlen - self._rpos;
+            if avail < total {
+                if self._rpos > 0 {
+                    self._rbuf.copy_from(self._rbuf, self._rpos, 0, avail);
+                    self._rpos = 0;
+                    self._rlen = avail;
+                }
+                while self._rlen < total {
+                    let rr = self._sock_read(self._rbuf, self._rlen, self._rcap - self._rlen);
+                    if rr.is_err() { return rr; }
+                    let n = rr.unwrap();
+                    if n <= 0 { return err("EOF"); }
+                    self._rlen = self._rlen + n;
+                }
+            }
+            let boff = self._rpos + 5;
+            self._rpos = self._rpos + total;
+            return ok([tag, boff, body_len, self._rbuf]);
+        }
+        // Frame > 256 KiB: assemble into reusable _mbuf.
+        if body_len > self._mbuf_cap {
+            self._mbuf = platform.alloc_iobuf(body_len);
+            self._mbuf_cap = body_len;
+        }
+        let body_start = self._rpos + 5;
+        let avail2 = self._rlen - body_start;
+        if avail2 > 0 { self._mbuf.copy_from(self._rbuf, body_start, 0, avail2); }
+        self._rpos = self._rlen;
+        let got = avail2;
+        while got < body_len {
+            let rr = self._sock_read(self._mbuf, got, body_len - got);
+            if rr.is_err() { return rr; }
+            let n = rr.unwrap();
+            if n <= 0 { return err("EOF"); }
+            got = got + n;
+        }
+        return ok([tag, 0, body_len, self._mbuf]);
+    }
+
     public fn read_msg(self) {
         // Flush any pending output before blocking for more input.
         if self._rlen - self._rpos < 5 and self._wlen > 0 {
@@ -673,7 +1164,7 @@ public class WrStream {
             self._rpos = 0;
             self._rlen = rem;
             while self._rlen < 5 {
-                let rr = self._sock_read(self._rbuf, self._rlen, self._cap - self._rlen);
+                let rr = self._sock_read(self._rbuf, self._rlen, self._rcap - self._rlen);
                 if rr.is_err() { return rr; }
                 let n = rr.unwrap();
                 if n <= 0 { return err("EOF"); }
@@ -719,20 +1210,39 @@ public class WrStream {
 
     // Appends whatever bytes are currently readable on the socket without
     // blocking. Returns bytes read (0 = nothing readable right now, -1 = EOF or
-    // IO error). Compacts consumed bytes first so the 16 KiB buffer is reused.
+    // IO error). Compacts consumed bytes first so the buffer is reused.
     public fn fill_once(self) -> int {
         let rem = self._rlen - self._rpos;
-        if self._rpos > 0 and rem < self._cap {
+        if self._rpos > 0 and rem < self._rcap {
             if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
             self._rpos = 0;
             self._rlen = rem;
         }
-        let space = self._cap - self._rlen;
+        let space = self._rcap - self._rlen;
         if space <= 0 { return 0; }
         let pr = platform.tcp_poll([self._conn], 0);
         if pr.is_err() { return -1; }
         let rl = pr.unwrap()["readable"];
         if len(rl) == 0 { return 0; }
+        let rr = self._sock_read(self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    // Same as fill_once() but skips the redundant tcp_poll when the mux poller
+    // just reported this socket readable.
+    public fn fill_once_known_readable(self) -> int {
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._rcap {
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+        }
+        let space = self._rcap - self._rlen;
+        if space <= 0 { return 0; }
         let rr = self._sock_read(self._rbuf, self._rlen, space);
         if rr.is_err() { return -1; }
         let n = rr.unwrap();
@@ -784,7 +1294,12 @@ public class WrStream {
                 return self.read_msg();
             }
             let total = 1 + msg_len;
-            if total > self._cap {
+            if total > self._rcap {
+                if total <= WR_STREAM_MAX_CAP {
+                    self._grow_rbuf(total);
+                }
+            }
+            if total > self._rcap {
                 let r = self.read_msg();
                 if r.is_err() { return r; }
                 // Large frame assembled by read_msg: drain any TLS-buffered

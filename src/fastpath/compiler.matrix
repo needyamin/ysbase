@@ -64,6 +64,7 @@ public fn try_compile_fastpath(stmt, catalog) {
         if pk_spec == null { return null; }
 
         let proj_idxs: list<int> = [];
+        let proj_oids: list<int> = [];
         let proj_cols = [];
         let projs = stmt["projections"];
         let tcols = tbl.cols();
@@ -75,6 +76,7 @@ public fn try_compile_fastpath(stmt, catalog) {
                 let c = 0;
                 while c < len(tcols) {
                     proj_idxs.push(c);
+                    proj_oids.push(int(tcols[c]["oid"]));
                     proj_cols.push(map("name", tcols[c]["name"], "oid", tcols[c]["oid"]));
                     c = c + 1;
                 }
@@ -84,17 +86,33 @@ public fn try_compile_fastpath(stmt, catalog) {
                 let cname = p["alias"];
                 if cname == "" { cname = tcols[ci]["name"]; }
                 proj_idxs.push(ci);
+                proj_oids.push(int(tcols[ci]["oid"]));
                 proj_cols.push(map("name", cname, "oid", tcols[ci]["oid"]));
             } else {
                 return null;
             }
             i = i + 1;
         }
+        let single_col = (len(proj_idxs) == 1);
+        let col0_idx = 0;
+        let col0_oid = 25;
+        if single_col {
+            col0_idx = proj_idxs[0];
+            col0_oid = proj_oids[0];
+        }
+        let pk_is_param1 = (pk_spec["kind"] == "param" and int(pk_spec["index"]) == 1);
+        let has_ttl = (tbl.ttl_ms() > 0);
         return map(
             "op", FP_PK_SELECT,
             "table", tbl,
             "pk_spec", pk_spec,
+            "pk_is_param1", pk_is_param1,
+            "has_ttl", has_ttl,
             "proj_idxs", proj_idxs,
+            "proj_oids", proj_oids,
+            "single_col", single_col,
+            "col0_idx", col0_idx,
+            "col0_oid", col0_oid,
             "cols", proj_cols
         );
     }
@@ -296,6 +314,11 @@ public fn execute_fastpath(fplan, params, now_ms: int) {
     }
 
     return err(sqlerr.sql_err(sqlerr.ERR_INTERNAL, "unknown fastpath opcode"));
+}
+
+// Zero-allocation PK lookup returning the underlying row array directly (or null).
+public fn execute_fastpath_select_row(fplan, pk_int: int, now_ms: int) {
+    return fplan["table"].pk_lookup_row_fast(pk_int, now_ms);
 }
 
 // Zero-allocation scalar PK lookup (direct Robin-Hood probe on TableStore).

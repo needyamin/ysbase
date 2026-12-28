@@ -238,6 +238,7 @@ fn test_backpressure_shed() {
     let t1 = fn() { return s1.turn(); };
     let f1 = fn() { s1.close(); return 0; };
     assert(mux.adopt(a1, "t0", t1, f1));
+    let _kick = platform.tcp_write_from(c1, bytes("x\n"), 0, 2);
     sleep_ms(80); // worker has dequeued conn1 and is inside its 300 ms turn
     let c2 = platform.tcp_connect(addr).unwrap();
     let a2 = platform.tcp_accept_timeout(lr, 500).unwrap();

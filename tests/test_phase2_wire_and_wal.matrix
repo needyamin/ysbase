@@ -1,0 +1,290 @@
+// tests/test_phase2_wire_and_wal.matrix
+// Phase 2 comprehensive test suite:
+//   Group 1: copy_bulk zero-alloc IoBuf TSV ingest, split-frame carry, escapes, NOT NULL, PK rollback
+//   Group 2: TableStore bulk insert + pk_lookup_row_fast + WrStream ASCII/binary helpers & try_fused_bes
+//   Group 3: Sharded RespStore (64 shards) concurrent fast_get/fast_set/del/exists + WATCH delta
+//   Group 4: TxPool fair tenant queuing/cap/shedding + ConnectionMux wakeup/detach offload
+//   Group 5: AdaptiveGroupCommit + SqlWal staged group commit + ParallelCheckpointController
+
+import "platform/mod" as platform;
+import "catalog/catalog" as cat_mod;
+import "exec/copy_bulk" as cbulk;
+import "wire/protocol" as wproto;
+import "resp/store" as rstore;
+import "ops/tx_pool" as txp_mod;
+import "ops/mux" as mux_mod;
+import "storage/group_commit" as gcm;
+import "storage/sql_wal" as swm;
+import "storage/checkpoint_ctl" as ckctl;
+import "storage/segment" as segm;
+
+fn test_group1_copy_bulk() {
+    let cat = cat_mod.catalog_new();
+    let cols = [
+        map("name", "id", "oid", 20, "is_pk", true, "is_unique", true, "not_null", true, "default_expr", null, "check_expr", null, "fk_ref", null, "generated_expr", null),
+        map("name", "name", "oid", 25, "is_pk", false, "is_unique", false, "not_null", true, "default_expr", null, "check_expr", null, "fk_ref", null, "generated_expr", null),
+        map("name", "note", "oid", 25, "is_pk", false, "is_unique", false, "not_null", false, "default_expr", null, "check_expr", null, "fk_ref", null, "generated_expr", null)
+    ];
+    let tbl = cat.create_table("bulk_t", "CACHE", 0, cols, [], false).unwrap();
+    assert(cbulk.copy_can_fastpath(tbl, cat));
+    let plan = cbulk.copy_prepare_plan(tbl, []).unwrap();
+    let carry = cbulk.copy_carry_new();
+
+    // Split a line right across two CopyData chunks + test \N and \t escape.
+    let part1 = bytes("1\talice\thello\\tworld\n2\tbob\t\\N\n3\tcar");
+    let part2 = bytes("ol\tline1\\nline2\r\n\\.\n");
+    let b1 = platform.alloc_iobuf(len(part1));
+    b1.copy_from(part1, 0, 0, len(part1));
+    let b2 = platform.alloc_iobuf(len(part2));
+    b2.copy_from(part2, 0, 0, len(part2));
+
+    let r1 = cbulk.copy_ingest_iobuf_chunk(b1, 0, len(part1), carry, plan, tbl, 1000).unwrap();
+    assert_eq(int(r1["rows"]), 2);
+    let r2 = cbulk.copy_ingest_iobuf_chunk(b2, 0, len(part2), carry, plan, tbl, 1000).unwrap();
+    assert_eq(int(r2["rows"]), 1);
+    assert(bool(r2["eof"]));
+    assert_eq(tbl.live_count(), 3);
+
+    let row1 = tbl.pk_lookup_row_fast(1, 1000);
+    assert(row1 != null);
+    assert_eq(string(row1[1]), "alice");
+    assert_eq(string(row1[2]), "hello\tworld");
+    let row2 = tbl.pk_lookup_row_fast(2, 1000);
+    assert(row2[2] == null);
+    let row3 = tbl.pk_lookup_row_fast(3, 1000);
+    assert_eq(string(row3[1]), "carol");
+    assert_eq(string(row3[2]), "line1\nline2");
+
+    // Duplicate PK in second chunk rolls back the entire chunk atomically.
+    let carry2 = cbulk.copy_carry_new();
+    let dup = bytes("4\tdave\tok\n2\tdup\tfail\n");
+    let bd = platform.alloc_iobuf(len(dup));
+    bd.copy_from(dup, 0, 0, len(dup));
+    let rd = cbulk.copy_ingest_iobuf_chunk(bd, 0, len(dup), carry2, plan, tbl, 1000);
+    assert(rd.is_err());
+    assert_eq(tbl.live_count(), 3);
+    assert(tbl.pk_lookup_row_fast(4, 1000) == null);
+
+    // NOT NULL violation rejected cleanly.
+    let carry3 = cbulk.copy_carry_new();
+    let nn = bytes("5\t\\N\tbad\n");
+    let bn = platform.alloc_iobuf(len(nn));
+    bn.copy_from(nn, 0, 0, len(nn));
+    let rn = cbulk.copy_ingest_iobuf_chunk(bn, 0, len(nn), carry3, plan, tbl, 1000);
+    assert(rn.is_err());
+    assert_eq(tbl.live_count(), 3);
+
+    println("P2_GROUP_OK copy_bulk_ingest_and_rollback");
+}
+
+fn test_group2_bulk_and_wire_helpers() {
+    let cat = cat_mod.catalog_new();
+    let cols = [
+        map("name", "id", "oid", 20, "is_pk", true, "is_unique", true, "not_null", true, "default_expr", null, "check_expr", null, "fk_ref", null, "generated_expr", null),
+        map("name", "val", "oid", 25, "is_pk", false, "is_unique", false, "not_null", false, "default_expr", null, "check_expr", null, "fk_ref", null, "generated_expr", null)
+    ];
+    let tbl = cat.create_table("big_pk", "CACHE", 0, cols, [], false).unwrap();
+    let batch = [];
+    let i = 0;
+    while i < 1000 {
+        batch.push([i, "v_" + string(i)]);
+        i = i + 1;
+    }
+    let slots = tbl.insert_rows_bulk(batch, 1000).unwrap();
+    assert_eq(len(slots), 1000);
+    assert_eq(tbl.live_count(), 1000);
+    let r500 = tbl.pk_lookup_row_fast(500, 1000);
+    assert(r500 != null and string(r500[1]) == "v_500");
+
+    // ASCII int encode / parse round-trip
+    let buf = platform.alloc_iobuf(64);
+    let e1 = wproto.wr_write_i64_ascii(buf, 0, -987654321);
+    let p1 = wproto.wr_parse_i64_iobuf(buf, 0, e1);
+    assert_eq(int(p1[0]), 1);
+    assert_eq(int(p1[1]), -987654321);
+    let e2 = wproto.wr_write_i64_ascii(buf, 0, 0);
+    let p2 = wproto.wr_parse_i64_iobuf(buf, 0, e2);
+    assert_eq(int(p2[0]), 1);
+    assert_eq(int(p2[1]), 0);
+
+    // Rollback slots
+    tbl.delete_slots_bulk(slots);
+    assert_eq(tbl.live_count(), 0);
+    println("P2_GROUP_OK bulk_and_wire_helpers");
+}
+
+fn test_group3_sharded_resp_store() {
+    let st = rstore.resp_store_new();
+    let info = st.stats();
+    assert_eq(int(info["shards"]), 64);
+
+    // Spawn 4 concurrent writers hitting disjoint key ranges.
+    let tasks = [];
+    let w = 0;
+    while w < 4 {
+        let base = w * 200;
+        let t = spawn fn() {
+            let k = 0;
+            while k < 200 {
+                let key = bytes("k:" + string(base + k));
+                let val = bytes("v:" + string(base + k));
+                st.fast_set(key, val);
+                k = k + 1;
+            }
+            return 200;
+        };
+        tasks.push(t);
+        w = w + 1;
+    }
+    let ti = 0;
+    while ti < len(tasks) {
+        assert_eq(int(tasks[ti].join()), 200);
+        ti = ti + 1;
+    }
+    assert_eq(int(st.stats()["keys"]), 800);
+    // Watch version seq stayed 0 because no client holds a WATCH.
+    assert_eq(int(st.stats()["version_seq"]), 0);
+
+    let g = st.fast_get(bytes("k:455"), st.now_ms());
+    assert_eq(int(g[0]), 1);
+    assert_eq(g[1].utf8(), "v:455");
+    assert_eq(st.fast_exists_one(bytes("k:455"), st.now_ms()), 1);
+    assert_eq(st.fast_del_one(bytes("k:455"), st.now_ms()), 1);
+    assert_eq(st.fast_exists_one(bytes("k:455"), st.now_ms()), 0);
+
+    // Active WATCH enables version bumping.
+    st.note_watch_delta(1);
+    st.fast_set(bytes("k:watch"), bytes("1"));
+    assert(int(st.stats()["version_seq"]) >= 1);
+    st.note_watch_delta(-1);
+
+    println("P2_GROUP_OK sharded_resp_store shards=64 keys=800");
+}
+
+fn test_group4_tx_pool_and_mux() {
+    let tp = txp_mod.tx_pool_new(2, 1, 2);
+    assert_eq(tp.try_acquire("t1"), "ok");
+    // Tenant cap = 1 prevents t1 from taking both slots.
+    assert_eq(tp.try_acquire("t1"), "queued");
+    // t2 can still take slot 2 immediately!
+    assert_eq(tp.try_acquire("t2"), "ok");
+    // Wait queue cap = 2: one more queues, next sheds.
+    assert_eq(tp.try_acquire("t3"), "queued");
+    assert_eq(tp.try_acquire("t4"), "shed");
+    tp.release("t1");
+    tp.release("t2");
+    let st = tp.stats();
+    assert_eq(int(st["acquired"]), 2);
+    assert_eq(int(st["released"]), 2);
+    assert_eq(int(st["shed"]), 1);
+
+    // Mux wakeup + detach offload
+    let mux = mux_mod.connection_mux_new(2, 64);
+    assert(mux.start().is_ok());
+    let off_done = atomic_int(0);
+    assert(mux.submit_offload(fn() {
+        off_done.store(1);
+    }));
+    let waited = 0;
+    while off_done.load() == 0 and waited < 500 {
+        sleep_ms(5);
+        waited = waited + 5;
+    }
+    assert_eq(off_done.load(), 1);
+    let _ms = mux.stop();
+    println("P2_GROUP_OK tx_pool_and_mux_offload");
+}
+
+fn wal_append_worker(w, tid: int) -> int {
+    let j = 0;
+    while j < 10 {
+        let r = w.append("INSERT INTO t VALUES (" + string(tid * 100 + j) + ")", true);
+        assert(r.is_ok());
+        j = j + 1;
+    }
+    return 10;
+}
+
+fn test_group5_group_commit_and_checkpoint() {
+    // AdaptiveGroupCommit: single writer => 0 us, concurrent writers => widened
+    let gc = gcm.adaptive_group_commit_new(1000, 16, 65536);
+    assert_eq(gc.enter_waiter(), 0);
+    assert_eq(gc.linger_window_us(1, 128), 0);
+    let w2 = gc.enter_waiter();
+    assert(w2 >= 50 and w2 <= 1000);
+    assert_eq(gc.linger_window_us(16, 128), 0); // batch op threshold triggers immediate flush
+    gc.leave_waiter();
+    gc.leave_waiter();
+
+    // Concurrent SqlWal group commit into a temp directory
+    let dir = "build/_p2_test_wal";
+    if platform.file_exists(dir) {
+        let old = dir + "/sql.wal";
+        if platform.file_exists(old) { let _d = platform.file_delete(old); }
+    }
+    let wr = swm.sql_wal_open(dir).unwrap();
+    let tasks = [];
+    let ti = 0;
+    while ti < 4 {
+        let tid = ti;
+        let t = spawn fn() {
+            return wal_append_worker(wr, tid);
+        };
+        tasks.push(t);
+        ti = ti + 1;
+    }
+    let tj = 0;
+    while tj < len(tasks) {
+        assert_eq(int(tasks[tj].join()), 10);
+        tj = tj + 1;
+    }
+    let gcs = wr.group_commit_stats();
+    assert_eq(int(wr.stats()["records"]), 40);
+    let _wc = wr.close();
+    // Reopen & verify all 40 CRC32C-checked SQL records replay cleanly.
+    let wr2 = swm.sql_wal_open(dir).unwrap();
+    assert_eq(len(wr2.take_replayed()), 40);
+    let _wc2 = wr2.close();
+    if platform.file_exists(dir + "/sql.wal") { let _d2 = platform.file_delete(dir + "/sql.wal"); }
+
+    // ParallelCheckpointController writing 4 segments in parallel with rate limiting
+    let ctl = ckctl.parallel_checkpoint_ctl_new(64, 4);
+    let jobs = [];
+    let si = 0;
+    while si < 4 {
+        let rows = [];
+        let ri = 0;
+        while ri < 20 {
+            rows.push(map("pk", si * 100 + ri, "xmin", 1, "xmax", 0, "int_v0", ri, "k2", 0, "var_u64", 0));
+            ri = ri + 1;
+        }
+        jobs.push(map("sid", si + 1, "path", dir + "/seg_" + string(si + 1) + ".ysg", "rows", rows));
+        si = si + 1;
+    }
+    let pres = ctl.write_segments_parallel(jobs, false).unwrap();
+    assert_eq(len(pres), 4);
+    let cs = ctl.stats();
+    assert_eq(int(cs["max_parallel_used"]), 4);
+    assert(int(cs["bytes_written"]) > 0);
+    let ci = 0;
+    while ci < 4 {
+        let sp = dir + "/seg_" + string(ci + 1) + ".ysg";
+        let rdr = segm.segment_open(sp).unwrap();
+        let all = rdr.scan_all_rows().unwrap();
+        assert_eq(len(all), 20);
+        let _rc = rdr.close();
+        let _df = platform.file_delete(sp);
+        ci = ci + 1;
+    }
+    println("P2_GROUP_OK adaptive_gc_and_parallel_ckpt fsyncs=" + string(gcs["total_fsyncs"]) + " parallel=" + string(cs["max_parallel_used"]));
+}
+
+fn main() -> int {
+    test_group1_copy_bulk();
+    test_group2_bulk_and_wire_helpers();
+    test_group3_sharded_resp_store();
+    test_group4_tx_pool_and_mux();
+    test_group5_group_commit_and_checkpoint();
+    println("PHASE2_WIRE_AND_WAL_TESTS_OK");
+    return 0;
+}

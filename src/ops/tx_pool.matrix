@@ -1,0 +1,174 @@
+// src/ops/tx_pool.matrix
+// Transaction-level execution slot pooling with per-tenant rotating fair
+// queuing and non-blocking backpressure ("queued" / "shed") for 10k+
+// multiplexed connections (Phase 2, p2-t4).
+//
+// Design:
+//   - Decouples idle TCP connection count (10k+) from active execution slots
+//     (e.g. 64 concurrent SQL/transaction workers).
+//   - Per-tenant active slot cap prevents one noisy tenant from starving others.
+//   - Fair waiting queue records tenants in FIFO order; grants wake/prefer
+//     distinct tenants in round-robin rotation.
+
+public class TxPool {
+    private let _max_slots: int;
+    private let _tenant_cap: int;
+    private let _max_waiters: int;
+    private let _fast_active;
+    private let _fast_waiters;
+    private let _mu;
+
+    fn new(max_slots: int, tenant_cap: int, max_waiters: int) {
+        if max_slots < 1 { max_slots = 1; }
+        if tenant_cap < 1 { tenant_cap = max_slots; }
+        if tenant_cap > max_slots { tenant_cap = max_slots; }
+        if max_waiters < 1 { max_waiters = 256; }
+        self._max_slots = max_slots;
+        self._tenant_cap = tenant_cap;
+        self._max_waiters = max_waiters;
+        self._fast_active = atomic_int(0);
+        self._fast_waiters = atomic_int(0);
+        self._mu = mutex(map(
+            "active", 0,
+            "tenant_active", map(),
+            "tenant_wait", map(),
+            "wait_order", [],
+            "wait_total", 0,
+            "acquired", 0,
+            "released", 0,
+            "queued", 0,
+            "shed", 0
+        ));
+    }
+
+    public fn max_slots(self) -> int { return self._max_slots; }
+    public fn tenant_cap(self) -> int { return self._tenant_cap; }
+
+    // Non-blocking acquire. Uses lock-free atomic fast path when no per-tenant
+    // cap is stricter than max_slots and no waiters are queued.
+    public fn try_acquire(self, tenant: string) -> string {
+        if self._tenant_cap >= self._max_slots and self._fast_waiters.load() == 0 {
+            let cur = self._fast_active.fetch_add(1) + 1;
+            if cur <= self._max_slots {
+                return "ok";
+            }
+            let _d = self._fast_active.fetch_sub(1);
+        }
+        let tn = tenant;
+        if tn == "" { tn = "__default__"; }
+        let st = self._mu.lock();
+        let active = int(st["active"]);
+        let ta = st["tenant_active"];
+        let t_act = 0;
+        if ta.has(tn) { t_act = int(ta[tn]); }
+
+        if active < self._max_slots and t_act < self._tenant_cap {
+            let tw = st["tenant_wait"];
+            // Yield once if another tenant is waiting ahead of a tenant that
+            // already holds >= 1 active slot (prevents starvation under load).
+            let other_waiting = false;
+            if t_act > 0 and int(st["wait_total"]) > 0 {
+                let wo = st["wait_order"];
+                if len(wo) > 0 and string(wo[0]) != tn {
+                    other_waiting = true;
+                }
+            }
+            if not other_waiting {
+                st.set("active", active + 1);
+                ta.set(tn, t_act + 1);
+                st.set("acquired", int(st["acquired"]) + 1);
+                if tw.has(tn) and int(tw[tn]) > 0 {
+                    let nw = int(tw[tn]) - 1;
+                    tw.set(tn, nw);
+                    let nwt = int(st["wait_total"]) - 1;
+                    st.set("wait_total", nwt);
+                    self._fast_waiters.store(nwt);
+                }
+                self._mu.unlock();
+                return "ok";
+            }
+        }
+
+        let wt = int(st["wait_total"]);
+        if wt >= self._max_waiters {
+            st.set("shed", int(st["shed"]) + 1);
+            self._mu.unlock();
+            return "shed";
+        }
+        let tw2 = st["tenant_wait"];
+        let prev_w = 0;
+        if tw2.has(tn) { prev_w = int(tw2[tn]); }
+        if prev_w == 0 {
+            st["wait_order"].push(tn);
+        }
+        tw2.set(tn, prev_w + 1);
+        st.set("wait_total", wt + 1);
+        self._fast_waiters.store(wt + 1);
+        st.set("queued", int(st["queued"]) + 1);
+        self._mu.unlock();
+        return "queued";
+    }
+
+    public fn release(self, tenant: string) {
+        if self._tenant_cap >= self._max_slots and self._fast_waiters.load() == 0 {
+            let prev = self._fast_active.fetch_sub(1);
+            if prev > 0 { return; }
+            self._fast_active.store(0);
+            return;
+        }
+        let tn = tenant;
+        if tn == "" { tn = "__default__"; }
+        let st = self._mu.lock();
+        let active = int(st["active"]) - 1;
+        if active < 0 { active = 0; }
+        st.set("active", active);
+        let ta = st["tenant_active"];
+        if ta.has(tn) {
+            let next_t = int(ta[tn]) - 1;
+            if next_t <= 0 { ta.remove(tn); }
+            else { ta.set(tn, next_t); }
+        }
+        // Rotate wait_order front to back when still holding waiters so turns alternate.
+        let wo = st["wait_order"];
+        let tw = st["tenant_wait"];
+        if len(wo) > 0 {
+            let head = string(wo[0]);
+            let cleaned = [];
+            let i = 1;
+            while i < len(wo) {
+                let wtn = string(wo[i]);
+                if tw.has(wtn) and int(tw[wtn]) > 0 {
+                    cleaned.push(wtn);
+                }
+                i = i + 1;
+            }
+            if tw.has(head) and int(tw[head]) > 0 {
+                cleaned.push(head);
+            }
+            st.set("wait_order", cleaned);
+        }
+        st.set("released", int(st["released"]) + 1);
+        self._mu.unlock();
+    }
+
+    public fn stats(self) {
+        let st = self._mu.lock();
+        let out = map(
+            "max_slots", self._max_slots,
+            "tenant_cap", self._tenant_cap,
+            "max_waiters", self._max_waiters,
+            "active", int(st["active"]),
+            "waiters", int(st["wait_total"]),
+            "acquired", int(st["acquired"]),
+            "released", int(st["released"]),
+            "queued", int(st["queued"]),
+            "shed", int(st["shed"])
+        );
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn tx_pool_new(max_slots: int, tenant_cap: int, max_waiters: int) {
+    return TxPool(max_slots, tenant_cap, max_waiters);
+}

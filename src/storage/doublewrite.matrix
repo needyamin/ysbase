@@ -1,0 +1,324 @@
+// src/storage/doublewrite.matrix
+// Double-write buffer (DWB) for atomic torn-write protection of 16 KiB pages
+// and bounded-batch PageScrubber for proactive silent bit-rot detection.
+//
+// Slot layout (16,416 bytes):
+//   [0..4)    magic      = 0x59534457 ("YSDW")
+//   [4..8)    version    = 1
+//   [8..12)   file_id    (u32)
+//   [12..16)  page_id    (u32)
+//   [16..24)  lsn        (i64)
+//   [24..28)  data_crc   (crc32c of 16 KiB page payload)
+//   [28..32)  hdr_crc    (crc32c of header bytes [0..28))
+//   [32..16416) 16 KiB page bytes
+
+import "platform/mod" as platform;
+
+public let DWB_PAGE_SIZE = 16384;
+public let DWB_SLOT_HDR = 32;
+public let DWB_SLOT_SIZE = 16416;
+public let DWB_MAGIC = 1498629207; // 0x59534457 ("YSDW")
+public let DWB_VERSION = 1;
+public let DWB_FILENAME = "ysbase.dwb";
+
+public fn page_is_all_zero(buf, base: int, page_size: int) -> bool {
+    let i = 0;
+    while i < page_size {
+        if buf.read_u32_le(base + i) != 0 {
+            return false;
+        }
+        i = i + 4;
+    }
+    return true;
+}
+
+public fn page_verify_crc16k(buf, base: int) -> bool {
+    let stored = buf.read_u32_le(base + DWB_PAGE_SIZE - 4);
+    let calc = platform.crc32c(buf, base, DWB_PAGE_SIZE - 4);
+    return stored == calc;
+}
+
+public fn page_stamp_crc16k(buf, base: int) {
+    let crc = platform.crc32c(buf, base, DWB_PAGE_SIZE - 4);
+    buf.write_u32_le(base + DWB_PAGE_SIZE - 4, crc);
+}
+
+public class DoubleWriteBuffer {
+    private let _path: string;
+    private let _fd: int;
+    private let _max_slots: int;
+    private let _next_slot: int;
+    private let _slot_buf;
+    private let _batches_written: int;
+    private let _pages_protected: int;
+    private let _recoveries: int;
+
+    fn new(path: string, fd: int, max_slots: int) {
+        let cap = max_slots;
+        if cap < 8 { cap = 8; }
+        self._path = path;
+        self._fd = fd;
+        self._max_slots = cap;
+        self._next_slot = 0;
+        self._slot_buf = platform.alloc_iobuf(DWB_SLOT_SIZE);
+        self._batches_written = 0;
+        self._pages_protected = 0;
+        self._recoveries = 0;
+    }
+
+    public fn path(self) -> string { return self._path; }
+    public fn batches_written(self) -> int { return self._batches_written; }
+    public fn pages_protected(self) -> int { return self._pages_protected; }
+    public fn recoveries(self) -> int { return self._recoveries; }
+
+    public fn record_recovery(self, count: int) {
+        self._recoveries = self._recoveries + count;
+    }
+
+    // Write a batch of 16 KiB pages atomically via DWB first, then to target live fds.
+    // Each entry: map("file_id", int, "page_id", int, "lsn", int, "fd", int, "buf", iobuf, "buf_off", int)
+    public fn write_pages(self, batch) {
+        let n = len(batch);
+        if n <= 0 {
+            return ok(0);
+        }
+        // Phase 1: stage all pages into the DWB ring
+        let slot_indices: list<int> = [];
+        let i = 0;
+        while i < n {
+            let item = batch[i];
+            let slot_idx = self._next_slot;
+            self._next_slot = (self._next_slot + 1) % self._max_slots;
+            slot_indices.push(slot_idx);
+
+            let src = item["buf"];
+            let src_off = int(item["buf_off"]);
+            let data_crc = platform.crc32c(src, src_off, DWB_PAGE_SIZE);
+
+            self._slot_buf.write_u32_le(0, DWB_MAGIC);
+            self._slot_buf.write_u32_le(4, DWB_VERSION);
+            self._slot_buf.write_u32_le(8, int(item["file_id"]));
+            self._slot_buf.write_u32_le(12, int(item["page_id"]));
+            self._slot_buf.write_i64_le(16, int(item["lsn"]));
+            self._slot_buf.write_u32_le(24, data_crc);
+            let hdr_crc = platform.crc32c(self._slot_buf, 0, 28);
+            self._slot_buf.write_u32_le(28, hdr_crc);
+            self._slot_buf.copy_from(src, src_off, DWB_SLOT_HDR, DWB_PAGE_SIZE);
+
+            let wr = platform.file_pwrite(self._fd, slot_idx * DWB_SLOT_SIZE, self._slot_buf, 0, DWB_SLOT_SIZE);
+            if wr.is_err() or int(wr.unwrap()) != DWB_SLOT_SIZE {
+                return err("dwb_stage_write_failed");
+            }
+            i = i + 1;
+        }
+
+        // Durable barrier: DWB copies MUST hit disk before live pages are overwritten.
+        let fs = platform.file_fdatasync(self._fd);
+        if fs.is_err() {
+            return fs;
+        }
+
+        // Phase 2: write live target pages and sync each distinct fd once.
+        let touched_fds = map();
+        i = 0;
+        while i < n {
+            let item = batch[i];
+            let tfd = int(item["fd"]);
+            let pid = int(item["page_id"]);
+            let twr = platform.file_pwrite(tfd, pid * DWB_PAGE_SIZE, item["buf"], int(item["buf_off"]), DWB_PAGE_SIZE);
+            if twr.is_err() or int(twr.unwrap()) != DWB_PAGE_SIZE {
+                return err("dwb_live_write_failed");
+            }
+            touched_fds.set(string(tfd), tfd);
+            i = i + 1;
+        }
+        for fk in touched_fds.keys() {
+            let tfs = platform.file_fdatasync(int(touched_fds[fk]));
+            if tfs.is_err() {
+                return tfs;
+            }
+        }
+        self._batches_written = self._batches_written + 1;
+        self._pages_protected = self._pages_protected + n;
+        return ok(n);
+    }
+
+    public fn close(self) {
+        if self._fd >= 0 {
+            let _f = platform.file_fdatasync(self._fd);
+            let _c = platform.file_close(self._fd);
+            self._fd = -1;
+        }
+    }
+}
+
+public fn dwb_open(data_dir: string, max_slots: int) {
+    if not platform.file_exists(data_dir) {
+        let _dc = platform.dir_create(data_dir);
+    }
+    let path = data_dir + "/" + DWB_FILENAME;
+    let mode = "w+";
+    if platform.file_exists(path) {
+        mode = "r+";
+    }
+    let fr = platform.file_open(path, mode);
+    if fr.is_err() {
+        return fr;
+    }
+    return ok(DoubleWriteBuffer(path, fr.unwrap(), max_slots));
+}
+
+// Recover any torn/corrupted live 16 KiB pages whose intact copy exists in ysbase.dwb.
+// file_registry: map(string(file_id) -> fd: int)
+public fn dwb_recover(data_dir: string, file_registry) {
+    let path = data_dir + "/" + DWB_FILENAME;
+    if not platform.file_exists(path) {
+        return ok(map("slots_scanned", 0, "valid_slots", 0, "pages_repaired", 0, "unrepairable", 0));
+    }
+    let sr = platform.file_size(path);
+    if sr.is_err() {
+        return sr;
+    }
+    let total_bytes = int(sr.unwrap());
+    let slot_count = total_bytes / DWB_SLOT_SIZE;
+    if slot_count <= 0 {
+        return ok(map("slots_scanned", 0, "valid_slots", 0, "pages_repaired", 0, "unrepairable", 0));
+    }
+    let fr = platform.file_open(path, "r");
+    if fr.is_err() {
+        return fr;
+    }
+    let dwb_fd = fr.unwrap();
+    let sbuf = platform.alloc_iobuf(DWB_SLOT_SIZE);
+    let live_buf = platform.alloc_iobuf(DWB_PAGE_SIZE);
+
+    let best_by_key = map();
+    let valid_slots = 0;
+    let i = 0;
+    while i < slot_count {
+        let rr = platform.file_pread(dwb_fd, i * DWB_SLOT_SIZE, sbuf, 0, DWB_SLOT_SIZE);
+        if rr.is_ok() and int(rr.unwrap()) == DWB_SLOT_SIZE {
+            let magic = sbuf.read_u32_le(0);
+            let ver = sbuf.read_u32_le(4);
+            let hcrc = sbuf.read_u32_le(28);
+            if magic == DWB_MAGIC and ver == DWB_VERSION and hcrc == platform.crc32c(sbuf, 0, 28) {
+                let dcrc = sbuf.read_u32_le(24);
+                let calc_dcrc = platform.crc32c(sbuf, DWB_SLOT_HDR, DWB_PAGE_SIZE);
+                if dcrc == calc_dcrc and page_verify_crc16k(sbuf, DWB_SLOT_HDR) {
+                    valid_slots = valid_slots + 1;
+                    let fid = sbuf.read_u32_le(8);
+                    let pid = sbuf.read_u32_le(12);
+                    let lsn = sbuf.read_i64_le(16);
+                    let key = string(fid) + ":" + string(pid);
+                    let prev_lsn = -1;
+                    if best_by_key.has(key) {
+                        prev_lsn = int(best_by_key[key]["lsn"]);
+                    }
+                    if lsn >= prev_lsn {
+                        best_by_key.set(key, map("slot", i, "fid", fid, "pid", pid, "lsn", lsn));
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    let repaired = 0;
+    let unrepairable = 0;
+    let touched = map();
+    for key in best_by_key.keys() {
+        let meta = best_by_key[key];
+        let fid_s = string(meta["fid"]);
+        if not file_registry.has(fid_s) {
+            continue;
+        }
+        let tfd = int(file_registry[fid_s]);
+        let pid = int(meta["pid"]);
+        let lrr = platform.file_pread(tfd, pid * DWB_PAGE_SIZE, live_buf, 0, DWB_PAGE_SIZE);
+        let live_ok = false;
+        if lrr.is_ok() and int(lrr.unwrap()) == DWB_PAGE_SIZE {
+            if page_verify_crc16k(live_buf, 0) {
+                live_ok = true;
+            }
+        }
+        if not live_ok {
+            let slot_idx = int(meta["slot"]);
+            let srr = platform.file_pread(dwb_fd, slot_idx * DWB_SLOT_SIZE, sbuf, 0, DWB_SLOT_SIZE);
+            if srr.is_ok() and int(srr.unwrap()) == DWB_SLOT_SIZE {
+                let wr = platform.file_pwrite(tfd, pid * DWB_PAGE_SIZE, sbuf, DWB_SLOT_HDR, DWB_PAGE_SIZE);
+                if wr.is_ok() and int(wr.unwrap()) == DWB_PAGE_SIZE {
+                    repaired = repaired + 1;
+                    touched.set(string(tfd), tfd);
+                } else {
+                    unrepairable = unrepairable + 1;
+                }
+            } else {
+                unrepairable = unrepairable + 1;
+            }
+        }
+    }
+    for fk in touched.keys() {
+        let _fs = platform.file_fdatasync(int(touched[fk]));
+    }
+    let _cl = platform.file_close(dwb_fd);
+    return ok(map(
+        "slots_scanned", slot_count,
+        "valid_slots", valid_slots,
+        "pages_repaired", repaired,
+        "unrepairable", unrepairable
+    ));
+}
+
+// Bounded-batch background page checksum scrubber (silent bit-rot detector).
+public class PageScrubber {
+    private let _buf;
+    private let _total_checked: int;
+    private let _total_corrupt: int;
+
+    fn new() {
+        self._buf = platform.alloc_iobuf(DWB_PAGE_SIZE);
+        self._total_checked = 0;
+        self._total_corrupt = 0;
+    }
+
+    public fn total_checked(self) -> int { return self._total_checked; }
+    public fn total_corrupt(self) -> int { return self._total_corrupt; }
+
+    public fn scrub_file_batch(self, file_id: int, fd: int, total_pages: int, start_page: int, max_pages: int) {
+        let end_page = start_page + max_pages;
+        if end_page > total_pages {
+            end_page = total_pages;
+        }
+        let corrupt: list<int> = [];
+        let checked = 0;
+        let p = start_page;
+        while p < end_page {
+            let rr = platform.file_pread(fd, p * DWB_PAGE_SIZE, self._buf, 0, DWB_PAGE_SIZE);
+            if rr.is_err() or int(rr.unwrap()) != DWB_PAGE_SIZE {
+                corrupt.push(p);
+                self._total_corrupt = self._total_corrupt + 1;
+            } else {
+                checked = checked + 1;
+                self._total_checked = self._total_checked + 1;
+                if not page_is_all_zero(self._buf, 0, DWB_PAGE_SIZE) {
+                    if not page_verify_crc16k(self._buf, 0) {
+                        corrupt.push(p);
+                        self._total_corrupt = self._total_corrupt + 1;
+                    }
+                }
+            }
+            p = p + 1;
+        }
+        return map(
+            "file_id", file_id,
+            "next_page", end_page,
+            "pages_checked", checked,
+            "corrupt_pages", corrupt,
+            "done", end_page >= total_pages
+        );
+    }
+}
+
+public fn page_scrubber_new() {
+    return PageScrubber();
+}

@@ -14,6 +14,7 @@ import "storage/bloom" as bloom;
 import "storage/segment" as seg;
 import "storage/manifest" as mf;
 import "storage/format" as fmt;
+import "storage/checkpoint_ctl" as se_ckpt_ctl;
 
 fn se_copy_list_int(xs) -> list<int> {
     let out: list<int> = [];
@@ -46,6 +47,7 @@ public class StorageEngine {
     private let _node_id: string;
     private let _read_only: bool;
     private let _repl_hook;
+    private let _ckpt_ctl;
 
     fn new(data_dir: string, mode: int, turbo_flush_ms: int, page_cache_frames: int, wal_writer, mstate, readers, dirty_rows, hot_index, commit_seq: int, replay_ms: int, replayed_n: int, was_trunc: bool) {
         self._data_dir = data_dir;
@@ -68,6 +70,19 @@ public class StorageEngine {
         self._node_id = "";
         self._read_only = false;
         self._repl_hook = null;
+        self._ckpt_ctl = se_ckpt_ctl.parallel_checkpoint_ctl_new(se_ckpt_ctl.CKPT_DEFAULT_RATE_MBPS, se_ckpt_ctl.CKPT_DEFAULT_WORKERS);
+    }
+
+    public fn set_checkpoint_throttle(self, rate_mbps: int, workers: int) {
+        self._ckpt_ctl = se_ckpt_ctl.parallel_checkpoint_ctl_new(rate_mbps, workers);
+    }
+
+    public fn set_checkpoint_oltp_inflight(self, count: int) {
+        self._ckpt_ctl.set_oltp_inflight(count);
+    }
+
+    public fn checkpoint_stats(self) {
+        return self._ckpt_ctl.stats();
     }
 
     public fn fencing_epoch(self) -> int { return self._fencing_epoch; }
@@ -533,6 +548,7 @@ public class StorageEngine {
 
         if flushed_rows > 0 {
             let max_per_seg = seg.SEG_MAX_PAGES * seg.SEG_MAX_ROWS_PER_PAGE;
+            let jobs = [];
             let pos = 0;
             while pos < flushed_rows {
                 let batch = [];
@@ -548,18 +564,25 @@ public class StorageEngine {
                 let sid = next_seg_id;
                 next_seg_id = next_seg_id + 1;
                 let spath = self._data_dir + "/" + seg.segment_filename(sid);
-                let wr = seg.segment_write(spath, sid, batch, compress_cold);
-                if wr.is_err() {
-                    return wr;
-                }
-                let rdr = seg.segment_open(spath);
+                jobs.push(map("sid", sid, "path", spath, "rows", batch));
+                pos = end;
+            }
+            let pwr = self._ckpt_ctl.write_segments_parallel(jobs, compress_cold);
+            if pwr.is_err() {
+                return pwr;
+            }
+            let done_segs = pwr.unwrap();
+            let di = 0;
+            while di < len(done_segs) {
+                let ds = done_segs[di];
+                let rdr = seg.segment_open(string(ds["path"]));
                 if rdr.is_err() {
                     return rdr;
                 }
-                new_active_ids.push(sid);
+                new_active_ids.push(int(ds["sid"]));
                 new_readers.push(rdr.unwrap());
                 new_seg_count = new_seg_count + 1;
-                pos = end;
+                di = di + 1;
             }
             let df = platform.dir_fsync(self._data_dir);
             if df.is_err() {

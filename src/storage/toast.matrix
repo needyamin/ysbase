@@ -1,0 +1,295 @@
+// src/storage/toast.matrix
+// Out-of-line large-value storage (TOAST) backed by 16 KiB pages in BufferPool.
+// Handles wide TEXT / BYTEA / JSONB / VECTOR payloads (> 2,048 B):
+//   - Optional RFC 1951 deflate compression (kept only when < 90% of raw size)
+//   - Linked 16 KiB chunk pages with full-payload CRC32C integrity check
+//   - Free-list page recycling on toast_delete (reuses space without file growth)
+//
+// Meta page 0 layout:
+//   [0..4)   magic            = 0x59535454 ("YSTT")
+//   [4..8)   page_type        = 0 (meta)
+//   [8..16)  next_toast_id    (i64)
+//   [16..24) free_head        (i64, -1 if empty)
+//   [24..32) live_objects     (i64)
+//   [32..40) live_chunks      (i64)
+//   [40..48) reclaimed_chunks (i64)
+//
+// Chunk page layout (header 64 B, data 16,256 B, trailing 4 B CRC32C):
+//   [0..4)   magic       = 0x59535454 ("YSTT")
+//   [4..8)   page_type   = 1 (chunk) / 2 (free)
+//   [8..16)  toast_id    (i64)
+//   [16..24) next_page   (i64, -1 if end)
+//   [24..28) chunk_idx   (u32)
+//   [28..32) data_len    (u32)
+
+import "platform/mod" as platform;
+
+public let TOAST_MAGIC = 1498633300; // 0x59535454 ("YSTT")
+public let TOAST_THRESHOLD = 2048;
+public let TOAST_HDR_SIZE = 64;
+public let TOAST_CHUNK_DATA = 16256;
+public let TOAST_TYPE_META = 0;
+public let TOAST_TYPE_CHUNK = 1;
+public let TOAST_TYPE_FREE = 2;
+
+public class ToastStore {
+    private let _bp;
+    private let _fid: int;
+    private let _next_id: int;
+    private let _free_head: int;
+    private let _live_objects: int;
+    private let _live_chunks: int;
+    private let _reclaimed_chunks: int;
+    private let _reused_chunks: int;
+
+    fn new(bp, file_id: int, next_id: int, free_head: int, live_objects: int, live_chunks: int, reclaimed_chunks: int) {
+        self._bp = bp;
+        self._fid = file_id;
+        self._next_id = next_id;
+        self._free_head = free_head;
+        self._live_objects = live_objects;
+        self._live_chunks = live_chunks;
+        self._reclaimed_chunks = reclaimed_chunks;
+        self._reused_chunks = 0;
+    }
+
+    fn _save_meta(self) {
+        let fr = self._bp.pin_page(self._fid, 0);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        self._bp.frame_write_u32(f, 0, TOAST_MAGIC);
+        self._bp.frame_write_u32(f, 4, TOAST_TYPE_META);
+        self._bp.frame_write_i64(f, 8, self._next_id);
+        self._bp.frame_write_i64(f, 16, self._free_head);
+        self._bp.frame_write_i64(f, 24, self._live_objects);
+        self._bp.frame_write_i64(f, 32, self._live_chunks);
+        self._bp.frame_write_i64(f, 40, self._reclaimed_chunks);
+        self._bp.unpin_page(f, true, 0);
+        return ok(true);
+    }
+
+    fn _alloc_chunk_page(self) {
+        if self._free_head >= 0 {
+            let pid = self._free_head;
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { return fr; }
+            let f = int(fr.unwrap());
+            self._free_head = self._bp.frame_read_i64(f, 16);
+            self._reused_chunks = self._reused_chunks + 1;
+            return ok(map("page_id", pid, "frame_id", f));
+        }
+        return self._bp.alloc_page(self._fid);
+    }
+
+    public fn toast_put(self, raw_bytes) {
+        let raw_len = len(raw_bytes);
+        let raw_buf = platform.alloc_iobuf(raw_len);
+        if raw_len > 0 {
+            raw_buf.copy_from(raw_bytes, 0, 0, raw_len);
+        }
+        let full_crc = platform.crc32c(raw_buf, 0, raw_len);
+
+        let compressed = false;
+        let payload_buf = raw_buf;
+        let stored_len = raw_len;
+        if raw_len >= 64 {
+            let cbytes = platform.deflate(raw_buf, 0, raw_len);
+            let clen = len(cbytes);
+            if clen > 0 and (clen * 10) < (raw_len * 9) {
+                let cbuf = platform.alloc_iobuf(clen);
+                cbuf.copy_from(cbytes, 0, 0, clen);
+                payload_buf = cbuf;
+                stored_len = clen;
+                compressed = true;
+            }
+        }
+
+        let toast_id = self._next_id;
+        self._next_id = self._next_id + 1;
+
+        let chunk_count = 0;
+        let first_page = -1;
+        let prev_page = -1;
+        let pos = 0;
+        while pos < stored_len or chunk_count == 0 {
+            let take = stored_len - pos;
+            if take > TOAST_CHUNK_DATA { take = TOAST_CHUNK_DATA; }
+            let apr = self._alloc_chunk_page();
+            if apr.is_err() { return apr; }
+            let ap = apr.unwrap();
+            let pid = int(ap["page_id"]);
+            let f = int(ap["frame_id"]);
+
+            self._bp.frame_fill(f, 0, 16384, 0);
+            self._bp.frame_write_u32(f, 0, TOAST_MAGIC);
+            self._bp.frame_write_u32(f, 4, TOAST_TYPE_CHUNK);
+            self._bp.frame_write_i64(f, 8, toast_id);
+            self._bp.frame_write_i64(f, 16, -1);
+            self._bp.frame_write_u32(f, 24, chunk_count);
+            self._bp.frame_write_u32(f, 28, take);
+            if take > 0 {
+                self._bp.frame_copy_in(f, TOAST_HDR_SIZE, payload_buf, pos, take);
+            }
+            self._bp.unpin_page(f, true, 0);
+
+            if first_page < 0 { first_page = pid; }
+            if prev_page >= 0 {
+                let pfr = self._bp.pin_page(self._fid, prev_page);
+                if pfr.is_err() { return pfr; }
+                let pf = int(pfr.unwrap());
+                self._bp.frame_write_i64(pf, 16, pid);
+                self._bp.unpin_page(pf, true, 0);
+            }
+            prev_page = pid;
+            pos = pos + take;
+            chunk_count = chunk_count + 1;
+        }
+
+        self._live_objects = self._live_objects + 1;
+        self._live_chunks = self._live_chunks + chunk_count;
+        let _sm = self._save_meta();
+
+        return ok(map(
+            "toast_id", toast_id,
+            "first_page", first_page,
+            "raw_len", raw_len,
+            "stored_len", stored_len,
+            "chunk_count", chunk_count,
+            "compressed", compressed,
+            "crc32c", full_crc
+        ));
+    }
+
+    public fn toast_get(self, ptr) {
+        let expect_id = int(ptr["toast_id"]);
+        let raw_len = int(ptr["raw_len"]);
+        let stored_len = int(ptr["stored_len"]);
+        let compressed = bool(ptr["compressed"]);
+        let expect_crc = int(ptr["crc32c"]);
+        let pid = int(ptr["first_page"]);
+
+        let out_buf = platform.alloc_iobuf(stored_len);
+        let written = 0;
+        let guard = 0;
+        while pid >= 0 and guard < 65536 {
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { return fr; }
+            let f = int(fr.unwrap());
+            let magic = self._bp.frame_read_u32(f, 0);
+            let ptype = self._bp.frame_read_u32(f, 4);
+            let tid = self._bp.frame_read_i64(f, 8);
+            if magic != TOAST_MAGIC or ptype != TOAST_TYPE_CHUNK or tid != expect_id {
+                self._bp.unpin_page(f, false, 0);
+                return err("toast_corrupt_chunk");
+            }
+            let dlen = self._bp.frame_read_u32(f, 28);
+            let nxt = self._bp.frame_read_i64(f, 16);
+            if dlen > TOAST_CHUNK_DATA or (written + dlen) > stored_len {
+                self._bp.unpin_page(f, false, 0);
+                return err("toast_chunk_length_overflow");
+            }
+            if dlen > 0 {
+                self._bp.frame_copy_out(f, TOAST_HDR_SIZE, out_buf, written, dlen);
+            }
+            self._bp.unpin_page(f, false, 0);
+            written = written + dlen;
+            pid = nxt;
+            guard = guard + 1;
+        }
+        if written != stored_len {
+            return err("toast_truncated");
+        }
+        let final_buf = out_buf;
+        if compressed {
+            let ir = platform.inflate(out_buf, 0, stored_len);
+            if ir.is_err() { return err("toast_inflate_failed: " + string(ir.unwrap_err())); }
+            let inf = ir.unwrap();
+            if len(inf) != raw_len {
+                return err("toast_inflated_size_mismatch");
+            }
+            final_buf = platform.alloc_iobuf(raw_len);
+            if raw_len > 0 { final_buf.copy_from(inf, 0, 0, raw_len); }
+        }
+        let calc_crc = platform.crc32c(final_buf, 0, raw_len);
+        if calc_crc != expect_crc {
+            return err("toast_crc_mismatch");
+        }
+        return ok(final_buf.slice(0, raw_len));
+    }
+
+    public fn toast_delete(self, ptr) {
+        let expect_id = int(ptr["toast_id"]);
+        let pid = int(ptr["first_page"]);
+        let freed = 0;
+        let guard = 0;
+        while pid >= 0 and guard < 65536 {
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { return fr; }
+            let f = int(fr.unwrap());
+            let magic = self._bp.frame_read_u32(f, 0);
+            let ptype = self._bp.frame_read_u32(f, 4);
+            let tid = self._bp.frame_read_i64(f, 8);
+            if magic != TOAST_MAGIC or ptype != TOAST_TYPE_CHUNK or tid != expect_id {
+                self._bp.unpin_page(f, false, 0);
+                return err("toast_delete_corrupt_chunk");
+            }
+            let nxt = self._bp.frame_read_i64(f, 16);
+            self._bp.frame_write_u32(f, 4, TOAST_TYPE_FREE);
+            self._bp.frame_write_i64(f, 16, self._free_head);
+            self._bp.unpin_page(f, true, 0);
+            self._free_head = pid;
+            freed = freed + 1;
+            pid = nxt;
+            guard = guard + 1;
+        }
+        if self._live_objects > 0 { self._live_objects = self._live_objects - 1; }
+        self._live_chunks = self._live_chunks - freed;
+        if self._live_chunks < 0 { self._live_chunks = 0; }
+        self._reclaimed_chunks = self._reclaimed_chunks + freed;
+        let _sm = self._save_meta();
+        return ok(freed);
+    }
+
+    public fn stats(self) {
+        return map(
+            "live_objects", self._live_objects,
+            "live_chunks", self._live_chunks,
+            "reclaimed_chunks", self._reclaimed_chunks,
+            "reused_chunks", self._reused_chunks,
+            "free_head", self._free_head,
+            "total_pages", self._bp.file_page_count(self._fid)
+        );
+    }
+}
+
+public fn toast_store_open(bp, file_id: int) {
+    if bp.file_page_count(file_id) == 0 {
+        let mpr = bp.alloc_page(file_id);
+        if mpr.is_err() { return mpr; }
+        let mp = mpr.unwrap();
+        let mf = int(mp["frame_id"]);
+        bp.frame_write_u32(mf, 0, TOAST_MAGIC);
+        bp.frame_write_u32(mf, 4, TOAST_TYPE_META);
+        bp.frame_write_i64(mf, 8, 1);
+        bp.frame_write_i64(mf, 16, -1);
+        bp.frame_write_i64(mf, 24, 0);
+        bp.frame_write_i64(mf, 32, 0);
+        bp.frame_write_i64(mf, 40, 0);
+        bp.unpin_page(mf, true, 0);
+        return ok(ToastStore(bp, file_id, 1, -1, 0, 0, 0));
+    }
+    let fr = bp.pin_page(file_id, 0);
+    if fr.is_err() { return fr; }
+    let f = int(fr.unwrap());
+    if bp.frame_read_u32(f, 0) != TOAST_MAGIC {
+        bp.unpin_page(f, false, 0);
+        return err("toast_bad_magic");
+    }
+    let next_id = bp.frame_read_i64(f, 8);
+    let free_head = bp.frame_read_i64(f, 16);
+    let live_obj = bp.frame_read_i64(f, 24);
+    let live_ch = bp.frame_read_i64(f, 32);
+    let rec_ch = bp.frame_read_i64(f, 40);
+    bp.unpin_page(f, false, 0);
+    return ok(ToastStore(bp, file_id, next_id, free_head, live_obj, live_ch, rec_ch));
+}

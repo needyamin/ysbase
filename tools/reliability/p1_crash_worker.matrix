@@ -1,0 +1,101 @@
+// tools/reliability/p1_crash_worker.matrix
+// Real subprocess hard kill (-9 / TerminateProcess) crash-recovery worker for
+// Phase 1 disk-first BufferPool + DoubleWriteBuffer + PageScrubber.
+//
+// Usage:
+//   p1_crash_worker run    <dir> <pages> <pool_frames>
+//   p1_crash_worker verify <dir> <pool_frames> <expected_committed_pages>
+
+import "platform/mod" as platform;
+import "storage/doublewrite" as dwb;
+import "storage/buffer_pool" as bpool;
+
+fn run_writer(dir: string, total_pages: int, pool_frames: int) -> int {
+    if not platform.file_exists(dir) {
+        let _dc = platform.dir_create(dir);
+    }
+    let dwb_inst = dwb.dwb_open(dir, 64).unwrap();
+    let bp = bpool.buffer_pool_new(pool_frames, dwb_inst);
+    assert(bp.register_file(1, dir + "/heap.ysd").is_ok());
+
+    let ckpt_every = 256;
+    let p = 0;
+    while p < total_pages {
+        let ap = bp.alloc_page(1).unwrap();
+        let f = int(ap["frame_id"]);
+        bp.frame_write_u32(f, 0, 1498630224);
+        bp.frame_write_i64(f, 8, p * 131 + 17);
+        bp.frame_write_u32(f, 16, p);
+        bp.unpin_page(f, true, p + 1);
+        p = p + 1;
+        if (p % ckpt_every) == 0 {
+            assert(bp.flush_dirty().is_ok());
+            println("P1_CHECKPOINT_COMMITTED " + string(p));
+        }
+    }
+    assert(bp.flush_dirty().is_ok());
+    println("P1_CHECKPOINT_COMMITTED " + string(total_pages));
+
+    // Write an in-flight dirty page (unflushed) and hold open for hard kill -9!
+    let extra = bp.alloc_page(1).unwrap();
+    let ef = int(extra["frame_id"]);
+    bp.frame_write_u32(ef, 0, 1498630224);
+    bp.frame_write_i64(ef, 8, 999999);
+    bp.unpin_page(ef, true, total_pages + 1);
+    println("P1_READY_FOR_KILL");
+    sleep_ms(30000);
+    return 0;
+}
+
+fn run_verify(dir: string, pool_frames: int, expect_pages: int) -> int {
+    let bp = bpool.buffer_pool_new(pool_frames, null);
+    let rc = bp.register_file(1, dir + "/heap.ysd");
+    assert(rc.is_ok());
+    let file_pages = int(rc.unwrap());
+    assert(file_pages >= expect_pages);
+
+    // Run DoubleWriteBuffer torn-write recovery BEFORE scanning live pages.
+    let reg = bp.file_registry_map();
+    let rec = dwb.dwb_recover(dir, reg).unwrap();
+    let repaired = int(rec["pages_repaired"]);
+    assert_eq(int(rec["unrepairable"]), 0);
+
+    // Scrub every page on disk for CRC32C bit-rot.
+    let sc = dwb.page_scrubber_new();
+    let srep = sc.scrub_file_batch(1, bp.file_fd(1), file_pages, 0, file_pages);
+    assert_eq(len(srep["corrupt_pages"]), 0);
+
+    // Verify 100% of committed checkpoint pages byte-exact through bounded pool.
+    let p = 0;
+    while p < expect_pages {
+        let fr = bp.pin_page(1, p);
+        assert(fr.is_ok());
+        let f = int(fr.unwrap());
+        assert_eq(bp.frame_read_u32(f, 0), 1498630224);
+        assert_eq(bp.frame_read_i64(f, 8), p * 131 + 17);
+        assert_eq(bp.frame_read_u32(f, 16), p);
+        bp.unpin_page(f, false, 0);
+        p = p + 1;
+    }
+    bp.close_all();
+    println("P1_CRASH_VERIFY_OK committed_pages=" + string(expect_pages) + " file_pages=" + string(file_pages) + " repaired=" + string(repaired));
+    return 0;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 3 {
+        println("usage: p1_crash_worker run|verify <dir> ...");
+        return 2;
+    }
+    let cmd = argv[0];
+    let dir = argv[1];
+    if cmd == "run" {
+        return run_writer(dir, int(argv[2]), int(argv[3]));
+    }
+    if cmd == "verify" {
+        return run_verify(dir, int(argv[2]), int(argv[3]));
+    }
+    println("unknown command: " + cmd);
+    return 2;
+}

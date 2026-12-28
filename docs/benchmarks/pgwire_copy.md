@@ -1,7 +1,7 @@
 # YSBASE M2-T3 Report — COPY IN/OUT Throughput vs PostgreSQL 16 (loopback TCP)
 
-- **Generated (UTC):** `2026-12-26T20:19:02Z` · **Run ID:** `m2-copy-20261226T201827Z`
-- **Artifact:** `docs/benchmarks/results/pgwire/m2-copy-20261226T201827Z.json`
+- **Generated (UTC):** `2026-12-28T19:16:18Z` · **Run ID:** `m2-copy-20261228T191613Z`
+- **Artifact:** `docs/benchmarks/results/pgwire/m2-copy-20261228T191613Z.json`
 - **Client:** same native Spid3r binary (`build/ci/pgwire_copy_client.exe`) for both engines; loopback TCP; trust auth; TLS off.
 - **Workload:** `COPY bench_copy (id, v) FROM STDIN` / `COPY bench_copy TO STDOUT`, 200,000 rows of `"<id>\tval_<id>\n"`, CopyData chunk = 2,000 rows. `in` starts from an empty table (table dropped/recreated or truncated before each run); `out` reads a table seeded once with 200,000 rows.
 - **Setup:** YSBASE native `build/ysbased.exe serve` on host, table `MODE CACHE`; PostgreSQL 16 `postgres:16-alpine` container (`shared_buffers=16MB`, `fsync=on`), port 127.0.0.1:15439.
@@ -11,22 +11,11 @@
 
 | Direction | Engine | Rows/s (min–max) | MiB/s (median) | Elapsed ms (median) | Errors |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| COPY IN | ysbase | 48,961.6 (48,804–49,158) | 0.79 | 4084.8 | 0 |
-| COPY IN | pg16 | 1,093,822.0 (1,025,374–1,157,549) | 17.62 | 182.8 | 0 |
-| COPY OUT | ysbase | 230,079.6 (216,198–236,274) | 3.71 | 869.3 | 0 |
-| COPY OUT | pg16 | 2,202,371.5 (1,867,543–2,229,761) | 35.47 | 90.8 | 0 |
+| COPY IN | ysbase | 363,808.2 (354,208–372,390) | 5.86 | 549.7 | 0 |
+| COPY OUT | ysbase | 255,034.4 (252,904–255,206) | 4.11 | 784.2 | 0 |
 
 ## Same-client ratio (YSBASE / PG16)
 
-- **COPY IN:** YSBASE 48,961.6 rows/s vs PG16 same-client 1,093,822.0 rows/s → **0.04x**
-- **COPY OUT:** YSBASE 230,079.6 rows/s vs PG16 same-client 2,202,371.5 rows/s → **0.10x**
-
-## Informational PG16 native reference (psql `\copy` in-container, `\timing on`)
-
-| Direction | Rows/s | Elapsed ms | Method |
-| :--- | ---: | ---: | :--- |
-| COPY IN | 1,207,970.2 | 165.6 | psql \copy in-container, \timing on |
-| COPY OUT | 8,741,640.8 | 22.9 | psql \copy in-container, \timing on |
 
 ## Honest notes
 

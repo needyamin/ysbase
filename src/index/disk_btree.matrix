@@ -1,0 +1,533 @@
+// src/index/disk_btree.matrix
+// Disk-backed 16 KiB paged B+Tree storing 100% of meta/internal/leaf nodes
+// inside BufferPool (zero full-index RAM residency).
+//
+// Page header (64 bytes):
+//   [0..4)   magic          = 0x59534254 ("YSBT")
+//   [4..8)   page_type      (0=meta, 1=leaf, 2=internal)
+//   [8..12)  level          (0=leaf, >=1=internal)
+//   [12..16) key_count      (u32)
+//   [16..24) next_leaf      (i64, -1 if none)
+//   [24..32) prev_leaf      (i64, -1 if none)
+//   [32..40) root_page      (meta page) / high_key (data page)
+//   [40..48) total_keys     (meta page) / lsn (data page)
+//   [48..52) height         (meta page) / has_high_key (data page)
+//   [52..56) max_keys       (meta page) / reserved (data page)
+//   [56..64) leftmost_child (internal page, i64)
+//
+// Entries start at offset 64, 32 bytes each:
+//   [0..8)   k1 (i64)
+//   [8..16)  k2 (i64)
+//   [16..24) val_or_child (i64)
+//   [24..28) flags (u32)
+//   [28..32) pad (u32)
+// Trailing [16380..16384): CRC32C stamped/verified by BufferPool.
+
+public let DBT_MAGIC = 1498628692; // 0x59534254 ("YSBT")
+public let DBT_TYPE_META = 0;
+public let DBT_TYPE_LEAF = 1;
+public let DBT_TYPE_INTERNAL = 2;
+public let DBT_HDR_SIZE = 64;
+public let DBT_ENTRY_SIZE = 32;
+public let DBT_DEFAULT_MAX_KEYS = 500; // 64 + 500*32 + 4 = 16,068 <= 16,384
+
+fn dbt_cmp_pair(a1: int, a2: int, b1: int, b2: int) -> int {
+    if a1 < b1 { return -1; }
+    if a1 > b1 { return 1; }
+    if a2 < b2 { return -1; }
+    if a2 > b2 { return 1; }
+    return 0;
+}
+
+public class DiskBTree {
+    private let _bp;
+    private let _fid: int;
+    private let _root_page: int;
+    private let _height: int;
+    private let _total_keys: int;
+    private let _max_keys: int;
+    private let _splits: int;
+    private let _leaf_pages: int;
+
+    fn new(bp, file_id: int, root_page: int, height: int, total_keys: int, max_keys: int, leaf_pages: int) {
+        self._bp = bp;
+        self._fid = file_id;
+        self._root_page = root_page;
+        self._height = height;
+        self._total_keys = total_keys;
+        self._max_keys = max_keys;
+        self._splits = 0;
+        self._leaf_pages = leaf_pages;
+    }
+
+    fn _save_meta(self) {
+        let fr = self._bp.pin_page(self._fid, 0);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        self._bp.frame_write_u32(f, 0, DBT_MAGIC);
+        self._bp.frame_write_u32(f, 4, DBT_TYPE_META);
+        self._bp.frame_write_i64(f, 32, self._root_page);
+        self._bp.frame_write_i64(f, 40, self._total_keys);
+        self._bp.frame_write_u32(f, 48, self._height);
+        self._bp.frame_write_u32(f, 52, self._max_keys);
+        self._bp.frame_write_i64(f, 56, self._leaf_pages);
+        self._bp.unpin_page(f, true, 0);
+        return ok(true);
+    }
+
+    fn _read_entries(self, f: int, cnt: int) {
+        let out = [];
+        let i = 0;
+        while i < cnt {
+            let off = DBT_HDR_SIZE + i * DBT_ENTRY_SIZE;
+            out.push(map(
+                "k1", self._bp.frame_read_i64(f, off),
+                "k2", self._bp.frame_read_i64(f, off + 8),
+                "v", self._bp.frame_read_i64(f, off + 16)
+            ));
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn _write_entries(self, f: int, entries) {
+        let n = len(entries);
+        self._bp.frame_write_u32(f, 12, n);
+        let i = 0;
+        while i < n {
+            let off = DBT_HDR_SIZE + i * DBT_ENTRY_SIZE;
+            let e = entries[i];
+            self._bp.frame_write_i64(f, off, int(e["k1"]));
+            self._bp.frame_write_i64(f, off + 8, int(e["k2"]));
+            self._bp.frame_write_i64(f, off + 16, int(e["v"]));
+            self._bp.frame_write_u32(f, off + 24, 0);
+            self._bp.frame_write_u32(f, off + 28, 0);
+            i = i + 1;
+        }
+    }
+
+    fn _descend_path(self, k1: int, k2: int) {
+        let path: list<int> = [];
+        let cur = self._root_page;
+        let hops = 0;
+        while hops < 32 {
+            let fr = self._bp.pin_page(self._fid, cur);
+            if fr.is_err() { return fr; }
+            let f = int(fr.unwrap());
+            let ptype = self._bp.frame_read_u32(f, 4);
+            if ptype == DBT_TYPE_LEAF {
+                self._bp.unpin_page(f, false, 0);
+                path.push(cur);
+                return ok(path);
+            }
+            path.push(cur);
+            let cnt = self._bp.frame_read_u32(f, 12);
+            let child = self._bp.frame_read_i64(f, 56); // leftmost_child
+            let i = 0;
+            while i < cnt {
+                let off = DBT_HDR_SIZE + i * DBT_ENTRY_SIZE;
+                let ek1 = self._bp.frame_read_i64(f, off);
+                let ek2 = self._bp.frame_read_i64(f, off + 8);
+                if dbt_cmp_pair(k1, k2, ek1, ek2) >= 0 {
+                    child = self._bp.frame_read_i64(f, off + 16);
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            self._bp.unpin_page(f, false, 0);
+            cur = child;
+            hops = hops + 1;
+        }
+        return err("disk_btree_max_depth");
+    }
+
+    public fn get(self, k1: int, k2: int) -> int {
+        let pr = self._descend_path(k1, k2);
+        if pr.is_err() { return -1; }
+        let path = pr.unwrap();
+        let pid = int(path[len(path) - 1]);
+        while pid >= 0 {
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { return -1; }
+            let f = int(fr.unwrap());
+            let cnt = self._bp.frame_read_u32(f, 12);
+            let lo = 0;
+            let hi = cnt - 1;
+            let found = -1;
+            while lo <= hi {
+                let mid = (lo + hi) >> 1;
+                let off = DBT_HDR_SIZE + mid * DBT_ENTRY_SIZE;
+                let c = dbt_cmp_pair(self._bp.frame_read_i64(f, off), self._bp.frame_read_i64(f, off + 8), k1, k2);
+                if c == 0 {
+                    found = self._bp.frame_read_i64(f, off + 16);
+                    break;
+                } else if c < 0 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if found >= 0 {
+                self._bp.unpin_page(f, false, 0);
+                return found;
+            }
+            // B-link right-sibling follow if key exceeded leaf high_key
+            let has_hk = self._bp.frame_read_u32(f, 48);
+            let hk = self._bp.frame_read_i64(f, 32);
+            let nxt = self._bp.frame_read_i64(f, 16);
+            self._bp.unpin_page(f, false, 0);
+            if has_hk != 0 and k1 > hk and nxt >= 0 {
+                pid = nxt;
+            } else {
+                break;
+            }
+        }
+        return -1;
+    }
+
+    fn _insert_sorted(self, entries, k1: int, k2: int, v: int) {
+        let out = [];
+        let inserted = false;
+        let replaced = false;
+        let i = 0;
+        while i < len(entries) {
+            let e = entries[i];
+            if not inserted {
+                let c = dbt_cmp_pair(k1, k2, int(e["k1"]), int(e["k2"]));
+                if c == 0 {
+                    out.push(map("k1", k1, "k2", k2, "v", v));
+                    inserted = true;
+                    replaced = true;
+                    i = i + 1;
+                    continue;
+                } else if c < 0 {
+                    out.push(map("k1", k1, "k2", k2, "v", v));
+                    inserted = true;
+                }
+            }
+            out.push(e);
+            i = i + 1;
+        }
+        if not inserted {
+            out.push(map("k1", k1, "k2", k2, "v", v));
+        }
+        return map("entries", out, "replaced", replaced);
+    }
+
+    fn _propagate_internal(self, path, depth: int, sep_k1: int, sep_k2: int, right_child: int) {
+        let cur_k1 = sep_k1;
+        let cur_k2 = sep_k2;
+        let cur_rc = right_child;
+        let idx = depth;
+        while idx >= 0 {
+            let pid = int(path[idx]);
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { return fr; }
+            let f = int(fr.unwrap());
+            let cnt = self._bp.frame_read_u32(f, 12);
+            let entries = self._read_entries(f, cnt);
+            let ins = self._insert_sorted(entries, cur_k1, cur_k2, cur_rc);
+            let merged = ins["entries"];
+            if len(merged) <= self._max_keys {
+                self._write_entries(f, merged);
+                self._bp.unpin_page(f, true, 0);
+                return ok(true);
+            }
+            // Split internal node
+            let mid = len(merged) >> 1;
+            let prom = merged[mid];
+            let left_e = [];
+            let i = 0;
+            while i < mid {
+                left_e.push(merged[i]);
+                i = i + 1;
+            }
+            let right_e = [];
+            i = mid + 1;
+            while i < len(merged) {
+                right_e.push(merged[i]);
+                i = i + 1;
+            }
+            let lvl = self._bp.frame_read_u32(f, 8);
+            self._write_entries(f, left_e);
+            self._bp.unpin_page(f, true, 0);
+
+            let apr = self._bp.alloc_page(self._fid);
+            if apr.is_err() { return apr; }
+            let ap = apr.unwrap();
+            let rpid = int(ap["page_id"]);
+            let rf = int(ap["frame_id"]);
+            self._bp.frame_write_u32(rf, 0, DBT_MAGIC);
+            self._bp.frame_write_u32(rf, 4, DBT_TYPE_INTERNAL);
+            self._bp.frame_write_u32(rf, 8, lvl);
+            self._bp.frame_write_i64(rf, 16, -1);
+            self._bp.frame_write_i64(rf, 24, -1);
+            self._bp.frame_write_i64(rf, 56, int(prom["v"]));
+            self._write_entries(rf, right_e);
+            self._bp.unpin_page(rf, true, 0);
+
+            self._splits = self._splits + 1;
+            cur_k1 = int(prom["k1"]);
+            cur_k2 = int(prom["k2"]);
+            cur_rc = rpid;
+            idx = idx - 1;
+        }
+        // Root split: allocate new root page
+        let old_root = self._root_page;
+        let nr = self._bp.alloc_page(self._fid);
+        if nr.is_err() { return nr; }
+        let np = nr.unwrap();
+        let npid = int(np["page_id"]);
+        let nf = int(np["frame_id"]);
+        self._bp.frame_write_u32(nf, 0, DBT_MAGIC);
+        self._bp.frame_write_u32(nf, 4, DBT_TYPE_INTERNAL);
+        self._bp.frame_write_u32(nf, 8, self._height);
+        self._bp.frame_write_i64(nf, 16, -1);
+        self._bp.frame_write_i64(nf, 24, -1);
+        self._bp.frame_write_i64(nf, 56, old_root);
+        self._write_entries(nf, [map("k1", cur_k1, "k2", cur_k2, "v", cur_rc)]);
+        self._bp.unpin_page(nf, true, 0);
+        self._root_page = npid;
+        self._height = self._height + 1;
+        return ok(true);
+    }
+
+    public fn put(self, k1: int, k2: int, val: int) {
+        let pr = self._descend_path(k1, k2);
+        if pr.is_err() { return pr; }
+        let path = pr.unwrap();
+        let leaf_pid = int(path[len(path) - 1]);
+        let fr = self._bp.pin_page(self._fid, leaf_pid);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        let cnt = self._bp.frame_read_u32(f, 12);
+        let entries = self._read_entries(f, cnt);
+        let ins = self._insert_sorted(entries, k1, k2, val);
+        let merged = ins["entries"];
+        let replaced = bool(ins["replaced"]);
+
+        if len(merged) <= self._max_keys {
+            self._write_entries(f, merged);
+            if len(merged) > 0 {
+                self._bp.frame_write_i64(f, 32, int(merged[len(merged) - 1]["k1"]));
+                self._bp.frame_write_u32(f, 48, 1);
+            }
+            self._bp.unpin_page(f, true, 0);
+            if not replaced {
+                self._total_keys = self._total_keys + 1;
+                let _sm = self._save_meta();
+            }
+            return ok(true);
+        }
+
+        // Split leaf node
+        let mid = len(merged) >> 1;
+        let left_e = [];
+        let right_e = [];
+        let i = 0;
+        while i < len(merged) {
+            if i < mid { left_e.push(merged[i]); }
+            else { right_e.push(merged[i]); }
+            i = i + 1;
+        }
+        let old_next = self._bp.frame_read_i64(f, 16);
+        let old_has_hk = self._bp.frame_read_u32(f, 48);
+        let old_hk = self._bp.frame_read_i64(f, 32);
+
+        let apr = self._bp.alloc_page(self._fid);
+        if apr.is_err() {
+            self._bp.unpin_page(f, false, 0);
+            return apr;
+        }
+        let ap = apr.unwrap();
+        let rpid = int(ap["page_id"]);
+        let rf = int(ap["frame_id"]);
+
+        self._bp.frame_write_u32(rf, 0, DBT_MAGIC);
+        self._bp.frame_write_u32(rf, 4, DBT_TYPE_LEAF);
+        self._bp.frame_write_u32(rf, 8, 0);
+        self._bp.frame_write_i64(rf, 16, old_next);
+        self._bp.frame_write_i64(rf, 24, leaf_pid);
+        if old_has_hk != 0 and int(right_e[len(right_e) - 1]["k1"]) < old_hk {
+            self._bp.frame_write_i64(rf, 32, old_hk);
+        } else {
+            self._bp.frame_write_i64(rf, 32, int(right_e[len(right_e) - 1]["k1"]));
+        }
+        self._bp.frame_write_u32(rf, 48, 1);
+        self._write_entries(rf, right_e);
+        self._bp.unpin_page(rf, true, 0);
+
+        // Update left leaf links + high_key fence
+        self._bp.frame_write_i64(f, 16, rpid);
+        self._bp.frame_write_i64(f, 32, int(left_e[len(left_e) - 1]["k1"]));
+        self._bp.frame_write_u32(f, 48, 1);
+        self._write_entries(f, left_e);
+        self._bp.unpin_page(f, true, 0);
+
+        // Fix old_next's prev_leaf pointer
+        if old_next >= 0 {
+            let nfr = self._bp.pin_page(self._fid, old_next);
+            if nfr.is_ok() {
+                let nf = int(nfr.unwrap());
+                self._bp.frame_write_i64(nf, 24, rpid);
+                self._bp.unpin_page(nf, true, 0);
+            }
+        }
+
+        self._splits = self._splits + 1;
+        self._leaf_pages = self._leaf_pages + 1;
+        if not replaced {
+            self._total_keys = self._total_keys + 1;
+        }
+        let sep_k1 = int(right_e[0]["k1"]);
+        let sep_k2 = int(right_e[0]["k2"]);
+        let pp = self._propagate_internal(path, len(path) - 2, sep_k1, sep_k2, rpid);
+        if pp.is_err() { return pp; }
+        let _sm = self._save_meta();
+        return ok(true);
+    }
+
+    public fn delete(self, k1: int, k2: int) -> bool {
+        let pr = self._descend_path(k1, k2);
+        if pr.is_err() { return false; }
+        let path = pr.unwrap();
+        let pid = int(path[len(path) - 1]);
+        let fr = self._bp.pin_page(self._fid, pid);
+        if fr.is_err() { return false; }
+        let f = int(fr.unwrap());
+        let cnt = self._bp.frame_read_u32(f, 12);
+        let entries = self._read_entries(f, cnt);
+        let kept = [];
+        let removed = false;
+        let i = 0;
+        while i < len(entries) {
+            let e = entries[i];
+            if not removed and dbt_cmp_pair(int(e["k1"]), int(e["k2"]), k1, k2) == 0 {
+                removed = true;
+            } else {
+                kept.push(e);
+            }
+            i = i + 1;
+        }
+        if not removed {
+            self._bp.unpin_page(f, false, 0);
+            return false;
+        }
+        self._write_entries(f, kept);
+        self._bp.unpin_page(f, true, 0);
+        if self._total_keys > 0 { self._total_keys = self._total_keys - 1; }
+        let _sm = self._save_meta();
+        return true;
+    }
+
+    // Streaming range scan holding at most 1 pinned leaf frame at a time.
+    public fn range_scan(self, min_k1: int, max_k1: int, limit: int) {
+        let out = [];
+        if limit <= 0 { return out; }
+        let pr = self._descend_path(min_k1, 0);
+        if pr.is_err() { return out; }
+        let path = pr.unwrap();
+        let pid = int(path[len(path) - 1]);
+        while pid >= 0 and len(out) < limit {
+            let fr = self._bp.pin_page(self._fid, pid);
+            if fr.is_err() { break; }
+            let f = int(fr.unwrap());
+            let cnt = self._bp.frame_read_u32(f, 12);
+            let done = false;
+            let i = 0;
+            while i < cnt and len(out) < limit {
+                let off = DBT_HDR_SIZE + i * DBT_ENTRY_SIZE;
+                let ek1 = self._bp.frame_read_i64(f, off);
+                if ek1 > max_k1 {
+                    done = true;
+                    break;
+                }
+                if ek1 >= min_k1 {
+                    out.push(map(
+                        "k1", ek1,
+                        "k2", self._bp.frame_read_i64(f, off + 8),
+                        "v", self._bp.frame_read_i64(f, off + 16)
+                    ));
+                }
+                i = i + 1;
+            }
+            let nxt = self._bp.frame_read_i64(f, 16);
+            self._bp.unpin_page(f, false, 0);
+            if done { break; }
+            pid = nxt;
+        }
+        return out;
+    }
+
+    public fn stats(self) {
+        return map(
+            "root_page", self._root_page,
+            "height", self._height,
+            "total_keys", self._total_keys,
+            "splits", self._splits,
+            "leaf_pages", self._leaf_pages,
+            "max_keys", self._max_keys
+        );
+    }
+}
+
+public fn disk_btree_open(bp, file_id: int, max_keys_per_node: int) {
+    let mk = max_keys_per_node;
+    if mk < 4 or mk > DBT_DEFAULT_MAX_KEYS {
+        mk = DBT_DEFAULT_MAX_KEYS;
+    }
+    let pcount = bp.file_page_count(file_id);
+    if pcount == 0 {
+        let mpr = bp.alloc_page(file_id);
+        if mpr.is_err() { return mpr; }
+        let mp = mpr.unwrap();
+        let mf = int(mp["frame_id"]);
+
+        let lpr = bp.alloc_page(file_id);
+        if lpr.is_err() {
+            bp.unpin_page(mf, false, 0);
+            return lpr;
+        }
+        let lp = lpr.unwrap();
+        let lpid = int(lp["page_id"]);
+        let lf = int(lp["frame_id"]);
+
+        bp.frame_write_u32(lf, 0, DBT_MAGIC);
+        bp.frame_write_u32(lf, 4, DBT_TYPE_LEAF);
+        bp.frame_write_u32(lf, 8, 0);
+        bp.frame_write_u32(lf, 12, 0);
+        bp.frame_write_i64(lf, 16, -1);
+        bp.frame_write_i64(lf, 24, -1);
+        bp.frame_write_u32(lf, 48, 0);
+        bp.unpin_page(lf, true, 0);
+
+        bp.frame_write_u32(mf, 0, DBT_MAGIC);
+        bp.frame_write_u32(mf, 4, DBT_TYPE_META);
+        bp.frame_write_i64(mf, 32, lpid);
+        bp.frame_write_i64(mf, 40, 0);
+        bp.frame_write_u32(mf, 48, 1);
+        bp.frame_write_u32(mf, 52, mk);
+        bp.frame_write_i64(mf, 56, 1);
+        bp.unpin_page(mf, true, 0);
+
+        return ok(DiskBTree(bp, file_id, lpid, 1, 0, mk, 1));
+    }
+
+    let fr = bp.pin_page(file_id, 0);
+    if fr.is_err() { return fr; }
+    let f = int(fr.unwrap());
+    let magic = bp.frame_read_u32(f, 0);
+    if magic != DBT_MAGIC {
+        bp.unpin_page(f, false, 0);
+        return err("disk_btree_bad_magic");
+    }
+    let root_page = bp.frame_read_i64(f, 32);
+    let total_keys = bp.frame_read_i64(f, 40);
+    let height = bp.frame_read_u32(f, 48);
+    let saved_mk = bp.frame_read_u32(f, 52);
+    let leaf_pages = bp.frame_read_i64(f, 56);
+    bp.unpin_page(f, false, 0);
+    if saved_mk >= 4 { mk = saved_mk; }
+    return ok(DiskBTree(bp, file_id, root_page, height, total_keys, mk, leaf_pages));
+}

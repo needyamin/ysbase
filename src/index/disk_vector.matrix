@@ -1,0 +1,398 @@
+// src/index/disk_vector.matrix
+// Disk-backed 16 KiB paged Vector index persistence & on-demand paged search
+// for both IVFFlat and HNSW indexes managed strictly through BufferPool.
+//
+// Page layout (16,384 B):
+//   [0..4)     magic     = 0x59535658 ("YSVX")
+//   [4..8)     page_type (0=meta, 1=chunk)
+//   [8..16)    next_page (i64, -1 if end)
+//   [16..20)   data_len  (u32)
+//   [20..24)   kind      (1=ivfflat, 2=hnsw)
+//   [24..32)   reserved
+//   [32..16380) UTF-8 JSON chunk bytes
+//   [16380..16384) CRC32C stamped/verified by BufferPool
+
+import "platform/mod" as platform;
+import "sql/vector" as vecmod;
+
+public let DVEC_MAGIC = 1498633816; // 0x59535658 ("YSVX")
+public let DVEC_HDR_SIZE = 32;
+public let DVEC_CHUNK_CAP = 16348;
+public let DVEC_KIND_IVF = 1;
+public let DVEC_KIND_HNSW = 2;
+
+fn dvec_write_chain(bp, fid: int, kind: int, text: string) {
+    let raw = bytes(text);
+    let total = len(raw);
+    let buf = platform.alloc_iobuf(total);
+    if total > 0 { buf.copy_from(raw, 0, 0, total); }
+
+    let first_page = -1;
+    let prev_page = -1;
+    let pos = 0;
+    let chunks = 0;
+    while pos < total or chunks == 0 {
+        let take = total - pos;
+        if take > DVEC_CHUNK_CAP { take = DVEC_CHUNK_CAP; }
+        let apr = bp.alloc_page(fid);
+        if apr.is_err() { return apr; }
+        let ap = apr.unwrap();
+        let pid = int(ap["page_id"]);
+        let f = int(ap["frame_id"]);
+        bp.frame_fill(f, 0, 16384, 0);
+        bp.frame_write_u32(f, 0, DVEC_MAGIC);
+        bp.frame_write_u32(f, 4, 1);
+        bp.frame_write_i64(f, 8, -1);
+        bp.frame_write_u32(f, 16, take);
+        bp.frame_write_u32(f, 20, kind);
+        if take > 0 { bp.frame_copy_in(f, DVEC_HDR_SIZE, buf, pos, take); }
+        bp.unpin_page(f, true, 0);
+        if first_page < 0 { first_page = pid; }
+        if prev_page >= 0 {
+            let pfr = bp.pin_page(fid, prev_page);
+            if pfr.is_err() { return pfr; }
+            let pf = int(pfr.unwrap());
+            bp.frame_write_i64(pf, 8, pid);
+            bp.unpin_page(pf, true, 0);
+        }
+        prev_page = pid;
+        pos = pos + take;
+        chunks = chunks + 1;
+    }
+    return ok(map("p", first_page, "l", total));
+}
+
+fn dvec_read_chain(bp, fid: int, first_page: int, total_len: int) {
+    let out = platform.alloc_iobuf(total_len);
+    let written = 0;
+    let pid = first_page;
+    let guard = 0;
+    while pid >= 0 and guard < 65536 {
+        let fr = bp.pin_page(fid, pid);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        if bp.frame_read_u32(f, 0) != DVEC_MAGIC or bp.frame_read_u32(f, 4) != 1 {
+            bp.unpin_page(f, false, 0);
+            return err("disk_vector_corrupt_page");
+        }
+        let dlen = bp.frame_read_u32(f, 16);
+        let nxt = bp.frame_read_i64(f, 8);
+        if dlen > DVEC_CHUNK_CAP or (written + dlen) > total_len {
+            bp.unpin_page(f, false, 0);
+            return err("disk_vector_length_overflow");
+        }
+        if dlen > 0 { bp.frame_copy_out(f, DVEC_HDR_SIZE, out, written, dlen); }
+        bp.unpin_page(f, false, 0);
+        written = written + dlen;
+        pid = nxt;
+        guard = guard + 1;
+    }
+    if written != total_len { return err("disk_vector_truncated"); }
+    return ok(out.slice(0, total_len).to_bytes().utf8());
+}
+
+fn dvec_ensure_meta_page(bp, fid: int) {
+    if bp.file_page_count(fid) == 0 {
+        let mpr = bp.alloc_page(fid);
+        if mpr.is_err() { return mpr; }
+        let mf0 = int(mpr.unwrap()["frame_id"]);
+        bp.frame_fill(mf0, 0, 16384, 0);
+        bp.frame_write_u32(mf0, 0, DVEC_MAGIC);
+        bp.frame_write_u32(mf0, 4, 0);
+        bp.unpin_page(mf0, true, 0);
+    }
+    return ok(true);
+}
+
+fn dvec_write_meta(bp, fid: int, kind: int, meta_obj) {
+    let em = dvec_ensure_meta_page(bp, fid);
+    if em.is_err() { return em; }
+    let wr = dvec_write_chain(bp, fid, kind, json_stringify(meta_obj));
+    if wr.is_err() { return wr; }
+    let ptr = wr.unwrap();
+    let fr = bp.pin_page(fid, 0);
+    if fr.is_err() { return fr; }
+    let f = int(fr.unwrap());
+    bp.frame_fill(f, 0, 16384, 0);
+    bp.frame_write_u32(f, 0, DVEC_MAGIC);
+    bp.frame_write_u32(f, 4, 0);
+    bp.frame_write_i64(f, 8, int(ptr["p"]));
+    bp.frame_write_u32(f, 16, int(ptr["l"]));
+    bp.frame_write_u32(f, 20, kind);
+    bp.unpin_page(f, true, 0);
+    return ok(true);
+}
+
+fn dvec_read_meta(bp, fid: int, expected_kind: int) {
+    if bp.file_page_count(fid) == 0 {
+        return err("disk_vector_empty");
+    }
+    let fr = bp.pin_page(fid, 0);
+    if fr.is_err() { return fr; }
+    let f = int(fr.unwrap());
+    let magic = bp.frame_read_u32(f, 0);
+    let kind = bp.frame_read_u32(f, 20);
+    let p = bp.frame_read_i64(f, 8);
+    let l = bp.frame_read_u32(f, 16);
+    bp.unpin_page(f, false, 0);
+    if magic != DVEC_MAGIC or kind != expected_kind {
+        return err("disk_vector_bad_meta");
+    }
+    let rr = dvec_read_chain(bp, fid, p, l);
+    if rr.is_err() { return rr; }
+    return ok(json_parse(rr.unwrap()));
+}
+
+fn dv_sort_dist(items) {
+    let i = 1;
+    while i < len(items) {
+        let cur = items[i];
+        let j = i - 1;
+        while j >= 0 and float(items[j]["dist"]) > float(cur["dist"]) {
+            items[j + 1] = items[j];
+            j = j - 1;
+        }
+        items[j + 1] = cur;
+        i = i + 1;
+    }
+    return items;
+}
+
+// ---------------------------------------------------------------- IVFFlat paged
+
+public fn save_ivf_paged(bp, fid: int, ivf) {
+    let em = dvec_ensure_meta_page(bp, fid);
+    if em.is_err() { return em; }
+    let centroids = ivf["centroids"];
+    let members = ivf["members"];
+    let vecs = ivf["vecs"];
+    let list_ptrs = [];
+    let li = 0;
+    while li < len(members) {
+        let slots = members[li];
+        let entries = [];
+        let si = 0;
+        while si < len(slots) {
+            let sk = string(slots[si]);
+            if vecs.has(sk) {
+                entries.push(map("s", int(slots[si]), "v", vecs[sk]));
+            }
+            si = si + 1;
+        }
+        let wr = dvec_write_chain(bp, fid, DVEC_KIND_IVF, json_stringify(entries));
+        if wr.is_err() { return wr; }
+        list_ptrs.push(wr.unwrap());
+        li = li + 1;
+    }
+    let meta = map(
+        "dim", int(ivf["dim"]),
+        "metric", string(ivf["metric"]),
+        "centroids", centroids,
+        "list_ptrs", list_ptrs
+    );
+    return dvec_write_meta(bp, fid, DVEC_KIND_IVF, meta);
+}
+
+// Pins ONLY meta page + `probes` nearest inverted-list pages from disk.
+public fn search_ivf_paged(bp, fid: int, qvec_text: string, k: int, probes: int) {
+    let mr = dvec_read_meta(bp, fid, DVEC_KIND_IVF);
+    if mr.is_err() { return mr; }
+    let meta = mr.unwrap();
+    let metric = string(meta["metric"]);
+    let centroids = meta["centroids"];
+    let list_ptrs = meta["list_ptrs"];
+    let qr = vecmod.vec_parse(qvec_text);
+    if qr.is_err() { return qr; }
+    let qv = qr.unwrap();
+
+    let cands = [];
+    let ci = 0;
+    while ci < len(centroids) {
+        cands.push(map("li", ci, "dist", vecmod.vec_list_dist(metric, qv, centroids[ci])));
+        ci = ci + 1;
+    }
+    cands = dv_sort_dist(cands);
+    let np = probes;
+    if np < 1 { np = 1; }
+    if np > len(cands) { np = len(cands); }
+
+    let hits = [];
+    let pi = 0;
+    while pi < np {
+        let li = int(cands[pi]["li"]);
+        let ptr = list_ptrs[li];
+        let lr = dvec_read_chain(bp, fid, int(ptr["p"]), int(ptr["l"]));
+        if lr.is_err() { return lr; }
+        let entries = json_parse(lr.unwrap());
+        let ei = 0;
+        while ei < len(entries) {
+            let e = entries[ei];
+            let d = vecmod.vec_list_dist(metric, qv, e["v"]);
+            hits.push(map("slot", int(e["s"]), "dist", d));
+            ei = ei + 1;
+        }
+        pi = pi + 1;
+    }
+    hits = dv_sort_dist(hits);
+    let out = [];
+    let i = 0;
+    while i < len(hits) and i < k {
+        out.push(hits[i]);
+        i = i + 1;
+    }
+    return ok(out);
+}
+
+// ------------------------------------------------------------------ HNSW paged
+
+public fn save_hnsw_paged(bp, fid: int, h) {
+    let em = dvec_ensure_meta_page(bp, fid);
+    if em.is_err() { return em; }
+    let levels = h["levels"];
+    let vecs = h["vecs"];
+    let node_ptrs = map();
+    for sk in vecs.keys() {
+        let nbrs = [];
+        let lc = 0;
+        while lc < len(levels) {
+            let g = levels[lc];
+            if g.has(sk) {
+                nbrs.push(g[sk]);
+            }
+            lc = lc + 1;
+        }
+        let nobj = map("s", int(sk), "v", vecs[sk], "n", nbrs);
+        let wr = dvec_write_chain(bp, fid, DVEC_KIND_HNSW, json_stringify(nobj));
+        if wr.is_err() { return wr; }
+        node_ptrs.set(sk, wr.unwrap());
+    }
+    let meta = map(
+        "dim", int(h["dim"]),
+        "metric", string(h["metric"]),
+        "entry", int(h["entry"]),
+        "max_level", int(h["max_level"]),
+        "node_ptrs", node_ptrs
+    );
+    return dvec_write_meta(bp, fid, DVEC_KIND_HNSW, meta);
+}
+
+fn dvec_load_hnsw_node(bp, fid: int, node_ptrs, cache, sk: string) {
+    if cache.has(sk) { return ok(cache[sk]); }
+    if not node_ptrs.has(sk) { return err("disk_hnsw_missing_node"); }
+    let ptr = node_ptrs[sk];
+    let rr = dvec_read_chain(bp, fid, int(ptr["p"]), int(ptr["l"]));
+    if rr.is_err() { return rr; }
+    let nobj = json_parse(rr.unwrap());
+    cache.set(sk, nobj);
+    return ok(nobj);
+}
+
+// Pins ONLY visited HNSW graph node pages on demand through BufferPool.
+public fn search_hnsw_paged(bp, fid: int, qvec_text: string, k: int, ef: int) {
+    let mr = dvec_read_meta(bp, fid, DVEC_KIND_HNSW);
+    if mr.is_err() { return mr; }
+    let meta = mr.unwrap();
+    let entry = int(meta["entry"]);
+    if entry < 0 { return ok([]); }
+    let metric = string(meta["metric"]);
+    let max_lvl = int(meta["max_level"]);
+    let node_ptrs = meta["node_ptrs"];
+    let qr = vecmod.vec_parse(qvec_text);
+    if qr.is_err() { return qr; }
+    let qv = qr.unwrap();
+
+    let cache = map();
+    let cur = string(entry);
+    // Greedy descent from top layer down to layer 1.
+    let lc = max_lvl;
+    while lc >= 1 {
+        let improved = true;
+        while improved {
+            improved = false;
+            let nr = dvec_load_hnsw_node(bp, fid, node_ptrs, cache, cur);
+            if nr.is_err() { return nr; }
+            let nobj = nr.unwrap();
+            let cur_d = vecmod.vec_list_dist(metric, qv, nobj["v"]);
+            let nbrs = nobj["n"];
+            if lc < len(nbrs) {
+                let adj = nbrs[lc];
+                let ai = 0;
+                while ai < len(adj) {
+                    let nk = string(adj[ai]);
+                    let nr2 = dvec_load_hnsw_node(bp, fid, node_ptrs, cache, nk);
+                    if nr2.is_ok() {
+                        let nd = vecmod.vec_list_dist(metric, qv, nr2.unwrap()["v"]);
+                        if nd < cur_d {
+                            cur = nk;
+                            cur_d = nd;
+                            improved = true;
+                        }
+                    }
+                    ai = ai + 1;
+                }
+            }
+        }
+        lc = lc - 1;
+    }
+
+    // Beam search on layer 0.
+    let want_ef = ef;
+    if want_ef < k { want_ef = k; }
+    let visited = map();
+    visited.set(cur, true);
+    let snr = dvec_load_hnsw_node(bp, fid, node_ptrs, cache, cur);
+    if snr.is_err() { return snr; }
+    let sd = vecmod.vec_list_dist(metric, qv, snr.unwrap()["v"]);
+    let cands = [map("k", cur, "dist", sd)];
+    let best = [map("k", cur, "dist", sd)];
+
+    while len(cands) > 0 {
+        cands = dv_sort_dist(cands);
+        best = dv_sort_dist(best);
+        let top = cands[0];
+        let rest = [];
+        let ri = 1;
+        while ri < len(cands) { rest.push(cands[ri]); ri = ri + 1; }
+        cands = rest;
+        if len(best) >= want_ef and float(top["dist"]) > float(best[len(best) - 1]["dist"]) {
+            break;
+        }
+        let nobj = dvec_load_hnsw_node(bp, fid, node_ptrs, cache, string(top["k"])).unwrap();
+        let nbrs = nobj["n"];
+        if len(nbrs) > 0 {
+            let adj = nbrs[0];
+            let ai = 0;
+            while ai < len(adj) {
+                let nk = string(adj[ai]);
+                if not visited.has(nk) {
+                    visited.set(nk, true);
+                    let nr2 = dvec_load_hnsw_node(bp, fid, node_ptrs, cache, nk);
+                    if nr2.is_ok() {
+                        let nd = vecmod.vec_list_dist(metric, qv, nr2.unwrap()["v"]);
+                        let item = map("k", nk, "dist", nd);
+                        if len(best) < want_ef or nd < float(best[len(best) - 1]["dist"]) {
+                            cands.push(item);
+                            best.push(item);
+                            best = dv_sort_dist(best);
+                            if len(best) > want_ef {
+                                let trimmed = [];
+                                let ti = 0;
+                                while ti < want_ef { trimmed.push(best[ti]); ti = ti + 1; }
+                                best = trimmed;
+                            }
+                        }
+                    }
+                }
+                ai = ai + 1;
+            }
+        }
+    }
+
+    let out = [];
+    let i = 0;
+    while i < len(best) and i < k {
+        out.push(map("slot", int(best[i]["k"]), "dist", float(best[i]["dist"])));
+        i = i + 1;
+    }
+    return ok(out);
+}

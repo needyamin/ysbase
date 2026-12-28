@@ -1,0 +1,147 @@
+{
+  "schema": "ysbase.benchmark.results/embedded/1",
+  "run_id": "m2-copy-20261228T191613Z",
+  "created_at_utc": "2026-12-28T19:16:18Z",
+  "suite": "m2_t3_copy_throughput",
+  "transport": "loopback_tcp",
+  "client": "build/ci/pgwire_copy_client.exe (same native client for both engines)",
+  "workload": "COPY bench_copy (id INT8/BIGINT PRIMARY KEY, v TEXT) IN/OUT, 200000 rows, CopyData chunk = 2000 rows",
+  "durability": "table reset before each COPY IN run; PG fsync=on, shared_buffers=16MB; YSBASE table MODE CACHE",
+  "tls": "off (loopback, trust auth)",
+  "runs": 3,
+  "cells": [
+    {
+      "engine": "ysbase",
+      "mode": "in",
+      "rows": 200000,
+      "chunk_rows": 2000,
+      "runs": 3,
+      "ok_runs": 3,
+      "rows_per_s_runs": [
+        354208.2,
+        363808.2,
+        372389.6
+      ],
+      "rows_per_s_median": 363808.2,
+      "rows_per_s_min": 354208.2,
+      "rows_per_s_max": 372389.6,
+      "mb_per_s_median": 5.86,
+      "mb_per_s_min": 5.705,
+      "mb_per_s_max": 5.998,
+      "elapsed_ms_median": 549.7,
+      "bytes_median": 3377790,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.58,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 564.6396,
+          "rows_per_s": 354208.24185905483,
+          "mb_per_s": 5.705075537057385,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=in rows=200000 bytes=3377790 elapsed_ms=564.6396 rows_per_s=354208.24185905483 mb_per_s=5.705075537057385 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.566,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 549.7402,
+          "rows_per_s": 363808.2134069875,
+          "mb_per_s": 5.859698034114782,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=in rows=200000 bytes=3377790 elapsed_ms=549.7402 rows_per_s=363808.2134069875 mb_per_s=5.859698034114782 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.55,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 537.0719,
+          "rows_per_s": 372389.61859669065,
+          "mb_per_s": 5.997914933203296,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=in rows=200000 bytes=3377790 elapsed_ms=537.0719 rows_per_s=372389.61859669065 mb_per_s=5.997914933203296 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "ysbase",
+      "mode": "out",
+      "rows": 200000,
+      "chunk_rows": 2000,
+      "runs": 3,
+      "ok_runs": 3,
+      "rows_per_s_runs": [
+        255206.4,
+        252903.6,
+        255034.4
+      ],
+      "rows_per_s_median": 255034.4,
+      "rows_per_s_min": 252903.6,
+      "rows_per_s_max": 255206.4,
+      "mb_per_s_median": 4.108,
+      "mb_per_s_min": 4.073,
+      "mb_per_s_max": 4.11,
+      "elapsed_ms_median": 784.2,
+      "bytes_median": 3377790,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.797,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 783.6794,
+          "rows_per_s": 255206.40200571815,
+          "mb_per_s": 4.110496676592325,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=out rows=200000 bytes=3377790 elapsed_ms=783.6794 rows_per_s=255206.40200571815 mb_per_s=4.110496676592325 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.804,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 790.8151,
+          "rows_per_s": 252903.61805180504,
+          "mb_per_s": 4.073406753631623,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=out rows=200000 bytes=3377790 elapsed_ms=790.8151 rows_per_s=252903.61805180504 mb_per_s=4.073406753631623 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.799,
+          "timeout": false,
+          "rows": 200000,
+          "bytes": 3377790,
+          "elapsed_ms": 784.2078,
+          "rows_per_s": 255034.44367679078,
+          "mb_per_s": 4.107727019820342,
+          "cmd": "COPY 200000",
+          "errors": 0,
+          "stdout_tail": "COPY_RESULT mode=out rows=200000 bytes=3377790 elapsed_ms=784.2078 rows_per_s=255034.44367679078 mb_per_s=4.107727019820342 cmd=COPY 200000 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    }
+  ],
+  "pg16_psql_reference": []
+}

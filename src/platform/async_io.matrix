@@ -1,0 +1,174 @@
+// src/platform/async_io.matrix
+// Concurrent multi-worker 4 KiB-aligned async file I/O queue built on Spid3r
+// spawn + bounded channels + atomic lifecycle flag. Provides real overlapped
+// read/write/fsync across Windows, Linux, and macOS behind src/platform/.
+
+import "platform/host" as backend;
+import "platform/sim" as sim;
+
+public let AIO_ALIGN_BYTES = 4096;
+public let AIO_OP_STOP = 0;
+public let AIO_OP_READ = 1;
+public let AIO_OP_WRITE = 2;
+public let AIO_OP_FSYNC = 3;
+
+fn aio_exec_one(req) {
+    let id = int(req["id"]);
+    let op = int(req["op"]);
+    let fd = int(req["fd"]);
+    if op == AIO_OP_FSYNC {
+        let fr = null;
+        if sim.sim_active() { fr = sim.sim_file_fdatasync(fd); }
+        else { fr = backend.host_file_fdatasync(fd); }
+        if fr.is_err() {
+            return map("id", id, "ok", false, "bytes", 0, "err", string(fr.unwrap_err()));
+        }
+        return map("id", id, "ok", true, "bytes", 0, "err", "");
+    }
+    let off = int(req["off"]);
+    let length = int(req["len"]);
+    let boff = int(req["buf_off"]);
+    let buf = req["buf"];
+    if op == AIO_OP_READ {
+        let rr = null;
+        if sim.sim_active() { rr = sim.sim_file_pread(fd, off, buf, boff, length); }
+        else { rr = backend.host_file_pread(fd, off, buf, boff, length); }
+        if rr.is_err() {
+            return map("id", id, "ok", false, "bytes", 0, "err", string(rr.unwrap_err()));
+        }
+        return map("id", id, "ok", true, "bytes", int(rr.unwrap()), "err", "");
+    }
+    if op == AIO_OP_WRITE {
+        let wr = null;
+        if sim.sim_active() { wr = sim.sim_file_pwrite(fd, off, buf, boff, length); }
+        else { wr = backend.host_file_pwrite(fd, off, buf, boff, length); }
+        if wr.is_err() {
+            return map("id", id, "ok", false, "bytes", 0, "err", string(wr.unwrap_err()));
+        }
+        return map("id", id, "ok", true, "bytes", int(wr.unwrap()), "err", "");
+    }
+    return map("id", id, "ok", false, "bytes", 0, "err", "aio_unknown_opcode");
+}
+
+public class AsyncIoQueue {
+    private let _n_workers: int;
+    private let _req_ch;
+    private let _done_ch;
+    private let _running;
+    private let _tasks;
+
+    fn new(num_workers: int, queue_cap: int) {
+        let nw = num_workers;
+        if nw < 1 { nw = 1; }
+        if nw > 16 { nw = 16; }
+        let cap = queue_cap;
+        if cap < 16 { cap = 16; }
+        self._n_workers = nw;
+        let req_ch = channel(cap);
+        let done_ch = channel(cap);
+        let running = atomic_int(1);
+        self._req_ch = req_ch;
+        self._done_ch = done_ch;
+        self._running = running;
+        self._tasks = [];
+
+        let i = 0;
+        while i < nw {
+            let t = spawn fn() {
+                while running.load() == 1 {
+                    let ro = req_ch.try_recv();
+                    if not ro.is_some() {
+                        sleep_ms(1);
+                        continue;
+                    }
+                    let req = ro.unwrap();
+                    if int(req["op"]) == AIO_OP_STOP {
+                        return 0;
+                    }
+                    let res = null;
+                    try {
+                        res = aio_exec_one(req);
+                    } catch (e) {
+                        res = map("id", int(req["id"]), "ok", false, "bytes", 0, "err", string(e));
+                    }
+                    let _s = done_ch.try_send(res);
+                }
+                return 0;
+            };
+            self._tasks.push(t);
+            i = i + 1;
+        }
+    }
+
+    fn _validate_align(self, off: int, length: int) {
+        if off < 0 or (off % AIO_ALIGN_BYTES) != 0 {
+            return err("aio_unaligned_offset");
+        }
+        if length <= 0 or (length % AIO_ALIGN_BYTES) != 0 {
+            return err("aio_unaligned_length");
+        }
+        return ok(true);
+    }
+
+    public fn submit_read(self, req_id: int, fd: int, off: int, buf, buf_off: int, length: int) {
+        if self._running.load() != 1 { return err("aio_stopped"); }
+        let vr = self._validate_align(off, length);
+        if vr.is_err() { return vr; }
+        if not self._req_ch.try_send(map("id", req_id, "op", AIO_OP_READ, "fd", fd, "off", off, "buf", buf, "buf_off", buf_off, "len", length)) {
+            return err("aio_queue_full");
+        }
+        return ok(req_id);
+    }
+
+    public fn submit_write(self, req_id: int, fd: int, off: int, buf, buf_off: int, length: int) {
+        if self._running.load() != 1 { return err("aio_stopped"); }
+        let vr = self._validate_align(off, length);
+        if vr.is_err() { return vr; }
+        if not self._req_ch.try_send(map("id", req_id, "op", AIO_OP_WRITE, "fd", fd, "off", off, "buf", buf, "buf_off", buf_off, "len", length)) {
+            return err("aio_queue_full");
+        }
+        return ok(req_id);
+    }
+
+    public fn submit_fsync(self, req_id: int, fd: int) {
+        if self._running.load() != 1 { return err("aio_stopped"); }
+        if not self._req_ch.try_send(map("id", req_id, "op", AIO_OP_FSYNC, "fd", fd, "off", 0, "buf", null, "buf_off", 0, "len", 0)) {
+            return err("aio_queue_full");
+        }
+        return ok(req_id);
+    }
+
+    public fn drain(self, expected_count: int) {
+        let out = [];
+        let spins = 0;
+        while len(out) < expected_count and spins < 10000 {
+            let ro = self._done_ch.try_recv();
+            if ro.is_some() {
+                out.push(ro.unwrap());
+            } else {
+                sleep_ms(1);
+                spins = spins + 1;
+            }
+        }
+        return out;
+    }
+
+    public fn worker_count(self) -> int {
+        return self._n_workers;
+    }
+
+    public fn shutdown(self) {
+        if self._running.load() != 1 { return; }
+        self._running.store(0);
+        let i = 0;
+        while i < len(self._tasks) {
+            let _j = self._tasks[i].join();
+            i = i + 1;
+        }
+        self._tasks = [];
+    }
+}
+
+public fn async_io_new(num_workers: int, queue_cap: int) {
+    return AsyncIoQueue(num_workers, queue_cap);
+}

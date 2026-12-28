@@ -177,6 +177,33 @@ public class PgBenchClient {
         return self.read_until_z();
     }
 
+    public fn exec_prepared_bin(self, name: string, val: int) -> bool {
+        let b = self._out;
+        let off = 0;
+        let nb = bytes(name);
+        // Bind: 'B' [len] portal\0 stmt\0 nfmt=1 [1] nparams=1 [len=8][i64 BE] nresfmt=1 [1]
+        let blen = 1 + len(nb) + 1 + 4 + 2 + 4 + 8 + 4;
+        b.set(off, 66); b.write_u32_be(off + 1, 4 + blen); off = off + 5;
+        b.set(off, 0); off = off + 1;
+        b.copy_from(nb, 0, off, len(nb)); off = off + len(nb);
+        b.set(off, 0); off = off + 1;
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u32_be(off, 8); off = off + 4;
+        b.write_i64_be(off, val); off = off + 8;
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u16_be(off, 1); off = off + 2;
+        // Execute: 'E' [len=9] portal\0 max_rows=0
+        b.set(off, 69); b.write_u32_be(off + 1, 9); off = off + 5;
+        b.set(off, 0); off = off + 1;
+        b.write_u32_be(off, 0); off = off + 4;
+        // Sync
+        b.set(off, 83); b.write_u32_be(off + 1, 4); off = off + 5;
+        if not pc_write_all(self._conn, b, off) { return false; }
+        return self.read_until_z();
+    }
+
     public fn simple(self, sql: string) -> bool {
         let b = self._out;
         let sb = bytes(sql);
@@ -211,7 +238,7 @@ fn pc_sort_ints(arr: list<int>) {
 fn bench_worker(addr: string, user: string, dbname: string, mode: string, n_ops: int, idx: int, seed: int) -> float {
     let c = PgBenchClient(addr);
     if not c.startup(user, dbname) { return 0.0; }
-    if mode == "prepared" {
+    if mode == "prepared" or mode == "prepared_bin" {
         if not c.prepare("s", "SELECT val FROM bench_kv WHERE id = $1") { return 0.0; }
     }
     let errs = 0;
@@ -234,6 +261,8 @@ fn bench_worker(addr: string, user: string, dbname: string, mode: string, n_ops:
                 + "; INSERT INTO history (hid, aid, delta, ts) VALUES (" + string(hid) + ", " + string(aid)
                 + ", 1, '2026-12-26 00:00:00'); COMMIT;";
             ok = c.simple(tx);
+        } else if mode == "prepared_bin" {
+            ok = c.exec_prepared_bin("s", (i + idx * 37) % 1000);
         } else if mode == "prepared" {
             ok = c.exec_prepared("s", (i + idx * 37) % 1000);
         } else {

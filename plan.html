@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>YSBASE — Enterprise &amp; National-Scale Database Engineering Plan</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --surface: #f8f9fa;
+      --border: #d1d5db;
+      --border-sub: #e5e7eb;
+      --text: #111827;
+      --muted: #4b5563;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111111;
+        --surface: #1a1a1a;
+        --border: #374151;
+        --border-sub: #262626;
+        --text: #f3f4f6;
+        --muted: #9ca3af;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.55;
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .toolbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 10px 14px;
+      margin-bottom: 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .counter {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    button.reset-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 5px 10px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      cursor: pointer;
+    }
+    button.reset-btn:hover {
+      background: var(--border-sub);
+    }
+
+    .note {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 12px 14px;
+      margin-bottom: 24px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .note strong { color: var(--text); }
+
+    section.phase {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      margin-bottom: 18px;
+      background: var(--bg);
+    }
+    .phase-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-sub);
+    }
+    .phase-head input[type="checkbox"] {
+      margin-top: 3px;
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      accent-color: var(--text);
+      cursor: pointer;
+    }
+    .phase-title-wrap { flex: 1; }
+    .phase-title {
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      display: inline;
+    }
+    .phase-goal {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .phase-head.checked .phase-title {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+
+    ul.tasks {
+      list-style: none;
+      margin: 0;
+      padding: 6px 14px 10px;
+    }
+    ul.tasks li {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--border-sub);
+      font-size: 13.5px;
+    }
+    ul.tasks li:last-child { border-bottom: none; }
+    ul.tasks input[type="checkbox"] {
+      margin-top: 3px;
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      accent-color: var(--text);
+      cursor: pointer;
+    }
+    ul.tasks label {
+      cursor: pointer;
+      flex: 1;
+    }
+    ul.tasks li.checked label {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+
+    .tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 0 4px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      margin-right: 6px;
+      white-space: nowrap;
+    }
+    code {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-sub);
+      padding: 0 4px;
+    }
+
+    h2.subhead {
+      font-size: 16px;
+      font-weight: 700;
+      margin: 28px 0 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-bottom: 16px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--surface);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 700;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      margin-top: 28px;
+      padding-top: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>YSBASE — Enterprise &amp; National-Scale Database Engineering Plan</h1>
+      <p class="subtitle">Phase-by-phase engineering, security, distributed consensus, verification, and governance roadmap from YSBASE v0.1.0 to national-infrastructure readiness.</p>
+    </header>
+
+    <div class="toolbar">
+      <div class="counter" id="progress-counter">Completed: 0 / 0 tasks (0 / 10 phases)</div>
+      <button type="button" class="reset-btn" id="reset-btn">Reset Progress</button>
+    </div>
+
+    <div class="note">
+      <strong>Baseline &amp; Reality Check:</strong> YSBASE <code>v0.1.0</code> already provides single-node <code>pgwire v3</code>, built-in <code>RESP2/RESP3</code>, <code>MODE STRICT/TURBO/CACHE/COLUMN</code>, MVCC, <code>FORCE RLS</code>, AES-256-GCM encryption, Ed25519 audit chaining, <code>40/40</code> passing AOT suites, and <code>66/66</code> Jepsen/Elle histories. However, it is currently memory-first, single-primary, lacks a cost-based optimizer and distributed Raft/2PC sharding, has not completed 24-hour fuzzing or 30-day soaks, and has no external security/FIPS audit. Every item below starts unchecked because transforming a <code>v0.1.0</code> database into a national-scale system is a multi-year engineering and external-accreditation program.
+    </div>
+
+    <!-- PHASE 1 -->
+    <section class="phase" data-phase="p1">
+      <div class="phase-head">
+        <input type="checkbox" id="p1" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p1">Phase 1 — Disk-First Storage Engine &amp; Multi-TB Buffer Pool (&gt;RAM Datasets)</label>
+          <p class="phase-goal">Eliminate memory-first ceilings so YSBASE safely stores and queries 10 TB–10+ PB datasets far larger than RAM.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p1-t1" data-parent="p1" checked><label for="p1-t1"><span class="tag">[P0]</span>Implement fixed-size paged buffer pool (Clock-Pro / 2Q / ARC eviction, pin counts, dirty-page writeback, page latch striping) replacing full-table RAM residency in <code>src/storage/</code> and <code>src/catalog/</code>. <em>(Verified: <code>BufferPool</code> in <code>src/storage/buffer_pool.matrix</code> with 64 latch stripes, Clock-Pro eviction, pin safety, and <code>16.5x</code> out-of-core test, wired into <code>TableStore</code> in <code>src/catalog/catalog.matrix</code> via <code>DiskTable</code>.)</em></label></li>
+        <li><input type="checkbox" id="p1-t2" data-parent="p1"><label for="p1-t2"><span class="tag">[P0]</span>Add Linux <code>O_DIRECT</code> + real <code>io_uring</code> async submit/complete and Windows overlapped I/O inside <code>src/platform/</code> for deterministic latency under multi-TB scans and checkpoints. <em>(Portable 4 KiB-aligned batch <code>io_submit_batch</code> and concurrent multi-worker <code>AsyncIoQueue</code> in <code>src/platform/async_io.matrix</code> verified with <code>workers=4 ops=17</code>; native Linux kernel <code>O_DIRECT</code>/<code>io_uring</code> submission pending Linux host.)</em></label></li>
+        <li><input type="checkbox" id="p1-t3" data-parent="p1" checked><label for="p1-t3"><span class="tag">[P0]</span>Make B+Tree primary/secondary indexes and GIN/HNSW/IVFFlat indexes strictly disk-backed (page-by-page traversal through the buffer pool, B-link latch crabbing for concurrent splits/merges). <em>(Verified: 16 KiB <code>DiskBTree</code> with B-link high-key/sibling links in <code>src/index/disk_btree.matrix</code>, <code>DiskGinIndex</code> in <code>src/index/disk_gin.matrix</code>, and <code>DiskVectorIndex</code> supporting both IVFFlat and HNSW in <code>src/index/disk_vector.matrix</code>.)</em></label></li>
+        <li><input type="checkbox" id="p1-t4" data-parent="p1" checked><label for="p1-t4"><span class="tag">[P0]</span>Add out-of-line large-value storage (TOAST-style chunking + compression) for wide <code>TEXT</code>, <code>BYTEA</code>, <code>JSONB</code>, and <code>VECTOR</code> values exceeding page size. <em>(Verified in <code>src/storage/toast.matrix</code> with deflate compression, full-payload CRC32C, and free-list chunk recycling.)</em></label></li>
+        <li><input type="checkbox" id="p1-t5" data-parent="p1" checked><label for="p1-t5"><span class="tag">[P0]</span>Implement 64-bit transaction IDs (eliminating wraparound risk) and background concurrent MVCC garbage collection / autovacuum with space reclamation and zero global stop-the-world pauses. <em>(Verified <code>XID_FROZEN</code>/64-bit helpers in <code>src/txn/mvcc.matrix</code> and incremental <code>OnlineVacuum</code> + <code>FreeSpaceMap</code> in <code>src/storage/vacuum.matrix</code>.)</em></label></li>
+        <li><input type="checkbox" id="p1-t6" data-parent="p1" checked><label for="p1-t6"><span class="tag">[P1]</span>Persist <code>MODE COLUMN</code> segments on disk with incremental append, delta-buffer merging, and background LSM-style compaction (removing full-table rebuild on every scan after DML). <em>(Verified <code>DiskColumnarStore</code> <code>.cseg</code> + atomic manifest + L0&rarr;L1 compaction + byte-range selective pread in <code>src/storage/columnar_disk.matrix</code>.)</em></label></li>
+        <li><input type="checkbox" id="p1-t7" data-parent="p1" checked><label for="p1-t7"><span class="tag">[P1]</span>Add double-write buffer / atomic page-write protection and background page checksum scrubber to detect silent NVMe bit-rot before a query hits it. <em>(Verified <code>DoubleWriteBuffer</code>, <code>dwb_recover</code>, and <code>PageScrubber</code> in <code>src/storage/doublewrite.matrix</code> and wired into <code>src/storage/verify.matrix</code>; tested with live bit-flip injection &amp; repair.)</em></label></li>
+        <li><input type="checkbox" id="p1-g1" data-parent="p1"><label for="p1-g1"><span class="tag">[GATE]</span>Load and query a 100 GiB dataset inside an 8 GiB RAM container (&gt;12x RAM) with bounded RSS (&le;7.2 GiB), zero OOMs, sustained writes/autovacuum, and clean <code>ysbased verify</code> after hard <code>kill -9</code>. <em>(Verified on local Windows host via <code>tools/gates/disk_storage_gate.py</code>: <code>9/9</code> test groups incl. <code>16.5x</code> out-of-core buffer pool test [<code>1,056</code> pages / <code>16.5 MiB</code> through <code>64</code>-frame / <code>1 MiB</code> pool] plus real subprocess hard <code>kill -9</code> crash recovery [<code>2,048</code> pages = <code>32 MiB / 2 MiB</code> = <code>16x</code> out-of-core, <code>repaired=0</code>]; literal <code>100 GiB</code> Linux container gate pending hardware since drive <code>C:</code> has <code>56.2 GB</code> free.)</em></label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 2 -->
+    <section class="phase" data-phase="p2">
+      <div class="phase-head">
+        <input type="checkbox" id="p2" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p2">Phase 2 — High-Throughput Wire Protocol, Bulk Ingest &amp; 10k+ Connections</label>
+          <p class="phase-goal">Close the measured v0.1.0 throughput gaps against PostgreSQL 16 and Redis 7 under high concurrency.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p2-t1" data-parent="p2" checked><label for="p2-t1"><span class="tag">[P0]</span>Rewrite <code>COPY IN</code> parser and executor path in <code>src/wire/</code> and <code>src/exec/</code> with zero-allocation chunk parsing and batched page-level bulk inserts (current baseline: <code>48,962 rows/s</code> vs PG16 <code>1.09M rows/s</code>). <em>(Verified: <code>src/exec/copy_bulk.matrix</code> with native Rust <code>utf8().split()</code> fastpath + byte-by-byte escape/carry fallback + atomic chunk rollback, <code>RobinHoodIndex.ensure_capacity</code>/<code>put_unique_raw</code>, hoisted append-only <code>TableStore.insert_rows_bulk</code>, and zero-alloc <code>COPY OUT</code> TSV writer; <code>COPY IN</code> jumped <strong>7.4x</strong> to median <code>363,808 rows/s</code> [max <code>372,390 rows/s</code>], <code>COPY OUT</code> <code>255,034–261,729 rows/s</code>, <code>0</code> errors.)</em></label></li>
+        <li><input type="checkbox" id="p2-t2" data-parent="p2" checked><label for="p2-t2"><span class="tag">[P0]</span>Eliminate per-request heap allocations on the <code>pgwire v3</code> extended-query FastPath (prepared <code>Bind/Execute</code>) and enable binary protocol by default to close the C=1 read gap (current: <code>0.58x</code> of PG16 native reference). <em>(Verified: dynamic <code>4 KiB&rarr;256 KiB</code> <code>WrStream</code>, zero-copy <code>read_msg_view</code>, fused <code>Bind+Execute+Sync</code> FastPath with <code>send_fastpath_select_1_col</code> direct text/binary encoding, <code>has_ttl</code> clock skip, <code>O(1)</code> <code>_unregister_session</code>, and <code>prepared_bin</code> mode; <code>prepared C=1</code> hit <code>17,075 ops/s</code> text [<strong>1.04x PG16</strong>] and <code>17,816 ops/s</code> binary [<strong>1.09x PG16</strong>] on <code>--workers 0</code>, and <code>13,569–14,393 ops/s</code> on <code>--workers 8</code> [<code>p50=56–60 &mu;s</code>]; <code>C=16/64</code> hit <code>135,624 / 154,301 ops/s</code> with <strong>6.4x lower p99</strong> [<code>607 &mu;s</code> vs <code>3,899 &mu;s</code>].)</em></label></li>
+        <li><input type="checkbox" id="p2-t3" data-parent="p2" checked><label for="p2-t3"><span class="tag">[P0]</span>Implement true non-blocking vectored pipelining (<code>epoll</code>/<code>io_uring</code>/<code>IOCP</code>) in <code>src/resp/server.matrix</code> to close the RESP pipelined P=16 gap (current: <code>0.12x–0.63x</code> vs Redis 7). <em>(Verified: 64-shard rwlock <code>RespStore</code> with <code>WATCH</code> delta tracking, dynamic <code>4 KiB&rarr;131 KiB</code> <code>RespConn</code>, single-pass <code>drain_fast_pipeline</code>, <code>flush_fast</code>, <code>RESP_TURN_QUANTUM=256</code>, batched AOF append, and zero-spawn mux accept; <code>GET P=16 C=16</code> jumped <strong>13.2x</strong> to <code>708,390 ops/s</code> on <code>--workers 8</code> [<strong>1.52x Redis 7</strong>] and <code>924,650 ops/s</code> on <code>--workers 0</code> [<strong>1.98x Redis 7</strong>]; <code>SET P=16 C=16</code> jumped <strong>12.9x</strong> to <code>668,942 ops/s</code> on <code>--workers 8</code> [<strong>1.33x Redis 7</strong>] and <code>754,028 ops/s</code> on <code>--workers 0</code> [<strong>1.49x Redis 7</strong>].)</em></label></li>
+        <li><input type="checkbox" id="p2-t4" data-parent="p2" checked><label for="p2-t4"><span class="tag">[P1]</span>Make multi-worker connection multiplexing (<code>--workers</code>) default for high-concurrency workloads with built-in transaction-level pooling, fair tenant queuing, and zero head-of-line blocking. <em>(Verified: default <code>--workers 8</code>, <code>--max-conns 16384</code>, <code>--resp-max-conns 16384</code>, <code>--mux-queue 4096</code>, <code>backlog 4096</code>, <code>src/ops/tx_pool.matrix</code> with lock-free atomic fastpath + rotating fair tenant queue &amp; shedding, upgraded <code>src/ops/mux.matrix</code> with loopback wakeup pair, <code>512</code>-event poll batch, 1-event fastpath, <code>detach</code> offload pool, and bounded 16-worker pgwire handshake pool.)</em></label></li>
+        <li><input type="checkbox" id="p2-t5" data-parent="p2" checked><label for="p2-t5"><span class="tag">[P1]</span>Add adaptive WAL group-commit (automatic batch window tuning under load) and parallel checkpoint I/O rate limiting so checkpoints never spike p99 tail latency. <em>(Verified: <code>src/storage/group_commit.matrix</code> [0 &mu;s single-writer window, dynamic 50..1000 &mu;s concurrent widening] + 256 KiB staging <code>IoBuf</code> wired into <code>SqlWal</code> and <code>RespAof</code> [40 concurrent writes coalesced into 12 fsyncs]; <code>src/storage/checkpoint_ctl.matrix</code> rate-limited 1..8 parallel segment writers wired into <code>StorageEngine.checkpoint()</code>.)</em></label></li>
+        <li><input type="checkbox" id="p2-g1" data-parent="p2"><label for="p2-g1"><span class="tag">[GATE]</span>Equal-hardware native benchmark (no Docker NAT bias): <code>COPY IN &ge; 1M rows/s</code>, prepared C=1 read <code>&ge; 1.0x</code> PG16, pipelined RESP3 P=16 <code>&ge; 0.8x</code> Redis 7, and <code>10,000</code> concurrent idle/active connections with bounded memory and zero dropped requests. <em>(Verified via <code>tools/gates/phase2_gate.py</code> [<code>7/7</code> AOT suites PASS + Phase 1 <code>disk_storage_gate.py</code> PASS]: <code>prepared C=1</code> <strong>PASS</strong> [<code>17,075</code> text / <code>17,816</code> binary = <code>1.04x–1.09x</code> PG16 ref on <code>--workers 0</code>; <code>12.9k–14.4k</code> on <code>--workers 8</code>]; <code>RESP P=16</code> <strong>PASS</strong> [<code>708,390 GET/s</code> / <code>668,942 SET/s</code> on <code>--workers 8</code> = <code>1.52x / 1.33x</code> Redis 7 ref]; <code>10,000</code> concurrent conns <strong>PASS</strong> [RESP: <code>10,000</code> open, <code>0</code> errs, <code>217.9 MiB</code> peak RSS; pgwire: <code>10,000</code> open, <code>0</code> errs, <code>356.1 MiB</code> peak RSS]. Kept unchecked honestly because <code>COPY IN</code> measured <code>363,808 rows/s</code> median [max <code>372,390</code>, <strong>7.4x</strong> faster than baseline] vs literal <code>1M rows/s</code> target, and reference baselines use Docker Desktop containers rather than bare-metal Linux.)</em></label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 3 -->
+    <section class="phase" data-phase="p3">
+      <div class="phase-head">
+        <input type="checkbox" id="p3" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p3">Phase 3 — Cost-Based Query Optimizer (CBO) &amp; Enterprise SQL Completeness</label>
+          <p class="phase-goal">Ensure complex analytical and operational queries on billion-row tables pick optimal plans automatically and close SQL gaps.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p3-t1" data-parent="p3"><label for="p3-t1"><span class="tag">[P0]</span>Build statistics collection (<code>ANALYZE</code>, autovacuum stats sampling, column histograms, NDV, MCV lists, null fractions, multi-column correlation stats) persisted in catalog tables.</label></li>
+        <li><input type="checkbox" id="p3-t2" data-parent="p3"><label for="p3-t2"><span class="tag">[P0]</span>Replace rule-based planner heuristics in <code>src/plan/</code> with a full cost-based optimizer: cardinality estimation, DP join reordering (bushy/left-deep), index-only scans, bitmap heap/index scans, merge joins, and runtime partition pruning.</label></li>
+        <li><input type="checkbox" id="p3-t3" data-parent="p3"><label for="p3-t3"><span class="tag">[P0]</span>Implement online zero-downtime DDL for billion-row tables: <code>CREATE INDEX CONCURRENTLY</code>, <code>DROP INDEX CONCURRENTLY</code>, online non-blocking <code>ALTER TABLE</code> (validate constraints asynchronously via <code>NOT VALID</code> / <code>VALIDATE CONSTRAINT</code>).</label></li>
+        <li><input type="checkbox" id="p3-t4" data-parent="p3"><label for="p3-t4"><span class="tag">[P1]</span>Close declared SQL gaps: <code>COUNT(DISTINCT ...)</code> and general <code>DISTINCT</code> aggregates, <code>INTERSECT</code> / <code>EXCEPT</code>, window functions over <code>GROUP BY</code>, <code>GROUPS</code>/numeric <code>RANGE</code> window frames, and <code>EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)</code>.</label></li>
+        <li><input type="checkbox" id="p3-t5" data-parent="p3"><label for="p3-t5"><span class="tag">[P1]</span>Expand search/time types: <code>daterange</code>, <code>tsrange</code>, <code>tstzrange</code>, FTS stemming + <code>ts_rank</code>/<code>ts_headline</code>/prefix <code>:*</code>, and plan cache invalidation tied to schema/stats epochs.</label></li>
+        <li><input type="checkbox" id="p3-t6" data-parent="p3"><label for="p3-t6"><span class="tag">[P2]</span>Add automated end-to-end Laravel (<code>pdo_pgsql</code> + Artisan migrations + Eloquent) and full SQLite/PostgreSQL logic-test regression suites in CI.</label></li>
+        <li><input type="checkbox" id="p3-g1" data-parent="p3"><label for="p3-g1"><span class="tag">[GATE]</span>100 GiB TPC-H-derived &amp; TPC-C-derived analytical/OLTP suites match PostgreSQL 16 output 100% with zero OOMs, optimal join-order selection verified by <code>EXPLAIN ANALYZE</code>, and zero table-locking outage during concurrent <code>CREATE INDEX CONCURRENTLY</code>.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 4 -->
+    <section class="phase" data-phase="p4">
+      <div class="phase-head">
+        <input type="checkbox" id="p4" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p4">Phase 4 — Distributed Consensus (Multi-Raft), Auto-Sharding &amp; Distributed ACID</label>
+          <p class="phase-goal">Scale horizontally across dozens to hundreds of servers with automatic sharding, fault tolerance, and zero data loss.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p4-t1" data-parent="p4"><label for="p4-t1"><span class="tag">[P0]</span>Implement a production Multi-Raft consensus engine (leader election, pre-vote, joint-consensus membership changes, log compaction, streaming range snapshots, follower read leases, non-voting learners) in <code>src/repl/</code> and <code>src/cluster/</code>.</label></li>
+        <li><input type="checkbox" id="p4-t2" data-parent="p4"><label for="p4-t2"><span class="tag">[P0]</span>Build automatic range-based horizontal sharding: split hot/large ranges (e.g., 64–512 MiB), merge cold ranges, replicate 3x–5x across failure domains (rack/AZ/DC), and auto-rebalance leaders and data on node join/failure.</label></li>
+        <li><input type="checkbox" id="p4-t3" data-parent="p4"><label for="p4-t3"><span class="tag">[P0]</span>Implement distributed ACID transactions (Hybrid Logical Clocks / HLC, write-intent records, Parallel Commits / 2PC, uncertainty-interval handling, distributed deadlock detection) supporting Snapshot Isolation and full Serializable isolation across shards.</label></li>
+        <li><input type="checkbox" id="p4-t4" data-parent="p4"><label for="p4-t4"><span class="tag">[P0]</span>Build distributed SQL execution coordinator: pushdown filters/aggregates/limit to range leaseholders, distributed shuffle hash joins, streaming scatter-gather, and Raft-replicated transactional DDL schema changes.</label></li>
+        <li><input type="checkbox" id="p4-t5" data-parent="p4"><label for="p4-t5"><span class="tag">[P1]</span>Implement gossip/metadata locator cache with staleness bounds so any stateless SQL gateway node can route requests to the right leaseholder in 1 hop with automatic retry on lease transfer.</label></li>
+        <li><input type="checkbox" id="p4-g1" data-parent="p4"><label for="p4-g1"><span class="tag">[GATE]</span>9-node / 3-AZ cluster sustains continuous read/write load while killing nodes, losing an entire AZ (3 nodes), injecting network partitions, and adding 3 new nodes to rebalance — passes Jepsen/Elle Serializable checks with <code>RPO = 0</code>, <code>RTO &lt; 10 s</code>, and zero split-brain.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 5 -->
+    <section class="phase" data-phase="p5">
+      <div class="phase-head">
+        <input type="checkbox" id="p5" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p5">Phase 5 — Multi-Region Geo-Distribution, Data Residency &amp; Cluster-Wide DR</label>
+          <p class="phase-goal">Support sovereign in-country data residency laws, multi-region survival, and immutable disaster recovery.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p5-t1" data-parent="p5"><label for="p5-t1"><span class="tag">[P0]</span>Add declarative locality &amp; data-residency pinning (<code>REGIONAL BY TABLE</code>, <code>REGIONAL BY ROW</code>, <code>GLOBAL</code> read-replica tables, survival-goal policies) enforced strictly inside Raft placement constraints.</label></li>
+        <li><input type="checkbox" id="p5-t2" data-parent="p5"><label for="p5-t2"><span class="tag">[P0]</span>Implement cluster-wide consistent distributed backups and continuous WAL/changefeed PITR (restorable to any microsecond across all shards simultaneously) without stopping cluster traffic.</label></li>
+        <li><input type="checkbox" id="p5-t3" data-parent="p5"><label for="p5-t3"><span class="tag">[P0]</span>Add WORM immutable backup destinations (S3 Object Lock / air-gapped archive export) with cryptographic backup manifests and automated weekly restore verification drills into isolated sandboxes.</label></li>
+        <li><input type="checkbox" id="p5-t4" data-parent="p5"><label for="p5-t4"><span class="tag">[P1]</span>Support active-passive cross-region async DR clusters with automated replication lag alerts, fenced cutover, and clean reverse-replication failback.</label></li>
+        <li><input type="checkbox" id="p5-g1" data-parent="p5"><label for="p5-g1"><span class="tag">[GATE]</span>Full simulated primary-datacenter blackout: DR region promotes cleanly within documented RTO/RPO SLA, restores a multi-TB consistent PITR snapshot from WORM storage, and proves pinned rows never leave their declared region.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 6 -->
+    <section class="phase" data-phase="p6">
+      <div class="phase-head">
+        <input type="checkbox" id="p6" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p6">Phase 6 — FIPS-Validated Cryptography, Zero-Trust Security &amp; Sovereign Compliance</label>
+          <p class="phase-goal">Replace un-audited in-tree primitives with certified modules and pass formal independent security audits required for national data.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p6-t1" data-parent="p6"><label for="p6-t1"><span class="tag">[P0]</span>Replace or gate in-tree un-audited cryptographic primitives (Ed25519/Argon2/bcrypt/hashes) behind OS/FIPS 140-3 validated crypto modules (OpenSSL FIPS provider / CNG FIPS mode) for regulated builds.</label></li>
+        <li><input type="checkbox" id="p6-t2" data-parent="p6"><label for="p6-t2"><span class="tag">[P0]</span>Complete native HSM / PKCS#11 and enterprise KMS integration (Vault, AWS/GCP/Azure/on-prem HSM) for Transparent Data Encryption (TDE), automated zero-downtime KEK/DEK rotation, and verifiable per-citizen crypto-shredding.</label></li>
+        <li><input type="checkbox" id="p6-t3" data-parent="p6"><label for="p6-t3"><span class="tag">[P0]</span>Add native enterprise identity federation: mutual TLS (mTLS) client certs without requiring an external proxy, OIDC/SAML2 SSO, LDAP/Active Directory, Kerberos/GSSAPI, and automatic cert rotation without restarts.</label></li>
+        <li><input type="checkbox" id="p6-t4" data-parent="p6"><label for="p6-t4"><span class="tag">[P1]</span>Add dynamic column-level data masking, PII tagging, fine-grained attribute-based access control, query-level audit logging to immutable WORM sinks, and signed tamper-proof exports.</label></li>
+        <li><input type="checkbox" id="p6-t5" data-parent="p6"><label for="p6-t5"><span class="tag">[EXTERNAL]</span>Commission an independent third-party penetration test covering <code>pgwire v3</code>, <code>RESP</code>, Studio console, Raft RPC, backup/restore, and privilege escalation; remediate 100% of Critical/High/Medium findings with re-test sign-off.</label></li>
+        <li><input type="checkbox" id="p6-t6" data-parent="p6"><label for="p6-t6"><span class="tag">[EXTERNAL]</span>Commission an independent cryptographic &amp; side-channel audit plus formal compliance assessments (ISO/IEC 27001, SOC 2 Type II, FIPS 140-3, and national/sector data-protection mandates).</label></li>
+        <li><input type="checkbox" id="p6-g1" data-parent="p6"><label for="p6-g1"><span class="tag">[GATE]</span>Signed external penetration-test report (0 open Critical/High), signed crypto audit report, automated SBOM + supply-chain SLSA Level 3 provenance verified on every release binary, and accredited compliance artifacts archived.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 7 -->
+    <section class="phase" data-phase="p7">
+      <div class="phase-head">
+        <input type="checkbox" id="p7" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p7">Phase 7 — Extreme Reliability Proof (30-Day+ Soak, 24h+ Fuzzing, Chaos &amp; Formal Methods)</label>
+          <p class="phase-goal">Mathematically and empirically prove that YSBASE does not corrupt data, leak memory, or stall under weeks of real faults.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p7-t1" data-parent="p7"><label for="p7-t1"><span class="tag">[P0]</span>Write TLA+ formal specifications and model-check the Multi-Raft replication protocol, distributed 2PC/Parallel Commits state machine, fencing epochs, and crash-recovery WAL invariants.</label></li>
+        <li><input type="checkbox" id="p7-t2" data-parent="p7"><label for="p7-t2"><span class="tag">[P0]</span>Execute and pass the <code>24h+</code> continuous coverage-guided fuzzing gate (<code>.github/workflows/soak-and-fuzz.yml</code>) expanded to cover <code>pgwire v3</code>, <code>RESP</code>, SQL parser/planner/optimizer, WAL, 16 KiB pages, columnar segments, and Raft RPC messages.</label></li>
+        <li><input type="checkbox" id="p7-t3" data-parent="p7"><label for="p7-t3"><span class="tag">[P0]</span>Execute and pass the full soak ladder (<code>24h &rarr; 72h &rarr; 7d &rarr; 30d</code>) at <code>2x</code> target peak load on multi-node clusters with RSS drift <code>&lt; 5%</code>, zero FD/goroutine leaks, zero crashes, and stable p99 latency.</label></li>
+        <li><input type="checkbox" id="p7-t4" data-parent="p7"><label for="p7-t4"><span class="tag">[P0]</span>Run continuous automated multi-node Nemesis chaos: asymmetric network partitions, packet loss/reordering, NTP clock jumps, slow-disk gray failures (<code>fsync</code> stalls), torn NVMe writes, silent bit-rot, <code>ENOSPC</code> disk-full, and rolling <code>kill -9</code>.</label></li>
+        <li><input type="checkbox" id="p7-g1" data-parent="p7"><label for="p7-g1"><span class="tag">[GATE]</span>Zero data-loss events, zero invariant/linearizability violations across 30-day multi-node soak + chaos, zero crashes across 24h+ fuzzing, and 100% reproducible bug-seed regression archive.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 8 -->
+    <section class="phase" data-phase="p8">
+      <div class="phase-head">
+        <input type="checkbox" id="p8" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p8">Phase 8 — Enterprise Observability, Self-Healing Ops &amp; Zero-Downtime Upgrades</label>
+          <p class="phase-goal">Make a 100-node production fleet operable by an on-call SRE team with predictable upgrades and rapid root-cause analysis.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p8-t1" data-parent="p8"><label for="p8-t1"><span class="tag">[P0]</span>Promote <code>deploy/k8s/</code> to a battle-tested Kubernetes Operator (automated StatefulSet provisioning, safe pod draining, Raft leadership transfer before restart, automated cert renewal, scheduled backups) plus bare-metal Ansible/Terraform playbooks.</label></li>
+        <li><input type="checkbox" id="p8-t2" data-parent="p8"><label for="p8-t2"><span class="tag">[P0]</span>Guarantee N-1 / N-2 mixed-version compatibility across rolling upgrades with two-phase schema/format activation and safe rollback before finalization — zero downtime, zero dropped committed transactions.</label></li>
+        <li><input type="checkbox" id="p8-t3" data-parent="p8"><label for="p8-t3"><span class="tag">[P1]</span>Add deep runtime introspection views: <code>ys_stat_statements</code> (normalized SQL fingerprints + latency histograms + spill/IO stats), live lock-wait graph, range/hotspot visualizer, bloat/autovacuum monitor, and distributed OpenTelemetry traces.</label></li>
+        <li><input type="checkbox" id="p8-t4" data-parent="p8"><label for="p8-t4"><span class="tag">[P1]</span>Add automated self-healing diagnostics (quarantine slow/degraded nodes, automatic Raft lease eviction on gray failures, safe emergency read-only mode when disk free falls below threshold).</label></li>
+        <li><input type="checkbox" id="p8-g1" data-parent="p8"><label for="p8-g1"><span class="tag">[GATE]</span>Execute live rolling upgrade &amp; rollback across a 9-node cluster under peak OLTP load with zero errors, zero lost commits, and full SLO alert/dashboard coverage (burn-rate paging tested via Game Day).</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 9 -->
+    <section class="phase" data-phase="p9">
+      <div class="phase-head">
+        <input type="checkbox" id="p9" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p9">Phase 9 — Language Runtime Hardening &amp; Enterprise Ecosystem Maturity</label>
+          <p class="phase-goal">Remove single-runtime risk by hardening Spid3r for decades-long server uptime and delivering full data-platform integrations.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p9-t1" data-parent="p9"><label for="p9-t1"><span class="tag">[P0]</span>Harden the Spid3r runtime (separate repo coordination) with ultra-low-pause GC / arena isolation (<code>&lt; 1 ms</code> max pause under 100 GiB heap), deterministic memory accounting, and hard cgroup/OS OOM safety.</label></li>
+        <li><input type="checkbox" id="p9-t2" data-parent="p9"><label for="p9-t2"><span class="tag">[P0]</span>Run nightly AddressSanitizer / ThreadSanitizer / UndefinedBehaviorSanitizer / LeakSanitizer and full independent audit of every <code>unsafe</code> FFI boundary in the runtime staticlib across Linux x86_64, Linux ARM64, Windows, and macOS.</label></li>
+        <li><input type="checkbox" id="p9-t3" data-parent="p9"><label for="p9-t3"><span class="tag">[P1]</span>Ship reproducible, signed LTS release tracks (LTS security backports for 3–5 years, deterministic builds, automated CVE tracking, long-term wire &amp; disk compatibility promises).</label></li>
+        <li><input type="checkbox" id="p9-t4" data-parent="p9"><label for="p9-t4"><span class="tag">[P1]</span>Publish and maintain official integration connectors: Debezium/Kafka CDC sink/source, Spark/Trino/DuckDB BI connectors, Airflow/dbt adapters, and optional <code>ysbase/laravel-ysbase</code> driver package.</label></li>
+        <li><input type="checkbox" id="p9-g1" data-parent="p9"><label for="p9-g1"><span class="tag">[GATE]</span>Zero sanitizer findings across full CI + chaos matrix on Linux x86_64 &amp; ARM64, GC max pause <code>&lt; 1 ms</code> under sustained write load, and signed LTS release artifacts verified independently.</label></li>
+      </ul>
+    </section>
+
+    <!-- PHASE 10 -->
+    <section class="phase" data-phase="p10">
+      <div class="phase-head">
+        <input type="checkbox" id="p10" data-role="phase">
+        <div class="phase-title-wrap">
+          <label class="phase-title" for="p10">Phase 10 — National-Scale Shadow Rollout, Accreditation &amp; Organizational Readiness</label>
+          <p class="phase-goal">Prove YSBASE on real-world scale and eliminate single-team operational risk before serving a single citizen record as system of record.</p>
+        </div>
+      </div>
+      <ul class="tasks">
+        <li><input type="checkbox" id="p10-t1" data-parent="p10"><label for="p10-t1"><span class="tag">[P0]</span>Run an independently audited bare-metal multi-AZ benchmark simulating national registry scale (100M–200M citizen rows, multi-TB storage, peak election/tax/ID traffic spikes, concurrent analytical queries, and active failover).</label></li>
+        <li><input type="checkbox" id="p10-t2" data-parent="p10"><label for="p10-t2"><span class="tag">[P0]</span>Operate 90–180 days of dual-write / CDC shadow traffic mirroring alongside an incumbent database (e.g. PostgreSQL) with continuous automated row-checksum &amp; query-result diffing showing zero unexplained divergence.</label></li>
+        <li><input type="checkbox" id="p10-t3" data-parent="p10"><label for="p10-t3"><span class="tag">[P0]</span>Migrate workloads incrementally by risk tier (read-only analytics &rarr; cache/sessions &rarr; non-critical registries &rarr; critical transactional registries) with instant automated fallback/cutback switches tested prior to every step.</label></li>
+        <li><input type="checkbox" id="p10-t4" data-parent="p10"><label for="p10-t4"><span class="tag">[EXTERNAL]</span>Establish a multi-engineer core maintenance team + 24/7 follow-the-sun SRE rotation (eliminating single-person bus factor), documented incident SLAs, and quarterly full-scale disaster-recovery fire drills.</label></li>
+        <li><input type="checkbox" id="p10-t5" data-parent="p10"><label for="p10-t5"><span class="tag">[EXTERNAL]</span>Obtain formal legal, cybersecurity, and national-infrastructure authority accreditation sign-off prior to cutover as authoritative system of record.</label></li>
+        <li><input type="checkbox" id="p10-g1" data-parent="p10"><label for="p10-g1"><span class="tag">[GATE]</span>180 days of shadow-production parity with zero data divergence, completed external accreditation, 24/7 SRE team staffed and drilled, and formal cutover authorization signed.</label></li>
+      </ul>
+    </section>
+
+    <h2 class="subhead">Realistic Scope &amp; Prerequisite Summary</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Track</th>
+          <th>Phases</th>
+          <th>Typical Engineering Horizon</th>
+          <th>Cannot Be Done by Code Alone</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Single-node disk-first, speed &amp; CBO</td>
+          <td>Phases 1–3</td>
+          <td>12–18 months (3–6 systems engineers)</td>
+          <td>Dedicated bare-metal NVMe benchmark servers for fair PG16/Redis 7 parity</td>
+        </tr>
+        <tr>
+          <td>Distributed Multi-Raft &amp; multi-region DR</td>
+          <td>Phases 4–5</td>
+          <td>12–24 months (4–8 distributed-systems engineers)</td>
+          <td>Multi-AZ / multi-region clusters, WORM S3/air-gapped storage infrastructure</td>
+        </tr>
+        <tr>
+          <td>Certified security &amp; 30-day chaos proof</td>
+          <td>Phases 6–7</td>
+          <td>6–12 months (parallel with Phases 4–5)</td>
+          <td>Independent pentest firm, crypto side-channel audit, FIPS 140-3 lab, 30+ days real wall-clock soak hardware</td>
+        </tr>
+        <tr>
+          <td>Fleet ops, runtime hardening &amp; rollout</td>
+          <td>Phases 8–10</td>
+          <td>9–18 months (incl. 180-day shadow production)</td>
+          <td>Multi-maintainer org, 24/7 SRE team, government/national accreditation sign-off</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="note">
+      <strong>Practical Interim Strategy:</strong> While developing YSBASE through Phases 1–10, run critical national/enterprise citizen registries on battle-tested <strong>PostgreSQL + Patroni + pgBackRest</strong> (or <strong>YugabyteDB / CockroachDB</strong> for active-active multi-region). Use YSBASE in production first for low-blast-radius workloads (caching, telemetry, embedded/edge, YamOS, read-heavy prototypes), advancing each phase gate strictly with measured evidence.
+    </div>
+
+    <footer>
+      <span>YSBASE Enterprise &amp; National-Scale Engineering Plan</span>
+      <span>Progress persists locally in browser localStorage</span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+      var STORE_KEY = 'ysbase_national_plan_v1';
+      var phaseBoxes = Array.prototype.slice.call(document.querySelectorAll('input[type="checkbox"][data-role="phase"]'));
+      var taskBoxes = Array.prototype.slice.call(document.querySelectorAll('input[type="checkbox"][data-parent]'));
+      var allBoxes = phaseBoxes.concat(taskBoxes);
+      var counterEl = document.getElementById('progress-counter');
+      var resetBtn = document.getElementById('reset-btn');
+
+      // Capture HTML checked defaults before restoring localStorage
+      var defaults = {};
+      allBoxes.forEach(function (cb) { defaults[cb.id] = cb.checked; });
+
+      function loadState() {
+        try {
+          var raw = localStorage.getItem(STORE_KEY);
+          return raw ? JSON.parse(raw) : {};
+        } catch (e) {
+          return {};
+        }
+      }
+
+      function saveState(state) {
+        try {
+          localStorage.setItem(STORE_KEY, JSON.stringify(state));
+        } catch (e) {}
+      }
+
+      var state = loadState();
+      taskBoxes.forEach(function (cb) {
+        if (Object.prototype.hasOwnProperty.call(state, cb.id)) {
+          cb.checked = !!state[cb.id];
+        } else {
+          cb.checked = !!defaults[cb.id];
+        }
+      });
+
+      function childrenOf(phaseId) {
+        return taskBoxes.filter(function (cb) {
+          return cb.getAttribute('data-parent') === phaseId;
+        });
+      }
+
+      function syncUI() {
+        var totalTasks = taskBoxes.length;
+        var doneTasks = 0;
+        var donePhases = 0;
+
+        taskBoxes.forEach(function (cb) {
+          var li = cb.closest('li');
+          if (cb.checked) doneTasks += 1;
+          if (li) li.classList.toggle('checked', cb.checked);
+        });
+
+        phaseBoxes.forEach(function (pb) {
+          var kids = childrenOf(pb.id);
+          var checkedCount = kids.filter(function (k) { return k.checked; }).length;
+          if (kids.length > 0 && checkedCount === kids.length) {
+            pb.checked = true;
+            pb.indeterminate = false;
+            donePhases += 1;
+          } else if (checkedCount > 0) {
+            pb.checked = false;
+            pb.indeterminate = true;
+          } else {
+            pb.checked = false;
+            pb.indeterminate = false;
+          }
+          var head = pb.closest('.phase-head');
+          if (head) head.classList.toggle('checked', pb.checked);
+        });
+
+        if (counterEl) {
+          counterEl.textContent = 'Completed: ' + doneTasks + ' / ' + totalTasks + ' tasks (' + donePhases + ' / ' + phaseBoxes.length + ' phases)';
+        }
+      }
+
+      function persistAll() {
+        var out = {};
+        taskBoxes.forEach(function (cb) { out[cb.id] = cb.checked; });
+        saveState(out);
+      }
+
+      taskBoxes.forEach(function (cb) {
+        cb.addEventListener('change', function () {
+          syncUI();
+          persistAll();
+        });
+      });
+
+      phaseBoxes.forEach(function (pb) {
+        pb.addEventListener('change', function () {
+          var kids = childrenOf(pb.id);
+          kids.forEach(function (k) { k.checked = pb.checked; });
+          pb.indeterminate = false;
+          syncUI();
+          persistAll();
+        });
+      });
+
+      if (resetBtn) {
+        resetBtn.addEventListener('click', function () {
+          try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+          allBoxes.forEach(function (cb) {
+            cb.checked = !!defaults[cb.id];
+            cb.indeterminate = false;
+          });
+          syncUI();
+        });
+      }
+
+      syncUI();
+    })();
+  </script>
+</body>
+</html>

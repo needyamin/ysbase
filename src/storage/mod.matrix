@@ -7,6 +7,14 @@ import "storage/segment" as seg_mod;
 import "storage/manifest" as mf_mod;
 import "storage/engine" as eng_mod;
 import "storage/verify" as ver_mod;
+import "storage/doublewrite" as dwb_mod;
+import "storage/buffer_pool" as bp_mod;
+import "storage/toast" as toast_mod;
+import "storage/vacuum" as vac_mod;
+import "storage/columnar_disk" as cseg_mod;
+import "storage/paged_heap" as pheap_mod;
+import "storage/group_commit" as gc_mod;
+import "storage/checkpoint_ctl" as ckpt_ctl_mod;
 
 public fn module_info() {
     return map("module", "storage", "phase", 2, "status", "active");
@@ -50,4 +58,48 @@ public fn storage_engine_open(data_dir: string, mode: int, turbo_flush_ms: int, 
 
 public fn verify_data_dir(data_dir: string) {
     return ver_mod.verify_data_dir(data_dir);
+}
+
+public fn dwb_open(data_dir: string, max_slots: int) {
+    return dwb_mod.dwb_open(data_dir, max_slots);
+}
+
+public fn dwb_recover(data_dir: string, file_registry) {
+    return dwb_mod.dwb_recover(data_dir, file_registry);
+}
+
+public fn page_scrubber_new() {
+    return dwb_mod.page_scrubber_new();
+}
+
+public fn buffer_pool_new(max_frames: int, dwb_opt) {
+    return bp_mod.buffer_pool_new(max_frames, dwb_opt);
+}
+
+public fn toast_store_open(bp, file_id: int) {
+    return toast_mod.toast_store_open(bp, file_id);
+}
+
+public fn free_space_map_new() {
+    return vac_mod.free_space_map_new();
+}
+
+public fn online_vacuum_new() {
+    return vac_mod.online_vacuum_new();
+}
+
+public fn disk_columnar_open(dir: string) {
+    return cseg_mod.disk_columnar_open(dir);
+}
+
+public fn disk_table_open(data_dir: string, pool_frames: int, btree_max_keys: int) {
+    return pheap_mod.disk_table_open(data_dir, pool_frames, btree_max_keys);
+}
+
+public fn adaptive_group_commit_new(max_window_us: int, max_batch_ops: int, max_batch_bytes: int) {
+    return gc_mod.adaptive_group_commit_new(max_window_us, max_batch_ops, max_batch_bytes);
+}
+
+public fn parallel_checkpoint_ctl_new(rate_mbps: int, workers: int) {
+    return ckpt_ctl_mod.parallel_checkpoint_ctl_new(rate_mbps, workers);
 }

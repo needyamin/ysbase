@@ -11,6 +11,8 @@ import "index/vector" as vidx;
 import "sql/vector" as vecmod;
 import "sql/fts" as fts;
 import "storage/columnar" as colmod;
+import "storage/paged_heap" as pheap;
+import "storage/columnar_disk" as cseg;
 import "memtier/cache" as cache;
 import "sql/error" as sqlerr;
 import "sql/types" as sqltypes;
@@ -61,6 +63,10 @@ public class TableStore {
     private let _col_raw: int;
     private let _col_comp: int;
     private let _col_stats;
+    private let _disk_table;
+    private let _disk_col;
+    private let _disk_dir: string;
+    private let _disk_xid: int;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -150,7 +156,7 @@ public class TableStore {
         self._row_expire_ms = [];
         self._free_slots = [];
         self._live_count = 0;
-        self._pk_hash = hidx.hash_index_new(256, 262144);
+        self._pk_hash = hidx.hash_index_new(256, 16777216);
         self._pk_str_map = map();
         self._unique_cols = ucols;
         self._fks = fks;
@@ -174,6 +180,103 @@ public class TableStore {
         self._col_raw = 0;
         self._col_comp = 0;
         self._col_stats = map("rebuilds", 0, "build_ms", 0, "scanned", 0, "pruned", 0, "decoded", 0, "materialized", 0, "rle_cols", 0, "plain_cols", 0);
+        self._disk_table = null;
+        self._disk_col = null;
+        self._disk_dir = "";
+        self._disk_xid = 2;
+    }
+
+    // ---- Disk-first paged storage integration (DiskTable + DiskColumnarStore) ----
+    public fn attach_disk_storage(self, data_dir: string, pool_frames: int) {
+        let dtr = pheap.disk_table_open(data_dir, pool_frames, 0);
+        if dtr.is_err() { return dtr; }
+        self._disk_table = dtr.unwrap();
+        self._disk_dir = data_dir;
+        if self._mode == TMODE_COLUMN {
+            let cdr = cseg.disk_columnar_open(data_dir);
+            if cdr.is_err() { return cdr; }
+            self._disk_col = cdr.unwrap();
+        }
+        return ok(true);
+    }
+
+    public fn disk_insert_row(self, row_vals, now_ms: int) {
+        if self._disk_table == null {
+            return err("disk_storage_not_attached");
+        }
+        let slot = int(self.insert_row(row_vals, now_ms));
+        let pk = slot;
+        if self._pk_col_idx >= 0 and self._pk_is_int {
+            pk = int(row_vals[self._pk_col_idx]);
+        }
+        let xid = self._disk_xid;
+        self._disk_xid = xid + 1;
+        let payload = bytes(json_stringify(row_vals));
+        let dr = self._disk_table.insert(pk, payload, xid);
+        if dr.is_err() { return dr; }
+        if self._disk_col != null {
+            let cr = self._disk_col.append_batch(self._cols, [pk], [row_vals]);
+            if cr.is_err() { return cr; }
+        }
+        return ok(map("slot", slot, "pk", pk, "xid", xid));
+    }
+
+    public fn disk_delete_pk(self, pk: int) {
+        if self._disk_table == null {
+            return err("disk_storage_not_attached");
+        }
+        let xid = self._disk_xid;
+        self._disk_xid = xid + 1;
+        let deleted = self._disk_table.delete(pk, xid);
+        if self._disk_col != null and deleted {
+            let _td = self._disk_col.delete_row_id(pk);
+        }
+        return ok(map("deleted", deleted, "xid", xid));
+    }
+
+    public fn disk_get_pk(self, pk: int, snap_seq: int) {
+        if self._disk_table == null {
+            return err("disk_storage_not_attached");
+        }
+        let gr = self._disk_table.get(pk, 1, snap_seq);
+        if gr.is_err() { return gr; }
+        let raw = gr.unwrap();
+        if raw == null { return ok(null); }
+        return ok(json_parse(raw.to_bytes().utf8()));
+    }
+
+    public fn disk_vacuum(self, vacuum_horizon: int, freeze_horizon: int) {
+        if self._disk_table == null {
+            return err("disk_storage_not_attached");
+        }
+        return ok(self._disk_table.vacuum_batch(0, 256, vacuum_horizon, freeze_horizon));
+    }
+
+    public fn disk_compact_columnar(self) {
+        if self._disk_col == null {
+            return err("disk_columnar_not_attached");
+        }
+        return self._disk_col.compact_l0_to_l1(self._cols);
+    }
+
+    public fn disk_flush_and_close(self) {
+        if self._disk_table != null {
+            let _fl = self._disk_table.flush();
+            self._disk_table.close();
+            self._disk_table = null;
+        }
+        self._disk_col = null;
+    }
+
+    public fn disk_stats(self) {
+        if self._disk_table == null {
+            return null;
+        }
+        let out = map("disk_table", self._disk_table.stats(), "dir", self._disk_dir);
+        if self._disk_col != null {
+            out.set("disk_columnar", self._disk_col.stats());
+        }
+        return out;
     }
 
     // ---- M4-T5: columnar table mode (MODE COLUMN) ----
@@ -429,10 +532,22 @@ public class TableStore {
             self.delete_slot(slot);
             return -1;
         }
-        if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
+        if self._mode == TMODE_CACHE and self._live_count >= self._cache_max_rows and slot < self._cache_max_rows {
             self._lru.touch(slot);
         }
         return slot;
+    }
+
+    // Zero-allocation PK lookup returning the row array directly (or null).
+    public fn pk_lookup_row_fast(self, pk_int: int, now_ms: int) {
+        if not self._pk_is_int { return null; }
+        let slot = self._pk_hash.get(pk_int);
+        if slot < 0 or self._row_alive[slot] == 0 { return null; }
+        let exp = self._row_expire_ms[slot];
+        if exp > 0 and exp <= now_ms {
+            return null;
+        }
+        return self._rows[slot];
     }
 
     public fn pk_lookup_any_slot(self, pk_val, now_ms: int) -> int {
@@ -568,7 +683,7 @@ public class TableStore {
         self._cols[ci].set("oid", new_oid);
         if ci == self._pk_col_idx {
             self._pk_is_int = sqltypes.is_int_oid(new_oid);
-            self._pk_hash = hidx.hash_index_new(256, 262144);
+            self._pk_hash = hidx.hash_index_new(256, 16777216);
             self._pk_str_map = map();
             let s2 = 0;
             while s2 < len(self._rows) {
@@ -1202,6 +1317,201 @@ public class TableStore {
         if self._mode == TMODE_COLUMN { self._col_dirty = true; }
         if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
             self._lru.touch(slot);
+        }
+    }
+
+    // Batched bulk insert with atomic PK validation/rollback on duplicate key.
+    // Returns ok(list<int> slots) or err(sql_err).
+    public fn insert_rows_bulk(self, rows, now_ms: int) {
+        let nr = len(rows);
+        if nr == 0 { return ok([]); }
+        let pk_ci = self._pk_col_idx;
+        let pk_int = self._pk_is_int;
+        let has_pk = pk_ci >= 0;
+        let ttl = self._ttl_ms;
+        let is_cache = (self._mode == TMODE_CACHE);
+        let is_col = (self._mode == TMODE_COLUMN);
+        let has_idx = len(self._indexes) > 0;
+        let cmax = self._cache_max_rows;
+        let exp_val = 0;
+        if ttl > 0 { exp_val = now_ms + ttl; }
+
+        if has_pk and pk_int {
+            self._pk_hash.ensure_capacity(self._live_count + nr);
+        }
+        // Hoisted append-only fast path: no free slots, no TTL, no secondary indexes.
+        if has_pk and pk_int and len(self._free_slots) == 0 and ttl == 0 and not has_idx and (not is_cache or self._live_count >= cmax) {
+            let start_slot = len(self._rows);
+            let pkh = self._pk_hash;
+            let r_arr = self._rows;
+            let a_arr = self._row_alive;
+            let e_arr = self._row_expire_ms;
+            let fslots: list<int> = [];
+            let fi = 0;
+            while fi < nr {
+                let frow = rows[fi];
+                let fpkv = frow[pk_ci];
+                if fpkv == null {
+                    self._live_count = self._live_count + fi;
+                    self.delete_slots_bulk(fslots);
+                    return err(sqlerr.sql_err(sqlerr.ERR_NOT_NULL, "null value in primary key column violates not-null constraint"));
+                }
+                let fpk = int(fpkv);
+                let fslot = start_slot + fi;
+                let fpr = pkh.put_unique_raw(fpk, fslot);
+                if fpr == -2 {
+                    self._live_count = self._live_count + fi;
+                    self.delete_slots_bulk(fslots);
+                    return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates primary key constraint"));
+                }
+                if fpr == -1 {
+                    self._live_count = self._live_count + fi;
+                    self.delete_slots_bulk(fslots);
+                    return err(sqlerr.sql_err(sqlerr.ERR_OOM, "primary key index capacity exceeded"));
+                }
+                r_arr.push(frow);
+                a_arr.push(1);
+                e_arr.push(0);
+                fslots.push(fslot);
+                fi = fi + 1;
+            }
+            self._live_count = self._live_count + nr;
+            if is_col { self._col_dirty = true; }
+            return ok(fslots);
+        }
+        let inserted_slots: list<int> = [];
+        let i = 0;
+        while i < nr {
+            let row = rows[i];
+            let pk_k = 0;
+            let pk_s = "";
+            if has_pk {
+                let pkv = row[pk_ci];
+                if pkv == null {
+                    self.delete_slots_bulk(inserted_slots);
+                    return err(sqlerr.sql_err(sqlerr.ERR_NOT_NULL, "null value in primary key column violates not-null constraint"));
+                }
+                if pk_int {
+                    pk_k = int(pkv);
+                    // Allocate slot optimistically and use single-probe unique insert.
+                    let cand_slot = len(self._rows);
+                    let reuse = false;
+                    if len(self._free_slots) > 0 {
+                        cand_slot = self._free_slots.pop();
+                        reuse = true;
+                    }
+                    let pr = self._pk_hash.put_unique_raw(pk_k, cand_slot);
+                    if pr == -2 {
+                        // Duplicate key: check if existing row is expired.
+                        let ex = self._pk_hash.get(pk_k);
+                        if reuse { self._free_slots.push(cand_slot); }
+                        if ex >= 0 and self._row_alive[ex] == 1 {
+                            let eexp = self._row_expire_ms[ex];
+                            if eexp > 0 and eexp <= now_ms {
+                                self.delete_slot(ex);
+                                if len(self._free_slots) > 0 {
+                                    cand_slot = self._free_slots.pop();
+                                    reuse = true;
+                                } else {
+                                    cand_slot = len(self._rows);
+                                    reuse = false;
+                                }
+                                let _pr2 = self._pk_hash.put_unique_raw(pk_k, cand_slot);
+                            } else {
+                                self.delete_slots_bulk(inserted_slots);
+                                return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates primary key constraint"));
+                            }
+                        }
+                    } else if pr == -1 {
+                        if reuse { self._free_slots.push(cand_slot); }
+                        self.delete_slots_bulk(inserted_slots);
+                        return err(sqlerr.sql_err(sqlerr.ERR_OOM, "primary key index capacity exceeded"));
+                    }
+                    if reuse {
+                        self._rows[cand_slot] = row;
+                        self._row_alive[cand_slot] = 1;
+                        self._row_expire_ms[cand_slot] = exp_val;
+                    } else {
+                        self._rows.push(row);
+                        self._row_alive.push(1);
+                        self._row_expire_ms.push(exp_val);
+                    }
+                    if ttl > 0 and cand_slot < cmax {
+                        self._ttl_wheel.schedule(cand_slot, exp_val, now_ms);
+                    }
+                    if has_idx {
+                        self._index_insert_row(cand_slot, row);
+                    }
+                    if is_cache and self._live_count >= cmax and cand_slot < cmax {
+                        self._lru.touch(cand_slot);
+                    }
+                    inserted_slots.push(cand_slot);
+                    self._live_count = self._live_count + 1;
+                    i = i + 1;
+                    continue;
+                } else {
+                    pk_s = string(pkv);
+                    if self._pk_str_map.has(pk_s) {
+                        let ex2 = self._pk_str_map[pk_s];
+                        if self._row_alive[ex2] == 1 {
+                            let eexp2 = self._row_expire_ms[ex2];
+                            if eexp2 > 0 and eexp2 <= now_ms {
+                                self.delete_slot(ex2);
+                            } else {
+                                self.delete_slots_bulk(inserted_slots);
+                                return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates primary key constraint"));
+                            }
+                        }
+                    }
+                }
+            }
+            let slot = -1;
+            if len(self._free_slots) > 0 {
+                slot = self._free_slots.pop();
+                self._rows[slot] = row;
+                self._row_alive[slot] = 1;
+                self._row_expire_ms[slot] = exp_val;
+            } else {
+                slot = len(self._rows);
+                self._rows.push(row);
+                self._row_alive.push(1);
+                self._row_expire_ms.push(exp_val);
+            }
+            if has_pk {
+                if pk_int {
+                    let pr = self._pk_hash.put_raw(pk_k, slot);
+                    if pr == -1 {
+                        self._row_alive[slot] = 0;
+                        self._free_slots.push(slot);
+                        self.delete_slots_bulk(inserted_slots);
+                        return err(sqlerr.sql_err(sqlerr.ERR_OOM, "primary key index capacity exceeded"));
+                    }
+                } else {
+                    self._pk_str_map.set(pk_s, slot);
+                }
+            }
+            if ttl > 0 and slot < cmax {
+                self._ttl_wheel.schedule(slot, exp_val, now_ms);
+            }
+            if has_idx {
+                self._index_insert_row(slot, row);
+            }
+            if is_cache and slot < cmax {
+                self._lru.touch(slot);
+            }
+            inserted_slots.push(slot);
+            self._live_count = self._live_count + 1;
+            i = i + 1;
+        }
+        if is_col { self._col_dirty = true; }
+        return ok(inserted_slots);
+    }
+
+    public fn delete_slots_bulk(self, slots) {
+        let i = len(slots) - 1;
+        while i >= 0 {
+            self.delete_slot(slots[i]);
+            i = i - 1;
         }
     }
 

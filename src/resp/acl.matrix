@@ -81,6 +81,12 @@ public class RespAcl {
         return self._ro_set.contains(name);
     }
 
+    // Fast check: true when `user` has unrestricted full access (no RO filter).
+    public fn is_unrestricted(self, user: string) -> bool {
+        if not self._users.has(user) { return false; }
+        return not self._users[user]["ro"];
+    }
+
     public fn user_exists(self, name: string) -> bool {
         return self._users.has(name);
     }

@@ -15,16 +15,19 @@ import "plan/planner" as planner_mod;
 import "exec/budget" as budget_mod;
 import "exec/executor" as exec_mod;
 import "fastpath/compiler" as fp;
+import "exec/copy_bulk" as copy_bulk_mod;
 import "wire/protocol" as proto;
 import "auth/tls" as tls_mod;
 import "auth/scram" as scram_mod;
 import "ops/admission" as adm_mod;
+import "ops/tx_pool" as tx_pool_mod;
 import "ops/metrics" as metrics_mod;
 import "storage/sql_wal" as sqlwal_mod;
 
-// M2-T1: maximum frontend messages processed in one multiplexer turn before
+// Phase 2: maximum frontend messages processed in one multiplexer turn before
 // the connection yields back to the worker (bounded turn quantum).
-public let PG_TURN_QUANTUM = 32;
+public let PG_TURN_QUANTUM = 64;
+public let PG_HANDSHAKE_WORKERS = 16;
 
 fn srv_split_sql_stmts(sql_text: string) {
     let out = [];
@@ -996,7 +999,8 @@ fn srv_copy_rollback(catalog, session, now_ms: int) {
         let u = ul[i];
         let t = catalog.get_table(u["table"]);
         if t != null {
-            if u["kind"] == "insert" { t.delete_slot(u["slot"]); }
+            if u["kind"] == "bulk_insert" { t.delete_slots_bulk(u["slots"]); }
+            else if u["kind"] == "insert" { t.delete_slot(u["slot"]); }
             else if u["kind"] == "update" { t.update_slot(u["slot"], u["old_row"], now_ms); }
             else if u["kind"] == "delete" { let _s = t.insert_row(u["old_row"], now_ms); }
         }
@@ -1006,10 +1010,10 @@ fn srv_copy_rollback(catalog, session, now_ms: int) {
 }
 
 // COPY IN is atomic: when not already inside an explicit transaction the rows
-// are applied under an implicit transaction, so a mid-stream failure (bad row,
-// constraint violation, client CopyFail or I/O error) rolls back every row of
-// the COPY before the ErrorResponse is sent. Stray CopyData/CopyDone/CopyFail
-// messages that arrive afterwards are dropped by the main message loop.
+// are applied under an implicit transaction, so a mid-stream failure rolls back
+// every row of the COPY before ErrorResponse is sent. Tables without triggers,
+// FKs, CHECKs, generated columns, RLS, partitions, or secondary unique indexes
+// use the zero-AST IoBuf bulk ingest path (one write lock per CopyData frame).
 fn srv_handle_copy_in(ws, dlock, stmt, catalog, planner, session, budget) {
     let tbl = catalog.get_table(stmt["table"]);
     if tbl == null {
@@ -1026,6 +1030,16 @@ fn srv_handle_copy_in(ws, dlock, stmt, catalog, planner, session, budget) {
     let gfl = ws.flush();
     if gfl.is_err() { return gfl; }
 
+    let use_bulk = copy_bulk_mod.copy_can_fastpath(tbl, catalog);
+    let bulk_plan = null;
+    let bulk_carry = null;
+    if use_bulk {
+        let bpr = copy_bulk_mod.copy_prepare_plan(tbl, cols);
+        if bpr.is_err() { return bpr; }
+        bulk_plan = bpr.unwrap();
+        bulk_carry = copy_bulk_mod.copy_carry_new();
+    }
+
     let own_tx = not session.in_tx();
     if own_tx {
         session.set_in_tx(true);
@@ -1033,7 +1047,7 @@ fn srv_handle_copy_in(ws, dlock, stmt, catalog, planner, session, budget) {
     }
     let copied = 0;
     while true {
-        let mr = ws.read_msg();
+        let mr = ws.read_msg_view();
         if mr.is_err() {
             if own_tx {
                 dlock.write_lock();
@@ -1058,40 +1072,85 @@ fn srv_handle_copy_in(ws, dlock, stmt, catalog, planner, session, budget) {
             return err(sqlerr.sql_err(sqlerr.ERR_CANCELED, "COPY canceled by client"));
         }
         if tag == 100 { // 'd' CopyData (TSV lines)
-            let chunk = msg[2].slice(0, msg[1]).to_bytes().utf8();
-            let lines = chunk.split("\n");
-            let li = 0;
-            while li < len(lines) {
-                let ln = lines[li].trim();
-                if ln != "" and ln != "\\." {
-                    let fields = ln.split("\t");
-                    let val_exprs = [];
-                    let fi = 0;
-                    while fi < len(fields) {
-                        if fields[fi] == "\\N" {
-                            val_exprs.push(map("node", "lit", "val", null));
-                        } else {
-                            val_exprs.push(map("node", "lit", "val", fields[fi]));
-                        }
-                        fi = fi + 1;
-                    }
-                    let ins = map("stmt", "insert", "table", stmt["table"], "cols", cols, "rows", [val_exprs], "on_conflict", null, "returning", []);
-                    dlock.write_lock();
-                    let ir = exec_mod.execute_stmt(ins, [], catalog, planner, session, budget);
-                    if ir.is_err() {
-                        if own_tx {
-                            srv_copy_rollback(catalog, session, platform.mono_ms());
-                            session.set_in_tx(false);
-                        }
-                        dlock.write_unlock();
-                        return ir;
+            if use_bulk {
+                let now_ms = platform.mono_ms();
+                dlock.write_lock();
+                let ir = copy_bulk_mod.copy_ingest_iobuf_chunk(msg[3], msg[1], msg[2], bulk_carry, bulk_plan, tbl, now_ms);
+                if ir.is_err() {
+                    if own_tx {
+                        srv_copy_rollback(catalog, session, now_ms);
+                        session.set_in_tx(false);
                     }
                     dlock.write_unlock();
-                    copied = copied + 1;
+                    return ir;
                 }
-                li = li + 1;
+                let im = ir.unwrap();
+                let slots = im["slots"];
+                if len(slots) > 0 {
+                    if own_tx {
+                        session.push_undo(map("kind", "bulk_insert", "table", stmt["table"], "slots", slots));
+                    }
+                    copied = copied + int(im["rows"]);
+                }
+                dlock.write_unlock();
+            } else {
+                let chunk = msg[3].slice(msg[1], msg[2]).to_bytes().utf8();
+                let lines = chunk.split("\n");
+                let li = 0;
+                while li < len(lines) {
+                    let ln = lines[li].trim();
+                    if ln != "" and ln != "\\." {
+                        let fields = ln.split("\t");
+                        let val_exprs = [];
+                        let fi = 0;
+                        while fi < len(fields) {
+                            if fields[fi] == "\\N" {
+                                val_exprs.push(map("node", "lit", "val", null));
+                            } else {
+                                val_exprs.push(map("node", "lit", "val", fields[fi]));
+                            }
+                            fi = fi + 1;
+                        }
+                        let ins = map("stmt", "insert", "table", stmt["table"], "cols", cols, "rows", [val_exprs], "on_conflict", null, "returning", []);
+                        dlock.write_lock();
+                        let ir2 = exec_mod.execute_stmt(ins, [], catalog, planner, session, budget);
+                        if ir2.is_err() {
+                            if own_tx {
+                                srv_copy_rollback(catalog, session, platform.mono_ms());
+                                session.set_in_tx(false);
+                            }
+                            dlock.write_unlock();
+                            return ir2;
+                        }
+                        dlock.write_unlock();
+                        copied = copied + 1;
+                    }
+                    li = li + 1;
+                }
             }
         }
+    }
+    if use_bulk {
+        let now_f = platform.mono_ms();
+        dlock.write_lock();
+        let fr = copy_bulk_mod.copy_flush_carry(bulk_carry, bulk_plan, tbl, now_f);
+        if fr.is_err() {
+            if own_tx {
+                srv_copy_rollback(catalog, session, now_f);
+                session.set_in_tx(false);
+            }
+            dlock.write_unlock();
+            return fr;
+        }
+        let fm = fr.unwrap();
+        let fslots = fm["slots"];
+        if len(fslots) > 0 {
+            if own_tx {
+                session.push_undo(map("kind", "bulk_insert", "table", stmt["table"], "slots", fslots));
+            }
+            copied = copied + int(fm["rows"]);
+        }
+        dlock.write_unlock();
     }
     if own_tx {
         session.set_in_tx(false);
@@ -1141,14 +1200,21 @@ fn srv_handle_copy_out(ws, dlock, stmt, catalog, planner, session, budget) {
     if hr.is_err() { return hr; }
     let hfl = ws.flush();
     if hfl.is_err() { return hfl; }
-    let chunk_cap = 32768;
+    let chunk_cap = 65536;
     let cb = platform.alloc_iobuf(chunk_cap);
     let clen = 0;
     let total_rows = 0;
+    let nsel = len(sel_idx);
+    let sel_oids: list<int> = [];
+    let oi0 = 0;
+    while oi0 < nsel {
+        sel_oids.push(int(rcols[oi0]["oid"]));
+        oi0 = oi0 + 1;
+    }
     dlock.read_lock();
     let cur = exec_mod.copy_out_cursor_new(tbl, catalog, planner, session, budget);
     while true {
-        let br = cur.next_batch(256);
+        let br = cur.next_batch(512);
         if br.is_err() {
             dlock.read_unlock();
             return br;
@@ -1157,34 +1223,50 @@ fn srv_handle_copy_out(ws, dlock, stmt, catalog, planner, session, budget) {
         if len(brows) == 0 { break; }
         let ri = 0;
         while ri < len(brows) {
-            let parts = [];
+            let row = brows[ri];
+            if clen + 512 > chunk_cap and clen > 0 {
+                let fr1 = ws.send_msg(100, cb, clen);
+                if fr1.is_err() { dlock.read_unlock(); return fr1; }
+                clen = 0;
+            }
             let ci = 0;
-            while ci < len(sel_idx) {
-                let v = brows[ri][sel_idx[ci]];
-                if v == null { parts.push("\\N"); }
-                else { parts.push(sqltypes.format_wire_text(v, rcols[ci]["oid"])); }
+            while ci < nsel {
+                if ci > 0 {
+                    cb.set(clen, 9); // '\t'
+                    clen = clen + 1;
+                }
+                let v = row[sel_idx[ci]];
+                if v == null {
+                    cb.set(clen, 92); // '\\'
+                    cb.set(clen + 1, 78); // 'N'
+                    clen = clen + 2;
+                } else {
+                    let oid = sel_oids[ci];
+                    if oid == 20 or oid == 23 or oid == 21 {
+                        clen = proto.wr_write_i64_ascii(cb, clen, int(v));
+                    } else {
+                        let fb = bytes(sqltypes.format_wire_text(v, oid));
+                        let flen = len(fb);
+                        if clen + flen + 8 > chunk_cap {
+                            if clen > 0 {
+                                let fr0 = ws.send_msg(100, cb, clen);
+                                if fr0.is_err() { dlock.read_unlock(); return fr0; }
+                                clen = 0;
+                            }
+                            if flen + 8 > chunk_cap {
+                                let dr0 = ws.send_copy_data(fb);
+                                if dr0.is_err() { dlock.read_unlock(); return dr0; }
+                                ci = ci + 1;
+                                continue;
+                            }
+                        }
+                        if flen > 0 { cb.copy_from(fb, 0, clen, flen); clen = clen + flen; }
+                    }
+                }
                 ci = ci + 1;
             }
-            let line = parts.join("\t") + "\n";
-            let lb = bytes(line);
-            let ln = len(lb);
-            if ln > chunk_cap {
-                if clen > 0 {
-                    let fr0 = ws.send_msg(100, cb, clen);
-                    if fr0.is_err() { dlock.read_unlock(); return fr0; }
-                    clen = 0;
-                }
-                let dr0 = ws.send_copy_data(lb);
-                if dr0.is_err() { dlock.read_unlock(); return dr0; }
-            } else {
-                if clen + ln > chunk_cap {
-                    let fr1 = ws.send_msg(100, cb, clen);
-                    if fr1.is_err() { dlock.read_unlock(); return fr1; }
-                    clen = 0;
-                }
-                cb.copy_from(lb, 0, clen, ln);
-                clen = clen + ln;
-            }
+            cb.set(clen, 10); // '\n'
+            clen = clen + 1;
             ri = ri + 1;
         }
         total_rows = total_rows + len(brows);
@@ -1218,6 +1300,9 @@ public class PgServer {
     private let _data_dir: string;
     private let _data_lock;
     private let _mux;
+    private let _tx_pool;
+    private let _default_binary: bool;
+    private let _wal_group_window_us: int;
 
     fn new() {
         self._catalog = cat.catalog_new();
@@ -1246,7 +1331,7 @@ public class PgServer {
         self._tls_policy = tls_mod.tls_policy_new(false, true, "", "", "tls1.3");
         self._auth_scram = false;
         self._req_seq = atomic_int(1);
-        self._admission = adm_mod.admission_controller_new(512, 256, 0, 0);
+        self._admission = adm_mod.admission_controller_new(16384, 4096, 0, 0);
         self._slow_log = metrics_mod.slow_query_log_new(100, 256);
         self._watermarks = metrics_mod.watermark_monitor_new(1073741824, 268435456, 268435456);
         self._sql_wal = null;
@@ -1254,6 +1339,20 @@ public class PgServer {
         // M2: shared-catalog concurrency guard — readers shared, writers exclusive.
         self._data_lock = rwlock(0);
         self._mux = null;
+        self._tx_pool = tx_pool_mod.tx_pool_new(64, 64, 4096);
+        self._default_binary = true;
+        self._wal_group_window_us = 1000;
+    }
+
+    public fn set_tx_pool(self, tp) { self._tx_pool = tp; }
+    public fn tx_pool(self) { return self._tx_pool; }
+    public fn set_default_binary(self, enabled: bool) { self._default_binary = enabled; }
+    public fn default_binary(self) -> bool { return self._default_binary; }
+    public fn set_wal_group_window_us(self, us: int) {
+        self._wal_group_window_us = us;
+        if self._sql_wal != null {
+            self._sql_wal.set_group_commit(us, 64, 262144);
+        }
     }
 
     public fn attach_data_dir(self, data_dir: string) {
@@ -1284,6 +1383,7 @@ public class PgServer {
         self._telemetry["wal_bytes"].store(wst["bytes"]);
         self._telemetry["checkpoint_lsn"].store(wst["last_lsn"]);
         self._sql_wal = wal_obj;
+        self._sql_wal.set_group_commit(self._wal_group_window_us, 64, 262144);
         self._data_dir = data_dir;
         return ok(ok_cnt);
     }
@@ -1400,11 +1500,7 @@ public class PgServer {
     fn _unregister_session(self, pid: int) {
         let pk = string(pid);
         let sm = self._sessions_mu.lock();
-        let rebuilt = map();
-        for k in sm.keys() {
-            if k != pk { rebuilt.set(k, sm[k]); }
-        }
-        self._sessions_mu.set(rebuilt);
+        if sm.has(pk) { sm.remove(pk); }
         self._sessions_mu.unlock();
     }
 
@@ -1631,7 +1727,9 @@ public class PgServer {
             "last_state", 0,
             "pid", pid,
             "user", startup_user,
-            "conn", conn
+            "conn", conn,
+            "last_sname", "",
+            "last_sm", null
         );
         let turn = fn() -> string {
             return self._pg_turn(st);
@@ -1657,6 +1755,19 @@ public class PgServer {
         }
         // Fallback when no multiplexer is attached: dedicated-thread blocking loop.
         while self._running.load() == 1 {
+            if ws.buffered_in() == 0 {
+                if ws.pending_out() > 0 {
+                    let _flp = ws.flush();
+                }
+                let fb0 = ws.fill_once_known_readable();
+                if fb0 < 0 { break; }
+            }
+            if ws.buffered_in() >= 34 and self._try_fused_fastpath(st) {
+                if ws.buffered_in() == 0 and ws.pending_out() > 0 {
+                    let _flf = ws.flush();
+                }
+                continue;
+            }
             let mr = ws.read_msg();
             if mr.is_err() {
                 let pe = sqlerr.parse_sql_err(string(mr.unwrap_err()));
@@ -1672,15 +1783,139 @@ public class PgServer {
         closer();
     }
 
-    // M2-T1: one non-blocking multiplexer turn for an established connection.
-    // Processes up to PG_TURN_QUANTUM buffered frontend messages so a pipelined
-    // Bind+Execute+Sync round trip completes in a single turn. Returns "idle"
-    // (parked in the worker poller), "busy" (more frames are already buffered
-    // or held by the TLS stack) or "closed" (cleanup runs in the worker).
+    // Zero-allocation fused Bind('B') + Execute('E') + Sync('S') FastPath for
+    // prepared integer-PK SELECT statements. Encodes BindComplete + DataRow
+    // (text or binary format directly into _wbuf) + CommandComplete + ReadyForQuery.
+    fn _try_fused_fastpath(self, st) -> bool {
+        if st["sync_skip"] == true { return false; }
+        let session = st["session"];
+        if session.in_tx() { return false; }
+        let ws = st["ws"];
+        let fb = ws.try_fused_bes();
+        if fb == null { return false; }
+        let s_start = int(fb[0]);
+        let s_end = int(fb[1]);
+        let poff = int(fb[2]);
+        let plen = int(fb[3]);
+        let pfmt = int(fb[4]);
+        let rfmt = int(fb[5]);
+        let consumed = int(fb[6]);
+        let rb = ws.rbuf();
+
+        // Fast statement lookup using cached last prepared statement name.
+        let sname_len = s_end - s_start;
+        let sm = st["last_sm"];
+        let sname = st["last_sname"];
+        let matched_cache = false;
+        if sm != null and len(sname) == sname_len {
+            let sb = bytes(sname);
+            let mi = 0;
+            matched_cache = true;
+            while mi < sname_len {
+                if rb.get(s_start + mi) != sb.get(mi) { matched_cache = false; break; }
+                mi = mi + 1;
+            }
+        }
+        if not matched_cache {
+            if sname_len > 0 {
+                sname = rb.slice(s_start, sname_len).to_bytes().utf8();
+            } else {
+                sname = "";
+            }
+            let stmts = st["stmts"];
+            if not stmts.has(sname) { return false; }
+            sm = stmts[sname];
+            st.set("last_sname", sname);
+            st.set("last_sm", sm);
+        }
+        let fplan = sm["fastpath"];
+        if fplan == null { return false; }
+        if int(fplan["op"]) != fp.FP_PK_SELECT { return false; }
+        if not fplan["pk_is_param1"] { return false; }
+        if sm["schema_ver"] != self._catalog.schema_version() { return false; }
+        if fplan["table"].rls_enabled() { return false; }
+
+        // Parse integer PK parameter directly from _rbuf without allocating.
+        let pk_int = 0;
+        if pfmt == 1 {
+            if plen == 8 { pk_int = rb.read_i64_be(poff); }
+            else if plen == 4 { pk_int = rb.read_i32_be(poff); }
+            else if plen == 2 {
+                let v2 = rb.read_u16_be(poff);
+                if v2 >= 32768 { v2 = v2 - 65536; }
+                pk_int = v2;
+            } else {
+                return false;
+            }
+        } else {
+            let pi = proto.wr_parse_i64_iobuf(rb, poff, plen);
+            if pi[0] != 1 { return false; }
+            pk_int = pi[1];
+        }
+
+        let now_ms = 0;
+        if fplan["has_ttl"] == true { now_ms = platform.mono_ms(); }
+        self._data_lock.read_lock();
+        let row = fp.execute_fastpath_select_row(fplan, pk_int, now_ms);
+        self._data_lock.read_unlock();
+
+        let er = null;
+        if fplan["single_col"] == true {
+            er = ws.send_fastpath_select_1_col(row, int(fplan["col0_idx"]), int(fplan["col0_oid"]), rfmt, true, true);
+        } else {
+            er = ws.send_fastpath_select_1(row, fplan["proj_idxs"], fplan["proj_oids"], [rfmt], true, true);
+        }
+        if er.is_err() {
+            if fplan["single_col"] == true {
+                let er2 = ws.send_fastpath_select_1(row, fplan["proj_idxs"], fplan["proj_oids"], [rfmt], true, true);
+                if er2.is_err() { return false; }
+            } else {
+                return false;
+            }
+        }
+        ws.advance_rpos(consumed);
+        let _ta = self._telemetry["fastpath_execs"].fetch_add(1);
+        return true;
+    }
+
+    // Phase 2: one non-blocking multiplexer turn for an established connection.
     fn _pg_turn(self, st) -> string {
         let ws = st["ws"];
+        let tn = st["user"];
+        let slot_held = false;
+        if self._tx_pool != null {
+            let acq = self._tx_pool.try_acquire(tn);
+            if acq == "queued" { return "wait_slot"; }
+            if acq == "shed" {
+                let _e0 = ws.send_error("53300", "too_many_connections: transaction execution pool saturated");
+                let _fl0 = ws.flush();
+                return "closed";
+            }
+            slot_held = true;
+        }
         let n = 0;
+        let out_state = "idle";
         while n < PG_TURN_QUANTUM {
+            if ws.buffered_in() == 0 {
+                if n == 0 {
+                    let fn_r = ws.fill_once_known_readable();
+                    if fn_r < 0 { out_state = "closed"; break; }
+                    if fn_r == 0 { out_state = "idle"; break; }
+                } else {
+                    if ws.pending_out() > 0 { let _fl = ws.flush(); }
+                    out_state = "idle";
+                    break;
+                }
+            }
+            if ws.buffered_in() >= 34 and self._try_fused_fastpath(st) {
+                n = n + 1;
+                if ws.buffered_in() == 0 {
+                    if ws.pending_out() > 0 { let _flf = ws.flush(); }
+                    out_state = "idle";
+                    break;
+                }
+                continue;
+            }
             let mr = ws.try_read_msg();
             if mr.is_err() {
                 let pe = sqlerr.parse_sql_err(string(mr.unwrap_err()));
@@ -1688,17 +1923,21 @@ public class PgServer {
                     let _e = ws.send_error(pe["code"], pe["message"]);
                     let _fl = ws.flush();
                 }
-                return "closed";
+                out_state = "closed";
+                break;
             }
             let msg = mr.unwrap();
             if msg == null {
                 if ws.pending_out() > 0 { let _fl = ws.flush(); }
-                return "idle";
+                out_state = "idle";
+                break;
             }
             let rr = self._serve_msg(st, msg);
-            if rr == "closed" { return "closed"; }
+            if rr == "closed" { out_state = "closed"; break; }
             n = n + 1;
         }
+        if slot_held { self._tx_pool.release(tn); }
+        if out_state == "closed" { return "closed"; }
         if ws.pending_out() > 0 { let _fl = ws.flush(); }
         let pm = ws.probe_more();
         if pm < 0 { return "closed"; }
@@ -2127,7 +2366,7 @@ public class PgServer {
     }
 
     public fn listen(self, bind_addr: string) {
-        let lr = platform.tcp_listen_opts(bind_addr, map("backlog", 256));
+        let lr = platform.tcp_listen_opts(bind_addr, map("backlog", 4096));
         if lr.is_err() { return lr; }
         self._listener = lr.unwrap();
         let ar = platform.tcp_local_addr(self._listener);
@@ -2138,6 +2377,36 @@ public class PgServer {
     }
 
     public fn serve_forever(self) {
+        if self._mux != null {
+            // Bounded handshake worker pool so 10k simultaneous accepts never spawn 10k threads.
+            let hs_q = channel(4096);
+            let wi = 0;
+            while wi < PG_HANDSHAKE_WORKERS {
+                let _wt = spawn fn() {
+                    while self._running.load() == 1 {
+                        let co = hs_q.try_recv();
+                        if co.is_some() {
+                            self._handle_conn(int(co.unwrap()));
+                        } else {
+                            sleep_ms(1);
+                        }
+                    }
+                    return 0;
+                };
+                wi = wi + 1;
+            }
+            while self._running.load() == 1 {
+                let cr = platform.tcp_accept_timeout(self._listener, 100);
+                if cr == null or cr.is_err() { continue; }
+                let conn = cr.unwrap();
+                if conn == null { continue; }
+                if not hs_q.try_send(conn) {
+                    let _e = proto.wr_send_error(conn, "53300", "too_many_connections: handshake queue full");
+                    let _c = platform.tcp_close(conn);
+                }
+            }
+            return ok(true);
+        }
         while self._running.load() == 1 {
             let cr = platform.tcp_accept_timeout(self._listener, 250);
             if cr == null {

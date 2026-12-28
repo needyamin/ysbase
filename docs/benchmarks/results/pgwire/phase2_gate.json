@@ -1,0 +1,88 @@
+{
+  "schema": "ysbase.phase2_gate/1",
+  "generated_at_utc": "2026-12-28T19:18:26Z",
+  "status": "PASS",
+  "tests": [
+    {
+      "name": "phase2_wire_and_wal",
+      "ok": true,
+      "rc": 0,
+      "tail": "PHASE2_WIRE_AND_WAL_TESTS_OK",
+      "stderr": ""
+    },
+    {
+      "name": "mux",
+      "ok": true,
+      "rc": 0,
+      "tail": "MUX_TESTS_OK",
+      "stderr": ""
+    },
+    {
+      "name": "copy_recovery",
+      "ok": true,
+      "rc": 0,
+      "tail": "COPY_RECOVERY_OK",
+      "stderr": ""
+    },
+    {
+      "name": "resp_protocol",
+      "ok": true,
+      "rc": 0,
+      "tail": "RESP_PROTOCOL_OK",
+      "stderr": ""
+    },
+    {
+      "name": "resp_server",
+      "ok": true,
+      "rc": 0,
+      "tail": "RESP_SERVER_OK",
+      "stderr": ""
+    },
+    {
+      "name": "pgwire_db_driver",
+      "ok": true,
+      "rc": 0,
+      "tail": "PGWIRE_SPID3R_DB_DRIVER_OK",
+      "stderr": "warning: pg_connect: sslmode='disable' with a password sends credentials in cleartext; use sslmode=require or provide ca_cert\n"
+    },
+    {
+      "name": "storage_durability",
+      "ok": true,
+      "rc": 0,
+      "tail": "STORAGE_DURABILITY_TESTS_OK",
+      "stderr": ""
+    }
+  ],
+  "conn10k_resp": {
+    "proto": "resp",
+    "target": 10000,
+    "opened": 10000,
+    "open_errs": 0,
+    "q_ok": 1200,
+    "q_err": 0,
+    "elapsed_s": 9.07,
+    "rss_before_mib": 11.84,
+    "rss_peak_mib": 217.92,
+    "ok": true,
+    "details": [
+      "CONN10K_RESULT proto=resp target=5000 opened=5000 open_errs=0 open_ms=6603 q_ok=600 q_err=0 query_ms=282",
+      "CONN10K_RESULT proto=resp target=5000 opened=5000 open_errs=0 open_ms=6630 q_ok=600 q_err=0 query_ms=289"
+    ]
+  },
+  "conn10k_pg": {
+    "proto": "pg",
+    "target": 10000,
+    "opened": 10000,
+    "open_errs": 0,
+    "q_ok": 1200,
+    "q_err": 0,
+    "elapsed_s": 9.06,
+    "rss_before_mib": 11.85,
+    "rss_peak_mib": 356.11,
+    "ok": true,
+    "details": [
+      "CONN10K_RESULT proto=pg target=5000 opened=5000 open_errs=0 open_ms=6904 q_ok=600 q_err=0 query_ms=327",
+      "CONN10K_RESULT proto=pg target=5000 opened=5000 open_errs=0 open_ms=6896 q_ok=600 q_err=0 query_ms=318"
+    ]
+  }
+}

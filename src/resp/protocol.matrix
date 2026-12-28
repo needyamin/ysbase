@@ -11,11 +11,95 @@
 
 import "platform/mod" as platform;
 
-public let RESP_RBUF_CAP = 65536;
-public let RESP_WBUF_CAP = 65536;
+public let RESP_RBUF_INIT_CAP = 4096;
+public let RESP_WBUF_INIT_CAP = 4096;
+public let RESP_RBUF_CAP = 131072;
+public let RESP_WBUF_CAP = 131072;
 public let RESP_MAX_BULK = 8388608;      // 8 MiB single bulk string cap
 public let RESP_MAX_MULTIBULK = 1048576; // max elements in one command
 public let RESP_MAX_INLINE = 65536;      // max inline command line
+
+// Hot command opcodes recognized directly from ASCII bytes in RespConn.
+public let RP_FAST_NONE = 0;
+public let RP_FAST_GET = 1;
+public let RP_FAST_SET = 2;
+public let RP_FAST_PING = 3;
+public let RP_FAST_DEL = 4;
+public let RP_FAST_EXISTS = 5;
+
+// Writes non-negative decimal int directly into IoBuf at `off`. Returns new offset.
+public fn rp_write_uint_ascii(buf, off: int, val: int) -> int {
+    let p = off;
+    let v = val;
+    if v == 0 {
+        buf.set(p, 48);
+        return p + 1;
+    }
+    let start = p;
+    while v > 0 {
+        let q = v / 10;
+        let d = v - q * 10;
+        buf.set(p, 48 + d);
+        p = p + 1;
+        v = q;
+    }
+    let lo = start;
+    let hi = p - 1;
+    while lo < hi {
+        let t = buf.get(lo);
+        buf.set(lo, buf.get(hi));
+        buf.set(hi, t);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+    return p;
+}
+
+// Parses non-negative decimal int in IoBuf [start, end) without allocating.
+fn rp_parse_uint_buf(buf, start: int, end: int) -> int {
+    if end <= start { return -1; }
+    let v = 0;
+    let i = start;
+    while i < end {
+        let c = buf.get(i);
+        if c < 48 or c > 57 { return -1; }
+        v = v * 10 + (c - 48);
+        if v > RESP_MAX_BULK { return -1; }
+        i = i + 1;
+    }
+    return v;
+}
+
+// Case-insensitive ASCII hot command classifier straight over IoBuf bytes.
+fn rp_classify_cmd_buf(buf, off: int, clen: int, argc: int) -> int {
+    if clen == 3 and argc == 2 {
+        let c0 = buf.get(off) | 32;
+        let c1 = buf.get(off + 1) | 32;
+        let c2 = buf.get(off + 2) | 32;
+        if c0 == 103 and c1 == 101 and c2 == 116 { return RP_FAST_GET; } // GET
+        if c0 == 100 and c1 == 101 and c2 == 108 { return RP_FAST_DEL; } // DEL
+    } else if clen == 3 and argc == 3 {
+        let c0 = buf.get(off) | 32;
+        let c1 = buf.get(off + 1) | 32;
+        let c2 = buf.get(off + 2) | 32;
+        if c0 == 115 and c1 == 101 and c2 == 116 { return RP_FAST_SET; } // SET
+    } else if clen == 4 and argc == 1 {
+        let c0 = buf.get(off) | 32;
+        let c1 = buf.get(off + 1) | 32;
+        let c2 = buf.get(off + 2) | 32;
+        let c3 = buf.get(off + 3) | 32;
+        if c0 == 112 and c1 == 105 and c2 == 110 and c3 == 103 { return RP_FAST_PING; } // PING
+    } else if clen == 6 and argc == 2 {
+        let c0 = buf.get(off) | 32;
+        let c1 = buf.get(off + 1) | 32;
+        let c2 = buf.get(off + 2) | 32;
+        let c3 = buf.get(off + 3) | 32;
+        let c4 = buf.get(off + 4) | 32;
+        let c5 = buf.get(off + 5) | 32;
+        if c0 == 101 and c1 == 120 and c2 == 105 and c3 == 115 and c4 == 116 and c5 == 115 { return RP_FAST_EXISTS; } // EXISTS
+    }
+    return RP_FAST_NONE;
+}
 
 // ---------------------------------------------------------------- low-level IO
 
@@ -259,12 +343,12 @@ public class RespConn {
 
     fn new(conn: int) {
         self._conn = conn;
-        self._rcap = RESP_RBUF_CAP;
-        self._rbuf = platform.alloc_iobuf(RESP_RBUF_CAP);
+        self._rcap = RESP_RBUF_INIT_CAP;
+        self._rbuf = platform.alloc_iobuf(self._rcap);
         self._rpos = 0;
         self._rlen = 0;
-        self._wcap = RESP_WBUF_CAP;
-        self._wbuf = platform.alloc_iobuf(RESP_WBUF_CAP);
+        self._wcap = RESP_WBUF_INIT_CAP;
+        self._wbuf = platform.alloc_iobuf(self._wcap);
         self._wlen = 0;
         self._proto = 2;
         self._wmu = mutex(0);
@@ -274,6 +358,33 @@ public class RespConn {
         self._is_tls = false;
         self._tls_maybe = false;
         self._restore_timeout = 0;
+    }
+
+    fn _grow_rbuf(self, min_cap: int) {
+        if self._rcap >= RESP_RBUF_CAP or min_cap <= self._rcap { return; }
+        let ncap = self._rcap * 2;
+        while ncap < min_cap and ncap < RESP_RBUF_CAP { ncap = ncap * 2; }
+        if ncap > RESP_RBUF_CAP { ncap = RESP_RBUF_CAP; }
+        if ncap <= self._rcap { return; }
+        let nb = platform.alloc_iobuf(ncap);
+        let rem = self._rlen - self._rpos;
+        if rem > 0 { nb.copy_from(self._rbuf, self._rpos, 0, rem); }
+        self._rbuf = nb;
+        self._rpos = 0;
+        self._rlen = rem;
+        self._rcap = ncap;
+    }
+
+    fn _grow_wbuf(self, min_cap: int) {
+        if self._wcap >= RESP_WBUF_CAP or min_cap <= self._wcap { return; }
+        let ncap = self._wcap * 2;
+        while ncap < min_cap and ncap < RESP_WBUF_CAP { ncap = ncap * 2; }
+        if ncap > RESP_WBUF_CAP { ncap = RESP_WBUF_CAP; }
+        if ncap <= self._wcap { return; }
+        let nb = platform.alloc_iobuf(ncap);
+        if self._wlen > 0 { nb.copy_from(self._wbuf, 0, 0, self._wlen); }
+        self._wbuf = nb;
+        self._wcap = ncap;
     }
 
     public fn set_tls_mode(self, is_tls: bool, restore_timeout_ms: int) {
@@ -376,11 +487,110 @@ public class RespConn {
         return ok(n);
     }
 
+    // Lock-free flush for connections with zero active pub/sub subscriptions.
+    public fn flush_fast(self) {
+        if self._wlen <= 0 { return ok(0); }
+        if self._conn < 0 {
+            self._wlen = 0;
+            return ok(0);
+        }
+        let n = self._wlen;
+        self._wlen = 0;
+        let r = rp_write_all(self._conn, self._wbuf, 0, n);
+        if r.is_err() {
+            self._write_failed = true;
+            return r;
+        }
+        return ok(n);
+    }
+
     fn _reserve(self, need: int) -> bool {
         if self._wlen + need <= self._wcap { return true; }
+        if self._wcap < RESP_WBUF_CAP and need <= RESP_WBUF_CAP {
+            self._grow_wbuf(self._wlen + need);
+            if self._wlen + need <= self._wcap { return true; }
+        }
         let fr = self.flush();
         if fr.is_err() { return false; }
+        if self._wlen + need <= self._wcap { return true; }
+        if self._wcap < RESP_WBUF_CAP and need <= RESP_WBUF_CAP {
+            self._grow_wbuf(need);
+        }
         return self._wlen + need <= self._wcap;
+    }
+
+    // Zero-alloc static reply writers for pipelined hot commands.
+    public fn w_ok_fast(self) {
+        if self._wlen + 5 > self._wcap {
+            if not self._reserve(5) { return; }
+        }
+        let p = self._wlen;
+        let wb = self._wbuf;
+        wb.set(p, 43);     // +
+        wb.set(p + 1, 79); // O
+        wb.set(p + 2, 75); // K
+        wb.set(p + 3, 13); // \r
+        wb.set(p + 4, 10); // \n
+        self._wlen = p + 5;
+    }
+
+    public fn w_pong_fast(self) {
+        if self._wlen + 7 > self._wcap {
+            if not self._reserve(7) { return; }
+        }
+        let p = self._wlen;
+        let wb = self._wbuf;
+        wb.set(p, 43);     // +
+        wb.set(p + 1, 80); // P
+        wb.set(p + 2, 79); // O
+        wb.set(p + 3, 78); // N
+        wb.set(p + 4, 71); // G
+        wb.set(p + 5, 13);
+        wb.set(p + 6, 10);
+        self._wlen = p + 7;
+    }
+
+    public fn w_null_fast(self) {
+        if self._wlen + 5 > self._wcap {
+            if not self._reserve(5) { return; }
+        }
+        let p = self._wlen;
+        let wb = self._wbuf;
+        if self._proto >= 3 {
+            wb.set(p, 95); // _
+            wb.set(p + 1, 13);
+            wb.set(p + 2, 10);
+            self._wlen = p + 3;
+        } else {
+            wb.set(p, 36);     // $
+            wb.set(p + 1, 45); // -
+            wb.set(p + 2, 49); // 1
+            wb.set(p + 3, 13);
+            wb.set(p + 4, 10);
+            self._wlen = p + 5;
+        }
+    }
+
+    public fn w_bulk_fast(self, b) {
+        let n = len(b);
+        if n + 16 > self._wcap {
+            self.w_bulk(b);
+            return;
+        }
+        if self._wlen + n + 16 > self._wcap {
+            if not self._reserve(n + 16) { return; }
+        }
+        let wb = self._wbuf;
+        let p = self._wlen;
+        wb.set(p, 36); // '$'
+        p = rp_write_uint_ascii(wb, p + 1, n);
+        wb.set(p, 13);
+        wb.set(p + 1, 10);
+        p = p + 2;
+        if n > 0 { wb.copy_from(b, 0, p, n); p = p + n; }
+        wb.set(p, 13);
+        wb.set(p + 1, 10);
+        self._wlen = p + 2;
     }
 
     // Write raw bytes straight to the socket (flush pending first, atomic vs pushes).
@@ -845,10 +1055,129 @@ public class RespConn {
             self._compact();
         }
         let space = self._rcap - self._rlen;
-        if space <= 0 { return 0; }
+        if space <= 0 {
+            if self._rcap < RESP_RBUF_CAP {
+                self._grow_rbuf(self._rcap * 2);
+                space = self._rcap - self._rlen;
+            }
+            if space <= 0 { return 0; }
+        }
         let pr = platform.tcp_poll([self._conn], 0);
         if pr.is_err() { return -1; }
         if len(pr.unwrap()["readable"]) == 0 { return 0; }
+        let rr = self._sock_read(self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    // Single-pass pipelined hot-command scanner straight out of _rbuf.
+    // Parses up to `max_cmds` contiguous multibulk GET/SET(3)/PING(1)/DEL(2)/EXISTS(2)
+    // commands in one pass (eliminating double-parsing and per-arg string allocs).
+    // Stops cleanly before any unknown/complex/partial command so the caller can
+    // fall back to try_read_command() / read_command() seamlessly.
+    // Returns list of [opcode, arg1_bytes_or_null, arg2_bytes_or_null].
+    public fn drain_fast_pipeline(self, max_cmds: int) {
+        let out = [];
+        let rb = self._rbuf;
+        let rlen = self._rlen;
+        let count_cmds = 0;
+        while count_cmds < max_cmds and self._rpos < rlen {
+            let p = self._rpos;
+            if rb.get(p) != 42 { break; } // '*'
+            let nl = self._find_crlf(p + 1, rlen);
+            if nl < 0 { break; }
+            let argc = rp_parse_uint_buf(rb, p + 1, nl);
+            if argc < 1 or argc > 3 { break; }
+            p = nl + 2;
+            // arg 0: command name
+            if p >= rlen or rb.get(p) != 36 { break; }
+            let nl0 = self._find_crlf(p + 1, rlen);
+            if nl0 < 0 { break; }
+            let len0 = rp_parse_uint_buf(rb, p + 1, nl0);
+            if len0 < 1 or len0 > 16 { break; }
+            let s0 = nl0 + 2;
+            let e0 = s0 + len0 + 2;
+            if e0 > rlen { break; }
+            let op = rp_classify_cmd_buf(rb, s0, len0, argc);
+            if op == RP_FAST_NONE { break; }
+            p = e0;
+            if op == RP_FAST_PING {
+                out.push([RP_FAST_PING, null, null]);
+                self._rpos = p;
+                count_cmds = count_cmds + 1;
+                continue;
+            }
+            // arg 1: key
+            if p >= rlen or rb.get(p) != 36 { break; }
+            let nl1 = self._find_crlf(p + 1, rlen);
+            if nl1 < 0 { break; }
+            let len1 = rp_parse_uint_buf(rb, p + 1, nl1);
+            if len1 < 0 { break; }
+            let s1 = nl1 + 2;
+            let e1 = s1 + len1 + 2;
+            if e1 > rlen { break; }
+            p = e1;
+            if op == RP_FAST_GET or op == RP_FAST_DEL or op == RP_FAST_EXISTS {
+                let kb = rb.slice(s1, len1).to_bytes();
+                out.push([op, kb, null]);
+                self._rpos = p;
+                count_cmds = count_cmds + 1;
+                continue;
+            }
+            // arg 2: value (SET)
+            if p >= rlen or rb.get(p) != 36 { break; }
+            let nl2 = self._find_crlf(p + 1, rlen);
+            if nl2 < 0 { break; }
+            let len2 = rp_parse_uint_buf(rb, p + 1, nl2);
+            if len2 < 0 { break; }
+            let s2 = nl2 + 2;
+            let e2 = s2 + len2 + 2;
+            if e2 > rlen { break; }
+            let kb2 = rb.slice(s1, len1).to_bytes();
+            let vb2 = rb.slice(s2, len2).to_bytes();
+            out.push([RP_FAST_SET, kb2, vb2]);
+            self._rpos = e2;
+            count_cmds = count_cmds + 1;
+        }
+        return out;
+    }
+
+    // Blocking refill used by dedicated-thread mode (also grows buffer for big pipelines).
+    public fn fill_blocking_once(self) -> int {
+        let rem = self._rlen - self._rpos;
+        if rem == 0 {
+            self._rpos = 0;
+            self._rlen = 0;
+        } else if self._rpos > 0 and rem < self._rcap {
+            self._compact();
+        }
+        if self._rlen >= self._rcap and self._rcap < RESP_RBUF_CAP {
+            self._grow_rbuf(self._rcap * 2);
+        }
+        let space = self._rcap - self._rlen;
+        if space <= 0 { return 0; }
+        let rr = self._sock_read(self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    // Same as fill_once() but skips the redundant tcp_poll when poller fired readable.
+    public fn fill_once_known_readable(self) -> int {
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._rcap {
+            self._compact();
+        }
+        if self._rlen >= self._rcap and self._rcap < RESP_RBUF_CAP {
+            self._grow_rbuf(self._rcap * 2);
+        }
+        let space = self._rcap - self._rlen;
+        if space <= 0 { return 0; }
         let rr = self._sock_read(self._rbuf, self._rlen, space);
         if rr.is_err() { return -1; }
         let n = rr.unwrap();
@@ -868,7 +1197,7 @@ public class RespConn {
             let n = self.fill_once();
             if n < 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
             if self.command_available() { return self.read_command(); }
-            if self._rlen - self._rpos >= self._rcap - 4096 {
+            if self._rlen - self._rpos >= RESP_RBUF_CAP - 4096 {
                 let cmd = self.read_command();
                 if self._is_tls {
                     let pr0 = self._probe_extra();

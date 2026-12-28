@@ -1,0 +1,136 @@
+// src/storage/group_commit.matrix
+// Adaptive WAL/AOF group-commit controller (Phase 2, p2-t5).
+//   - Single-writer (C=1) load uses a 0 us linger window (immediate fdatasync).
+//   - Under concurrent writers, widens the linger window dynamically between
+//     50 us and max_window_us so arriving transactions coalesce behind one
+//     pwrite + one fdatasync without hurting tail latency.
+//   - Flushes immediately when pending bytes or ops hit configured thresholds.
+
+import "platform/mod" as platform;
+
+public let GC_DEFAULT_MAX_WINDOW_US = 1000;
+public let GC_DEFAULT_MAX_BATCH_OPS = 64;
+public let GC_DEFAULT_MAX_BATCH_BYTES = 262144;
+
+public class AdaptiveGroupCommit {
+    private let _max_window_us: int;
+    private let _max_batch_ops: int;
+    private let _max_batch_bytes: int;
+    private let _mu;
+
+    fn new(max_window_us: int, max_batch_ops: int, max_batch_bytes: int) {
+        if max_window_us < 0 { max_window_us = 0; }
+        if max_batch_ops < 1 { max_batch_ops = 1; }
+        if max_batch_bytes < 1024 { max_batch_bytes = 1024; }
+        self._max_window_us = max_window_us;
+        self._max_batch_ops = max_batch_ops;
+        self._max_batch_bytes = max_batch_bytes;
+        self._mu = mutex(map(
+            "waiters", 0,
+            "current_window_us", 0,
+            "total_commits", 0,
+            "total_fsyncs", 0,
+            "coalesced_commits", 0,
+            "last_batch_ops", 0,
+            "last_batch_bytes", 0,
+            "last_fsync_us", 0,
+            "ema_batch_ops", 1.0
+        ));
+    }
+
+    public fn enter_waiter(self) -> int {
+        let st = self._mu.lock();
+        let w = int(st["waiters"]) + 1;
+        st.set("waiters", w);
+        let win = self._compute_window(w);
+        st.set("current_window_us", win);
+        self._mu.unlock();
+        return win;
+    }
+
+    public fn leave_waiter(self) {
+        let st = self._mu.lock();
+        let w = int(st["waiters"]) - 1;
+        if w < 0 { w = 0; }
+        st.set("waiters", w);
+        st.set("current_window_us", self._compute_window(w));
+        self._mu.unlock();
+    }
+
+    fn _compute_window(self, waiters: int) -> int {
+        if self._max_window_us <= 0 or waiters <= 1 {
+            return 0;
+        }
+        let target = (waiters - 1) * 100;
+        if target < 50 { target = 50; }
+        if target > self._max_window_us { target = self._max_window_us; }
+        return target;
+    }
+
+    // Leader call: returns how many microseconds to linger before issuing fdatasync.
+    public fn linger_window_us(self, pending_ops: int, pending_bytes: int) -> int {
+        if pending_ops >= self._max_batch_ops or pending_bytes >= self._max_batch_bytes {
+            return 0;
+        }
+        let st = self._mu.lock();
+        let w = int(st["waiters"]);
+        let win = self._compute_window(w);
+        st.set("current_window_us", win);
+        self._mu.unlock();
+        return win;
+    }
+
+    public fn record_flush(self, batch_ops: int, batch_bytes: int, fsync_us: int) {
+        if batch_ops < 1 { batch_ops = 1; }
+        let st = self._mu.lock();
+        st.set("total_commits", int(st["total_commits"]) + batch_ops);
+        st.set("total_fsyncs", int(st["total_fsyncs"]) + 1);
+        if batch_ops > 1 {
+            st.set("coalesced_commits", int(st["coalesced_commits"]) + (batch_ops - 1));
+        }
+        st.set("last_batch_ops", batch_ops);
+        st.set("last_batch_bytes", batch_bytes);
+        st.set("last_fsync_us", fsync_us);
+        let ema = float(st["ema_batch_ops"]) * 0.8 + float(batch_ops) * 0.2;
+        st.set("ema_batch_ops", ema);
+        self._mu.unlock();
+    }
+
+    public fn stats(self) {
+        let st = self._mu.lock();
+        let tc = int(st["total_commits"]);
+        let tf = int(st["total_fsyncs"]);
+        let avg = 0.0;
+        if tf > 0 { avg = float(tc) / float(tf); }
+        let out = map(
+            "max_window_us", self._max_window_us,
+            "current_window_us", int(st["current_window_us"]),
+            "waiters", int(st["waiters"]),
+            "total_commits", tc,
+            "total_fsyncs", tf,
+            "coalesced_commits", int(st["coalesced_commits"]),
+            "avg_batch_size", avg,
+            "last_batch_ops", int(st["last_batch_ops"]),
+            "last_batch_bytes", int(st["last_batch_bytes"]),
+            "last_fsync_us", int(st["last_fsync_us"])
+        );
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn adaptive_group_commit_new(max_window_us: int, max_batch_ops: int, max_batch_bytes: int) {
+    return AdaptiveGroupCommit(max_window_us, max_batch_ops, max_batch_bytes);
+}
+
+// Microsecond-granularity brief spin/yield for adaptive linger windows (<1 ms)
+// avoiding the coarse 1 ms OS sleep_ms(1) floor.
+public fn gc_linger_us(window_us: int) {
+    if window_us <= 0 { return; }
+    let t0 = platform.mono_us();
+    while (platform.mono_us() - t0) < window_us {
+        if window_us >= 2000 {
+            sleep_ms(1);
+        }
+    }
+}

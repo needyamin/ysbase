@@ -5,6 +5,7 @@
 
 import "platform/host" as backend;
 import "platform/sim" as sim;
+import "platform/async_io" as aio;
 
 // ------------------------------------------------------------------ metadata
 
@@ -331,4 +332,88 @@ public fn poller_wait(pid: int, timeout_ms: int, max_events: int) {
 
 public fn poller_close(pid: int) {
     return backend.host_poller_close(pid);
+}
+
+// ------------------------------------------------ page-aligned & batch file IO
+
+public let IO_ALIGN_BYTES = 4096;
+public let IO_OP_READ = 1;
+public let IO_OP_WRITE = 2;
+public let IO_OP_FSYNC = 3;
+
+public fn page_aligned_iobuf(pages: int, page_size: int) {
+    if pages <= 0 {
+        return err("io_invalid_page_count");
+    }
+    if page_size <= 0 or (page_size % IO_ALIGN_BYTES) != 0 {
+        return err("io_unaligned_page_size: must be multiple of 4096");
+    }
+    return ok(alloc_iobuf(pages * page_size));
+}
+
+public fn io_backend_info() {
+    return map(
+        "platform", platform_name(),
+        "direct_io_aligned", true,
+        "align_bytes", IO_ALIGN_BYTES,
+        "async_backend", "host-portable-pread-pwrite",
+        "iouring_native", false
+    );
+}
+
+public fn io_submit_batch(ops) {
+    let completed = 0;
+    let bytes_read = 0;
+    let bytes_written = 0;
+    let i = 0;
+    while i < len(ops) {
+        let req = ops[i];
+        let op = int(req["op"]);
+        let fd = int(req["fd"]);
+        if op == IO_OP_FSYNC {
+            let fr = file_fdatasync(fd);
+            if fr.is_err() {
+                return fr;
+            }
+            completed = completed + 1;
+            i = i + 1;
+            continue;
+        }
+        let off = int(req["off"]);
+        let length = int(req["len"]);
+        let buf_off = int(req["buf_off"]);
+        if off < 0 or (off % IO_ALIGN_BYTES) != 0 {
+            return err("io_unaligned_offset");
+        }
+        if length <= 0 or (length % IO_ALIGN_BYTES) != 0 {
+            return err("io_unaligned_length");
+        }
+        if op == IO_OP_READ {
+            let rr = file_pread(fd, off, req["buf"], buf_off, length);
+            if rr.is_err() {
+                return rr;
+            }
+            bytes_read = bytes_read + int(rr.unwrap());
+            completed = completed + 1;
+        } else if op == IO_OP_WRITE {
+            let wr = file_pwrite(fd, off, req["buf"], buf_off, length);
+            if wr.is_err() {
+                return wr;
+            }
+            bytes_written = bytes_written + int(wr.unwrap());
+            completed = completed + 1;
+        } else {
+            return err("io_unknown_opcode");
+        }
+        i = i + 1;
+    }
+    return ok(map(
+        "completed", completed,
+        "bytes_read", bytes_read,
+        "bytes_written", bytes_written
+    ));
+}
+
+public fn async_io_new(num_workers: int, queue_cap: int) {
+    return aio.async_io_new(num_workers, queue_cap);
 }

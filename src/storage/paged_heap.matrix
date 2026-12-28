@@ -1,0 +1,266 @@
+// src/storage/paged_heap.matrix
+// Unified disk-first paged table (DiskTable) integrating:
+//   - Bounded-RAM 16 KiB BufferPool (Clock-Pro eviction + pin safety)
+//   - DoubleWriteBuffer atomic torn-write protection + PageScrubber
+//   - DiskBTree primary-key index (100% paged on disk)
+//   - ToastStore out-of-line large values (>2,048 B) with free-list reuse
+//   - FreeSpaceMap + incremental OnlineVacuum with 64-bit XID freezing
+
+import "platform/mod" as platform;
+import "storage/doublewrite" as dwb;
+import "storage/buffer_pool" as bpool;
+import "storage/toast" as toast_mod;
+import "storage/vacuum" as vac_mod;
+import "index/disk_btree" as dbt;
+import "txn/mvcc" as mvcc;
+
+public let DT_FILE_HEAP = 1;
+public let DT_FILE_BTREE = 2;
+public let DT_FILE_TOAST = 3;
+
+public class DiskTable {
+    private let _data_dir: string;
+    private let _dwb;
+    private let _bp;
+    private let _btree;
+    private let _toast;
+    private let _fsm;
+    private let _vacuum;
+    private let _scrubber;
+
+    fn new(data_dir: string, dwb_inst, bp, btree, toast_st, fsm) {
+        self._data_dir = data_dir;
+        self._dwb = dwb_inst;
+        self._bp = bp;
+        self._btree = btree;
+        self._toast = toast_st;
+        self._fsm = fsm;
+        self._vacuum = vac_mod.online_vacuum_new();
+        self._scrubber = dwb.page_scrubber_new();
+    }
+
+    public fn buffer_pool(self) { return self._bp; }
+    public fn btree(self) { return self._btree; }
+    public fn toast(self) { return self._toast; }
+    public fn fsm(self) { return self._fsm; }
+
+    fn _init_heap_page(self, frame_id: int) {
+        self._bp.frame_fill(frame_id, 0, vac_mod.HP_PAGE_SIZE, 0);
+        self._bp.frame_write_u32(frame_id, 0, vac_mod.HP_MAGIC);
+        self._bp.frame_write_u32(frame_id, 4, 0);
+        self._bp.frame_write_u32(frame_id, 8, vac_mod.HP_HDR_SIZE);
+        self._bp.frame_write_u32(frame_id, 12, vac_mod.HP_DATA_END);
+        self._bp.frame_write_i64(frame_id, 16, 0);
+    }
+
+    public fn insert(self, pk: int, payload_bytes, xid: int) {
+        let flags = vac_mod.HP_FLAG_INLINE;
+        let stored_bytes = payload_bytes;
+        if len(payload_bytes) > toast_mod.TOAST_THRESHOLD {
+            let tpr = self._toast.toast_put(payload_bytes);
+            if tpr.is_err() { return tpr; }
+            stored_bytes = bytes(json_stringify(tpr.unwrap()));
+            flags = vac_mod.HP_FLAG_TOAST;
+        }
+        let plen = len(stored_bytes);
+        let tlen = vac_mod.HP_TUPLE_HDR + plen;
+        let needed = tlen + vac_mod.HP_SLOT_SIZE;
+        if needed > (vac_mod.HP_DATA_END - vac_mod.HP_HDR_SIZE) {
+            return err("disk_table_tuple_too_large");
+        }
+
+        let pid = self._fsm.find_page_with_space(needed);
+        let f = -1;
+        if pid >= 0 {
+            let fr = self._bp.pin_page(DT_FILE_HEAP, pid);
+            if fr.is_ok() {
+                let cand = int(fr.unwrap());
+                if vac_mod.hp_usable_free(self._bp, cand) >= tlen {
+                    f = cand;
+                } else {
+                    self._fsm.set_free(pid, vac_mod.hp_usable_free(self._bp, cand));
+                    self._bp.unpin_page(cand, false, 0);
+                    pid = -1;
+                }
+            } else {
+                pid = -1;
+            }
+        }
+        if f < 0 {
+            let apr = self._bp.alloc_page(DT_FILE_HEAP);
+            if apr.is_err() { return apr; }
+            let ap = apr.unwrap();
+            pid = int(ap["page_id"]);
+            f = int(ap["frame_id"]);
+            self._init_heap_page(f);
+        }
+
+        let scnt = self._bp.frame_read_u32(f, 4);
+        let fstart = self._bp.frame_read_u32(f, 8);
+        let fend = self._bp.frame_read_u32(f, 12);
+
+        // Reuse a dead slot entry if present, otherwise append a new slot.
+        let slot_idx = -1;
+        let si = 0;
+        while si < scnt {
+            let soff = vac_mod.HP_HDR_SIZE + si * vac_mod.HP_SLOT_SIZE;
+            if self._bp.frame_read_u32(f, soff) == 0 and self._bp.frame_read_u32(f, soff + 4) == 0 {
+                slot_idx = si;
+                break;
+            }
+            si = si + 1;
+        }
+        if slot_idx < 0 {
+            slot_idx = scnt;
+            scnt = scnt + 1;
+            fstart = vac_mod.HP_HDR_SIZE + scnt * vac_mod.HP_SLOT_SIZE;
+        }
+
+        let toff = fend - tlen;
+        self._bp.frame_write_i64(f, toff, pk);
+        self._bp.frame_write_i64(f, toff + 8, xid);
+        self._bp.frame_write_i64(f, toff + 16, 0);
+        self._bp.frame_write_u32(f, toff + 24, flags);
+        self._bp.frame_write_u32(f, toff + 28, plen);
+        if plen > 0 {
+            let pbuf = platform.alloc_iobuf(plen);
+            pbuf.copy_from(stored_bytes, 0, 0, plen);
+            self._bp.frame_copy_in(f, toff + vac_mod.HP_TUPLE_HDR, pbuf, 0, plen);
+        }
+
+        let soff_w = vac_mod.HP_HDR_SIZE + slot_idx * vac_mod.HP_SLOT_SIZE;
+        self._bp.frame_write_u32(f, soff_w, toff);
+        self._bp.frame_write_u32(f, soff_w + 4, tlen);
+        self._bp.frame_write_u32(f, 4, scnt);
+        self._bp.frame_write_u32(f, 8, fstart);
+        self._bp.frame_write_u32(f, 12, toff);
+        self._fsm.set_free(pid, vac_mod.hp_usable_free(self._bp, f));
+        self._bp.unpin_page(f, true, xid);
+
+        let tid = (pid << 16) | (slot_idx & 65535);
+        let ir = self._btree.put(pk, 0, tid);
+        if ir.is_err() { return ir; }
+        return ok(tid);
+    }
+
+    public fn get(self, pk: int, tx_id: int, snap_seq: int) {
+        let tid = self._btree.get(pk, 0);
+        if tid < 0 { return ok(null); }
+        let pid = tid >> 16;
+        let slot_idx = tid & 65535;
+        let fr = self._bp.pin_page(DT_FILE_HEAP, pid);
+        if fr.is_err() { return fr; }
+        let f = int(fr.unwrap());
+        let soff = vac_mod.HP_HDR_SIZE + slot_idx * vac_mod.HP_SLOT_SIZE;
+        let toff = self._bp.frame_read_u32(f, soff);
+        let tlen = self._bp.frame_read_u32(f, soff + 4);
+        if toff == 0 or tlen == 0 {
+            self._bp.unpin_page(f, false, 0);
+            return ok(null);
+        }
+        let xmin = self._bp.frame_read_i64(f, toff + 8);
+        let xmax = self._bp.frame_read_i64(f, toff + 16);
+        if not mvcc.mv_is_visible(xmin, xmax, tx_id, snap_seq) {
+            self._bp.unpin_page(f, false, 0);
+            return ok(null);
+        }
+        let flags = self._bp.frame_read_u32(f, toff + 24);
+        let plen = self._bp.frame_read_u32(f, toff + 28);
+        let pbuf = platform.alloc_iobuf(plen);
+        if plen > 0 {
+            self._bp.frame_copy_out(f, toff + vac_mod.HP_TUPLE_HDR, pbuf, 0, plen);
+        }
+        self._bp.unpin_page(f, false, 0);
+        if flags == vac_mod.HP_FLAG_TOAST {
+            let ptr = json_parse(pbuf.slice(0, plen).to_bytes().utf8());
+            return self._toast.toast_get(ptr);
+        }
+        return ok(pbuf.slice(0, plen));
+    }
+
+    public fn delete(self, pk: int, xid: int) -> bool {
+        let tid = self._btree.get(pk, 0);
+        if tid < 0 { return false; }
+        let pid = tid >> 16;
+        let slot_idx = tid & 65535;
+        let fr = self._bp.pin_page(DT_FILE_HEAP, pid);
+        if fr.is_err() { return false; }
+        let f = int(fr.unwrap());
+        let soff = vac_mod.HP_HDR_SIZE + slot_idx * vac_mod.HP_SLOT_SIZE;
+        let toff = self._bp.frame_read_u32(f, soff);
+        if toff == 0 {
+            self._bp.unpin_page(f, false, 0);
+            return false;
+        }
+        self._bp.frame_write_i64(f, toff + 16, xid);
+        self._bp.unpin_page(f, true, xid);
+        return true;
+    }
+
+    public fn vacuum_batch(self, start_page: int, max_pages: int, vacuum_horizon: int, freeze_horizon: int) {
+        let toast_st = self._toast;
+        let cb = fn(ptr_json) {
+            let ptr = json_parse(ptr_json);
+            return toast_st.toast_delete(ptr);
+        };
+        return self._vacuum.vacuum_heap_batch(self._bp, DT_FILE_HEAP, self._fsm, start_page, max_pages, vacuum_horizon, freeze_horizon, cb);
+    }
+
+    public fn flush(self) {
+        return self._bp.flush_dirty();
+    }
+
+    public fn scrub_heap(self, start_page: int, max_pages: int) {
+        let fd = self._bp.file_fd(DT_FILE_HEAP);
+        let total = self._bp.file_page_count(DT_FILE_HEAP);
+        return self._scrubber.scrub_file_batch(DT_FILE_HEAP, fd, total, start_page, max_pages);
+    }
+
+    public fn close(self) {
+        self._bp.close_all();
+    }
+
+    public fn stats(self) {
+        return map(
+            "buffer_pool", self._bp.stats(),
+            "btree", self._btree.stats(),
+            "toast", self._toast.stats(),
+            "vacuum", self._vacuum.totals(),
+            "dwb_protected", self._dwb.pages_protected(),
+            "dwb_batches", self._dwb.batches_written(),
+            "dwb_recoveries", self._dwb.recoveries()
+        );
+    }
+}
+
+public fn disk_table_open(data_dir: string, pool_frames: int, btree_max_keys: int) {
+    if not platform.file_exists(data_dir) {
+        let dc = platform.dir_create(data_dir);
+        if dc.is_err() { return dc; }
+    }
+    let dr = dwb.dwb_open(data_dir, 64);
+    if dr.is_err() { return dr; }
+    let dwb_inst = dr.unwrap();
+
+    let bp = bpool.buffer_pool_new(pool_frames, dwb_inst);
+    let r1 = bp.register_file(DT_FILE_HEAP, data_dir + "/heap.ysd");
+    if r1.is_err() { bp.close_all(); return r1; }
+    let r2 = bp.register_file(DT_FILE_BTREE, data_dir + "/pk_idx.ysb");
+    if r2.is_err() { bp.close_all(); return r2; }
+    let r3 = bp.register_file(DT_FILE_TOAST, data_dir + "/toast.yst");
+    if r3.is_err() { bp.close_all(); return r3; }
+
+    // Crash recovery barrier: repair any torn/corrupt 16 KiB live pages from ysbase.dwb.
+    let rec = dwb.dwb_recover(data_dir, bp.file_registry_map());
+    if rec.is_ok() {
+        let rep = int(rec.unwrap()["pages_repaired"]);
+        if rep > 0 { dwb_inst.record_recovery(rep); }
+    }
+
+    let btr = dbt.disk_btree_open(bp, DT_FILE_BTREE, btree_max_keys);
+    if btr.is_err() { bp.close_all(); return btr; }
+    let tr = toast_mod.toast_store_open(bp, DT_FILE_TOAST);
+    if tr.is_err() { bp.close_all(); return tr; }
+
+    return ok(DiskTable(data_dir, dwb_inst, bp, btr.unwrap(), tr.unwrap(), vac_mod.free_space_map_new()));
+}

@@ -13,11 +13,13 @@
 //   [16+N..20+N] u32 crc32c over [0..16+N]
 
 import "platform/mod" as platform;
+import "storage/group_commit" as aof_gc_mod;
 
 public let AOF_MAGIC = 1498636623; // 0x5953414F ("YSAO")
 public let AOF_HDR = 16;
 public let AOF_TRL = 4;
 public let AOF_MAX_REC = 16777216;
+public let AOF_STAGE_CAP = 262144;
 
 public fn resp_aof_path(aof_path: string) -> string {
     return aof_path;
@@ -26,9 +28,13 @@ public fn resp_aof_path(aof_path: string) -> string {
 public class RespAof {
     private let _path: string;
     private let _mu;
+    private let _gc;
 
     fn new(path: string, fd: int, next_lsn: int, file_off: int, total_records: int, truncated_tail: bool) {
         self._path = path;
+        self._gc = aof_gc_mod.adaptive_group_commit_new(aof_gc_mod.GC_DEFAULT_MAX_WINDOW_US, aof_gc_mod.GC_DEFAULT_MAX_BATCH_OPS, aof_gc_mod.GC_DEFAULT_MAX_BATCH_BYTES);
+        let stage = platform.alloc_iobuf(AOF_STAGE_CAP);
+        stage.fill(0, 0, AOF_STAGE_CAP);
         self._mu = mutex(map(
             "fd", fd,
             "next_lsn", next_lsn,
@@ -37,8 +43,19 @@ public class RespAof {
             "truncated_tail", truncated_tail,
             "closed", false,
             "synced_lsn", next_lsn - 1,
-            "sync_inflight", false
+            "sync_inflight", false,
+            "stage", stage,
+            "stage_used", 0,
+            "stage_ops", 0
         ));
+    }
+
+    public fn set_group_commit(self, max_window_us: int, max_batch_ops: int, max_batch_bytes: int) {
+        self._gc = aof_gc_mod.adaptive_group_commit_new(max_window_us, max_batch_ops, max_batch_bytes);
+    }
+
+    public fn group_commit_stats(self) {
+        return self._gc.stats();
     }
 
     public fn path(self) -> string { return self._path; }
@@ -70,25 +87,63 @@ public class RespAof {
             self._mu.unlock();
             return err("resp_aof: log is closed");
         }
-        let fd = st["fd"];
-        let lsn = st["next_lsn"];
-        let off = st["file_off"];
-        let buf = platform.alloc_iobuf(rec_len);
-        buf.write_u32_le(0, AOF_MAGIC);
-        buf.write_u64_le(4, lsn);
-        buf.write_u32_le(12, plen);
-        buf.copy_from(payload, 0, AOF_HDR, plen);
-        let body_len = AOF_HDR + plen;
-        let crc = platform.crc32c(buf, 0, body_len);
-        buf.write_u32_le(body_len, crc);
-        let wr = platform.file_pwrite(fd, off, buf, 0, rec_len);
-        if wr.is_err() {
-            self._mu.unlock();
-            return wr;
+        let fd = int(st["fd"]);
+        let lsn = int(st["next_lsn"]);
+        let stage = st["stage"];
+        let sused = int(st["stage_used"]);
+        let sops = int(st["stage_ops"]);
+        if rec_len <= AOF_STAGE_CAP {
+            if sused + rec_len > AOF_STAGE_CAP and sused > 0 {
+                let woff0 = int(st["file_off"]);
+                let wr0 = platform.file_pwrite(fd, woff0, stage, 0, sused);
+                if wr0.is_err() {
+                    self._mu.unlock();
+                    return wr0;
+                }
+                st.set("file_off", woff0 + sused);
+                sused = 0;
+                sops = 0;
+            }
+            stage.write_u32_le(sused, AOF_MAGIC);
+            stage.write_u64_le(sused + 4, lsn);
+            stage.write_u32_le(sused + 12, plen);
+            stage.copy_from(payload, 0, sused + AOF_HDR, plen);
+            let body_len = AOF_HDR + plen;
+            let crc = platform.crc32c(stage, sused, body_len);
+            stage.write_u32_le(sused + body_len, crc);
+            st.set("stage_used", sused + rec_len);
+            st.set("stage_ops", sops + 1);
+        } else {
+            if sused > 0 {
+                let woff1 = int(st["file_off"]);
+                let wr1 = platform.file_pwrite(fd, woff1, stage, 0, sused);
+                if wr1.is_err() {
+                    self._mu.unlock();
+                    return wr1;
+                }
+                st.set("file_off", woff1 + sused);
+                st.set("stage_used", 0);
+                st.set("stage_ops", 0);
+            }
+            let off = int(st["file_off"]);
+            let buf = platform.alloc_iobuf(rec_len);
+            buf.fill(0, 0, rec_len);
+            buf.write_u32_le(0, AOF_MAGIC);
+            buf.write_u64_le(4, lsn);
+            buf.write_u32_le(12, plen);
+            buf.copy_from(payload, 0, AOF_HDR, plen);
+            let body_len2 = AOF_HDR + plen;
+            let crc2 = platform.crc32c(buf, 0, body_len2);
+            buf.write_u32_le(body_len2, crc2);
+            let wr2 = platform.file_pwrite(fd, off, buf, 0, rec_len);
+            if wr2.is_err() {
+                self._mu.unlock();
+                return wr2;
+            }
+            st.set("file_off", off + rec_len);
         }
         st.set("next_lsn", lsn + 1);
-        st.set("file_off", off + rec_len);
-        st.set("records", st["records"] + 1);
+        st.set("records", int(st["records"]) + 1);
         self._mu.unlock();
         if sync_now {
             let sr = self.sync_to(lsn);
@@ -99,49 +154,87 @@ public class RespAof {
 
     public fn sync(self) {
         let st = self._mu.lock();
-        let target = st["next_lsn"] - 1;
+        let target = int(st["next_lsn"]) - 1;
         self._mu.unlock();
         if target < 0 { return ok(true); }
         return self.sync_to(target);
     }
 
-    // Group-commit aware: coalesce concurrent durability waits behind one fdatasync.
+    // Adaptive group-commit aware: coalesce concurrent durability waits behind one pwrite + fdatasync.
     public fn sync_to(self, my_lsn: int) {
         if my_lsn < 0 { return ok(true); }
+        let _w0 = self._gc.enter_waiter();
+        let out_res = ok(my_lsn);
         while true {
             let st = self._mu.lock();
             if st["closed"] {
                 self._mu.unlock();
-                return err("resp_aof: log is closed");
+                out_res = err("resp_aof: log is closed");
+                break;
             }
-            if st["synced_lsn"] >= my_lsn {
+            if int(st["synced_lsn"]) >= my_lsn {
                 self._mu.unlock();
-                return ok(my_lsn);
+                out_res = ok(my_lsn);
+                break;
             }
             let leader = false;
-            let target = my_lsn;
-            let fd = st["fd"];
+            let fd = int(st["fd"]);
+            let cur_ops = int(st["stage_ops"]);
+            let cur_bytes = int(st["stage_used"]);
             if not st["sync_inflight"] {
                 st.set("sync_inflight", true);
-                target = st["next_lsn"] - 1;
-                if target < my_lsn { target = my_lsn; }
                 leader = true;
             }
             self._mu.unlock();
             if leader {
+                let win_us = self._gc.linger_window_us(cur_ops, cur_bytes);
+                if win_us > 0 { aof_gc_mod.gc_linger_us(win_us); }
+                let st_f = self._mu.lock();
+                let target = int(st_f["next_lsn"]) - 1;
+                if target < my_lsn { target = my_lsn; }
+                let b_used = int(st_f["stage_used"]);
+                let b_ops = int(st_f["stage_ops"]);
+                let werr = "";
+                if b_used > 0 {
+                    let woff = int(st_f["file_off"]);
+                    let wr = platform.file_pwrite(fd, woff, st_f["stage"], 0, b_used);
+                    if wr.is_err() {
+                        werr = string(wr.unwrap_err());
+                    } else {
+                        st_f.set("file_off", woff + b_used);
+                        st_f.set("stage_used", 0);
+                        st_f.set("stage_ops", 0);
+                    }
+                }
+                self._mu.unlock();
+                if werr != "" {
+                    let st_e = self._mu.lock();
+                    st_e.set("sync_inflight", false);
+                    self._mu.unlock();
+                    out_res = err(werr);
+                    break;
+                }
+                let t0 = platform.mono_us();
                 let sr = platform.file_fdatasync(fd);
+                let dt_us = platform.mono_us() - t0;
+                if b_ops < 1 { b_ops = 1; }
+                if sr.is_ok() { self._gc.record_flush(b_ops, b_used, dt_us); }
                 let st2 = self._mu.lock();
                 if sr.is_ok() {
-                    if target > st2["synced_lsn"] { st2.set("synced_lsn", target); }
+                    if target > int(st2["synced_lsn"]) { st2.set("synced_lsn", target); }
                 }
                 st2.set("sync_inflight", false);
                 self._mu.unlock();
-                if sr.is_err() { return sr; }
+                if sr.is_err() {
+                    out_res = sr;
+                    break;
+                }
             } else {
-                sleep_ms(1);
+                aof_gc_mod.gc_linger_us(50);
             }
         }
-        return ok(my_lsn);
+        self._gc.leave_waiter();
+        return out_res;
     }
 
     public fn close(self) {
@@ -150,8 +243,16 @@ public class RespAof {
             self._mu.unlock();
             return ok(true);
         }
-        let target = st["next_lsn"] - 1;
-        let fd = st["fd"];
+        let target = int(st["next_lsn"]) - 1;
+        let fd = int(st["fd"]);
+        let b_used = int(st["stage_used"]);
+        if b_used > 0 {
+            let woff = int(st["file_off"]);
+            let _wr = platform.file_pwrite(fd, woff, st["stage"], 0, b_used);
+            st.set("file_off", woff + b_used);
+            st.set("stage_used", 0);
+            st.set("stage_ops", 0);
+        }
         self._mu.unlock();
         let _s = self.sync_to(target);
         let st2 = self._mu.lock();

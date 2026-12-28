@@ -11,11 +11,13 @@
 //   [16+N..20+N] u32 crc32c over [0..16+N]
 
 import "platform/mod" as platform;
+import "storage/group_commit" as gc_mod;
 
 public let SQL_WAL_MAGIC = 1498633041; // 0x59535351 ("YSSQ")
 public let SQL_WAL_HDR = 16;
 public let SQL_WAL_TRL = 4;
 public let SQL_WAL_MAX_LEN = 1048576;
+public let SQL_WAL_STAGE_CAP = 262144;
 
 public fn sql_wal_path(data_dir: string) -> string {
     return data_dir + "/sql.wal";
@@ -24,9 +26,13 @@ public fn sql_wal_path(data_dir: string) -> string {
 public class SqlWal {
     private let _path: string;
     private let _mu;
+    private let _gc;
 
     fn new(path: string, fd: int, next_lsn: int, file_off: int, total_records: int, truncated_tail: bool, replayed_sqls) {
         self._path = path;
+        self._gc = gc_mod.adaptive_group_commit_new(gc_mod.GC_DEFAULT_MAX_WINDOW_US, gc_mod.GC_DEFAULT_MAX_BATCH_OPS, gc_mod.GC_DEFAULT_MAX_BATCH_BYTES);
+        let stage = platform.alloc_iobuf(SQL_WAL_STAGE_CAP);
+        stage.fill(0, 0, SQL_WAL_STAGE_CAP);
         self._mu = mutex(map(
             "fd", fd,
             "next_lsn", next_lsn,
@@ -36,8 +42,20 @@ public class SqlWal {
             "replayed", replayed_sqls,
             "closed", false,
             "synced_lsn", next_lsn - 1,
-            "sync_inflight", false
+            "written_lsn", next_lsn - 1,
+            "sync_inflight", false,
+            "stage", stage,
+            "stage_used", 0,
+            "stage_ops", 0
         ));
+    }
+
+    public fn set_group_commit(self, max_window_us: int, max_batch_ops: int, max_batch_bytes: int) {
+        self._gc = gc_mod.adaptive_group_commit_new(max_window_us, max_batch_ops, max_batch_bytes);
+    }
+
+    public fn group_commit_stats(self) {
+        return self._gc.stats();
     }
 
     public fn path(self) -> string { return self._path; }
@@ -77,79 +95,160 @@ public class SqlWal {
         }
         let fd = st["fd"];
         let lsn = st["next_lsn"];
-        let off = st["file_off"];
-        let buf = platform.alloc_iobuf(rec_len);
-        buf.write_u32_le(0, SQL_WAL_MAGIC);
-        buf.write_u64_le(4, lsn);
-        buf.write_u32_le(12, slen);
-        buf.copy_from(sb, 0, SQL_WAL_HDR, slen);
-        let body_len = SQL_WAL_HDR + slen;
-        let crc = platform.crc32c(buf, 0, body_len);
-        buf.write_u32_le(body_len, crc);
-        let wr = platform.file_pwrite(fd, off, buf, 0, rec_len);
-        if wr.is_err() {
-            self._mu.unlock();
-            return wr;
+        let stage = st["stage"];
+        let sused = int(st["stage_used"]);
+        let sops = int(st["stage_ops"]);
+        if rec_len <= SQL_WAL_STAGE_CAP {
+            if sused + rec_len > SQL_WAL_STAGE_CAP and sused > 0 {
+                let woff0 = int(st["file_off"]);
+                let wr0 = platform.file_pwrite(fd, woff0, stage, 0, sused);
+                if wr0.is_err() {
+                    self._mu.unlock();
+                    return wr0;
+                }
+                st.set("file_off", woff0 + sused);
+                st.set("written_lsn", lsn - 1);
+                sused = 0;
+                sops = 0;
+            }
+            stage.write_u32_le(sused, SQL_WAL_MAGIC);
+            stage.write_u64_le(sused + 4, lsn);
+            stage.write_u32_le(sused + 12, slen);
+            stage.copy_from(sb, 0, sused + SQL_WAL_HDR, slen);
+            let body_len = SQL_WAL_HDR + slen;
+            let crc = platform.crc32c(stage, sused, body_len);
+            stage.write_u32_le(sused + body_len, crc);
+            st.set("stage_used", sused + rec_len);
+            st.set("stage_ops", sops + 1);
+        } else {
+            // Flush staging buffer first to preserve strict LSN file order.
+            if sused > 0 {
+                let woff1 = int(st["file_off"]);
+                let wr1 = platform.file_pwrite(fd, woff1, stage, 0, sused);
+                if wr1.is_err() {
+                    self._mu.unlock();
+                    return wr1;
+                }
+                st.set("file_off", woff1 + sused);
+                st.set("stage_used", 0);
+                st.set("stage_ops", 0);
+            }
+            let off = int(st["file_off"]);
+            let buf = platform.alloc_iobuf(rec_len);
+            buf.fill(0, 0, rec_len);
+            buf.write_u32_le(0, SQL_WAL_MAGIC);
+            buf.write_u64_le(4, lsn);
+            buf.write_u32_le(12, slen);
+            buf.copy_from(sb, 0, SQL_WAL_HDR, slen);
+            let body_len2 = SQL_WAL_HDR + slen;
+            let crc2 = platform.crc32c(buf, 0, body_len2);
+            buf.write_u32_le(body_len2, crc2);
+            let wr2 = platform.file_pwrite(fd, off, buf, 0, rec_len);
+            if wr2.is_err() {
+                self._mu.unlock();
+                return wr2;
+            }
+            st.set("file_off", off + rec_len);
+            st.set("written_lsn", lsn);
         }
         st.set("next_lsn", lsn + 1);
-        st.set("file_off", off + rec_len);
-        st.set("records", st["records"] + 1);
+        st.set("records", int(st["records"]) + 1);
         if not sync_fsync {
             self._mu.unlock();
             return ok(lsn);
         }
         self._mu.unlock();
-        // M2 group commit: coalesce concurrent durability waits behind one fdatasync.
+        // Adaptive group commit: coalesce concurrent writers behind one pwrite + one fdatasync.
         let sr = self._sync_to(lsn);
         if sr.is_err() { return sr; }
         return ok(lsn);
     }
 
-    // Ensure every record written so far is durable (group-commit aware).
+    // Ensure every record written so far is durable (adaptive group-commit aware).
     public fn sync(self) {
         let st = self._mu.lock();
-        let target = st["next_lsn"] - 1;
+        let target = int(st["next_lsn"]) - 1;
         self._mu.unlock();
         if target < 0 { return ok(true); }
         return self._sync_to(target);
     }
 
     fn _sync_to(self, my_lsn: int) {
+        let _w0 = self._gc.enter_waiter();
+        let out_res = ok(my_lsn);
         while true {
             let st = self._mu.lock();
             if st["closed"] {
                 self._mu.unlock();
-                return err("sql_wal: log is closed");
+                out_res = err("sql_wal: log is closed");
+                break;
             }
-            if st["synced_lsn"] >= my_lsn {
+            if int(st["synced_lsn"]) >= my_lsn {
                 self._mu.unlock();
-                return ok(my_lsn);
+                out_res = ok(my_lsn);
+                break;
             }
             let leader = false;
-            let target = my_lsn;
-            let fd = st["fd"];
+            let fd = int(st["fd"]);
+            let cur_ops = int(st["stage_ops"]);
+            let cur_bytes = int(st["stage_used"]);
             if not st["sync_inflight"] {
                 st.set("sync_inflight", true);
-                target = st["next_lsn"] - 1;
-                if target < my_lsn { target = my_lsn; }
                 leader = true;
             }
             self._mu.unlock();
             if leader {
+                // Single writer uses 0 us linger; concurrent writers widen up to max_window_us.
+                let win_us = self._gc.linger_window_us(cur_ops, cur_bytes);
+                if win_us > 0 { gc_mod.gc_linger_us(win_us); }
+                let st_f = self._mu.lock();
+                let target = int(st_f["next_lsn"]) - 1;
+                if target < my_lsn { target = my_lsn; }
+                let b_used = int(st_f["stage_used"]);
+                let b_ops = int(st_f["stage_ops"]);
+                let werr = "";
+                if b_used > 0 {
+                    let woff = int(st_f["file_off"]);
+                    let wr = platform.file_pwrite(fd, woff, st_f["stage"], 0, b_used);
+                    if wr.is_err() {
+                        werr = string(wr.unwrap_err());
+                    } else {
+                        st_f.set("file_off", woff + b_used);
+                        st_f.set("stage_used", 0);
+                        st_f.set("stage_ops", 0);
+                        st_f.set("written_lsn", target);
+                    }
+                }
+                self._mu.unlock();
+                if werr != "" {
+                    let st_e = self._mu.lock();
+                    st_e.set("sync_inflight", false);
+                    self._mu.unlock();
+                    out_res = err(werr);
+                    break;
+                }
+                let t0 = platform.mono_us();
                 let sr = platform.file_fdatasync(fd);
+                let dt_us = platform.mono_us() - t0;
+                if b_ops < 1 { b_ops = 1; }
+                if sr.is_ok() { self._gc.record_flush(b_ops, b_used, dt_us); }
                 let st2 = self._mu.lock();
                 if sr.is_ok() {
-                    if target > st2["synced_lsn"] { st2.set("synced_lsn", target); }
+                    if target > int(st2["synced_lsn"]) { st2.set("synced_lsn", target); }
                 }
                 st2.set("sync_inflight", false);
                 self._mu.unlock();
-                if sr.is_err() { return sr; }
+                if sr.is_err() {
+                    out_res = sr;
+                    break;
+                }
             } else {
-                // Another caller is syncing a batch that may cover our LSN.
-                sleep_ms(1);
+                // Brief adaptive micro-yield instead of coarse 1 ms sleep.
+                gc_mod.gc_linger_us(50);
             }
         }
-        return ok(my_lsn);
+        self._gc.leave_waiter();
+        return out_res;
     }
 
     public fn close(self) {
@@ -158,10 +257,20 @@ public class SqlWal {
             self._mu.unlock();
             return ok(true);
         }
+        let target = int(st["next_lsn"]) - 1;
+        let fd = int(st["fd"]);
+        let b_used = int(st["stage_used"]);
+        if b_used > 0 {
+            let woff = int(st["file_off"]);
+            let _wr = platform.file_pwrite(fd, woff, st["stage"], 0, b_used);
+            st.set("file_off", woff + b_used);
+            st.set("stage_used", 0);
+            st.set("stage_ops", 0);
+        }
         st.set("closed", true);
-        let fd = st["fd"];
         self._mu.unlock();
         let _fl = platform.file_fdatasync(fd);
+        let _t = target;
         return platform.file_close(fd);
     }
 }

@@ -1,0 +1,188 @@
+// benchmarks/conn10k_client.matrix
+// Concurrent connection stress client for Phase 2 p2-g1 (10,000+ idle/active conns).
+// Opens `total_conns` TCP connections sequentially/in batches against a running
+// `ysbased serve` (pgwire or RESP), sends startup (for pgwire), keeps ALL sockets
+// open simultaneously, then runs `queries` active round trips across `active_subset`
+// connections and verifies 0 dropped requests.
+//
+// Usage:
+//   conn10k_client.exe <host:port> <pg|resp> <total_conns> <active_subset> <queries_each>
+
+import "platform/mod" as platform;
+
+fn c10_put_cstr(buf, off: int, s: string) -> int {
+    let b = bytes(s);
+    let n = len(b);
+    if n > 0 { buf.copy_from(b, 0, off, n); }
+    buf.set(off + n, 0);
+    return off + n + 1;
+}
+
+fn c10_write_all(conn: int, buf, n: int) -> bool {
+    let sent = 0;
+    while sent < n {
+        let r = platform.tcp_write_from(conn, buf, sent, n - sent);
+        if r.is_err() { return false; }
+        let c = r.unwrap();
+        if c <= 0 { return false; }
+        sent = sent + c;
+    }
+    return true;
+}
+
+fn c10_pg_read_until_z(conn: int, rbuf) -> bool {
+    let rpos = 0;
+    let rlen = 0;
+    let cap = rbuf.cap();
+    while true {
+        if rlen - rpos < 5 {
+            let rem = rlen - rpos;
+            if rem > 0 and rpos > 0 { rbuf.copy_from(rbuf, rpos, 0, rem); }
+            rpos = 0;
+            rlen = rem;
+            while rlen < 5 {
+                let r = platform.tcp_read_into(conn, rbuf, rlen, cap - rlen);
+                if r.is_err() { return false; }
+                let n = r.unwrap();
+                if n <= 0 { return false; }
+                rlen = rlen + n;
+            }
+        }
+        let tag = rbuf.get(rpos);
+        let mlen = rbuf.read_u32_be(rpos + 1);
+        let total = 1 + mlen;
+        if rpos + total > rlen {
+            let rem2 = rlen - rpos;
+            if rpos > 0 { rbuf.copy_from(rbuf, rpos, 0, rem2); }
+            rpos = 0;
+            rlen = rem2;
+            while rlen < total {
+                let r2 = platform.tcp_read_into(conn, rbuf, rlen, cap - rlen);
+                if r2.is_err() { return false; }
+                let n2 = r2.unwrap();
+                if n2 <= 0 { return false; }
+                rlen = rlen + n2;
+            }
+        }
+        rpos = rpos + total;
+        if tag == 69 { return false; }
+        if tag == 90 { return true; }
+    }
+    return false;
+}
+
+fn c10_pg_startup(conn: int, out, rbuf) -> bool {
+    let off = 8;
+    off = c10_put_cstr(out, off, "user");
+    off = c10_put_cstr(out, off, "ysbase");
+    off = c10_put_cstr(out, off, "database");
+    off = c10_put_cstr(out, off, "ysbase");
+    out.set(off, 0);
+    off = off + 1;
+    out.write_u32_be(0, off);
+    out.write_u32_be(4, 196608);
+    if not c10_write_all(conn, out, off) { return false; }
+    return c10_pg_read_until_z(conn, rbuf);
+}
+
+fn c10_pg_select1(conn: int, out, rbuf) -> bool {
+    let sql = bytes("SELECT 1");
+    let plen = len(sql) + 1;
+    out.set(0, 81);
+    out.write_u32_be(1, 4 + plen);
+    out.copy_from(sql, 0, 5, len(sql));
+    out.set(5 + len(sql), 0);
+    if not c10_write_all(conn, out, 5 + plen) { return false; }
+    return c10_pg_read_until_z(conn, rbuf);
+}
+
+fn c10_resp_ping(conn: int, ping_buf, rbuf) -> bool {
+    if not c10_write_all(conn, ping_buf, len(ping_buf)) { return false; }
+    let r = platform.tcp_read_into(conn, rbuf, 0, 64);
+    if r.is_err() { return false; }
+    let n = r.unwrap();
+    if n < 7 { return false; }
+    return rbuf.get(0) == 43 and rbuf.get(1) == 80; // "+P..."
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 5 {
+        println("usage: conn10k_client <host:port> <pg|resp> <total_conns> <active_subset> <queries_each> [hold_ms]");
+        return 2;
+    }
+    let addr = argv[0];
+    let proto = argv[1];
+    let total_conns = int(argv[2]);
+    let active_subset = int(argv[3]);
+    let queries_each = int(argv[4]);
+    let hold_ms = 0;
+    if len(argv) >= 6 { hold_ms = int(argv[5]); }
+
+    let out = platform.alloc_iobuf(256);
+    let rbuf = platform.alloc_iobuf(4096);
+    rbuf.fill(0, 0, 4096);
+    let ping_bytes = bytes("*1\r\n$4\r\nPING\r\n");
+    let ping_buf = platform.alloc_iobuf(len(ping_bytes));
+    ping_buf.copy_from(ping_bytes, 0, 0, len(ping_bytes));
+
+    let t0 = platform.mono_ms();
+    let conns: list<int> = [];
+    let open_errs = 0;
+    let i = 0;
+    while i < total_conns {
+        let cr = platform.tcp_connect(addr);
+        if cr.is_err() {
+            open_errs = open_errs + 1;
+            i = i + 1;
+            continue;
+        }
+        let fd = cr.unwrap();
+        let _nd = platform.tcp_set_nodelay(fd, true);
+        let _to = platform.tcp_set_timeout(fd, 5000);
+        if proto == "pg" {
+            if not c10_pg_startup(fd, out, rbuf) {
+                open_errs = open_errs + 1;
+                let _cl = platform.tcp_close(fd);
+                i = i + 1;
+                continue;
+            }
+        }
+        conns.push(fd);
+        i = i + 1;
+    }
+    let opened = len(conns);
+    let open_ms = platform.mono_ms() - t0;
+
+    // Exercise active queries across a subset while all connections stay open.
+    let q_ok = 0;
+    let q_err = 0;
+    let active = active_subset;
+    if active > opened { active = opened; }
+    let t1 = platform.mono_ms();
+    let q = 0;
+    while q < queries_each {
+        let ai = 0;
+        while ai < active {
+            let idx = (ai * 97 + q) % opened;
+            let fd = conns[idx];
+            let ok_q = false;
+            if proto == "pg" { ok_q = c10_pg_select1(fd, out, rbuf); }
+            else { ok_q = c10_resp_ping(fd, ping_buf, rbuf); }
+            if ok_q { q_ok = q_ok + 1; } else { q_err = q_err + 1; }
+            ai = ai + 1;
+        }
+        q = q + 1;
+    }
+    let query_ms = platform.mono_ms() - t1;
+    if hold_ms > 0 { sleep_ms(hold_ms); }
+
+    let ci = 0;
+    while ci < opened {
+        let _cl = platform.tcp_close(conns[ci]);
+        ci = ci + 1;
+    }
+    println("CONN10K_RESULT proto=" + proto + " target=" + string(total_conns) + " opened=" + string(opened) + " open_errs=" + string(open_errs) + " open_ms=" + string(open_ms) + " q_ok=" + string(q_ok) + " q_err=" + string(q_err) + " query_ms=" + string(query_ms));
+    if open_errs > 0 or q_err > 0 { return 1; }
+    return 0;
+}

@@ -1,0 +1,496 @@
+// src/storage/buffer_pool.matrix
+// Fixed-size bounded-RAM 16 KiB paged BufferPool for >RAM multi-TB datasets.
+// Features:
+//   - Single contiguous off-heap IoBuf slab (strictly bounded memory)
+//   - Clock-Pro / second-chance eviction with 0=cold, 1=warm, 2=hot reference states
+//   - Strict pin-count protection (never evicts pinned frames; fails closed)
+//   - 64 striped latch mutexes for concurrent page-table isolation
+//   - Dirty-page writeback via DoubleWriteBuffer (atomic torn-write safety)
+//     or aligned platform.io_submit_batch
+
+import "platform/mod" as platform;
+import "storage/doublewrite" as dwb;
+
+public let BP_PAGE_SIZE = 16384;
+public let BP_LATCH_STRIPES = 64;
+
+public class BufferPool {
+    private let _max_frames: int;
+    private let _slab;
+    private let _files;
+    private let _dwb;
+    private let _lookup;
+    private let _frame_fid: list<int>;
+    private let _frame_pid: list<int>;
+    private let _frame_pin: list<int>;
+    private let _frame_dirty: list<int>;
+    private let _frame_ref: list<int>;
+    private let _frame_lsn: list<int>;
+    private let _clock_hand: int;
+    private let _used_frames: int;
+    private let _latch_stripes;
+    private let _hits: int;
+    private let _misses: int;
+    private let _evictions: int;
+    private let _dirty_writebacks: int;
+    private let _disk_reads: int;
+    private let _disk_writes: int;
+
+    fn new(max_frames: int, dwb_opt) {
+        let cap = max_frames;
+        if cap < 4 { cap = 4; }
+        self._max_frames = cap;
+        self._slab = platform.alloc_iobuf(cap * BP_PAGE_SIZE);
+        self._files = map();
+        self._dwb = dwb_opt;
+        self._lookup = map();
+        let ffid: list<int> = [];
+        let fpid: list<int> = [];
+        let fpin: list<int> = [];
+        let fdirty: list<int> = [];
+        let fref: list<int> = [];
+        let flsn: list<int> = [];
+        let i = 0;
+        while i < cap {
+            ffid.push(-1);
+            fpid.push(-1);
+            fpin.push(0);
+            fdirty.push(0);
+            fref.push(0);
+            flsn.push(0);
+            i = i + 1;
+        }
+        self._frame_fid = ffid;
+        self._frame_pid = fpid;
+        self._frame_pin = fpin;
+        self._frame_dirty = fdirty;
+        self._frame_ref = fref;
+        self._frame_lsn = flsn;
+        self._clock_hand = 0;
+        self._used_frames = 0;
+
+        let stripes = [];
+        i = 0;
+        while i < BP_LATCH_STRIPES {
+            stripes.push(mutex(0));
+            i = i + 1;
+        }
+        self._latch_stripes = stripes;
+        self._hits = 0;
+        self._misses = 0;
+        self._evictions = 0;
+        self._dirty_writebacks = 0;
+        self._disk_reads = 0;
+        self._disk_writes = 0;
+    }
+
+    fn _key(self, file_id: int, page_id: int) -> string {
+        return string(file_id) + ":" + string(page_id);
+    }
+
+    fn _lock_stripe(self, file_id: int, page_id: int) -> int {
+        let s = ((file_id * 31) + page_id) % BP_LATCH_STRIPES;
+        if s < 0 { s = 0 - s; }
+        let _v = self._latch_stripes[s].lock();
+        return s;
+    }
+
+    fn _unlock_stripe(self, s: int) {
+        self._latch_stripes[s].unlock();
+    }
+
+    public fn attach_dwb(self, dwb_inst) {
+        self._dwb = dwb_inst;
+    }
+
+    public fn register_file(self, file_id: int, path: string) {
+        let fid_s = string(file_id);
+        if self._files.has(fid_s) {
+            return ok(self._files[fid_s]["page_count"]);
+        }
+        let exists = platform.file_exists(path);
+        let mode = "w+";
+        if exists {
+            mode = "r+";
+        }
+        let fr = platform.file_open(path, mode);
+        if fr.is_err() {
+            return fr;
+        }
+        let fd = fr.unwrap();
+        let page_count = 0;
+        if exists {
+            let sr = platform.file_size(path);
+            if sr.is_ok() {
+                page_count = int(sr.unwrap()) / BP_PAGE_SIZE;
+            }
+        }
+        self._files.set(fid_s, map("file_id", file_id, "fd", fd, "path", path, "page_count", page_count));
+        return ok(page_count);
+    }
+
+    public fn file_fd(self, file_id: int) -> int {
+        let fid_s = string(file_id);
+        if not self._files.has(fid_s) { return -1; }
+        return int(self._files[fid_s]["fd"]);
+    }
+
+    public fn file_page_count(self, file_id: int) -> int {
+        let fid_s = string(file_id);
+        if not self._files.has(fid_s) { return 0; }
+        return int(self._files[fid_s]["page_count"]);
+    }
+
+    public fn file_registry_map(self) {
+        let out = map();
+        for fk in self._files.keys() {
+            out.set(fk, int(self._files[fk]["fd"]));
+        }
+        return out;
+    }
+
+    fn _writeback_frame(self, frame_id: int) {
+        let fid = self._frame_fid[frame_id];
+        let pid = self._frame_pid[frame_id];
+        let fid_s = string(fid);
+        if fid < 0 or not self._files.has(fid_s) {
+            self._frame_dirty[frame_id] = 0;
+            return ok(0);
+        }
+        let base = frame_id * BP_PAGE_SIZE;
+        dwb.page_stamp_crc16k(self._slab, base);
+        let fd = int(self._files[fid_s]["fd"]);
+        if self._dwb != null {
+            let wr = self._dwb.write_pages([
+                map("file_id", fid, "page_id", pid, "lsn", self._frame_lsn[frame_id], "fd", fd, "buf", self._slab, "buf_off", base)
+            ]);
+            if wr.is_err() { return wr; }
+        } else {
+            let wr = platform.io_submit_batch([
+                map("op", platform.IO_OP_WRITE, "fd", fd, "off", pid * BP_PAGE_SIZE, "buf", self._slab, "buf_off", base, "len", BP_PAGE_SIZE)
+            ]);
+            if wr.is_err() { return wr; }
+        }
+        self._frame_dirty[frame_id] = 0;
+        self._dirty_writebacks = self._dirty_writebacks + 1;
+        self._disk_writes = self._disk_writes + 1;
+        return ok(1);
+    }
+
+    fn _acquire_frame(self) {
+        // 1. Free slot fast path
+        if self._used_frames < self._max_frames {
+            let i = 0;
+            while i < self._max_frames {
+                if self._frame_fid[i] < 0 {
+                    self._used_frames = self._used_frames + 1;
+                    return ok(i);
+                }
+                i = i + 1;
+            }
+        }
+        // 2. Clock-Pro / second-chance sweep (up to 3 full revolutions for ref=2->1->0)
+        let max_steps = self._max_frames * 3 + 1;
+        let step = 0;
+        while step < max_steps {
+            let idx = self._clock_hand;
+            self._clock_hand = (self._clock_hand + 1) % self._max_frames;
+            if self._frame_pin[idx] == 0 {
+                if self._frame_ref[idx] > 0 {
+                    self._frame_ref[idx] = self._frame_ref[idx] - 1;
+                } else {
+                    if self._frame_dirty[idx] != 0 {
+                        let wb = self._writeback_frame(idx);
+                        if wb.is_err() { return wb; }
+                    }
+                    let old_key = self._key(self._frame_fid[idx], self._frame_pid[idx]);
+                    let next_lookup = map();
+                    for k in self._lookup.keys() {
+                        if k != old_key { next_lookup.set(k, self._lookup[k]); }
+                    }
+                    self._lookup = next_lookup;
+                    self._frame_fid[idx] = -1;
+                    self._frame_pid[idx] = -1;
+                    self._evictions = self._evictions + 1;
+                    return ok(idx);
+                }
+            }
+            step = step + 1;
+        }
+        return err("buffer_pool_all_pinned");
+    }
+
+    public fn alloc_page(self, file_id: int) {
+        let fid_s = string(file_id);
+        if not self._files.has(fid_s) {
+            return err("buffer_pool_unknown_file");
+        }
+        let fmeta = self._files[fid_s];
+        let pid = int(fmeta["page_count"]);
+        let fr = self._acquire_frame();
+        if fr.is_err() { return fr; }
+        let frame_id = int(fr.unwrap());
+        let base = frame_id * BP_PAGE_SIZE;
+        self._slab.fill(0, base, BP_PAGE_SIZE);
+        fmeta.set("page_count", pid + 1);
+        self._frame_fid[frame_id] = file_id;
+        self._frame_pid[frame_id] = pid;
+        self._frame_pin[frame_id] = 1;
+        self._frame_dirty[frame_id] = 1;
+        self._frame_ref[frame_id] = 1;
+        self._frame_lsn[frame_id] = 0;
+        self._lookup.set(self._key(file_id, pid), frame_id);
+        return ok(map("page_id", pid, "frame_id", frame_id));
+    }
+
+    public fn pin_page(self, file_id: int, page_id: int) {
+        let fid_s = string(file_id);
+        if not self._files.has(fid_s) {
+            return err("buffer_pool_unknown_file");
+        }
+        let s = self._lock_stripe(file_id, page_id);
+        let key = self._key(file_id, page_id);
+        if self._lookup.has(key) {
+            let frame_id = int(self._lookup[key]);
+            self._frame_pin[frame_id] = self._frame_pin[frame_id] + 1;
+            if self._frame_ref[frame_id] < 2 {
+                self._frame_ref[frame_id] = self._frame_ref[frame_id] + 1;
+            }
+            self._hits = self._hits + 1;
+            self._unlock_stripe(s);
+            return ok(frame_id);
+        }
+        self._misses = self._misses + 1;
+        let fr = self._acquire_frame();
+        if fr.is_err() {
+            self._unlock_stripe(s);
+            return fr;
+        }
+        let frame_id = int(fr.unwrap());
+        let base = frame_id * BP_PAGE_SIZE;
+        let fd = int(self._files[fid_s]["fd"]);
+        let pcount = int(self._files[fid_s]["page_count"]);
+        if page_id < pcount {
+            let rr = platform.file_pread(fd, page_id * BP_PAGE_SIZE, self._slab, base, BP_PAGE_SIZE);
+            if rr.is_err() {
+                self._frame_fid[frame_id] = -1;
+                self._frame_pid[frame_id] = -1;
+                if self._used_frames > 0 { self._used_frames = self._used_frames - 1; }
+                self._unlock_stripe(s);
+                return rr;
+            }
+            let got = int(rr.unwrap());
+            if got < BP_PAGE_SIZE {
+                self._slab.fill(0, base + got, BP_PAGE_SIZE - got);
+            }
+            self._disk_reads = self._disk_reads + 1;
+            if not dwb.page_is_all_zero(self._slab, base, BP_PAGE_SIZE) {
+                if not dwb.page_verify_crc16k(self._slab, base) {
+                    self._frame_fid[frame_id] = -1;
+                    self._frame_pid[frame_id] = -1;
+                    if self._used_frames > 0 { self._used_frames = self._used_frames - 1; }
+                    self._unlock_stripe(s);
+                    return err("buffer_pool_page_crc_mismatch fid=" + string(file_id) + " pid=" + string(page_id));
+                }
+            }
+        } else {
+            self._slab.fill(0, base, BP_PAGE_SIZE);
+        }
+        self._frame_fid[frame_id] = file_id;
+        self._frame_pid[frame_id] = page_id;
+        self._frame_pin[frame_id] = 1;
+        self._frame_dirty[frame_id] = 0;
+        self._frame_ref[frame_id] = 1;
+        self._frame_lsn[frame_id] = 0;
+        self._lookup.set(key, frame_id);
+        self._unlock_stripe(s);
+        return ok(frame_id);
+    }
+
+    public fn unpin_page(self, frame_id: int, is_dirty: bool, page_lsn: int) {
+        if frame_id < 0 or frame_id >= self._max_frames { return; }
+        if self._frame_pin[frame_id] > 0 {
+            self._frame_pin[frame_id] = self._frame_pin[frame_id] - 1;
+        }
+        if is_dirty {
+            self._frame_dirty[frame_id] = 1;
+            if page_lsn > self._frame_lsn[frame_id] {
+                self._frame_lsn[frame_id] = page_lsn;
+            }
+        }
+    }
+
+    public fn read_frame_into(self, frame_id: int, dst_buf, dst_off: int) {
+        dst_buf.copy_from(self._slab, frame_id * BP_PAGE_SIZE, dst_off, BP_PAGE_SIZE);
+    }
+
+    public fn write_frame_from(self, frame_id: int, src_buf, src_off: int) {
+        self._slab.copy_from(src_buf, src_off, frame_id * BP_PAGE_SIZE, BP_PAGE_SIZE);
+        self._frame_dirty[frame_id] = 1;
+    }
+
+    public fn frame_read_u32(self, frame_id: int, off: int) -> int {
+        return self._slab.read_u32_le(frame_id * BP_PAGE_SIZE + off);
+    }
+
+    public fn frame_write_u32(self, frame_id: int, off: int, val: int) {
+        self._slab.write_u32_le(frame_id * BP_PAGE_SIZE + off, val);
+    }
+
+    public fn frame_read_i64(self, frame_id: int, off: int) -> int {
+        return self._slab.read_i64_le(frame_id * BP_PAGE_SIZE + off);
+    }
+
+    public fn frame_write_i64(self, frame_id: int, off: int, val: int) {
+        self._slab.write_i64_le(frame_id * BP_PAGE_SIZE + off, val);
+    }
+
+    public fn frame_copy_out(self, frame_id: int, page_off: int, dst_buf, dst_off: int, length: int) {
+        dst_buf.copy_from(self._slab, frame_id * BP_PAGE_SIZE + page_off, dst_off, length);
+    }
+
+    public fn frame_copy_in(self, frame_id: int, page_off: int, src_buf, src_off: int, length: int) {
+        self._slab.copy_from(src_buf, src_off, frame_id * BP_PAGE_SIZE + page_off, length);
+    }
+
+    public fn frame_fill(self, frame_id: int, page_off: int, length: int, byte_val: int) {
+        self._slab.fill(byte_val, frame_id * BP_PAGE_SIZE + page_off, length);
+    }
+
+    public fn frame_stamp_crc(self, frame_id: int) {
+        dwb.page_stamp_crc16k(self._slab, frame_id * BP_PAGE_SIZE);
+    }
+
+    public fn flush_file(self, file_id: int) {
+        let fid_s = string(file_id);
+        if not self._files.has(fid_s) {
+            return err("buffer_pool_unknown_file");
+        }
+        let batch = [];
+        let fids: list<int> = [];
+        let fd = int(self._files[fid_s]["fd"]);
+        let i = 0;
+        while i < self._max_frames {
+            if self._frame_fid[i] == file_id and self._frame_dirty[i] != 0 {
+                let base = i * BP_PAGE_SIZE;
+                dwb.page_stamp_crc16k(self._slab, base);
+                batch.push(map(
+                    "file_id", file_id,
+                    "page_id", self._frame_pid[i],
+                    "lsn", self._frame_lsn[i],
+                    "fd", fd,
+                    "buf", self._slab,
+                    "buf_off", base
+                ));
+                fids.push(i);
+            }
+            i = i + 1;
+        }
+        if len(batch) > 0 {
+            if self._dwb != null {
+                let wr = self._dwb.write_pages(batch);
+                if wr.is_err() { return wr; }
+            } else {
+                let ops = [];
+                i = 0;
+                while i < len(batch) {
+                    let it = batch[i];
+                    ops.push(map("op", platform.IO_OP_WRITE, "fd", fd, "off", int(it["page_id"]) * BP_PAGE_SIZE, "buf", self._slab, "buf_off", int(it["buf_off"]), "len", BP_PAGE_SIZE));
+                    i = i + 1;
+                }
+                ops.push(map("op", platform.IO_OP_FSYNC, "fd", fd));
+                let wr = platform.io_submit_batch(ops);
+                if wr.is_err() { return wr; }
+            }
+            i = 0;
+            while i < len(fids) {
+                self._frame_dirty[fids[i]] = 0;
+                self._dirty_writebacks = self._dirty_writebacks + 1;
+                self._disk_writes = self._disk_writes + 1;
+                i = i + 1;
+            }
+        }
+        return ok(len(batch));
+    }
+
+    public fn flush_dirty(self) {
+        let flushed = 0;
+        for fk in self._files.keys() {
+            let fr = self.flush_file(int(self._files[fk]["file_id"]));
+            if fr.is_err() { return fr; }
+            flushed = flushed + int(fr.unwrap());
+        }
+        return ok(flushed);
+    }
+
+    public fn evict_all_unpinned(self) {
+        let next_lookup = map();
+        let evicted = 0;
+        let i = 0;
+        while i < self._max_frames {
+            if self._frame_fid[i] >= 0 {
+                if self._frame_pin[i] == 0 {
+                    if self._frame_dirty[i] != 0 {
+                        let wb = self._writeback_frame(i);
+                        if wb.is_err() { return wb; }
+                    }
+                    self._frame_fid[i] = -1;
+                    self._frame_pid[i] = -1;
+                    self._frame_ref[i] = 0;
+                    if self._used_frames > 0 { self._used_frames = self._used_frames - 1; }
+                    evicted = evicted + 1;
+                } else {
+                    next_lookup.set(self._key(self._frame_fid[i], self._frame_pid[i]), i);
+                }
+            }
+            i = i + 1;
+        }
+        self._lookup = next_lookup;
+        return ok(evicted);
+    }
+
+    public fn close_all(self) {
+        let _fl = self.flush_dirty();
+        for fk in self._files.keys() {
+            let fd = int(self._files[fk]["fd"]);
+            if fd >= 0 {
+                let _c = platform.file_close(fd);
+            }
+        }
+        self._files = map();
+        self._lookup = map();
+        if self._dwb != null {
+            self._dwb.close();
+        }
+    }
+
+    public fn stats(self) {
+        let pinned = 0;
+        let dirty = 0;
+        let i = 0;
+        while i < self._max_frames {
+            if self._frame_fid[i] >= 0 {
+                if self._frame_pin[i] > 0 { pinned = pinned + 1; }
+                if self._frame_dirty[i] != 0 { dirty = dirty + 1; }
+            }
+            i = i + 1;
+        }
+        return map(
+            "capacity_frames", self._max_frames,
+            "capacity_bytes", self._max_frames * BP_PAGE_SIZE,
+            "used_frames", self._used_frames,
+            "pinned_frames", pinned,
+            "dirty_frames", dirty,
+            "hits", self._hits,
+            "misses", self._misses,
+            "evictions", self._evictions,
+            "dirty_writebacks", self._dirty_writebacks,
+            "disk_reads", self._disk_reads,
+            "disk_writes", self._disk_writes
+        );
+    }
+}
+
+public fn buffer_pool_new(max_frames: int, dwb_opt) {
+    return BufferPool(max_frames, dwb_opt);
+}

@@ -1,0 +1,14 @@
+$ C:\Users\needyamin\AppData\Local\Python\pythoncore-3.15-64\python.exe tools/static_gate.py
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=11.48
+
+--- stdout ---
+[static] files=177 checked=176 excluded=1
+[static] regular_diagnostics=0 strict_types_advisory=394
+[static] complexity functions=2359 max=199 over60=37
+[static] secrets findings=0 allowlisted=3 deps_zero=True audit_ok=True
+[static] formatting 15/120 canonical
+[static] gate=PASS blocking=0
+
+--- stderr ---
+

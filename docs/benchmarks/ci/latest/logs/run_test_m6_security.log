@@ -1,0 +1,15 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m6_security.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.21
+
+--- stdout ---
+M6_GROUP_OK mtls_policy
+M6_GROUP_OK kms_sealing
+M6_GROUP_OK rotation_under_load
+M6_GROUP_OK crypto_shredding
+M6_GROUP_OK siem_and_external_anchor
+M6_GROUP_OK audit_segment_tamper
+M6_SECURITY_TESTS_OK
+
+--- stderr ---
+

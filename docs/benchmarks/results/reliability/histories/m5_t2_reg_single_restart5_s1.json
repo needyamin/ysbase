@@ -1,0 +1,362 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "reg_single_restart5_s1",
+  "scenario": "reg_single",
+  "group": "register_single",
+  "topology": "single",
+  "model": "register",
+  "iso": "LINEARIZABLE",
+  "seed": 1,
+  "spec": {
+    "name": "reg_single",
+    "seed": 1,
+    "procs": 3,
+    "ops_per": 6,
+    "max_delay": 3,
+    "restart_at": 5
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "linearizable"
+  },
+  "check": {
+    "kind": "register",
+    "ok": true,
+    "checked": 18,
+    "nodes": 23,
+    "timeout": false,
+    "linearization": [
+      1,
+      2,
+      3,
+      5,
+      4,
+      6,
+      7,
+      8,
+      9,
+      10,
+      12,
+      11,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18
+    ]
+  },
+  "stats": {
+    "steps": 43,
+    "writes": 7,
+    "reads": 11,
+    "ok_ops": 18,
+    "fail_ops": 0,
+    "restarts": 1,
+    "reopen_err": "",
+    "op_counts": {
+      "read": 11,
+      "write": 7
+    }
+  },
+  "history_sha256": "e3a253a0eac26875aa273dbbf306f48ed1e90226a687ff9b3e142d0dc4b4e623",
+  "history": {
+    "kind": "register",
+    "iso": "LINEARIZABLE",
+    "seed": 1,
+    "initial": 0,
+    "events": [
+      {
+        "type": "invoke",
+        "op": 1,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 1
+      },
+      {
+        "type": "invoke",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 2
+      },
+      {
+        "type": "invoke",
+        "op": 3,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 3
+      },
+      {
+        "type": "ok",
+        "op": 1,
+        "proc": 0,
+        "f": "read",
+        "result": 0,
+        "seq": 4
+      },
+      {
+        "type": "ok",
+        "op": 3,
+        "proc": 2,
+        "f": "read",
+        "result": 0,
+        "seq": 5
+      },
+      {
+        "type": "ok",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "result": 0,
+        "seq": 6
+      },
+      {
+        "type": "invoke",
+        "op": 4,
+        "proc": 1,
+        "f": "write",
+        "value": 939,
+        "seq": 7
+      },
+      {
+        "type": "invoke",
+        "op": 5,
+        "proc": 0,
+        "f": "write",
+        "value": 815,
+        "seq": 8
+      },
+      {
+        "type": "ok",
+        "op": 5,
+        "proc": 0,
+        "f": "write",
+        "result": 815,
+        "seq": 9
+      },
+      {
+        "type": "ok",
+        "op": 4,
+        "proc": 1,
+        "f": "write",
+        "result": 939,
+        "seq": 10
+      },
+      {
+        "type": "invoke",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 11
+      },
+      {
+        "type": "invoke",
+        "op": 7,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 12
+      },
+      {
+        "type": "ok",
+        "op": 7,
+        "proc": 0,
+        "f": "read",
+        "result": 939,
+        "seq": 13
+      },
+      {
+        "type": "invoke",
+        "op": 8,
+        "proc": 2,
+        "f": "write",
+        "value": 63,
+        "seq": 14
+      },
+      {
+        "type": "invoke",
+        "op": 9,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 15
+      },
+      {
+        "type": "ok",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "result": 939,
+        "seq": 16
+      },
+      {
+        "type": "ok",
+        "op": 8,
+        "proc": 2,
+        "f": "write",
+        "result": 63,
+        "seq": 17
+      },
+      {
+        "type": "invoke",
+        "op": 10,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 18
+      },
+      {
+        "type": "invoke",
+        "op": 11,
+        "proc": 1,
+        "f": "write",
+        "value": 64,
+        "seq": 19
+      },
+      {
+        "type": "ok",
+        "op": 10,
+        "proc": 2,
+        "f": "read",
+        "result": 63,
+        "seq": 20
+      },
+      {
+        "type": "ok",
+        "op": 9,
+        "proc": 0,
+        "f": "read",
+        "result": 63,
+        "seq": 21
+      },
+      {
+        "type": "invoke",
+        "op": 12,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 22
+      },
+      {
+        "type": "invoke",
+        "op": 13,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 23
+      },
+      {
+        "type": "ok",
+        "op": 12,
+        "proc": 2,
+        "f": "read",
+        "result": 63,
+        "seq": 24
+      },
+      {
+        "type": "invoke",
+        "op": 14,
+        "proc": 2,
+        "f": "write",
+        "value": 314,
+        "seq": 25
+      },
+      {
+        "type": "ok",
+        "op": 11,
+        "proc": 1,
+        "f": "write",
+        "result": 64,
+        "seq": 26
+      },
+      {
+        "type": "ok",
+        "op": 13,
+        "proc": 0,
+        "f": "read",
+        "result": 64,
+        "seq": 27
+      },
+      {
+        "type": "invoke",
+        "op": 15,
+        "proc": 0,
+        "f": "write",
+        "value": 846,
+        "seq": 28
+      },
+      {
+        "type": "invoke",
+        "op": 16,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 29
+      },
+      {
+        "type": "ok",
+        "op": 15,
+        "proc": 0,
+        "f": "write",
+        "result": 846,
+        "seq": 30
+      },
+      {
+        "type": "ok",
+        "op": 16,
+        "proc": 1,
+        "f": "read",
+        "result": 846,
+        "seq": 31
+      },
+      {
+        "type": "ok",
+        "op": 14,
+        "proc": 2,
+        "f": "write",
+        "result": 314,
+        "seq": 32
+      },
+      {
+        "type": "invoke",
+        "op": 17,
+        "proc": 2,
+        "f": "write",
+        "value": 857,
+        "seq": 33
+      },
+      {
+        "type": "invoke",
+        "op": 18,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 34
+      },
+      {
+        "type": "ok",
+        "op": 17,
+        "proc": 2,
+        "f": "write",
+        "result": 857,
+        "seq": 35
+      },
+      {
+        "type": "ok",
+        "op": 18,
+        "proc": 1,
+        "f": "read",
+        "result": 857,
+        "seq": 36
+      }
+    ],
+    "txs": [],
+    "seq": 36,
+    "next_op": 19
+  }
+}

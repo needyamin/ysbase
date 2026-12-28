@@ -1,0 +1,48 @@
+{
+  "schema": "ysbase.m5_t6_gate/1",
+  "gate": "M5-T6",
+  "generated_at_utc": "2026-12-28T16:10:41Z",
+  "criteria": [
+    "AOT suite tests/test_m5_t6.matrix passes (format registry, manifest v1/v2, refusal, upgrade, rollback, incomplete upgrade, sql.wal-only/corrupt)",
+    "Upgrade evidence m5_t6_upgrade.json PASS with all 11 steps incl. prior-release baseline (tag v0.1.0-baseline) build, fixture, upgrade, downgrade guard, rollback, backup/restore auto-upgrade, mixed-version replication both directions",
+    "Archived prior-release fixture integrity (size + sha256 for every file)",
+    "Live upgrade/rollback re-check on the archived fixture with the current build/ysbased.exe",
+    "Upgrade contract doc (registry, forward-compat rules, rolling-upgrade procedure, rollback manifest) + M5-T6 report"
+  ],
+  "verdict": "OK",
+  "ok": true,
+  "checks": [
+    {
+      "name": "aot_test_m5_t6",
+      "pass": true,
+      "detail": "M5_T6_GROUP_OK sql_wal_and_corrupt | M5_T6_TESTS_OK"
+    },
+    {
+      "name": "upgrade_evidence",
+      "pass": true,
+      "detail": "steps=11/11 baseline={'tag': 'v0.1.0-baseline', 'commit': '2b4303f97605e966d697a57a036272b302d6539d', 'binary_sha256': '2471bda5762c81fac8510c4009e9f88c3b1b4fd5357863cc476557202ae15944'}"
+    },
+    {
+      "name": "fixture_integrity",
+      "pass": true,
+      "detail": "files=4 bytes=41308"
+    },
+    {
+      "name": "live_upgrade_recheck",
+      "pass": true,
+      "detail": "archived prior-release fixture: format 1 -> upgrade -> verify format 2 upgraded_from=1 -> rollback -> verify format 1"
+    },
+    {
+      "name": "docs_contract",
+      "pass": true,
+      "detail": "contract + report present"
+    }
+  ],
+  "artifacts": {
+    "evidence": "docs/benchmarks/harness_m5/m5_t6_upgrade.json",
+    "fixture": "docs/benchmarks/harness_m5/upgrade_fixture_v1/",
+    "contract": "docs/operations/UPGRADE_CONTRACT.md",
+    "report": "docs/benchmarks/M5_T6_FORMAT_UPGRADE_REPORT.md",
+    "aot_test": "tests/test_m5_t6.matrix"
+  }
+}

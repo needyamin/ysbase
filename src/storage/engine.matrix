@@ -13,6 +13,7 @@ import "storage/wal" as wal;
 import "storage/bloom" as bloom;
 import "storage/segment" as seg;
 import "storage/manifest" as mf;
+import "storage/format" as fmt;
 
 fn se_copy_list_int(xs) -> list<int> {
     let out: list<int> = [];
@@ -82,7 +83,8 @@ public class StorageEngine {
         if new_epoch <= self._fencing_epoch {
             return err("57P03: new fencing_epoch must exceed " + string(self._fencing_epoch));
         }
-        let next_mstate = mf.manifest_make_state(
+        let next_mstate = mf.mf_next_state(
+            self._manifest_state,
             int(self._manifest_state["generation"]) + 1,
             int(self._manifest_state["checkpoint_lsn"]),
             new_epoch,
@@ -520,7 +522,6 @@ public class StorageEngine {
         }
         let ckpt_lsn = self._wal.synced_lsn();
         let old_wal_seq = self._manifest_state["wal_seq"];
-        let old_wal_path = self._data_dir + "/" + wal.wal_filename(old_wal_seq);
         let new_wal_seq = old_wal_seq + 1;
         let new_wal_path = self._data_dir + "/" + wal.wal_filename(new_wal_seq);
 
@@ -560,12 +561,16 @@ public class StorageEngine {
                 new_seg_count = new_seg_count + 1;
                 pos = end;
             }
-            let _df = platform.dir_fsync(self._data_dir);
+            let df = platform.dir_fsync(self._data_dir);
+            if df.is_err() {
+                return df;
+            }
         }
 
         // Write next MANIFEST generation atomically before retiring old WAL!
         let new_gen = self._manifest_state["generation"] + 1;
-        let new_mstate = mf.manifest_make_state(
+        let new_mstate = mf.mf_next_state(
+            self._manifest_state,
             new_gen,
             ckpt_lsn,
             self._manifest_state["fencing_epoch"],
@@ -595,9 +600,17 @@ public class StorageEngine {
         self._dirty_rows = [];
         self._hot_index = map();
 
-        // Now safe to delete obsolete old WAL segment
-        if platform.file_exists(old_wal_path) {
-            let _del = platform.file_delete(old_wal_path);
+        // Retire only the WAL older than the previous manifest slot. The
+        // alternate slot still references old_wal_seq as its recovery WAL, so
+        // keeping that file makes a bit-rot fallback to the previous manifest
+        // generation lossless (found by M5-T3 chaos matrix: deleting it here
+        // lost the last checkpoint's rows when the newest slot was corrupted).
+        let retire_seq = old_wal_seq - 1;
+        if retire_seq >= 1 {
+            let retire_path = self._data_dir + "/" + wal.wal_filename(retire_seq);
+            if platform.file_exists(retire_path) {
+                let _del = platform.file_delete(retire_path);
+            }
         }
 
         return ok(map(
@@ -743,7 +756,8 @@ public class StorageEngine {
         }
 
         let new_gen = self._manifest_state["generation"] + 1;
-        let new_mstate = mf.manifest_make_state(
+        let new_mstate = mf.mf_next_state(
+            self._manifest_state,
             new_gen,
             self._manifest_state["checkpoint_lsn"],
             self._manifest_state["fencing_epoch"],
@@ -821,6 +835,11 @@ public fn storage_engine_open(data_dir: string, mode: int, turbo_flush_ms: int, 
             return ml;
         }
         mstate = ml.unwrap()["active"];
+        // M5-T6 upgrade contract: read-write open requires the current data
+        // format; a format-1 data dir must be upgraded explicitly first.
+        if int(mstate["data_format"]) < fmt.FMT_DATA_CURRENT {
+            return err("format_upgrade_required:data_format=" + string(int(mstate["data_format"])) + "; run 'ysbased upgrade --data-dir " + data_dir + "' before opening read-write");
+        }
     }
 
     // Open active immutable segments
@@ -845,6 +864,9 @@ public fn storage_engine_open(data_dir: string, mode: int, turbo_flush_ms: int, 
         return scan_res;
     }
     let scan = scan_res.unwrap();
+    if scan["io_error"] {
+        return err("wal_scan_io_error: read I/O error during recovery; refusing to truncate WAL");
+    }
     let recs = scan["records"];
     let valid_bytes = scan["valid_bytes"];
     let was_trunc = scan["truncated_tail"];

@@ -1,0 +1,843 @@
+// src/ops/soak.matrix
+// M5-T4 soak-ladder primitives and the declared M5 soak workload.
+//
+//   SoakHist          two-level latency histogram: exact 1 us buckets for
+//                     0..1023 us and 64 log-linear sub-buckets per octave
+//                     above (bucket width <= 1.6%), O(1) record, percentile
+//                     query (returns the bucket upper bound in us).
+//   soak_pace_advance open-loop slot pacing with bounded lag: returns the
+//                     slot to run now, the next slot, and the number of
+//                     slots shed because the generator was behind schedule.
+//   soak_eval_gates   automated soak gates: errors/CRC/lost-STRICT/verify,
+//                     RSS drift <= 1%, GC max STW pause <= budget, fd/thread
+//                     delta <= 2, post-checkpoint disk drift <= 1%, p99
+//                     regression <= 10%, served-throughput regression <= 10%.
+//   soak_ladder_status ladder verdict over the 24h -> 72h -> 7d -> 30d rungs.
+//   SoakEnv           the declared soak mix: durable STRICT StorageEngine
+//                     puts/gets, SQL FORCE-RLS SELECT, time-based checkpoint
+//                     + compact, and fresh-reopen end verification.
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+// ------------------------------------------------------------------ histogram
+
+public let SOAK_HIST_LINEAR = 1024;
+public let SOAK_HIST_SUB = 64;
+public let SOAK_HIST_OCTAVES = 32;
+public let SOAK_HIST_BUCKETS = 1024 + 32 * 64;
+
+fn soak_hist_bucket(us: int) -> int {
+    let v = us;
+    if v < 0 { v = 0; }
+    if v < SOAK_HIST_LINEAR { return v; }
+    let x = v;
+    let b = 0;
+    while x > 1 {
+        x = x >> 1;
+        b = b + 1;
+    }
+    let sub = (v >> (b - 6)) & 63;
+    let idx = SOAK_HIST_LINEAR + (b - 10) * SOAK_HIST_SUB + sub;
+    if idx >= SOAK_HIST_BUCKETS { return SOAK_HIST_BUCKETS - 1; }
+    return idx;
+}
+
+fn soak_hist_bucket_hi_us(idx: int) -> int {
+    if idx < SOAK_HIST_LINEAR { return idx + 1; }
+    let k = idx - SOAK_HIST_LINEAR;
+    let oct = k / SOAK_HIST_SUB;
+    let sub = k % SOAK_HIST_SUB;
+    let base = 1 << (10 + oct);
+    let step = base >> 6;
+    return base + (sub + 1) * step;
+}
+
+public class SoakHist {
+    private let _b: list<int>;
+    private let _n: int;
+    private let _sum: int;
+    private let _max: int;
+
+    fn new() {
+        self._b = [];
+        let i = 0;
+        while i < SOAK_HIST_BUCKETS {
+            self._b.push(0);
+            i = i + 1;
+        }
+        self._n = 0;
+        self._sum = 0;
+        self._max = 0;
+    }
+
+    public fn reset(self) {
+        let i = 0;
+        while i < SOAK_HIST_BUCKETS {
+            self._b[i] = 0;
+            i = i + 1;
+        }
+        self._n = 0;
+        self._sum = 0;
+        self._max = 0;
+    }
+
+    public fn record(self, us: int) {
+        let v = us;
+        if v < 0 { v = 0; }
+        let idx = soak_hist_bucket(v);
+        self._b[idx] = self._b[idx] + 1;
+        self._n = self._n + 1;
+        self._sum = self._sum + v;
+        if v > self._max { self._max = v; }
+    }
+
+    public fn count(self) -> int { return self._n; }
+    public fn sum_us(self) -> int { return self._sum; }
+    public fn max_us(self) -> int { return self._max; }
+
+    // q in (0, 1]: rank = ceil(q * n); returns the bucket upper bound in us.
+    public fn percentile_us(self, q: float) -> int {
+        if self._n <= 0 { return 0; }
+        let target = q * float(self._n);
+        let rank = int(target);
+        if float(rank) < target { rank = rank + 1; }
+        if rank < 1 { rank = 1; }
+        if rank > self._n { rank = self._n; }
+        let acc = 0;
+        let i = 0;
+        while i < SOAK_HIST_BUCKETS {
+            acc = acc + self._b[i];
+            if acc >= rank { return soak_hist_bucket_hi_us(i); }
+            i = i + 1;
+        }
+        return self._max;
+    }
+}
+
+// ------------------------------------------------------------------ pacing
+
+// Caller guarantees now_ns >= next_slot_ns (spin-waits if early). Slots the
+// generator is behind by more than one interval are shed (counted), so
+// in-flight work stays bounded to a single operation.
+public fn soak_pace_advance(next_slot_ns: int, interval_ns: int, now_ns: int) {
+    let slot = next_slot_ns;
+    let nn = slot + interval_ns;
+    let shed = 0;
+    if interval_ns > 0 and now_ns > nn {
+        shed = (now_ns - nn) / interval_ns + 1;
+        nn = nn + shed * interval_ns;
+    }
+    return map("slot_ns", slot, "next_slot_ns", nn, "shed", shed);
+}
+
+// ------------------------------------------------------------------ stats helpers
+
+public fn soak_median(vals) {
+    let n = len(vals);
+    if n == 0 { return 0.0; }
+    let xs = [];
+    let i = 0;
+    while i < n {
+        xs.push(float(vals[i]));
+        i = i + 1;
+    }
+    xs.sort();
+    if n % 2 == 1 { return xs[n / 2]; }
+    return (xs[n / 2 - 1] + xs[n / 2]) / 2.0;
+}
+
+// Fractional slice [lo_pct, hi_pct) with at least one element when non-empty.
+public fn soak_slice_frac(items, lo_pct: float, hi_pct: float) {
+    let n = len(items);
+    let out = [];
+    if n == 0 { return out; }
+    let lo = int(float(n) * lo_pct / 100.0);
+    let hi = int(float(n) * hi_pct / 100.0);
+    if hi <= lo { hi = lo + 1; }
+    if lo < 0 { lo = 0; }
+    if hi > n { hi = n; }
+    if lo >= n { lo = n - 1; hi = n; }
+    let i = lo;
+    while i < hi {
+        out.push(items[i]);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn sk_int_field(m, key: string, dflt: int) -> int {
+    if m.has(key) {
+        let v = m[key];
+        if v == null { return dflt; }
+        return int(v);
+    }
+    return dflt;
+}
+
+fn sk_float_field(m, key: string, dflt: float) -> float {
+    if m.has(key) {
+        let v = m[key];
+        if v == null { return dflt; }
+        return float(v);
+    }
+    return dflt;
+}
+
+fn sk_bool_field(m, key: string, dflt: bool) -> bool {
+    if m.has(key) {
+        if m[key] == true { return true; }
+        if m[key] == false { return false; }
+    }
+    return dflt;
+}
+
+fn sk_thr(ev, key: string, dflt: float) -> float {
+    if ev.has("thresholds") {
+        let t = ev["thresholds"];
+        if t != null and t.has(key) {
+            let v = t[key];
+            if v != null { return float(v); }
+        }
+    }
+    return dflt;
+}
+
+fn sk_med_int_field(items, key: string) -> float {
+    let vals = [];
+    let i = 0;
+    while i < len(items) {
+        vals.push(sk_int_field(items[i], key, 0));
+        i = i + 1;
+    }
+    return soak_median(vals);
+}
+
+fn sk_med_float_field(items, key: string) -> float {
+    let vals = [];
+    let i = 0;
+    while i < len(items) {
+        vals.push(sk_float_field(items[i], key, 0.0));
+        i = i + 1;
+    }
+    return soak_median(vals);
+}
+
+fn sk_max_int_field(items, key: string) -> int {
+    let mx = 0;
+    let i = 0;
+    while i < len(items) {
+        let v = sk_int_field(items[i], key, 0);
+        if v > mx { mx = v; }
+        i = i + 1;
+    }
+    return mx;
+}
+
+fn sk_pct_change(base: float, final: float) -> float {
+    if base <= 0.0 { return 0.0; }
+    return (final - base) / base * 100.0;
+}
+
+// ------------------------------------------------------------------ gates
+
+public fn soak_default_thresholds() {
+    return map(
+        "rss_drift_pct", 1.0,
+        "gc_pause_budget_ms", 50.0,
+        "fd_delta_max", 2.0,
+        "thread_delta_max", 2.0,
+        "disk_drift_pct", 1.0,
+        "p99_regression_pct", 10.0,
+        "throughput_regression_pct", 10.0
+    );
+}
+
+// Evaluates the automated soak gates over one rung's evidence map:
+//   samples : [{t_ms, rss_kib, fds, threads, disk_bytes}, ...]  (OS sampler)
+//   windows : [{ops, shed, errors, ops_per_s, p50_us, p99_us, p999_us,
+//               gc_minor, gc_full, gc_max_stw_us, gc_last_stw_us}, ...]
+//   ckpts   : [{t_ms, disk_bytes, ...}, ...] (post-checkpoint+compact sizes)
+//   deciles : ten equal-time slices [{d, ops, ops_per_s, p50_us, p99_us,
+//             p999_us, max_us}, ...] (0 = 0-10% ... 9 = 90-100% of the run)
+//   errors / crc_errors / lost_strict / panics / verify_ok
+// RSS/fd/threads: baseline = median of the [10%, 20%) slice (warm-up
+// excluded), final = median of the last 10%. Tail latency and served
+// throughput: baseline = decile 1 (10-20%), final = decile 9 (90-100%).
+// Checkpoint records: the first 20% are discarded (keyspace fill + segment
+// compaction warm-up), then baseline = first 10% and final = last 10% of the
+// remainder.
+public fn soak_eval_gates(ev) {
+    let samples = [];
+    if ev.has("samples") and ev["samples"] != null { samples = ev["samples"]; }
+    let windows = [];
+    if ev.has("windows") and ev["windows"] != null { windows = ev["windows"]; }
+    let ckpts = [];
+    if ev.has("ckpts") and ev["ckpts"] != null { ckpts = ev["ckpts"]; }
+
+    let thr_rss = sk_thr(ev, "rss_drift_pct", 1.0);
+    let thr_gc_ms = sk_thr(ev, "gc_pause_budget_ms", 50.0);
+    let thr_fd = int(sk_thr(ev, "fd_delta_max", 2.0));
+    let thr_thread = int(sk_thr(ev, "thread_delta_max", 2.0));
+    let thr_disk = sk_thr(ev, "disk_drift_pct", 1.0);
+    let thr_p99 = sk_thr(ev, "p99_regression_pct", 10.0);
+    let thr_tput = sk_thr(ev, "throughput_regression_pct", 10.0);
+
+    let failed: list<string> = [];
+
+    // ---- errors / CRC / lost STRICT / verify
+    let errs = sk_int_field(ev, "errors", 0);
+    let crc = sk_int_field(ev, "crc_errors", 0);
+    let lost = sk_int_field(ev, "lost_strict", 0);
+    let panics = sk_int_field(ev, "panics", 0);
+    let verify_ok = sk_bool_field(ev, "verify_ok", false);
+    let g_err_pass = errs == 0 and crc == 0 and lost == 0 and panics == 0 and verify_ok;
+    if not g_err_pass { failed.push("errors"); }
+    let g_err = map(
+        "pass", g_err_pass, "errors", errs, "crc_errors", crc,
+        "lost_strict", lost, "panics", panics, "verify_ok", verify_ok
+    );
+
+    // ---- RSS drift
+    let s_base = soak_slice_frac(samples, 10.0, 20.0);
+    let s_final = soak_slice_frac(samples, 90.0, 100.0);
+    let rss_base = 0.0;
+    let rss_final = 0.0;
+    if len(s_base) > 0 { rss_base = sk_med_int_field(s_base, "rss_kib"); }
+    if len(s_final) > 0 { rss_final = sk_med_int_field(s_final, "rss_kib"); }
+    let rss_peak = float(sk_max_int_field(samples, "rss_kib"));
+    let rss_drift = 0.0;
+    let rss_pass = false;
+    if rss_base > 0.0 and rss_final > 0.0 {
+        rss_drift = sk_pct_change(rss_base, rss_final);
+        rss_pass = rss_drift <= thr_rss + 0.000001;
+    }
+    if not rss_pass { failed.push("rss_drift"); }
+    let g_rss = map(
+        "pass", rss_pass, "drift_pct", rss_drift, "threshold_pct", thr_rss,
+        "baseline_kib", rss_base, "final_kib", rss_final, "peak_kib", rss_peak
+    );
+
+    // ---- GC pause
+    let gc_max_stw_us = 0;
+    let gc_last_max_us = 0;
+    let gc_minor_total = 0;
+    let gc_full_total = 0;
+    let wi = 0;
+    while wi < len(windows) {
+        let w = windows[wi];
+        let m = sk_int_field(w, "gc_max_stw_us", 0);
+        if m > gc_max_stw_us { gc_max_stw_us = m; }
+        let l = sk_int_field(w, "gc_last_stw_us", 0);
+        if l > gc_last_max_us { gc_last_max_us = l; }
+        gc_minor_total = gc_minor_total + sk_int_field(w, "gc_minor", 0);
+        gc_full_total = gc_full_total + sk_int_field(w, "gc_full", 0);
+        wi = wi + 1;
+    }
+    let gc_max_ms = float(gc_max_stw_us) / 1000.0;
+    let gc_pass = len(windows) > 0 and gc_max_ms <= thr_gc_ms + 0.000001;
+    if not gc_pass { failed.push("gc_pause"); }
+    let g_gc = map(
+        "pass", gc_pass, "max_stw_ms", gc_max_ms, "budget_ms", thr_gc_ms,
+        "last_stw_ms", float(gc_last_max_us) / 1000.0,
+        "minor_collections", gc_minor_total, "full_collections", gc_full_total
+    );
+
+    // ---- fd / thread counts
+    let fd_base = 0.0;
+    let fd_final = 0.0;
+    let th_base = 0.0;
+    let th_final = 0.0;
+    if len(s_base) > 0 {
+        fd_base = sk_med_int_field(s_base, "fds");
+        th_base = sk_med_int_field(s_base, "threads");
+    }
+    if len(s_final) > 0 {
+        fd_final = sk_med_int_field(s_final, "fds");
+        th_final = sk_med_int_field(s_final, "threads");
+    }
+    let fd_delta = fd_final - fd_base;
+    let th_delta = th_final - th_base;
+    let fd_pass = len(s_base) > 0 and len(s_final) > 0 and fd_delta <= float(thr_fd) + 0.000001 and th_delta <= float(thr_thread) + 0.000001;
+    if not fd_pass { failed.push("fd_threads"); }
+    let g_fd = map(
+        "pass", fd_pass,
+        "fd_baseline", fd_base, "fd_final", fd_final, "fd_delta", fd_delta,
+        "fd_max", float(sk_max_int_field(samples, "fds")), "fd_delta_max", thr_fd,
+        "thread_baseline", th_base, "thread_final", th_final, "thread_delta", th_delta,
+        "thread_max", float(sk_max_int_field(samples, "threads")), "thread_delta_max", thr_thread
+    );
+
+    // ---- disk growth (post-checkpoint+compact data-dir size; the first 20%
+    // of checkpoint records are warm-up while the keyspace fills and segment
+    // compaction converges to its steady-state size)
+    let skip = len(ckpts) / 5;
+    let cks = [];
+    let ci = skip;
+    while ci < len(ckpts) {
+        cks.push(ckpts[ci]);
+        ci = ci + 1;
+    }
+    let disk_base = 0.0;
+    let disk_final = 0.0;
+    let disk_peak = 0.0;
+    let disk_drift = 0.0;
+    let disk_pass = false;
+    if len(cks) >= 10 {
+        let c_base = soak_slice_frac(cks, 0.0, 10.0);
+        let c_final = soak_slice_frac(cks, 90.0, 100.0);
+        disk_base = sk_med_int_field(c_base, "disk_bytes");
+        disk_final = sk_med_int_field(c_final, "disk_bytes");
+        disk_peak = float(sk_max_int_field(cks, "disk_bytes"));
+        if disk_base > 0.0 and disk_final > 0.0 {
+            disk_drift = sk_pct_change(disk_base, disk_final);
+            disk_pass = disk_drift <= thr_disk + 0.000001;
+        }
+    }
+    if not disk_pass { failed.push("disk_growth"); }
+    let g_disk = map(
+        "pass", disk_pass, "drift_pct", disk_drift, "threshold_pct", thr_disk,
+        "baseline_bytes", disk_base, "final_bytes", disk_final, "peak_bytes", disk_peak,
+        "checkpoints_total", len(ckpts), "checkpoints_skipped", skip,
+        "checkpoints_used", len(cks), "checkpoints_min", 10
+    );
+
+    // ---- tail latency (p99 regression vs baseline decile)
+    // deciles: ten equal-time slices of the run (0 = 0-10% ... 9 = 90-100%).
+    // Baseline is decile 1 (10-20%, warm-up excluded); final is decile 9.
+    let deciles = [];
+    if ev.has("deciles") and ev["deciles"] != null { deciles = ev["deciles"]; }
+    let have_dec = len(deciles) >= 10;
+    let p99_base = 0.0;
+    let p99_final = 0.0;
+    let p50_base = 0.0;
+    let p50_final = 0.0;
+    let p999_base = 0.0;
+    let p999_final = 0.0;
+    let p99_d0 = 0.0;
+    if have_dec {
+        p99_base = sk_med_int_field([deciles[1]], "p99_us");
+        p99_final = sk_med_int_field([deciles[9]], "p99_us");
+        p50_base = sk_med_int_field([deciles[1]], "p50_us");
+        p50_final = sk_med_int_field([deciles[9]], "p50_us");
+        p999_base = sk_med_int_field([deciles[1]], "p999_us");
+        p999_final = sk_med_int_field([deciles[9]], "p999_us");
+        p99_d0 = sk_med_int_field([deciles[0]], "p99_us");
+    }
+    let p99_reg = 0.0;
+    let p99_pass = false;
+    if have_dec {
+        if p99_base > 0.0 {
+            p99_reg = sk_pct_change(p99_base, p99_final);
+            p99_pass = p99_reg <= thr_p99 + 0.000001;
+        } else {
+            p99_pass = p99_final == 0.0;
+        }
+    }
+    if not p99_pass { failed.push("tail_latency"); }
+    let g_tail = map(
+        "pass", p99_pass, "p99_regression_pct", p99_reg, "threshold_pct", thr_p99,
+        "p99_baseline_us", p99_base, "p99_final_us", p99_final, "p99_decile0_us", p99_d0,
+        "p50_baseline_us", p50_base, "p50_final_us", p50_final,
+        "p999_baseline_us", p999_base, "p999_final_us", p999_final
+    );
+
+    // ---- served throughput regression (baseline decile 1 vs final decile 9)
+    let rate_base = 0.0;
+    let rate_final = 0.0;
+    if have_dec {
+        rate_base = sk_med_float_field([deciles[1]], "ops_per_s");
+        rate_final = sk_med_float_field([deciles[9]], "ops_per_s");
+    }
+    let tput_reg = 0.0;
+    let tput_pass = false;
+    if have_dec and rate_base > 0.0 {
+        tput_reg = sk_pct_change(rate_base, rate_final) * -1.0;
+        tput_pass = tput_reg <= thr_tput + 0.000001;
+    }
+    if not tput_pass { failed.push("throughput"); }
+    let g_tput = map(
+        "pass", tput_pass, "regression_pct", tput_reg, "threshold_pct", thr_tput,
+        "rate_baseline", rate_base, "rate_final", rate_final
+    );
+
+    // ---- served / shed totals
+    let served = 0;
+    let shed = 0;
+    let win_errs = 0;
+    let wi2 = 0;
+    while wi2 < len(windows) {
+        served = served + sk_int_field(windows[wi2], "ops", 0);
+        shed = shed + sk_int_field(windows[wi2], "shed", 0);
+        win_errs = win_errs + sk_int_field(windows[wi2], "errors", 0);
+        wi2 = wi2 + 1;
+    }
+    let shed_pct = 0.0;
+    if served + shed > 0 {
+        shed_pct = float(shed) / float(served + shed) * 100.0;
+    }
+
+    let all_pass = len(failed) == 0;
+    let verdict = "FAIL";
+    if all_pass { verdict = "PASS"; }
+    return map(
+        "all_pass", all_pass,
+        "verdict", verdict,
+        "failed_gates", failed,
+        "gates", map(
+            "errors", g_err,
+            "rss_drift", g_rss,
+            "gc_pause", g_gc,
+            "fd_threads", g_fd,
+            "disk_growth", g_disk,
+            "tail_latency", g_tail,
+            "throughput", g_tput
+        ),
+        "derived", map(
+            "served_ops", served,
+            "shed_slots", shed,
+            "shed_pct", shed_pct,
+            "window_errors", win_errs,
+            "windows", len(windows),
+            "samples", len(samples),
+            "ckpts", len(ckpts)
+        )
+    );
+}
+
+// ------------------------------------------------------------------ ladder
+
+public fn soak_ladder_stages() {
+    return [
+        map("stage", "24h", "required_s", 86400),
+        map("stage", "72h", "required_s", 259200),
+        map("stage", "7d", "required_s", 604800),
+        map("stage", "30d", "required_s", 2592000)
+    ];
+}
+
+// rungs: stage -> {duration_s, contiguous, rung_pass}. A stage that is absent
+// or whose evidence covers less than its required duration is PENDING; a
+// completed rung whose gates or contiguity failed is FAILED.
+public fn soak_ladder_status(rungs) {
+    let stages = soak_ladder_stages();
+    let passed: list<string> = [];
+    let pending: list<string> = [];
+    let failed: list<string> = [];
+    let i = 0;
+    while i < len(stages) {
+        let st = stages[i];
+        let name = string(st["stage"]);
+        let req = int(st["required_s"]);
+        if not rungs.has(name) or rungs[name] == null {
+            pending.push(name);
+        } else {
+            let r = rungs[name];
+            let dur = sk_float_field(r, "duration_s", 0.0);
+            let contiguous = sk_bool_field(r, "contiguous", false);
+            let rung_pass = sk_bool_field(r, "rung_pass", false);
+            if dur + 1.0 < float(req) {
+                pending.push(name);
+            } else if rung_pass and contiguous {
+                passed.push(name);
+            } else {
+                failed.push(name);
+            }
+        }
+        i = i + 1;
+    }
+    let verdict = "PENDING";
+    if len(failed) > 0 {
+        verdict = "FAIL";
+    } else if len(passed) == len(stages) {
+        verdict = "OK";
+    }
+    return map(
+        "verdict", verdict,
+        "ok", verdict == "OK",
+        "passed", passed,
+        "pending", pending,
+        "failed", failed,
+        "rungs_checked", len(stages)
+    );
+}
+
+// ------------------------------------------------------------------ workload
+
+public fn soak_dir_bytes(path: string) -> int {
+    let total = 0;
+    let ld = platform.list_dir(path);
+    if ld.is_err() { return 0; }
+    let names = ld.unwrap();
+    let i = 0;
+    while i < len(names) {
+        let p = path + "/" + string(names[i]);
+        let st = platform.fs_stat(p);
+        if st.is_ok() {
+            let m = st.unwrap();
+            if m["is_file"] == true {
+                total = total + int(m["size"]);
+            }
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Declared M5 soak mix, deterministic in the served-op index k:
+//   k % 100 < 80   durable STRICT put   (pk = k % keyspace, val = k*37 + 13)
+//   k % 100 < 99   verified get         (pk = (k*7 + 3) % keyspace)
+//   k % 100 == 99  SQL FORCE-RLS SELECT (tenant acme must see exactly 1 row)
+public fn soak_mix_op(env, k: int, keyspace: int, now_ms: int) -> bool {
+    let slot = k % 100;
+    if slot < 80 {
+        let pk = k % keyspace;
+        return env.put(pk, k * 37 + 13, now_ms);
+    }
+    if slot < 99 {
+        let pk = (k * 7 + 3) % keyspace;
+        return env.get(pk);
+    }
+    return env.sql_rls_check();
+}
+
+public class SoakEnv {
+    private let _e;
+    private let _cat;
+    private let _planner;
+    private let _admin;
+    private let _tenant;
+    private let _b;
+    private let _data_dir: string;
+    private let _keyspace: int;
+    private let _ckpt_ms: int;
+    private let _compact_bytes: int;
+    private let _expected: list<int>;
+    private let _written: list<bool>;
+    private let _puts: int;
+    private let _gets: int;
+    private let _sql_checks: int;
+    private let _put_errors: int;
+    private let _get_errors: int;
+    private let _sql_errors: int;
+    private let _ckpt_errors: int;
+    private let _ckpts_done: int;
+    private let _compacts_done: int;
+    private let _last_ckpt_ms: int;
+
+    fn new(data_dir: string, keyspace: int, ckpt_ms: int, compact_bytes: int) {
+        let er = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 200, 64);
+        assert(er.is_ok(), "soak storage_engine_open failed");
+        self._e = er.unwrap();
+        self._data_dir = data_dir;
+        self._keyspace = keyspace;
+        self._ckpt_ms = ckpt_ms;
+        self._compact_bytes = compact_bytes;
+        self._expected = [];
+        self._written = [];
+        let i = 0;
+        while i < keyspace {
+            self._expected.push(0);
+            self._written.push(false);
+            i = i + 1;
+        }
+        self._puts = 0;
+        self._gets = 0;
+        self._sql_checks = 0;
+        self._put_errors = 0;
+        self._get_errors = 0;
+        self._sql_errors = 0;
+        self._ckpt_errors = 0;
+        self._ckpts_done = 0;
+        self._compacts_done = 0;
+        self._last_ckpt_ms = platform.mono_ms();
+
+        // SQL side: partitioned table + FORCE RLS (same shape as the Phase 7 soak)
+        self._cat = cat_mod.catalog_new();
+        self._planner = planner_mod.planner_new();
+        self._admin = exec_mod.session_new(1, 1);
+        self._tenant = exec_mod.session_new(2, 2);
+        self._tenant.set_user("ys_editor");
+        self._tenant.set_role("ys_editor");
+        self._b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+        let _t = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE soak_docs (id INT8 PRIMARY KEY, tenant_id TEXT NOT NULL, v INT8) PARTITION BY HASH (tenant_id)").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        let p = 0;
+        while p < 4 {
+            let _cp = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE soak_docs_p" + string(p) + " PARTITION OF soak_docs FOR VALUES WITH (MODULUS 4, REMAINDER " + string(p) + ")").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+            p = p + 1;
+        }
+        let _rl1 = exec_mod.execute_stmt(parser.parse_sql("ALTER TABLE soak_docs ENABLE ROW LEVEL SECURITY").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        let _rl2 = exec_mod.execute_stmt(parser.parse_sql("ALTER TABLE soak_docs FORCE ROW LEVEL SECURITY").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        let _rl3 = exec_mod.execute_stmt(parser.parse_sql("CREATE POLICY soak_iso ON soak_docs FOR ALL TO PUBLIC USING (tenant_id = current_setting('app.tenant_id', true))").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        self._admin.set_var("app.tenant_id", "acme");
+        let _s1 = exec_mod.execute_stmt(parser.parse_sql("INSERT INTO soak_docs (id, tenant_id, v) VALUES (1, 'acme', 100)").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        assert(_s1.is_ok(), "soak seed acme failed");
+        self._admin.set_var("app.tenant_id", "globex");
+        let _s2 = exec_mod.execute_stmt(parser.parse_sql("INSERT INTO soak_docs (id, tenant_id, v) VALUES (2, 'globex', 200)").unwrap(), [], self._cat, self._planner, self._admin, self._b);
+        assert(_s2.is_ok(), "soak seed globex failed");
+    }
+
+    public fn put(self, pk: int, val: int, now_ms: int) -> bool {
+        let r = self._e.put(pk, val, pk % 64, val + 1, now_ms);
+        if r.is_err() {
+            self._put_errors = self._put_errors + 1;
+            return false;
+        }
+        self._expected[pk] = val;
+        self._written[pk] = true;
+        self._puts = self._puts + 1;
+        return true;
+    }
+
+    public fn get(self, pk: int) -> bool {
+        let r = self._e.get(pk, 0);
+        if r.is_err() {
+            self._get_errors = self._get_errors + 1;
+            return false;
+        }
+        let row = r.unwrap();
+        self._gets = self._gets + 1;
+        if not self._written[pk] {
+            return row == null;
+        }
+        if row == null {
+            self._get_errors = self._get_errors + 1;
+            return false;
+        }
+        if int(row["int_v0"]) != self._expected[pk] {
+            self._get_errors = self._get_errors + 1;
+            return false;
+        }
+        return true;
+    }
+
+    public fn sql_rls_check(self) -> bool {
+        self._sql_checks = self._sql_checks + 1;
+        self._tenant.set_var("app.tenant_id", "acme");
+        // Re-armed per-statement budget: QueryBudget stamps its start time at
+        // construction, so a long-lived budget silently fails every statement
+        // after stmt_timeout_ms (found by the first 120 s soak run: 719/962 SQL
+        // checks timed out). A fresh budget per statement leaks under AOT
+        // (spid3r BUG-003), so the session's pooled budget is re-armed instead.
+        let b = self._tenant.exec_budget();
+        let rr = exec_mod.execute_stmt(parser.parse_sql("SELECT v FROM soak_docs").unwrap(), [], self._cat, self._planner, self._tenant, b);
+        if rr.is_err() {
+            self._sql_errors = self._sql_errors + 1;
+            return false;
+        }
+        let res = rr.unwrap();
+        if len(res["rows"]) != 1 {
+            self._sql_errors = self._sql_errors + 1;
+            return false;
+        }
+        return true;
+    }
+
+    public fn should_checkpoint(self, now_ms: int) -> bool {
+        return now_ms - self._last_ckpt_ms >= self._ckpt_ms;
+    }
+
+    public fn maintain(self, now_ms: int) {
+        self._last_ckpt_ms = now_ms;
+        let c = self._e.checkpoint(false);
+        if c.is_err() {
+            self._ckpt_errors = self._ckpt_errors + 1;
+            return map("ok", false, "error", string(c.unwrap_err()));
+        }
+        let cr = c.unwrap();
+        self._ckpts_done = self._ckpts_done + 1;
+        let cm = self._e.compact(self._e.commit_seq(), self._compact_bytes, false);
+        if cm.is_err() {
+            self._ckpt_errors = self._ckpt_errors + 1;
+            return map("ok", false, "error", string(cm.unwrap_err()));
+        }
+        let cmr = cm.unwrap();
+        let compacted = int(cmr["compacted_segs"]);
+        if compacted > 0 { self._compacts_done = self._compacts_done + 1; }
+        return map(
+            "ok", true,
+            "flushed_rows", int(cr["flushed_rows"]),
+            "new_segs", int(cr["new_segs"]),
+            "compacted_segs", compacted,
+            "dropped_rows", int(cmr["dropped_rows"]),
+            "manifest_gen", int(cr["manifest_gen"]),
+            "checkpoint_lsn", int(cr["checkpoint_lsn"])
+        );
+    }
+
+    public fn errors_total(self) -> int {
+        return self._put_errors + self._get_errors + self._sql_errors + self._ckpt_errors;
+    }
+
+    public fn put_errors(self) -> int { return self._put_errors; }
+    public fn get_errors(self) -> int { return self._get_errors; }
+    public fn sql_errors(self) -> int { return self._sql_errors; }
+    public fn ckpt_errors(self) -> int { return self._ckpt_errors; }
+    public fn puts(self) -> int { return self._puts; }
+    public fn gets(self) -> int { return self._gets; }
+    public fn sql_checks(self) -> int { return self._sql_checks; }
+    public fn ckpts_done(self) -> int { return self._ckpts_done; }
+    public fn compacts_done(self) -> int { return self._compacts_done; }
+
+    // Final checkpoint, close, read-only verify of the data directory, fresh
+    // reopen and exact-value check of every written key.
+    public fn verify_reopen(self) {
+        let c = self._e.checkpoint(false);
+        let final_ckpt_ok = c.is_ok();
+        let _cl = self._e.close();
+        let vr = verifier.verify_data_dir(self._data_dir);
+        let verify_ok = bool(vr["ok"]);
+        let verify_errors = len(vr["errors"]);
+        let expected_rows = 0;
+        let i = 0;
+        while i < self._keyspace {
+            if self._written[i] { expected_rows = expected_rows + 1; }
+            i = i + 1;
+        }
+        let reopened = eng.storage_engine_open(self._data_dir, shard.MODE_STRICT, 200, 64);
+        if reopened.is_err() {
+            return map(
+                "reopen_ok", false, "final_ckpt_ok", final_ckpt_ok,
+                "verify_ok", verify_ok, "verify_errors", verify_errors,
+                "pages_checked", int(vr["pages_checked"]), "rows_checked", int(vr["rows_checked"]),
+                "expected_rows", expected_rows, "lost_strict", expected_rows
+            );
+        }
+        let e2 = reopened.unwrap();
+        let lost = 0;
+        let matched = 0;
+        i = 0;
+        while i < self._keyspace {
+            if self._written[i] {
+                let g = e2.get(i, 0);
+                let ok_row = false;
+                if g.is_ok() {
+                    let row = g.unwrap();
+                    if row != null and int(row["int_v0"]) == self._expected[i] {
+                        ok_row = true;
+                    }
+                }
+                if ok_row {
+                    matched = matched + 1;
+                } else {
+                    lost = lost + 1;
+                }
+            }
+            i = i + 1;
+        }
+        let _c2 = e2.close();
+        return map(
+            "reopen_ok", true, "final_ckpt_ok", final_ckpt_ok,
+            "verify_ok", verify_ok, "verify_errors", verify_errors,
+            "pages_checked", int(vr["pages_checked"]), "rows_checked", int(vr["rows_checked"]),
+            "expected_rows", expected_rows, "matched_rows", matched, "lost_strict", lost
+        );
+    }
+}

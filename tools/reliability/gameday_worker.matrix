@@ -1,0 +1,274 @@
+// tools/reliability/gameday_worker.matrix
+// Game Day worker driven by tools/reliability/gameday_runner.py for M5-T7.
+// Subcommands:
+//   seed <data_dir> <start_pk> <count>          — put STRICT rows + checkpoint + print JSON summary
+//   checksum <data_dir>                         — read-only open + print row_count/checksum/lsn JSON
+//   archive <data_dir> <arch_dir> <key_file>    — append 2 timestamped WAL batches to archive_dir + print cutoffs JSON
+//   pitr <backup_dir> <backup_id> <arch_dir> <to_dir> <key_file> <to_lsn> <to_time> — timed PITR restore
+//   corrupt-check <backup_dir> <backup_id> <arch_dir> <to_dir> <key_file> — 8-mode corruption matrix JSON
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng_mod;
+import "storage/wal" as wal_mod;
+import "storage/verify" as verifier;
+import "crypto/keystore" as ks_mod;
+import "backup/backup" as bk_mod;
+import "backup/pitr" as pitr_mod;
+
+fn gd_flip_last(path: string) {
+    let raw = platform.read_bytes(path).unwrap();
+    let n = len(raw);
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(raw, 0, 0, n);
+    buf.set(n - 1, buf.get(n - 1) ^ 1);
+    let _w = platform.write_bytes(path, buf.slice(0, n).to_bytes());
+    return raw;
+}
+
+fn gd_find_seg_enc(bman) -> string {
+    let files = bman["files"];
+    let i = 0;
+    while i < len(files) {
+        if string(files[i]["kind"]) == "segment" {
+            return string(files[i]["name"]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println(json_write(map("ok", false, "error", "usage")));
+        return 2;
+    }
+    let cmd = argv[0];
+
+    if cmd == "seed" {
+        let data_dir = argv[1];
+        let start_pk = int(argv[2]);
+        let count = int(argv[3]);
+        let er = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println(json_write(map("ok", false, "error", string(er.unwrap_err()))));
+            return 1;
+        }
+        let eng = er.unwrap();
+        let i = 0;
+        while i < count {
+            let pk = start_pk + i;
+            let pr = eng.put(pk, pk * 100 + 7, pk, 0, platform.mono_ms());
+            if pr.is_err() {
+                let _c = eng.close();
+                println(json_write(map("ok", false, "error", string(pr.unwrap_err()))));
+                return 1;
+            }
+            i = i + 1;
+        }
+        let cp = eng.checkpoint(false);
+        if cp.is_err() {
+            let _c = eng.close();
+            println(json_write(map("ok", false, "error", string(cp.unwrap_err()))));
+            return 1;
+        }
+        let cs = eng.compute_table_checksum();
+        let lsn = eng.wal_synced_lsn();
+        let _c = eng.close();
+        let vr = verifier.verify_data_dir(data_dir);
+        println(json_write(map(
+            "ok", vr["ok"],
+            "rows", int(cs["row_count"]),
+            "checksum", string(cs["checksum"]),
+            "lsn", int(lsn),
+            "verify_ok", vr["ok"]
+        )));
+        return 0;
+    }
+
+    if cmd == "checksum" {
+        let data_dir = argv[1];
+        let vr = verifier.verify_data_dir(data_dir);
+        let er = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println(json_write(map("ok", false, "error", string(er.unwrap_err()))));
+            return 1;
+        }
+        let eng = er.unwrap();
+        let cs = eng.compute_table_checksum();
+        let lsn = eng.wal_synced_lsn();
+        let _c = eng.close();
+        println(json_write(map(
+            "ok", vr["ok"],
+            "rows", int(cs["row_count"]),
+            "checksum", string(cs["checksum"]),
+            "lsn", int(lsn),
+            "verify_ok", vr["ok"]
+        )));
+        return 0;
+    }
+
+    if cmd == "archive" {
+        let data_dir = argv[1];
+        let arch_dir = argv[2];
+        let key_file = argv[3];
+        let start_pk = int(argv[4]);
+        let batch_size = int(argv[5]);
+        let kr = ks_mod.keyring_from_file(key_file).unwrap();
+        let arch = bk_mod.wal_archiver_new(arch_dir, kr);
+        let eng = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64).unwrap();
+        let base_lsn = eng.wal_synced_lsn();
+        let t1 = 1766910000000;
+        let t2 = 1766910060000;
+        let lsn_a = base_lsn + 100;
+        let b1 = [];
+        let b2 = [];
+        let j = 0;
+        while j < batch_size {
+            let pk1 = start_pk + j;
+            let pk2 = start_pk + batch_size + j;
+            b1.push(map("lsn", lsn_a + j, "commit_seq", 500 + j, "rec_type", wal_mod.WAL_PUT, "pk", pk1, "int_v0", pk1 * 100 + 7, "k2", pk1, "var_u64", 0, "ts_ms", t1));
+            b2.push(map("lsn", lsn_a + batch_size + j, "commit_seq", 600 + j, "rec_type", wal_mod.WAL_PUT, "pk", pk2, "int_v0", pk2 * 100 + 7, "k2", pk2, "var_u64", 0, "ts_ms", t2));
+            j = j + 1;
+        }
+        let a1 = arch.archive_wal_records(b1).unwrap();
+        let a2 = arch.archive_wal_records(b2).unwrap();
+
+        j = 0;
+        while j < batch_size {
+            let pk1 = start_pk + j;
+            let _x = eng.apply_replicated_wal(wal_mod.WAL_PUT, lsn_a + j, 500 + j, pk1, pk1 * 100 + 7, pk1, 0, platform.mono_ms()).unwrap();
+            j = j + 1;
+        }
+        let cs_b1 = eng.compute_table_checksum();
+        j = 0;
+        while j < batch_size {
+            let pk2 = start_pk + batch_size + j;
+            let _x = eng.apply_replicated_wal(wal_mod.WAL_PUT, lsn_a + batch_size + j, 600 + j, pk2, pk2 * 100 + 7, pk2, 0, platform.mono_ms()).unwrap();
+            j = j + 1;
+        }
+        let cs_final = eng.compute_table_checksum();
+        let _c = eng.close();
+        println(json_write(map(
+            "ok", true,
+            "t1_ms", t1,
+            "t2_ms", t2,
+            "lsn_b1_end", lsn_a + batch_size - 1,
+            "lsn_b2_end", lsn_a + 2 * batch_size - 1,
+            "b1_rows", int(cs_b1["row_count"]),
+            "b1_checksum", string(cs_b1["checksum"]),
+            "final_rows", int(cs_final["row_count"]),
+            "final_checksum", string(cs_final["checksum"]),
+            "arch_file_1", string(a1["file"]),
+            "arch_file_2", string(a2["file"])
+        )));
+        return 0;
+    }
+
+    if cmd == "pitr" {
+        let bdir = argv[1];
+        let bid = argv[2];
+        let adir = argv[3];
+        if adir == "-" { adir = ""; }
+        let tdir = argv[4];
+        let key_file = argv[5];
+        let to_lsn = int(argv[6]);
+        let to_time = int(argv[7]);
+        let kr = ks_mod.keyring_from_file(key_file).unwrap();
+        let t0 = platform.mono_ms();
+        let rr = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, to_lsn, to_time);
+        let elapsed_ms = platform.mono_ms() - t0;
+        if rr.is_err() {
+            println(json_write(map("ok", false, "error", string(rr.unwrap_err()), "rto_ms", elapsed_ms)));
+            return 1;
+        }
+        let r = rr.unwrap();
+        println(json_write(map(
+            "ok", true,
+            "rows", int(r["row_count"]),
+            "checksum", string(r["checksum"]),
+            "restored_lsn", int(r["restored_lsn"]),
+            "replayed_archived", int(r["replayed_archived"]),
+            "verify_ok", r["verify_ok"],
+            "rto_ms", elapsed_ms
+        )));
+        return 0;
+    }
+
+    if cmd == "corrupt-check" {
+        let bdir = argv[1];
+        let bid = argv[2];
+        let full_id = argv[3];
+        let adir = argv[4];
+        let tdir = argv[5];
+        let key_file = argv[6];
+        let kr = ks_mod.keyring_from_file(key_file).unwrap();
+        let fman_path = bk_mod.backup_manifest_path(bdir, full_id);
+        let fman_raw = platform.read_bytes(fman_path).unwrap();
+        let fman = json_parse(fman_raw.utf8());
+        let seg_name = gd_find_seg_enc(fman);
+        let checks = [];
+
+        // 1. 1-bit flip MANIFEST.enc
+        let mp = bdir + "/" + full_id + "/MANIFEST.enc";
+        let m_orig = gd_flip_last(mp);
+        let r1 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "bitflip_manifest_enc", "caught", r1.is_err(), "error", string(r1.unwrap_err())));
+        let _x1 = platform.write_bytes(mp, m_orig);
+
+        // 2. 1-bit flip segment .enc
+        let sp = bdir + "/" + full_id + "/" + seg_name;
+        let s_orig = gd_flip_last(sp);
+        let r2 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "bitflip_segment_enc", "caught", r2.is_err(), "error", string(r2.unwrap_err())));
+        let _x2 = platform.write_bytes(sp, s_orig);
+
+        // 3. 1-bit flip wal_arch_1.enc
+        let wp = adir + "/wal_arch_1.enc";
+        let w_orig = gd_flip_last(wp);
+        let r3 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "bitflip_wal_archive", "caught", r3.is_err(), "error", string(r3.unwrap_err())));
+        let _x3 = platform.write_bytes(wp, w_orig);
+
+        // 4. Truncated wal_arch_1.enc
+        let tb = platform.alloc_iobuf(8);
+        tb.copy_from(w_orig, 0, 0, 8);
+        let _wt = platform.write_bytes(wp, tb.slice(0, 8).to_bytes());
+        let r4 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "truncated_wal_archive", "caught", r4.is_err(), "error", string(r4.unwrap_err())));
+        let _x4 = platform.write_bytes(wp, w_orig);
+
+        // 5. Wrong decryption key
+        let wrong_kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+        let r5 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, wrong_kr, 0, 0);
+        checks.push(map("case", "wrong_decryption_key", "caught", r5.is_err(), "error", string(r5.unwrap_err())));
+
+        // 6. Tampered backup_manifest.json SHA-256
+        let bad_man = json_parse(fman_raw.utf8());
+        bad_man["files"][0].set("sha256", "0000000000000000000000000000000000000000000000000000000000000000");
+        let _bm = platform.write_bytes(fman_path, bytes(json_write(bad_man)));
+        let r6 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "tampered_manifest_sha256", "caught", r6.is_err(), "error", string(r6.unwrap_err())));
+        let _x6 = platform.write_bytes(fman_path, fman_raw);
+
+        // 7. Deleted segment backup file
+        let _ds = platform.file_delete(sp);
+        let r7 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, kr, 0, 0);
+        checks.push(map("case", "deleted_segment_enc", "caught", r7.is_err(), "error", string(r7.unwrap_err())));
+        let _x7 = platform.write_bytes(sp, s_orig);
+
+        // 8. Retired key version (rotate v1 -> v2, retire v1)
+        let rot_kr = ks_mod.keyring_from_file(key_file).unwrap();
+        let _v2 = rot_kr.rotate_key();
+        let _ret = rot_kr.retire_version(1);
+        let r8 = pitr_mod.restore_pitr(bdir, bid, adir, tdir, rot_kr, 0, 0);
+        checks.push(map("case", "retired_key_version", "caught", r8.is_err(), "error", string(r8.unwrap_err())));
+
+        println(json_write(map("ok", true, "checks", checks)));
+        return 0;
+    }
+
+    println(json_write(map("ok", false, "error", "unknown command: " + cmd)));
+    return 2;
+}

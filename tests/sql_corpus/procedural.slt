@@ -1,0 +1,165 @@
+# area: procedural
+# baseline: ysbase
+# reason: LANGUAGE spid3r routines, triggers and CALL are YSBASE-native (no PostgreSQL baseline)
+
+# case: proc_create_function
+statement ok
+CREATE FUNCTION add_one(x INT) RETURNS INT LANGUAGE spid3r AS $$ return x + 1; $$
+
+# case: proc_call_function
+query I
+SELECT add_one(41)
+----
+42
+
+# case: proc_create_procedure_setup
+statement ok
+CREATE TABLE log (id INT, msg TEXT)
+
+# case: proc_create_procedure
+statement ok
+CREATE PROCEDURE add_log(p_id INT, p_msg TEXT) LANGUAGE spid3r AS $$ INSERT INTO log VALUES (p_id, p_msg); $$
+
+# case: proc_call_procedure
+statement ok
+CALL add_log(1, 'hello')
+
+# case: proc_procedure_result
+query IT
+SELECT id, msg FROM log
+----
+1	hello
+
+# case: proc_function_if
+statement ok
+CREATE FUNCTION classify(x INT) RETURNS TEXT LANGUAGE spid3r AS $$ if x > 0 { return 'pos'; } else { return 'nonpos'; } $$
+
+# case: proc_function_if_call
+query TT
+SELECT classify(5), classify(-1)
+----
+pos	nonpos
+
+# case: proc_function_while
+statement ok
+CREATE FUNCTION sum_to(n INT) RETURNS INT LANGUAGE spid3r AS $$ let s = 0; let i = 1; while i <= n { set s = s + i; set i = i + 1; } return s; $$
+
+# case: proc_function_while_call
+query I
+SELECT sum_to(10)
+----
+55
+
+# case: proc_create_or_replace
+statement ok
+CREATE OR REPLACE FUNCTION add_one(x INT) RETURNS INT LANGUAGE spid3r AS $$ return x + 2; $$
+
+# case: proc_replaced_function_call
+query I
+SELECT add_one(40)
+----
+42
+
+# case: proc_drop_function
+statement ok
+DROP FUNCTION add_one(x INT)
+
+# case: proc_dropped_function_missing
+statement error 0A000
+SELECT add_one(1)
+
+# case: proc_raise_exception
+statement ok
+CREATE PROCEDURE checked(k INT) LANGUAGE spid3r AS $$ if k < 0 { raise exception 'negative id not allowed'; } INSERT INTO log VALUES (k, 'ok'); $$
+
+# case: proc_raise_exception_call
+statement error P0001
+CALL checked(-1)
+
+# case: proc_trigger_setup
+statement ok
+CREATE TABLE tr (id INT PRIMARY KEY, v INT)
+
+# case: proc_trigger_function
+statement ok
+CREATE FUNCTION tr_before() RETURNS INT LANGUAGE spid3r AS $$ if new.v < 0 { return null; } set new.v = new.v * 10; return 1; $$
+
+# case: proc_trigger_create
+statement ok
+CREATE TRIGGER tr_bi BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION tr_before()
+
+# case: proc_trigger_insert
+statement ok
+INSERT INTO tr VALUES (1, 5)
+
+# case: proc_trigger_rewrites_new
+query I
+SELECT v FROM tr WHERE id = 1
+----
+50
+
+# case: proc_trigger_veto_insert
+statement ok
+INSERT INTO tr VALUES (2, -3)
+
+# case: proc_trigger_vetoed_row
+query I
+SELECT COUNT(*) FROM tr
+----
+1
+
+# case: proc_trigger_audit_setup
+statement ok
+CREATE TABLE audit (op TEXT, rid INT)
+
+# case: proc_trigger_after_function
+statement ok
+CREATE FUNCTION tr_audit() RETURNS INT LANGUAGE spid3r AS $$ INSERT INTO audit VALUES ('INS', new.id); return 1; $$
+
+# case: proc_trigger_after_create
+statement ok
+CREATE TRIGGER tr_ai AFTER INSERT ON tr FOR EACH ROW EXECUTE FUNCTION tr_audit()
+
+# case: proc_trigger_after_insert
+statement ok
+INSERT INTO tr VALUES (3, 7)
+
+# case: proc_trigger_after_row
+query TI
+SELECT op, rid FROM audit
+----
+INS	3
+
+# case: proc_drop_trigger
+statement ok
+DROP TRIGGER tr_ai ON tr
+
+# case: proc_view_check_option_setup
+statement ok
+CREATE TABLE items (id INT PRIMARY KEY, qty INT)
+
+# case: proc_view_check_option_create
+statement ok
+CREATE VIEW pos_items AS SELECT id, qty FROM items WHERE qty > 0 WITH CHECK OPTION
+
+# case: proc_view_check_option_reject
+statement error 44000
+INSERT INTO pos_items VALUES (1, -1)
+
+# case: proc_view_check_option_accept
+statement ok
+INSERT INTO pos_items VALUES (1, 5)
+
+# case: proc_view_check_option_row
+query I
+SELECT qty FROM items WHERE id = 1
+----
+5
+
+# case: proc_function_step_budget
+statement ok
+CREATE FUNCTION spin() RETURNS INT LANGUAGE spid3r AS $$ let i = 0; while true { set i = i + 1; } return i; $$
+
+# case: proc_function_step_budget_error
+statement error 54001
+SELECT spin()

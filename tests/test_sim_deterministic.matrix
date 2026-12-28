@@ -1,0 +1,349 @@
+// tests/test_sim_deterministic.matrix
+// M5-T1: deterministic simulation harness for storage, transactions and
+// replication — virtual clock, virtual disk with programmable faults, seeded
+// scheduler, replayable failure traces.
+//
+// Groups:
+//   1. Virtual clock: mono time, I/O delay, manual advance, clock skew, slow fsync
+//   2. Virtual disk + faults: torn write + reboot, EIO, read EIO, ENOSPC cap
+//   3. Seeded RNG + seeded scheduler determinism
+//   4. Storage crash-point sweep (power-loss and kill modes) via harness
+//   5. Fault matrix (torn write, bit rot) via harness
+//   6. Seeded 2PC bank workload: balance conservation + crash abort + determinism
+//   7. Replication failover: fencing, zero split-brain writes, RPO 0, rebuild
+//   8. Replay check: archived trace digest / snapshot digest reproduced
+
+import "platform/sim" as sim;
+import "sim/rng" as rng;
+import "sim/sched" as sched;
+import "sim/harness" as harness;
+
+fn m5_trace_ops(trace: string) {
+    let out = [];
+    let lines = trace.split("\n");
+    let i = 0;
+    while i < len(lines) {
+        let ln = lines[i];
+        if len(ln) > 0 {
+            let parts = ln.split("|");
+            if len(parts) >= 3 {
+                out.push(parts);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn m5_find_pwrite_op(trace: string, min_op: int) -> int {
+    let rows = m5_trace_ops(trace);
+    let found = [];
+    let i = 0;
+    while i < len(rows) {
+        let p = rows[i];
+        if len(p) >= 3 and p[2] == "pwrite" {
+            let n = int(p[0]);
+            if n >= min_op {
+                found.push(n);
+            }
+        }
+        i = i + 1;
+    }
+    if len(found) == 0 {
+        return -1;
+    }
+    return int(found[len(found) / 2]);
+}
+
+fn test_virtual_clock() {
+    sim.sim_reset(42, 1000000);
+    assert(sim.sim_active());
+    assert_eq(sim.sim_mono_ms(), 1000000);
+    sim.sim_advance_ms(500);
+    assert_eq(sim.sim_mono_ms(), 1000500);
+    assert_eq(sim.sim_mono_us(), 1000500000);
+
+    // I/O delay advances virtual time on every disk op
+    sim.sim_set_io_delay_ms(7);
+    let t0 = sim.sim_mono_ms();
+    let r = sim.sim_dir_create("vclock");
+    assert(r.is_ok());
+    let t1 = sim.sim_mono_ms();
+    assert_eq(t1 - t0, 7);
+
+    // Clock skew shifts wall-clock only, never monotonic time
+    let mono_before = sim.sim_mono_ms();
+    let unix_before = sim.sim_unix_time_ms();
+    sim.sim_set_skew_ms(5000);
+    let mono_after = sim.sim_mono_ms();
+    let unix_after = sim.sim_unix_time_ms();
+    assert_eq(mono_after, mono_before);
+    assert_eq(unix_after - unix_before, 5000);
+    sim.sim_set_skew_ms(0);
+
+    // Slow fsync: fdatasync takes at least the configured duration
+    sim.sim_set_slow_fsync(50);
+    let fd = sim.sim_file_open("vclock/f", "w+").unwrap();
+    let buf = bytes("abcdefgh");
+    assert(sim.sim_file_pwrite(fd, 0, buf, 0, 8).is_ok());
+    let f0 = sim.sim_mono_ms();
+    let fr = sim.sim_file_fdatasync(fd);
+    let f1 = sim.sim_mono_ms();
+    assert(fr.is_ok());
+    assert(f1 - f0 >= 50);
+    let _cl = sim.sim_file_close(fd);
+    sim.sim_set_slow_fsync(0);
+    sim.sim_shutdown();
+    assert(not sim.sim_active());
+}
+
+fn test_virtual_disk_faults() {
+    // Torn write then power-loss reboot: prefix persisted, file is a prefix
+    sim.sim_reset(5, 2000000);
+    let _mk = sim.sim_dir_create("t");
+    let fd = sim.sim_file_open("t/f", "w+").unwrap();
+    let b1 = bytes("abcdefgh");
+    assert(sim.sim_file_pwrite(fd, 0, b1, 0, 8).is_ok());
+    assert(sim.sim_file_fdatasync(fd).is_ok());
+    // op 4 was fdatasync; next op (5) is the torn write
+    sim.sim_fault_torn_at(5, 3);
+    let b2 = bytes("12345678");
+    let tr = sim.sim_file_pwrite(fd, 8, b2, 0, 8);
+    assert(tr.is_err());
+    assert(sim.sim_crashed());
+    assert_eq(sim.sim_crash_count(), 1);
+    sim.sim_reboot();
+    assert(not sim.sim_crashed());
+    let after = sim.sim_read_bytes("t/f").unwrap().utf8();
+    assert(after.starts_with("abcdefgh"));
+    assert(len(after) <= 11);
+    assert("abcdefgh12345678".starts_with(after));
+    sim.sim_shutdown();
+
+    // Injected write EIO: operation fails, retry after clearing succeeds
+    sim.sim_reset(6, 2000000);
+    let _mk2 = sim.sim_dir_create("t");
+    let fd2 = sim.sim_file_open("t/g", "w+").unwrap();
+    sim.sim_fault_eio_at(3);
+    let werr = sim.sim_file_pwrite(fd2, 0, b1, 0, 8);
+    assert(werr.is_err());
+    assert(string(werr.unwrap_err()).starts_with("sim_eio"));
+    sim.sim_clear_faults();
+    assert(sim.sim_file_pwrite(fd2, 0, b1, 0, 8).is_ok());
+    let _cl2 = sim.sim_file_close(fd2);
+    // Read EIO on the next op
+    sim.sim_fault_read_eio_at(sim.sim_op_count() + 1);
+    let rerr = sim.sim_read_bytes("t/g");
+    assert(rerr.is_err());
+    assert(string(rerr.unwrap_err()).starts_with("sim_eio"));
+    sim.sim_clear_faults();
+    assert_eq(sim.sim_read_bytes("t/g").unwrap().utf8(), "abcdefgh");
+    sim.sim_shutdown();
+
+    // ENOSPC: disk cap enforced on writes
+    sim.sim_reset(7, 2000000);
+    let _mk3 = sim.sim_dir_create("d");
+    let fd3 = sim.sim_file_open("d/h", "w+").unwrap();
+    sim.sim_set_disk_cap(16);
+    let big = bytes("0123456789abcdef0123456789abcdef");
+    let nerr = sim.sim_file_pwrite(fd3, 0, big, 0, 32);
+    assert(nerr.is_err());
+    assert(string(nerr.unwrap_err()).contains("enospc"));
+    sim.sim_shutdown();
+}
+
+fn test_seeded_rng_and_scheduler() {
+    let r1 = rng.sim_rng_new(123);
+    let r2 = rng.sim_rng_new(123);
+    let r3 = rng.sim_rng_new(124);
+    let seq1 = "";
+    let seq2 = "";
+    let seq3 = "";
+    let i = 0;
+    while i < 8 {
+        seq1 = seq1 + string(r1.below(1000)) + ",";
+        seq2 = seq2 + string(r2.below(1000)) + ",";
+        seq3 = seq3 + string(r3.below(1000)) + ",";
+        i = i + 1;
+    }
+    assert_eq(seq1, seq2);
+    assert(seq1 != seq3);
+
+    let s1 = sched.seeded_scheduler_new(99);
+    let s2 = sched.seeded_scheduler_new(99);
+    let names = ["a", "b", "c", "d", "e"];
+    let j = 0;
+    while j < len(names) {
+        s1.add(names[j]);
+        s2.add(names[j]);
+        j = j + 1;
+    }
+    assert_eq(s1.ready_count(), 5);
+    let p1 = "";
+    let p2 = "";
+    let k = 0;
+    while k < 5 {
+        p1 = p1 + s1.pick();
+        p2 = p2 + s2.pick();
+        k = k + 1;
+    }
+    assert_eq(p1, p2);
+    assert_eq(len(p1), 5);
+    // pick() is non-destructive: the caller removes a node when it finishes
+    assert_eq(s1.ready_count(), 5);
+    s1.remove("a");
+    s1.remove("b");
+    s1.remove("c");
+    s1.remove("d");
+    s1.remove("e");
+    assert_eq(s1.ready_count(), 0);
+    assert_eq(s1.pick(), "");
+
+    // remove() takes a node out of rotation
+    let s3 = sched.seeded_scheduler_new(7);
+    s3.add("x");
+    s3.add("y");
+    s3.remove("x");
+    assert_eq(s3.ready_count(), 1);
+    assert_eq(s3.pick(), "y");
+}
+
+fn test_storage_crash_sweep() {
+    // Full sweep across every disk op in both power-loss and kill modes for
+    // the wal_only and checkpoint workloads.
+    let workloads = [
+        map("ops", 5, "ckpt", 0),
+        map("ops", 5, "ckpt", 2)
+    ];
+    let w = 0;
+    while w < len(workloads) {
+        let params = workloads[w];
+        let base = harness.sim_run(map("name", "storage", "seed", 11, "ops", int(params["ops"]), "checkpoint_every", int(params["ckpt"]), "trace", true));
+        assert(bool(base["ok"]));
+        let total_ops = int(base["ops_used"]);
+        assert(total_ops > 0);
+        let modes = ["power", "kill"];
+        let mi = 0;
+        while mi < len(modes) {
+            let op = 1;
+            while op <= total_ops {
+                let r = harness.sim_run(map("name", "storage", "seed", 11, "ops", int(params["ops"]), "checkpoint_every", int(params["ckpt"]), "crash_at", op, "crash_mode", modes[mi]));
+                if not bool(r["ok"]) {
+                    println("crash sweep fail: workload=" + string(w) + " mode=" + modes[mi] + " op=" + string(op));
+                    println("  " + string(r));
+                }
+                assert(bool(r["ok"]));
+                op = op + 1;
+            }
+            mi = mi + 1;
+        }
+        w = w + 1;
+    }
+}
+
+fn test_fault_matrix_harness() {
+    let base = harness.sim_run(map("name", "storage", "seed", 7, "ops", 4, "trace", true));
+    assert(bool(base["ok"]));
+    let trace = string(base["trace"]);
+    let wal_mid = m5_find_pwrite_op(trace, 10);
+    assert(wal_mid > 0);
+
+    // Torn WAL record: no acked row lost, data dir verifies after reboot
+    let torn = harness.sim_run(map("name", "fault", "seed", 7, "fault_kind", "torn_write", "fault_op", wal_mid, "fault_arg", 11, "ops", 4));
+    assert(bool(torn["ok"]));
+    assert(int(torn["lost_acked"]) == 0);
+    assert(int(torn["corrupt_acked"]) == 0);
+    assert(bool(torn["verify_ok"]));
+
+    // Bit rot in the WAL: CRC mismatch detected, verification refuses, no rows
+    let rot = harness.sim_run(map("name", "fault", "seed", 7, "fault_kind", "bitrot", "fault_op", 0, "fault_arg", 16, "ops", 4));
+    assert(bool(rot["ok"]));
+    assert(bool(rot["bitrot_caught"]));
+    assert(not bool(rot["verify_ok"]));
+    assert(int(rot["recovered_rows"]) == 0);
+
+    // Slow fsync: elapsed virtual time reflects the stall, data intact
+    let slow = harness.sim_run(map("name", "fault", "seed", 7, "fault_kind", "slow_fsync", "fault_op", 0, "fault_arg", 25, "ops", 4));
+    assert(bool(slow["ok"]));
+    assert(int(slow["clock_delta"]) >= 4 * 25);
+
+    // Unknown scenario is rejected, not silently accepted
+    let unk = harness.sim_run(map("name", "nope", "seed", 1));
+    assert(not bool(unk["ok"]));
+}
+
+fn test_txn_conservation_and_determinism() {
+    let spec = map("name", "txn", "seed", 1, "sessions", 3, "txns_per", 4, "crash_step", 0, "fail_shard", -1);
+    let a = harness.sim_run(spec);
+    assert(bool(a["ok"]));
+    assert_eq(int(a["total"]), 600);
+    assert(bool(a["total_ok"]));
+    assert_eq(int(a["negatives"]), 0);
+    assert_eq(int(a["active_tx"]), 0);
+    assert_eq(int(a["committed"]) + int(a["aborted"]) + int(a["skipped"]), 12);
+
+    // Same seed, same digest (trace + snapshot) on a second run
+    let b = harness.sim_run(spec);
+    assert(bool(b["ok"]));
+    assert_eq(int(a["trace_digest"]), int(b["trace_digest"]));
+    assert_eq(int(a["snapshot_digest"]), int(b["snapshot_digest"]));
+
+    // Crash mid-workload aborts in-flight txns; conservation still holds
+    let c = harness.sim_run(map("name", "txn", "seed", 3, "sessions", 3, "txns_per", 4, "crash_step", 5, "fail_shard", -1));
+    assert(bool(c["ok"]));
+    assert(int(c["crash_aborted"]) > 0);
+    assert_eq(int(c["total"]), 600);
+    assert_eq(int(c["negatives"]), 0);
+
+    // Injected prepare failure on shard 0: aborts only, no partial transfer
+    let d = harness.sim_run(map("name", "txn", "seed", 5, "sessions", 2, "txns_per", 3, "crash_step", 0, "fail_shard", 0));
+    assert(bool(d["ok"]));
+    assert(int(d["aborted"]) > 0);
+    assert_eq(int(d["total"]), 600);
+}
+
+fn test_repl_failover() {
+    let r = harness.sim_run(map("name", "repl", "seed", 1, "ops", 6, "partition_after", 3));
+    assert(bool(r["ok"]));
+    assert_eq(int(r["split_brain_writes"]), 0);
+    assert_eq(int(r["lost_acked"]), 0);
+    assert_eq(int(r["corrupt_acked"]), 0);
+    assert(bool(r["fenced_after_promote"]));
+    assert(bool(r["promo_ok"]));
+    assert(int(r["new_epoch"]) >= 2);
+    assert(bool(r["rebuild_ok"]));
+    assert_eq(int(r["rebuilt_rows"]), int(r["standby_rows"]));
+    assert(int(r["rebuilt_epoch"]) >= 2);
+    assert_eq(int(r["refused"]), int(r["expected_refused"]));
+    assert_eq(int(r["expected_refused"]), 4);
+}
+
+fn test_replay_check() {
+    let spec = map("name", "storage", "seed", 7, "ops", 4, "checkpoint_every", 2, "crash_at", 5, "crash_mode", "power");
+    let first = harness.sim_run(spec);
+    assert(bool(first["ok"]));
+    let rp = harness.sim_replay_check(spec, int(first["trace_digest"]), int(first["snapshot_digest"]));
+    assert(bool(rp["ok"]));
+    assert(bool(rp["digest_match"]));
+    assert(bool(rp["snapshot_match"]));
+    assert(bool(rp["deterministic"]));
+    assert(int(rp["trace_len"]) > 0);
+
+    // A wrong archived digest must be rejected by replay
+    let bad = harness.sim_replay_check(spec, int(first["trace_digest"]) + 1, int(first["snapshot_digest"]));
+    assert(not bool(bad["ok"]));
+    assert(not bool(bad["digest_match"]));
+}
+
+fn main() -> int {
+    test_virtual_clock();
+    test_virtual_disk_faults();
+    test_seeded_rng_and_scheduler();
+    test_storage_crash_sweep();
+    test_fault_matrix_harness();
+    test_txn_conservation_and_determinism();
+    test_repl_failover();
+    test_replay_check();
+    println("M5_T1_TESTS_OK");
+    return 0;
+}

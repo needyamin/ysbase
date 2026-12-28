@@ -1,0 +1,1 @@
+SELECT id FROM fz_t WHERE EXISTS (SELECT 1 FROM fz_ev WHERE fz_ev.id = fz_t.id)

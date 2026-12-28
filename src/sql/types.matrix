@@ -3,13 +3,21 @@
 
 import "platform/mod" as platform;
 import "sql/error" as sqlerr;
+import "sql/fts" as fts;
+import "sql/jsonpath" as jsonpath;
+import "sql/arrays" as arrays;
+import "sql/ranges" as ranges;
+import "sql/vector" as vector;
+import "sql/geo" as sqlgeo;
 
 public let OID_BOOL = 16;
 public let OID_BYTEA = 17;
 public let OID_INT8 = 20;
 public let OID_INT2 = 21;
 public let OID_INT4 = 23;
+public let OID_NAME = 19;
 public let OID_TEXT = 25;
+public let OID_FLOAT4 = 700;
 public let OID_FLOAT8 = 701;
 public let OID_TEXT_ARR = 1009;
 public let OID_INT8_ARR = 1016;
@@ -21,6 +29,18 @@ public let OID_TIMESTAMPTZ = 1184;
 public let OID_NUMERIC = 1700;
 public let OID_UUID = 2950;
 public let OID_JSONB = 3802;
+public let OID_REGPROC = 24;
+public let OID_REGCLASS = 2205;
+public let OID_REGTYPE = 2206;
+public let OID_TSVECTOR = 3614;
+public let OID_TSQUERY = 3615;
+public let OID_INT4RANGE = 3904;
+public let OID_NUMRANGE = 3906;
+public let OID_INT8RANGE = 3926;
+// M4-T7 native extensions: vector (YSBASE-assigned OID), point/box (PostgreSQL OIDs)
+public let OID_POINT = 600;
+public let OID_BOX = 603;
+public let OID_VECTOR = 16385;
 
 public fn is_int_oid(oid: int) -> bool {
     return oid == OID_INT2 or oid == OID_INT4 or oid == OID_INT8;
@@ -28,9 +48,17 @@ public fn is_int_oid(oid: int) -> bool {
 
 public fn resolve_type_oid(raw_name: string) {
     let t = raw_name.trim().lower();
-    if t == "tsvector" or t == "tsquery" or t == "vector" or t == "geometry" or t == "geography" {
+    if t == "geometry" or t == "geography" or t == "daterange" or t == "tsrange" or t == "tstzrange" {
         return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "type '" + raw_name + "' is not supported in YSBASE v1.0"));
     }
+    if t == "vector" or t.starts_with("vector(") { return ok(OID_VECTOR); }
+    if t == "point" { return ok(OID_POINT); }
+    if t == "box" { return ok(OID_BOX); }
+    if t == "tsvector" { return ok(OID_TSVECTOR); }
+    if t == "tsquery" { return ok(OID_TSQUERY); }
+    if t == "int4range" { return ok(OID_INT4RANGE); }
+    if t == "int8range" { return ok(OID_INT8RANGE); }
+    if t == "numrange" { return ok(OID_NUMRANGE); }
     if t == "bool" or t == "boolean" { return ok(OID_BOOL); }
     if t == "int2" or t == "smallint" { return ok(OID_INT2); }
     if t == "int4" or t == "int" or t == "integer" or t == "serial" { return ok(OID_INT4); }
@@ -42,6 +70,7 @@ public fn resolve_type_oid(raw_name: string) {
         return ok(OID_NUMERIC);
     }
     if t == "text" { return ok(OID_TEXT); }
+    if t == "name" { return ok(OID_NAME); }
     if t == "varchar" or t == "character varying" or t == "char" or t.starts_with("varchar(") or t.starts_with("char(") {
         return ok(OID_VARCHAR);
     }
@@ -52,6 +81,9 @@ public fn resolve_type_oid(raw_name: string) {
     if t == "timestamptz" or t == "timestamp with time zone" { return ok(OID_TIMESTAMPTZ); }
     if t == "uuid" { return ok(OID_UUID); }
     if t == "jsonb" or t == "json" { return ok(OID_JSONB); }
+    if t == "regproc" { return ok(OID_REGPROC); }
+    if t == "regclass" or t == "regprocedure" or t == "regoper" or t == "regoperator" or t == "regconfig" or t == "regdictionary" or t == "regnamespace" or t == "regrole" or t == "oid" or t == "xid" or t == "tid" { return ok(OID_REGCLASS); }
+    if t == "regtype" { return ok(OID_REGTYPE); }
     if t == "int[]" or t == "int4[]" or t == "int8[]" or t == "bigint[]" or t == "integer[]" {
         return ok(OID_INT8_ARR);
     }
@@ -69,6 +101,7 @@ public fn type_name_from_oid(oid: int) -> string {
     if oid == OID_INT8 { return "int8"; }
     if oid == OID_FLOAT8 { return "float8"; }
     if oid == OID_NUMERIC { return "numeric"; }
+    if oid == OID_NAME { return "name"; }
     if oid == OID_TEXT { return "text"; }
     if oid == OID_VARCHAR { return "varchar"; }
     if oid == OID_DATE { return "date"; }
@@ -77,6 +110,17 @@ public fn type_name_from_oid(oid: int) -> string {
     if oid == OID_TIMESTAMPTZ { return "timestamptz"; }
     if oid == OID_UUID { return "uuid"; }
     if oid == OID_JSONB { return "jsonb"; }
+    if oid == OID_REGPROC { return "regproc"; }
+    if oid == OID_REGCLASS { return "regclass"; }
+    if oid == OID_REGTYPE { return "regtype"; }
+    if oid == OID_TSVECTOR { return "tsvector"; }
+    if oid == OID_TSQUERY { return "tsquery"; }
+    if oid == OID_INT4RANGE { return "int4range"; }
+    if oid == OID_INT8RANGE { return "int8range"; }
+    if oid == OID_NUMRANGE { return "numrange"; }
+    if oid == OID_POINT { return "point"; }
+    if oid == OID_BOX { return "box"; }
+    if oid == OID_VECTOR { return "vector"; }
     if oid == OID_INT8_ARR { return "int8[]"; }
     if oid == OID_TEXT_ARR { return "text[]"; }
     return "text";
@@ -155,6 +199,14 @@ public fn coerce_value(val, oid: int) {
         return ok(null);
     }
     let tn = type_of(val);
+    // M4-T6: PostgreSQL object-identifier pseudo-types (regtype/regclass)
+    if oid == OID_REGTYPE {
+        if tn == "int" { return ok(type_name_from_oid(val)); }
+        return ok(string(val).trim().lower());
+    }
+    if oid == OID_REGCLASS or oid == OID_REGPROC {
+        return ok(string(val).trim());
+    }
     if oid == OID_BOOL {
         if tn == "bool" { return ok(val); }
         if tn == "int" { return ok(val != 0); }
@@ -216,18 +268,40 @@ public fn coerce_value(val, oid: int) {
         }
         return ok(s);
     }
+    if oid == OID_VECTOR {
+        let vp = vector.vec_parse(val);
+        if vp.is_err() { return vp; }
+        return ok(vector.vec_text(vp.unwrap()));
+    }
+    if oid == OID_POINT {
+        let pp = sqlgeo.geo_parse_point(val);
+        if pp.is_err() { return pp; }
+        let pxy = pp.unwrap();
+        return ok(sqlgeo.geo_point_text(pxy[0], pxy[1]));
+    }
+    if oid == OID_BOX {
+        let bp = sqlgeo.geo_parse_box(val);
+        if bp.is_err() { return bp; }
+        let bxy = bp.unwrap();
+        return ok(sqlgeo.geo_box_text(bxy[0], bxy[1], bxy[2], bxy[3]));
+    }
     if oid == OID_JSONB {
         if tn == "map" or tn == "list" {
-            return ok(json_stringify(val));
+            return ok(jsonpath.canon(val));
         }
-        let s = string(val).trim();
-        try {
-            let _parsed = json_parse(s);
-            return ok(s);
-        } catch (e) {
-            let _e = e;
-            return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid jsonb input: " + s));
-        }
+        return jsonpath.canonicalize(string(val));
+    }
+    if oid == OID_TSVECTOR {
+        return fts.canonical_tsvector(string(val));
+    }
+    if oid == OID_TSQUERY {
+        return fts.canonical_tsquery(string(val));
+    }
+    if oid == OID_INT4RANGE or oid == OID_INT8RANGE {
+        return ranges.range_canon(string(val), true);
+    }
+    if oid == OID_NUMRANGE {
+        return ranges.range_canon(string(val), false);
     }
     if oid == OID_BYTEA {
         if tn == "bytes" {
@@ -272,22 +346,122 @@ public fn coerce_value(val, oid: int) {
             let items = [];
             let i = 0;
             while i < len(val) {
-                if oid == OID_INT8_ARR {
+                if val[i] == null {
+                    items.push(null);
+                } else if oid == OID_INT8_ARR {
                     items.push(string(int(val[i])));
                 } else {
                     items.push(string(val[i]));
                 }
                 i = i + 1;
             }
-            return ok("{" + items.join(",") + "}");
+            return ok(arrays.arr_serialize(items));
         }
-        let s = string(val).trim();
-        if s.starts_with("{") and s.ends_with("}") {
-            return ok(s);
-        }
-        return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid array literal '" + s + "'"));
+        let pr_a = arrays.arr_parse(val);
+        if pr_a.is_err() { return pr_a; }
+        return ok(arrays.arr_serialize(pr_a.unwrap()));
     }
     return ok(string(val));
+}
+
+
+// M4-T6: binary wire encoding for result format code 1 (Prisma and other
+// clients that request binary result columns).
+fn sq_f64_to_bits(fv: float) -> int {
+    if fv == 0.0 { return 0; }
+    let neg = fv < 0.0;
+    let v = fv;
+    if neg { v = 0.0 - fv; }
+    let e = 0;
+    while v >= 2.0 {
+        v = v / 2.0;
+        e = e + 1;
+    }
+    while v < 1.0 {
+        v = v * 2.0;
+        e = e - 1;
+    }
+    let mant = int((v - 1.0) * 4503599627370496.0 + 0.5);
+    if mant >= 4503599627370496 {
+        mant = mant / 2;
+        e = e + 1;
+    }
+    let exp = e + 1023;
+    let bits = (exp << 52) | mant;
+    if neg { bits = bits | ((0 - 9223372036854775807) - 1); }
+    return bits;
+}
+
+fn sq_i64_hex(n: int) -> string {
+    return sq_byte_to_hex((n >> 56) & 255) + sq_byte_to_hex((n >> 48) & 255)
+        + sq_byte_to_hex((n >> 40) & 255) + sq_byte_to_hex((n >> 32) & 255)
+        + sq_byte_to_hex((n >> 24) & 255) + sq_byte_to_hex((n >> 16) & 255)
+        + sq_byte_to_hex((n >> 8) & 255) + sq_byte_to_hex(n & 255);
+}
+
+public fn format_wire_binary(val, oid: int) {
+    if val == null { return bytes(""); }
+    let vt_b = type_of(val);
+    if oid == OID_BOOL {
+        if vt_b == "bool" {
+            if val { return bytes("").from_hex("01"); }
+            return bytes("").from_hex("00");
+        }
+        let bsl = string(val).trim().lower();
+        if bsl == "t" or bsl == "true" or bsl == "1" { return bytes("").from_hex("01"); }
+        if bsl == "f" or bsl == "false" or bsl == "0" { return bytes("").from_hex("00"); }
+        return bytes(format_wire_text(val, OID_TEXT));
+    }
+    if oid == OID_INT2 or oid == OID_INT4 or oid == OID_INT8 or oid == OID_FLOAT4 or oid == OID_FLOAT8 {
+        if vt_b == "string" {
+            let isl = string(val).trim();
+            let num_ok = len(isl) > 0;
+            let ni = 0;
+            while ni < len(isl) and num_ok {
+                let nc = isl.slice(ni, ni + 1);
+                let is_d = nc >= "0" and nc <= "9";
+                if not is_d and not (ni == 0 and (nc == "-" or nc == "+")) and nc != "." and nc != "e" and nc != "E" { num_ok = false; }
+                ni = ni + 1;
+            }
+            if not num_ok { return bytes(format_wire_text(val, OID_TEXT)); }
+        }
+    }
+    if oid == OID_INT2 {
+        let n2 = int(val);
+        return bytes("").from_hex(sq_byte_to_hex((n2 >> 8) & 255) + sq_byte_to_hex(n2 & 255));
+    }
+    if oid == OID_INT4 {
+        let n4 = int(val);
+        return bytes("").from_hex(sq_byte_to_hex((n4 >> 24) & 255) + sq_byte_to_hex((n4 >> 16) & 255) + sq_byte_to_hex((n4 >> 8) & 255) + sq_byte_to_hex(n4 & 255));
+    }
+    if oid == OID_INT8 {
+        return bytes("").from_hex(sq_i64_hex(int(val)));
+    }
+    if oid == OID_FLOAT8 {
+        let fv = float(val);
+        return bytes("").from_hex(sq_i64_hex(sq_f64_to_bits(fv)));
+    }
+    if oid == OID_FLOAT4 {
+        let f4 = float(val);
+        let neg4 = f4 < 0.0;
+        let v4 = f4;
+        if neg4 { v4 = 0.0 - f4; }
+        let e4 = 0;
+        while v4 >= 2.0 { v4 = v4 / 2.0; e4 = e4 + 1; }
+        while v4 < 1.0 and v4 > 0.0 { v4 = v4 * 2.0; e4 = e4 - 1; }
+        let m4 = int((v4 - 1.0) * 8388608.0 + 0.5);
+        let bits4 = ((e4 + 127) << 23) | m4;
+        if neg4 { bits4 = bits4 | 2147483648; }
+        return bytes("").from_hex(sq_byte_to_hex((bits4 >> 24) & 255) + sq_byte_to_hex((bits4 >> 16) & 255) + sq_byte_to_hex((bits4 >> 8) & 255) + sq_byte_to_hex(bits4 & 255));
+    }
+    if oid == OID_BYTEA {
+        let sb = string(val);
+        if sb.starts_with("\\x") {
+            return bytes("").from_hex(sb.slice(2, len(sb)));
+        }
+        return bytes(sb);
+    }
+    return bytes(format_wire_text(val, oid));
 }
 
 public fn format_wire_text(val, oid: int) -> string {
@@ -306,10 +480,18 @@ public fn parse_ttl_ms(amount: int, unit: string) {
         return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "TTL must be positive"));
     }
     let u = unit.trim().lower();
-    if u == "ms" or u == "millisecond" or u == "milliseconds" { return ok(amount); }
-    if u == "s" or u == "sec" or u == "second" or u == "seconds" or u == "" { return ok(amount * 1000); }
-    if u == "m" or u == "min" or u == "minute" or u == "minutes" { return ok(amount * 60000); }
-    if u == "h" or u == "hr" or u == "hour" or u == "hours" { return ok(amount * 3600000); }
-    if u == "d" or u == "day" or u == "days" { return ok(amount * 86400000); }
-    return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "unknown TTL unit '" + unit + "'"));
+    let factor = 0;
+    if u == "ms" or u == "millisecond" or u == "milliseconds" { factor = 1; }
+    else if u == "s" or u == "sec" or u == "second" or u == "seconds" or u == "" { factor = 1000; }
+    else if u == "m" or u == "min" or u == "minute" or u == "minutes" { factor = 60000; }
+    else if u == "h" or u == "hr" or u == "hour" or u == "hours" { factor = 3600000; }
+    else if u == "d" or u == "day" or u == "days" { factor = 86400000; }
+    else { return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "unknown TTL unit '" + unit + "'")); }
+    // M5-T5 fuzz finding: amount * factor raised a runtime integer overflow for
+    // large TTL literals (e.g. TTL 999999999999999999). Reject out-of-range values.
+    let max_amt = 9223372036854775807 / factor;
+    if amount > max_amt {
+        return err(sqlerr.sql_err(sqlerr.ERR_RANGE, "TTL out of range"));
+    }
+    return ok(amount * factor);
 }

@@ -1,0 +1,294 @@
+// src/resp/aof.matrix
+// Durable append-only effect log (AOF) for the RESP3 service (M3-T3).
+// Maps the three YSBASE durability modes onto KV persistence:
+//   - CACHE  : no log (volatile in-memory keyspace, like Redis save "" appendonly no)
+//   - TURBO  : every mutation is appended; fdatasync is group-async (background sync)
+//   - STRICT : every mutation is appended and fdatasync'd before the reply is sent
+//              (AOF appendfsync=always equivalent; group-commit aware)
+// Binary record format (little-endian), CRC32C protected:
+//   [0..4]   u32 magic 0x5953414F ("YSAO")
+//   [4..12]  u64 lsn
+//   [12..16] u32 payload_len
+//   [16..16+N] payload: one or more canonical RESP multibulk effect commands
+//   [16+N..20+N] u32 crc32c over [0..16+N]
+
+import "platform/mod" as platform;
+
+public let AOF_MAGIC = 1498636623; // 0x5953414F ("YSAO")
+public let AOF_HDR = 16;
+public let AOF_TRL = 4;
+public let AOF_MAX_REC = 16777216;
+
+public fn resp_aof_path(aof_path: string) -> string {
+    return aof_path;
+}
+
+public class RespAof {
+    private let _path: string;
+    private let _mu;
+
+    fn new(path: string, fd: int, next_lsn: int, file_off: int, total_records: int, truncated_tail: bool) {
+        self._path = path;
+        self._mu = mutex(map(
+            "fd", fd,
+            "next_lsn", next_lsn,
+            "file_off", file_off,
+            "records", total_records,
+            "truncated_tail", truncated_tail,
+            "closed", false,
+            "synced_lsn", next_lsn - 1,
+            "sync_inflight", false
+        ));
+    }
+
+    public fn path(self) -> string { return self._path; }
+
+    public fn stats(self) {
+        let st = self._mu.lock();
+        let m = map(
+            "records", st["records"],
+            "bytes", st["file_off"],
+            "last_lsn", st["next_lsn"] - 1,
+            "truncated_tail", st["truncated_tail"]
+        );
+        self._mu.unlock();
+        return m;
+    }
+
+    // Appends one record holding `payload` (canonical multibulk commands).
+    // Returns the assigned LSN. Never blocks on fsync here — call sync_to(lsn)
+    // after releasing the store lock so concurrent writers coalesce.
+    public fn append(self, payload, sync_now: bool) {
+        let plen = len(payload);
+        if plen == 0 { return ok(-1); }
+        if plen > AOF_MAX_REC {
+            return err("resp_aof: record exceeds 16 MiB limit");
+        }
+        let rec_len = AOF_HDR + plen + AOF_TRL;
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return err("resp_aof: log is closed");
+        }
+        let fd = st["fd"];
+        let lsn = st["next_lsn"];
+        let off = st["file_off"];
+        let buf = platform.alloc_iobuf(rec_len);
+        buf.write_u32_le(0, AOF_MAGIC);
+        buf.write_u64_le(4, lsn);
+        buf.write_u32_le(12, plen);
+        buf.copy_from(payload, 0, AOF_HDR, plen);
+        let body_len = AOF_HDR + plen;
+        let crc = platform.crc32c(buf, 0, body_len);
+        buf.write_u32_le(body_len, crc);
+        let wr = platform.file_pwrite(fd, off, buf, 0, rec_len);
+        if wr.is_err() {
+            self._mu.unlock();
+            return wr;
+        }
+        st.set("next_lsn", lsn + 1);
+        st.set("file_off", off + rec_len);
+        st.set("records", st["records"] + 1);
+        self._mu.unlock();
+        if sync_now {
+            let sr = self.sync_to(lsn);
+            if sr.is_err() { return sr; }
+        }
+        return ok(lsn);
+    }
+
+    public fn sync(self) {
+        let st = self._mu.lock();
+        let target = st["next_lsn"] - 1;
+        self._mu.unlock();
+        if target < 0 { return ok(true); }
+        return self.sync_to(target);
+    }
+
+    // Group-commit aware: coalesce concurrent durability waits behind one fdatasync.
+    public fn sync_to(self, my_lsn: int) {
+        if my_lsn < 0 { return ok(true); }
+        while true {
+            let st = self._mu.lock();
+            if st["closed"] {
+                self._mu.unlock();
+                return err("resp_aof: log is closed");
+            }
+            if st["synced_lsn"] >= my_lsn {
+                self._mu.unlock();
+                return ok(my_lsn);
+            }
+            let leader = false;
+            let target = my_lsn;
+            let fd = st["fd"];
+            if not st["sync_inflight"] {
+                st.set("sync_inflight", true);
+                target = st["next_lsn"] - 1;
+                if target < my_lsn { target = my_lsn; }
+                leader = true;
+            }
+            self._mu.unlock();
+            if leader {
+                let sr = platform.file_fdatasync(fd);
+                let st2 = self._mu.lock();
+                if sr.is_ok() {
+                    if target > st2["synced_lsn"] { st2.set("synced_lsn", target); }
+                }
+                st2.set("sync_inflight", false);
+                self._mu.unlock();
+                if sr.is_err() { return sr; }
+            } else {
+                sleep_ms(1);
+            }
+        }
+        return ok(my_lsn);
+    }
+
+    public fn close(self) {
+        let st = self._mu.lock();
+        if st["closed"] {
+            self._mu.unlock();
+            return ok(true);
+        }
+        let target = st["next_lsn"] - 1;
+        let fd = st["fd"];
+        self._mu.unlock();
+        let _s = self.sync_to(target);
+        let st2 = self._mu.lock();
+        if st2["closed"] {
+            self._mu.unlock();
+            return ok(true);
+        }
+        st2.set("closed", true);
+        self._mu.unlock();
+        return platform.file_close(fd);
+    }
+}
+
+// Opens (or creates) the AOF file and returns the list of valid record payloads
+// (bytes) in order. A torn/corrupt tail is truncated like a WAL.
+public fn resp_aof_open_raw(aof_path: string) {
+    let existed = platform.file_exists(aof_path);
+    let mode = "w+";
+    if existed { mode = "r+"; }
+    let fr = platform.file_open(aof_path, mode);
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+
+    let sz = 0;
+    if existed {
+        let sr = platform.file_size(aof_path);
+        if sr.is_err() {
+            let _c = platform.file_close(fd);
+            return sr;
+        }
+        sz = sr.unwrap();
+    }
+
+    let payloads = [];
+    let pos = 0;
+    let last_lsn = 0;
+    let count = 0;
+    let truncated = false;
+    let hdr = platform.alloc_iobuf(AOF_HDR);
+
+    while pos + AOF_HDR <= sz {
+        let hr = platform.file_pread(fd, pos, hdr, 0, AOF_HDR);
+        if hr.is_err() or hr.unwrap() != AOF_HDR {
+            truncated = true;
+            break;
+        }
+        let magic = hdr.read_u32_le(0);
+        let lsn = hdr.read_u64_le(4);
+        let plen = hdr.read_u32_le(12);
+        if magic != AOF_MAGIC or plen <= 0 or plen > AOF_MAX_REC {
+            truncated = true;
+            break;
+        }
+        let rec_len = AOF_HDR + plen + AOF_TRL;
+        if pos + rec_len > sz {
+            truncated = true;
+            break;
+        }
+        let rec = platform.alloc_iobuf(rec_len);
+        let rr = platform.file_pread(fd, pos, rec, 0, rec_len);
+        if rr.is_err() or rr.unwrap() != rec_len {
+            truncated = true;
+            break;
+        }
+        let body_len = AOF_HDR + plen;
+        let expected_crc = rec.read_u32_le(body_len);
+        let actual_crc = platform.crc32c(rec, 0, body_len);
+        if actual_crc != expected_crc {
+            truncated = true;
+            break;
+        }
+        payloads.push(rec.slice(AOF_HDR, plen).to_bytes());
+        last_lsn = lsn;
+        count = count + 1;
+        pos = pos + rec_len;
+    }
+
+    if pos < sz {
+        truncated = true;
+        let tr = platform.file_truncate(fd, pos);
+        if tr.is_err() {
+            let _c = platform.file_close(fd);
+            return tr;
+        }
+        let _sy = platform.file_fdatasync(fd);
+    }
+
+    return ok(map(
+        "aof", RespAof(aof_path, fd, last_lsn + 1, pos, count, truncated),
+        "payloads", payloads,
+        "records", count,
+        "bytes", pos
+    ));
+}
+
+// Parses a payload of concatenated canonical RESP multibulk commands into a
+// list of arg lists (list<bytes>). Returns [] on malformed input.
+public fn resp_parse_multibulk_payload(payload) {
+    let out = [];
+    let n = len(payload);
+    let p = 0;
+    while p < n {
+        if payload.get(p) != 42 { return out; }
+        p = p + 1;
+        let count = 0;
+        let digits = 0;
+        while p < n and payload.get(p) != 13 {
+            let ch = payload.get(p);
+            if ch < 48 or ch > 57 { return out; }
+            count = count * 10 + (ch - 48);
+            digits = digits + 1;
+            p = p + 1;
+        }
+        if digits == 0 or p + 1 >= n { return out; }
+        p = p + 2; // CRLF
+        let args = [];
+        let i = 0;
+        while i < count {
+            if p >= n or payload.get(p) != 36 { return out; }
+            p = p + 1;
+            let blen = 0;
+            let bd = 0;
+            while p < n and payload.get(p) != 13 {
+                let ch = payload.get(p);
+                if ch < 48 or ch > 57 { return out; }
+                blen = blen * 10 + (ch - 48);
+                bd = bd + 1;
+                p = p + 1;
+            }
+            if bd == 0 or p + 1 >= n { return out; }
+            p = p + 2;
+            if p + blen + 2 > n { return out; }
+            args.push(payload.slice(p, p + blen));
+            p = p + blen + 2;
+            i = i + 1;
+        }
+        out.push(args);
+    }
+    return out;
+}

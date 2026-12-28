@@ -1,0 +1,1 @@
+COPY fz_t (id, a, b) FROM STDIN

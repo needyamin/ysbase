@@ -1,0 +1,344 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "list_single_s7",
+  "scenario": "list_single",
+  "group": "list_single",
+  "topology": "single",
+  "model": "list",
+  "iso": "LINEARIZABLE",
+  "seed": 7,
+  "spec": {
+    "name": "list_single",
+    "seed": 7,
+    "procs": 3,
+    "ops_per": 5,
+    "max_delay": 3
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "linearizable"
+  },
+  "check": {
+    "kind": "list",
+    "ok": true,
+    "checked": 15,
+    "nodes": 17,
+    "timeout": false,
+    "linearization": [
+      2,
+      1,
+      3,
+      5,
+      4,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      13,
+      14,
+      12,
+      15
+    ]
+  },
+  "stats": {
+    "steps": 37,
+    "appends_ok": 5,
+    "appends_fail": 0,
+    "reads": 10,
+    "ok_ops": 15,
+    "fail_ops": 0,
+    "op_counts": {
+      "read": 10,
+      "append": 5
+    }
+  },
+  "history_sha256": "35eab79f40600d63058d7262eb476e589cf1a10a89459470652353447d09ee59",
+  "history": {
+    "kind": "list",
+    "iso": "LINEARIZABLE",
+    "seed": 7,
+    "initial": 0,
+    "events": [
+      {
+        "type": "invoke",
+        "op": 1,
+        "proc": 0,
+        "f": "append",
+        "value": 20,
+        "seq": 1
+      },
+      {
+        "type": "invoke",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 2
+      },
+      {
+        "type": "ok",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "result": [],
+        "seq": 3
+      },
+      {
+        "type": "invoke",
+        "op": 3,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 4
+      },
+      {
+        "type": "ok",
+        "op": 1,
+        "proc": 0,
+        "f": "append",
+        "result": true,
+        "seq": 5
+      },
+      {
+        "type": "invoke",
+        "op": 4,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 6
+      },
+      {
+        "type": "invoke",
+        "op": 5,
+        "proc": 2,
+        "f": "append",
+        "value": 72,
+        "seq": 7
+      },
+      {
+        "type": "ok",
+        "op": 3,
+        "proc": 1,
+        "f": "read",
+        "result": [
+          20
+        ],
+        "seq": 8
+      },
+      {
+        "type": "ok",
+        "op": 5,
+        "proc": 2,
+        "f": "append",
+        "result": true,
+        "seq": 9
+      },
+      {
+        "type": "ok",
+        "op": 4,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          20,
+          72
+        ],
+        "seq": 10
+      },
+      {
+        "type": "invoke",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 11
+      },
+      {
+        "type": "ok",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "result": [
+          20,
+          72
+        ],
+        "seq": 12
+      },
+      {
+        "type": "invoke",
+        "op": 7,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 13
+      },
+      {
+        "type": "invoke",
+        "op": 8,
+        "proc": 0,
+        "f": "append",
+        "value": 111,
+        "seq": 14
+      },
+      {
+        "type": "ok",
+        "op": 7,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          20,
+          72
+        ],
+        "seq": 15
+      },
+      {
+        "type": "ok",
+        "op": 8,
+        "proc": 0,
+        "f": "append",
+        "result": true,
+        "seq": 16
+      },
+      {
+        "type": "invoke",
+        "op": 9,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 17
+      },
+      {
+        "type": "invoke",
+        "op": 10,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 18
+      },
+      {
+        "type": "ok",
+        "op": 9,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          20,
+          72,
+          111
+        ],
+        "seq": 19
+      },
+      {
+        "type": "invoke",
+        "op": 11,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 20
+      },
+      {
+        "type": "ok",
+        "op": 10,
+        "proc": 1,
+        "f": "read",
+        "result": [
+          20,
+          72,
+          111
+        ],
+        "seq": 21
+      },
+      {
+        "type": "invoke",
+        "op": 12,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 22
+      },
+      {
+        "type": "ok",
+        "op": 11,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          20,
+          72,
+          111
+        ],
+        "seq": 23
+      },
+      {
+        "type": "invoke",
+        "op": 13,
+        "proc": 2,
+        "f": "append",
+        "value": 176,
+        "seq": 24
+      },
+      {
+        "type": "invoke",
+        "op": 14,
+        "proc": 1,
+        "f": "append",
+        "value": 189,
+        "seq": 25
+      },
+      {
+        "type": "ok",
+        "op": 13,
+        "proc": 2,
+        "f": "append",
+        "result": true,
+        "seq": 26
+      },
+      {
+        "type": "ok",
+        "op": 14,
+        "proc": 1,
+        "f": "append",
+        "result": true,
+        "seq": 27
+      },
+      {
+        "type": "ok",
+        "op": 12,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          20,
+          72,
+          111,
+          176,
+          189
+        ],
+        "seq": 28
+      },
+      {
+        "type": "invoke",
+        "op": 15,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 29
+      },
+      {
+        "type": "ok",
+        "op": 15,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          20,
+          72,
+          111,
+          176,
+          189
+        ],
+        "seq": 30
+      }
+    ],
+    "txs": [],
+    "seq": 30,
+    "next_op": 16
+  }
+}

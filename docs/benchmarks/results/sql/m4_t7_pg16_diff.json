@@ -1,0 +1,542 @@
+{
+  "engines": {
+    "ysbase": "sql_batch_runner (src/exec/executor.matrix)",
+    "postgres": "postgres:16-alpine (PG 16.16)"
+  },
+  "scenarios": {
+    "geo_point_box": {
+      "steps": 25,
+      "matched": 25,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "point literal",
+          "matched": true,
+          "ys_sql": "SELECT '(1,2)'::point",
+          "pg_sql": "SELECT '(1,2)'::point",
+          "ys": {
+            "rows": [
+              [
+                "(1,2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(1,2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "point spaces",
+          "matched": true,
+          "ys_sql": "SELECT '( 1.5 , -2 )'::point",
+          "pg_sql": "SELECT '( 1.5 , -2 )'::point",
+          "ys": {
+            "rows": [
+              [
+                "(1.5,-2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(1.5,-2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "point negative float",
+          "matched": true,
+          "ys_sql": "SELECT '(-0.25,3.75)'::point",
+          "pg_sql": "SELECT '(-0.25,3.75)'::point",
+          "ys": {
+            "rows": [
+              [
+                "(-0.25,3.75)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(-0.25,3.75)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "point constructor",
+          "matched": true,
+          "ys_sql": "SELECT point(0.5, -1)",
+          "pg_sql": "SELECT point(0.5, -1)",
+          "ys": {
+            "rows": [
+              [
+                "(0.5,-1)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(0.5,-1)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "point constructor text",
+          "matched": true,
+          "ys_sql": "SELECT point(1, 2)::text",
+          "pg_sql": "SELECT point(1, 2)::text",
+          "ys": {
+            "rows": [
+              [
+                "(1,2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(1,2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "box literal normalized",
+          "matched": true,
+          "ys_sql": "SELECT '((1,2),(3,4))'::box",
+          "pg_sql": "SELECT '((1,2),(3,4))'::box",
+          "ys": {
+            "rows": [
+              [
+                "(3,4),(1,2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(3,4),(1,2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "label": "box reversed normalized",
+          "matched": true,
+          "ys_sql": "SELECT '((3,4),(1,2))'::box",
+          "pg_sql": "SELECT '((3,4),(1,2))'::box",
+          "ys": {
+            "rows": [
+              [
+                "(3,4),(1,2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(3,4),(1,2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "box constructor",
+          "matched": true,
+          "ys_sql": "SELECT box(point(1,2), point(4,6))",
+          "pg_sql": "SELECT box(point(1,2), point(4,6))",
+          "ys": {
+            "rows": [
+              [
+                "(4,6),(1,2)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "(4,6),(1,2)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 9,
+          "label": "point distance 3-4-5",
+          "matched": true,
+          "ys_sql": "SELECT '(0,0)'::point <-> '(3,4)'::point",
+          "pg_sql": "SELECT '(0,0)'::point <-> '(3,4)'::point",
+          "ys": {
+            "rows": [
+              [
+                "5.0"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "5"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "label": "point distance fractional",
+          "matched": true,
+          "ys_sql": "SELECT '(1,2)'::point <-> '(4,6)'::point",
+          "pg_sql": "SELECT '(1,2)'::point <-> '(4,6)'::point",
+          "ys": {
+            "rows": [
+              [
+                "5.0"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "5"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "label": "point distance zero",
+          "matched": true,
+          "ys_sql": "SELECT '(2,2)'::point <-> '(2,2)'::point",
+          "pg_sql": "SELECT '(2,2)'::point <-> '(2,2)'::point",
+          "ys": {
+            "rows": [
+              [
+                "0.0"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "0"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "box contains interior point",
+          "matched": true,
+          "ys_sql": "SELECT '((1,1),(5,5))'::box @> '(2,2)'::point",
+          "pg_sql": "SELECT '((1,1),(5,5))'::box @> '(2,2)'::point",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "box contains boundary point",
+          "matched": true,
+          "ys_sql": "SELECT '((1,1),(5,5))'::box @> '(1,1)'::point, '((1,1),(5,5))'::box @> '(5,5)'::point",
+          "pg_sql": "SELECT '((1,1),(5,5))'::box @> '(1,1)'::point, '((1,1),(5,5))'::box @> '(5,5)'::point",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "point contained by box",
+          "matched": true,
+          "ys_sql": "SELECT '(2,2)'::point <@ '((1,1),(5,5))'::box, '(6,2)'::point <@ '((1,1),(5,5))'::box",
+          "pg_sql": "SELECT '(2,2)'::point <@ '((1,1),(5,5))'::box, '(6,2)'::point <@ '((1,1),(5,5))'::box",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "box contains box",
+          "matched": true,
+          "ys_sql": "SELECT '((0,0),(10,10))'::box @> '((2,2),(3,3))'::box, '((2,2),(30,3))'::box <@ '((0,0),(10,10))'::box",
+          "pg_sql": "SELECT '((0,0),(10,10))'::box @> '((2,2),(3,3))'::box, '((2,2),(30,3))'::box <@ '((0,0),(10,10))'::box",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "box contained by box",
+          "matched": true,
+          "ys_sql": "SELECT '((2,2),(3,3))'::box <@ '((0,0),(10,10))'::box, '((0,0),(10,10))'::box <@ '((2,2),(3,3))'::box",
+          "pg_sql": "SELECT '((2,2),(3,3))'::box <@ '((0,0),(10,10))'::box, '((0,0),(10,10))'::box <@ '((2,2),(3,3))'::box",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "create places",
+          "matched": true,
+          "ys_sql": "CREATE TABLE places (id INT8 PRIMARY KEY, loc point)",
+          "pg_sql": "CREATE TABLE places (id INT8 PRIMARY KEY, loc point)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 18,
+          "label": "insert places",
+          "matched": true,
+          "ys_sql": "INSERT INTO places VALUES (1, '(1,1)'::point), (2, '(4,6)'::point), (3, '(8,8)'::point)",
+          "pg_sql": "INSERT INTO places VALUES (1, '(1,1)'::point), (2, '(4,6)'::point), (3, '(8,8)'::point)",
+          "ys": {
+            "tag": "INSERT 0 3"
+          },
+          "pg": {
+            "tag": "INSERT 0 3"
+          }
+        },
+        {
+          "step": 19,
+          "label": "where box contains",
+          "matched": true,
+          "ys_sql": "SELECT id FROM places WHERE loc <@ '((0,0),(5,5))'::box ORDER BY id",
+          "pg_sql": "SELECT id FROM places WHERE loc <@ '((0,0),(5,5))'::box ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 20,
+          "label": "order by distance",
+          "matched": true,
+          "ys_sql": "SELECT id FROM places ORDER BY loc <-> '(0,0)'::point LIMIT 2",
+          "pg_sql": "SELECT id FROM places ORDER BY loc <-> '(0,0)'::point LIMIT 2",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 21,
+          "label": "distance expression",
+          "matched": true,
+          "ys_sql": "SELECT id, loc <-> '(0,0)'::point AS d FROM places ORDER BY id",
+          "pg_sql": "SELECT id, loc <-> '(0,0)'::point AS d FROM places ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1",
+                "1.4142135623730951"
+              ],
+              [
+                "2",
+                "7.211102550927978"
+              ],
+              [
+                "3",
+                "11.313708498984761"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1",
+                "1.4142135623730951"
+              ],
+              [
+                "2",
+                "7.211102550927979"
+              ],
+              [
+                "3",
+                "11.313708498984761"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 22,
+          "label": "pg_type point box",
+          "matched": true,
+          "ys_sql": "SELECT oid, typname FROM pg_type WHERE oid IN (600, 603) ORDER BY oid",
+          "pg_sql": "SELECT oid, typname FROM pg_type WHERE oid IN (600, 603) ORDER BY oid",
+          "ys": {
+            "rows": [
+              [
+                "600",
+                "point"
+              ],
+              [
+                "603",
+                "box"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "600",
+                "point"
+              ],
+              [
+                "603",
+                "box"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 23,
+          "label": "invalid point text",
+          "matched": true,
+          "ys_sql": "SELECT 'abc'::point",
+          "pg_sql": "SELECT 'abc'::point",
+          "ys_code": "22P02",
+          "pg_code": "22P02",
+          "ys_msg": "invalid input syntax for type point: \"abc\"",
+          "pg_msg": "ERROR:  22P02: invalid input syntax for type point: \"abc\"\nLINE 1: SELECT 'abc'::point\n               ^\nLOCATION:  float8in_internal, float.c:493"
+        },
+        {
+          "step": 24,
+          "label": "invalid box text",
+          "matched": true,
+          "ys_sql": "SELECT '(1,2'::box",
+          "pg_sql": "SELECT '(1,2'::box",
+          "ys_code": "22P02",
+          "pg_code": "22P02",
+          "ys_msg": "invalid input syntax for type box: \"(1,2\"",
+          "pg_msg": "ERROR:  22P02: invalid input syntax for type box: \"(1,2\"\nLINE 1: SELECT '(1,2'::box\n               ^\nLOCATION:  float8in_internal, float.c:410"
+        },
+        {
+          "step": 25,
+          "label": "invalid box text 2",
+          "matched": true,
+          "ys_sql": "SELECT '((1,2),(3))'::box",
+          "pg_sql": "SELECT '((1,2),(3))'::box",
+          "ys_code": "22P02",
+          "pg_code": "22P02",
+          "ys_msg": "invalid input syntax for type box: \"((1,2),(3))\"",
+          "pg_msg": "ERROR:  22P02: invalid input syntax for type box: \"((1,2),(3))\"\nLINE 1: SELECT '((1,2),(3))'::box\n               ^\nLOCATION:  pair_decode, geo_ops.c:248"
+        }
+      ]
+    }
+  },
+  "totals": {
+    "steps": 25,
+    "matched": 25,
+    "diverged": 0
+  },
+  "all_matched": true
+}

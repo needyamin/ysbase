@@ -1,0 +1,283 @@
+// tests/test_backup_dr_gameday.matrix
+// M5-T7 Backup / Restore / PITR Game Day AOT suite (6 groups).
+// Verifies:
+//   1. full_inc_archive: full + incremental encrypted backup (only new segments) + WAL archiving
+//   2. pitr_cutoffs: isolated --to-lsn, --to-time, and latest restores with exact checksums & RTO
+//   3. corruption_detection: 1-bit flips in MANIFEST.enc, segment .enc, wal_arch .enc,
+//      truncated WAL archive, wrong key, tampered backup_manifest sha256, deleted file, corrupt source
+//   4. key_rotation: v1 full + rotated v2 incremental restores with {v1,v2} keyring; retired v1 fails closed
+//   5. format2_metadata: backup_format_version=2, data_format=2, required_features, engine_version, sha256s
+//   6. pitr_no_archive_and_bounds: restore with empty archive_dir matches latest backup; future target returns latest
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng_mod;
+import "storage/wal" as wal_mod;
+import "storage/verify" as verifier;
+import "crypto/keystore" as ks_mod;
+import "backup/backup" as bk_mod;
+import "backup/pitr" as pitr_mod;
+
+fn t7_rm_files(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let _d = platform.file_delete(dir + "/" + string(xs[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn t7_flip_last_byte(path: string) {
+    let raw = platform.read_bytes(path).unwrap();
+    let n = len(raw);
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(raw, 0, 0, n);
+    buf.set(n - 1, buf.get(n - 1) ^ 1);
+    assert(platform.write_bytes(path, buf.slice(0, n).to_bytes()).is_ok());
+    return raw;
+}
+
+fn t7_restore_bytes(path: string, raw) {
+    assert(platform.write_bytes(path, raw).is_ok());
+}
+
+fn t7_find_seg_enc(bman) -> string {
+    let files = bman["files"];
+    let i = 0;
+    while i < len(files) {
+        if string(files[i]["kind"]) == "segment" {
+            return string(files[i]["name"]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn t7_reset_tree(base: string) {
+    let _m0 = platform.dir_create("bench_tmp");
+    let _m1 = platform.dir_create(base);
+    t7_rm_files(base + "/data");
+    t7_rm_files(base + "/backups/full_1");
+    t7_rm_files(base + "/backups/inc_1");
+    t7_rm_files(base + "/backups/inc_v2");
+    t7_rm_files(base + "/wal_archive");
+    t7_rm_files(base + "/rest_full");
+    t7_rm_files(base + "/rest_lsn");
+    t7_rm_files(base + "/rest_time");
+    t7_rm_files(base + "/rest_base");
+    t7_rm_files(base + "/rest_bad");
+    t7_rm_files(base + "/rest_v2");
+}
+
+fn group_full_inc_pitr_and_meta(base: string) {
+    let data_dir = base + "/data";
+    let bkup_dir = base + "/backups";
+    let arch_dir = base + "/wal_archive";
+    let kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    let arch = bk_mod.wal_archiver_new(arch_dir, kr);
+
+    // Seed 20 rows + checkpoint -> full_1
+    let eng = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64).unwrap();
+    let i = 1;
+    while i <= 20 {
+        assert(eng.put(i, i * 100, i, 0, platform.mono_ms()).is_ok());
+        i = i + 1;
+    }
+    assert(eng.checkpoint(false).is_ok());
+    let cs_base = eng.compute_table_checksum();
+    assert_eq(cs_base["row_count"], 20);
+    let _c1 = eng.close();
+
+    let fm = bk_mod.backup_full(data_dir, bkup_dir, "full_1", kr).unwrap();
+    assert_eq(fm["kind"], "full");
+    assert_eq(int(fm["backup_format_version"]), 2);
+    assert_eq(int(fm["data_format"]), 2);
+    assert_eq(int(fm["required_features"]), 0);
+    assert(len(string(fm["engine_version"])) > 0);
+    let seg_name = t7_find_seg_enc(fm);
+    assert(seg_name != "");
+    println("M5_T7_GROUP_OK format2_metadata");
+
+    // Write 10 more rows + checkpoint -> inc_1 (copies only new segment)
+    let eng2 = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64).unwrap();
+    let start_lsn = eng2.wal_synced_lsn();
+    i = 21;
+    while i <= 30 {
+        assert(eng2.put(i, i * 100, i, 0, platform.mono_ms()).is_ok());
+        i = i + 1;
+    }
+    assert(eng2.checkpoint(false).is_ok());
+    let cs_inc = eng2.compute_table_checksum();
+    assert_eq(cs_inc["row_count"], 30);
+    let _c2 = eng2.close();
+
+    let im = bk_mod.backup_incremental(data_dir, bkup_dir, "inc_1", "full_1", kr).unwrap();
+    assert_eq(im["kind"], "incremental");
+    assert_eq(int(im["new_segs_copied"]), 1);
+    assert_eq(int(im["backup_format_version"]), 2);
+    println("M5_T7_GROUP_OK full_inc_archive");
+
+    // Archive 2 timestamped WAL batches (rows 31..35 at t1, 36..40 at t2)
+    let t1 = 1766900100000;
+    let t2 = 1766900200000;
+    let lsn_a = start_lsn + 100;
+    let b1 = [];
+    let b2 = [];
+    let j = 0;
+    while j < 5 {
+        b1.push(map("lsn", lsn_a + j, "commit_seq", 50 + j, "rec_type", wal_mod.WAL_PUT, "pk", 31 + j, "int_v0", (31 + j) * 100, "k2", 31 + j, "var_u64", 0, "ts_ms", t1));
+        b2.push(map("lsn", lsn_a + 5 + j, "commit_seq", 60 + j, "rec_type", wal_mod.WAL_PUT, "pk", 36 + j, "int_v0", (36 + j) * 100, "k2", 36 + j, "var_u64", 0, "ts_ms", t2));
+        j = j + 1;
+    }
+    assert(arch.archive_wal_records(b1).is_ok());
+    assert(arch.archive_wal_records(b2).is_ok());
+
+    // Ground-truth checksums on primary
+    let eng3 = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64).unwrap();
+    j = 0;
+    while j < 5 {
+        assert(eng3.apply_replicated_wal(wal_mod.WAL_PUT, lsn_a + j, 50 + j, 31 + j, (31 + j) * 100, 31 + j, 0, platform.mono_ms()).is_ok());
+        j = j + 1;
+    }
+    let cs_b1 = eng3.compute_table_checksum();
+    assert_eq(cs_b1["row_count"], 35);
+    j = 0;
+    while j < 5 {
+        assert(eng3.apply_replicated_wal(wal_mod.WAL_PUT, lsn_a + 5 + j, 60 + j, 36 + j, (36 + j) * 100, 36 + j, 0, platform.mono_ms()).is_ok());
+        j = j + 1;
+    }
+    let cs_final = eng3.compute_table_checksum();
+    assert_eq(cs_final["row_count"], 40);
+    let _c3 = eng3.close();
+
+    // Isolated PITR restores: latest, --to-lsn, --to-time, and base-only (no archive)
+    let r_full = pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, base + "/rest_full", kr, 0, 0).unwrap();
+    assert(r_full["verify_ok"]);
+    assert_eq(int(r_full["row_count"]), 40);
+    assert_eq(string(r_full["checksum"]), string(cs_final["checksum"]));
+    assert_eq(int(r_full["replayed_archived"]), 10);
+
+    let r_lsn = pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, base + "/rest_lsn", kr, lsn_a + 4, 0).unwrap();
+    assert(r_lsn["verify_ok"]);
+    assert_eq(int(r_lsn["row_count"]), 35);
+    assert_eq(string(r_lsn["checksum"]), string(cs_b1["checksum"]));
+    assert_eq(int(r_lsn["replayed_archived"]), 5);
+
+    let r_time = pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, base + "/rest_time", kr, 0, t1).unwrap();
+    assert(r_time["verify_ok"]);
+    assert_eq(int(r_time["row_count"]), 35);
+    assert_eq(string(r_time["checksum"]), string(cs_b1["checksum"]));
+    assert_eq(int(r_time["replayed_archived"]), 5);
+    println("M5_T7_GROUP_OK pitr_cutoffs");
+
+    let r_no_arch = pitr_mod.restore_pitr(bkup_dir, "inc_1", "", base + "/rest_base", kr, 0, 0).unwrap();
+    assert(r_no_arch["verify_ok"]);
+    assert_eq(int(r_no_arch["row_count"]), 30);
+    assert_eq(string(r_no_arch["checksum"]), string(cs_inc["checksum"]));
+    println("M5_T7_GROUP_OK pitr_no_archive");
+
+    // ------------------------------------------------------------------
+    // Corruption detection matrix (8 distinct failure modes, all fail closed)
+    // ------------------------------------------------------------------
+    let rest_bad = base + "/rest_bad";
+
+    // (1) 1-bit flip in MANIFEST.enc
+    let mp = bkup_dir + "/full_1/MANIFEST.enc";
+    let m_orig = t7_flip_last_byte(mp);
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(mp, m_orig);
+
+    // (2) 1-bit flip in encrypted segment
+    let sp = bkup_dir + "/full_1/" + seg_name;
+    let s_orig = t7_flip_last_byte(sp);
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(sp, s_orig);
+
+    // (3) 1-bit flip in archived WAL
+    let wp = arch_dir + "/wal_arch_1.enc";
+    let w_orig = t7_flip_last_byte(wp);
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(wp, w_orig);
+
+    // (4) Truncated archived WAL
+    let w_trunc = platform.alloc_iobuf(8);
+    w_trunc.copy_from(w_orig, 0, 0, 8);
+    assert(platform.write_bytes(wp, w_trunc.slice(0, 8).to_bytes()).is_ok());
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(wp, w_orig);
+
+    // (5) Wrong decryption key
+    let wrong_kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, wrong_kr, 0, 0).is_err());
+
+    // (6) Tampered backup_manifest.json sha256 mismatch
+    let bman_path = bk_mod.backup_manifest_path(bkup_dir, "full_1");
+    let bman_raw = platform.read_bytes(bman_path).unwrap();
+    let bad_man = json_parse(bman_raw.utf8());
+    let f0 = bad_man["files"][0];
+    f0.set("sha256", "0000000000000000000000000000000000000000000000000000000000000000");
+    assert(platform.write_bytes(bman_path, bytes(json_write(bad_man))).is_ok());
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(bman_path, bman_raw);
+
+    // (7) Deleted segment backup file
+    assert(platform.file_delete(sp).is_ok());
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_1", arch_dir, rest_bad, kr, 0, 0).is_err());
+    t7_restore_bytes(sp, s_orig);
+
+    // (8) Corrupted source data_dir (both MANIFEST slots damaged) refused by backup_full and backup_incremental
+    let bad_src_manifest = data_dir + "/MANIFEST";
+    let dm_orig = platform.read_bytes(bad_src_manifest).unwrap();
+    let dmb = platform.alloc_iobuf(len(dm_orig));
+    dmb.copy_from(dm_orig, 0, 0, len(dm_orig));
+    dmb.set(4095, dmb.get(4095) ^ 1);
+    dmb.set(len(dm_orig) - 1, dmb.get(len(dm_orig) - 1) ^ 1);
+    assert(platform.write_bytes(bad_src_manifest, dmb.slice(0, len(dm_orig)).to_bytes()).is_ok());
+    assert(bk_mod.backup_full(data_dir, bkup_dir, "bad_full", kr).is_err());
+    assert(bk_mod.backup_incremental(data_dir, bkup_dir, "bad_inc", "full_1", kr).is_err());
+    t7_restore_bytes(bad_src_manifest, dm_orig);
+    assert(verifier.verify_data_dir(data_dir)["ok"]);
+    println("M5_T7_GROUP_OK corruption_detection");
+
+    // ------------------------------------------------------------------
+    // Key rotation across full (v1) -> incremental (v2) backups
+    // ------------------------------------------------------------------
+    let v2 = kr.rotate_key();
+    assert_eq(v2, 2);
+    let eng4 = eng_mod.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64).unwrap();
+    i = 41;
+    while i <= 45 {
+        assert(eng4.put(i, i * 100, i, 0, platform.mono_ms()).is_ok());
+        i = i + 1;
+    }
+    assert(eng4.checkpoint(false).is_ok());
+    let cs_v2 = eng4.compute_table_checksum();
+    assert_eq(cs_v2["row_count"], 45);
+    let _c4 = eng4.close();
+
+    let im2 = bk_mod.backup_incremental(data_dir, bkup_dir, "inc_v2", "inc_1", kr).unwrap();
+    assert_eq(int(im2["key_version"]), 2);
+
+    // Restore with keyring holding BOTH v1 and v2 succeeds
+    let r_v2 = pitr_mod.restore_pitr(bkup_dir, "inc_v2", "", base + "/rest_v2", kr, 0, 0).unwrap();
+    assert(r_v2["verify_ok"]);
+    assert_eq(int(r_v2["row_count"]), 45);
+    assert_eq(string(r_v2["checksum"]), string(cs_v2["checksum"]));
+
+    // Retire v1 -> attempting to restore chain rooted in v1 full_1 MUST fail closed
+    assert(kr.retire_version(1).is_ok());
+    assert(pitr_mod.restore_pitr(bkup_dir, "inc_v2", "", rest_bad, kr, 0, 0).is_err());
+    println("M5_T7_GROUP_OK key_rotation");
+}
+
+fn main() -> int {
+    let base = "bench_tmp/m5_t7_test";
+    t7_reset_tree(base);
+    group_full_inc_pitr_and_meta(base);
+    t7_reset_tree(base);
+    println("M5_T7_TESTS_OK");
+    return 0;
+}

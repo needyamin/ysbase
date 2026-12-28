@@ -1,0 +1,167 @@
+// src/audit/siem.matrix
+// Security event logging, SIEM export (RFC 5424 syslog + OpenTelemetry OTLP/JSON),
+// and external Merkle checkpoint anchoring & verification (M6-T3).
+// All SQL payloads are fingerprinted before storage or export (zero secret leaks).
+
+import "platform/mod" as platform;
+import "platform/sec_anchors" as sec_anchors;
+import "audit/chain" as chain_mod;
+
+fn sm_clean(s: string) -> string {
+    return s.replace("\r", " ").replace("\n", " ").replace("]", "\\]").trim();
+}
+
+public fn event_severity(event_type: string) {
+    let t = event_type.trim().upper();
+    if t == "AUDIT_TAMPER" or t == "CRYPTO_SHRED_FAIL" {
+        return map("syslog_sev", 2, "otel_num", 21, "otel_text", "FATAL");
+    }
+    if t == "AUTHN_FAIL" or t == "AUTHZ_DENY" or t == "TLS_REJECT" or t == "MTLS_REJECT" {
+        return map("syslog_sev", 4, "otel_num", 13, "otel_text", "WARN");
+    }
+    if t == "DDL_CHANGE" or t == "RLS_CHANGE" or t == "KEY_ROTATE" or t == "CRYPTO_SHRED" or t == "CERT_ROTATE" {
+        return map("syslog_sev", 5, "otel_num", 9, "otel_text", "INFO");
+    }
+    return map("syslog_sev", 6, "otel_num", 9, "otel_text", "INFO");
+}
+
+public fn make_security_event(event_type: string, role: string, tenant_id: string, req_id: string, sql_or_detail: string, outcome: string, is_sql: bool) {
+    let detail = sm_clean(sql_or_detail);
+    let fp_hash = sha256(detail);
+    if is_sql {
+        let fp = chain_mod.fingerprint_sql(sql_or_detail);
+        detail = string(fp["skeleton"]);
+        fp_hash = string(fp["fingerprint"]);
+    }
+    let sev = event_severity(event_type);
+    return map(
+        "event_type", event_type.trim().upper(),
+        "ts_ms", platform.unix_time_ms(),
+        "role", sm_clean(role),
+        "tenant_id", sm_clean(tenant_id),
+        "req_id", sm_clean(req_id),
+        "detail", sm_clean(detail),
+        "fingerprint", fp_hash,
+        "outcome", sm_clean(outcome),
+        "severity", sev["otel_text"],
+        "syslog_sev", int(sev["syslog_sev"]),
+        "otel_sev_num", int(sev["otel_num"])
+    );
+}
+
+// RFC 5424 syslog format (facility 10 = security/authorization => PRI = 80 + sev).
+public fn format_syslog_rfc5424(hostname: string, app_name: string, ev) -> string {
+    let pri = 80 + int(ev["syslog_sev"]);
+    let ts = string(ev["ts_ms"]);
+    let host = sm_clean(hostname);
+    if host == "" { host = "-"; }
+    let app = sm_clean(app_name);
+    if app == "" { app = "ysbased"; }
+    let sd = "[ysbase@59999 event=\"" + sm_clean(string(ev["event_type"])) + "\""
+        + " role=\"" + sm_clean(string(ev["role"])) + "\""
+        + " tenant=\"" + sm_clean(string(ev["tenant_id"])) + "\""
+        + " req_id=\"" + sm_clean(string(ev["req_id"])) + "\""
+        + " outcome=\"" + sm_clean(string(ev["outcome"])) + "\""
+        + " fp=\"" + sm_clean(string(ev["fingerprint"])) + "\"]";
+    return "<" + string(pri) + ">1 " + ts + " " + host + " " + app + " - " + sm_clean(string(ev["event_type"])) + " " + sd + " " + sm_clean(string(ev["detail"]));
+}
+
+// OpenTelemetry OTLP/JSON log record representation.
+public fn format_otlp_log_record(service_name: string, ev) {
+    let nano = string(int(ev["ts_ms"]) * 1000000);
+    return map(
+        "resource", map("service.name", service_name),
+        "timeUnixNano", nano,
+        "severityNumber", int(ev["otel_sev_num"]),
+        "severityText", string(ev["severity"]),
+        "body", map("stringValue", string(ev["event_type"]) + ": " + string(ev["detail"])),
+        "attributes", [
+            map("key", "ysbase.event_type", "value", string(ev["event_type"])),
+            map("key", "ysbase.role", "value", string(ev["role"])),
+            map("key", "ysbase.tenant_id", "value", string(ev["tenant_id"])),
+            map("key", "ysbase.req_id", "value", string(ev["req_id"])),
+            map("key", "ysbase.outcome", "value", string(ev["outcome"])),
+            map("key", "ysbase.fingerprint", "value", string(ev["fingerprint"]))
+        ]
+    );
+}
+
+// Append an externally anchored Merkle checkpoint record with hash-chaining across anchors.
+public fn append_external_anchor(anchor_path: string, cp, prev_anchor_hash: string, pubkey_hex: string) {
+    let cp_id = int(cp["checkpoint_id"]);
+    let fseq = int(cp["first_seq"]);
+    let lseq = int(cp["last_seq"]);
+    let root = string(cp["merkle_root"]);
+    let sig = string(cp["signature"]);
+    let yam = sec_anchors.audit_anchor_entry(cp_id, root, lseq);
+    let canon = prev_anchor_hash + "|" + string(cp_id) + "|" + string(fseq) + "|" + string(lseq) + "|" + root + "|" + sig;
+    let anchor_hash = sha256(canon);
+    let rec = map(
+        "schema", "ysbase.audit_anchor/1",
+        "checkpoint_id", cp_id,
+        "first_seq", fseq,
+        "last_seq", lseq,
+        "leaf_count", int(cp["leaf_count"]),
+        "merkle_root", root,
+        "ts_ms", int(cp["ts_ms"]),
+        "signature", sig,
+        "pubkey_hex", pubkey_hex,
+        "prev_anchor_hash", prev_anchor_hash,
+        "anchor_hash", anchor_hash,
+        "external_anchor_payload", yam["payload"]
+    );
+    let fr = platform.file_open(anchor_path, "a+");
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+    let lb = bytes(json_write(rec) + "\n");
+    let buf = platform.alloc_iobuf(len(lb));
+    buf.copy_from(lb, 0, 0, len(lb));
+    let wr = platform.file_write(fd, buf, 0, len(lb));
+    let _ds = platform.file_fdatasync(fd);
+    let _cl = platform.file_close(fd);
+    if wr.is_err() { return wr; }
+    return ok(rec);
+}
+
+// Verify an external anchor chain independently of the mutable audit directory.
+public fn verify_external_anchor_file(anchor_path: string, expected_pubkey_hex: string) {
+    let errors: list<string> = [];
+    if not platform.file_exists(anchor_path) {
+        return map("ok", false, "anchors_checked", 0, "errors", ["anchor file missing"]);
+    }
+    let rr = platform.read_bytes(anchor_path);
+    if rr.is_err() {
+        return map("ok", false, "anchors_checked", 0, "errors", [string(rr.unwrap_err())]);
+    }
+    let lines = rr.unwrap().utf8().split("\n");
+    let prev = chain_mod.GENESIS_HASH;
+    let checked = 0;
+    let i = 0;
+    while i < len(lines) {
+        let ln = lines[i].trim();
+        if ln == "" { i = i + 1; continue; }
+        let rec = null;
+        try {
+            rec = json_parse(ln);
+        } catch (e) {
+            errors.push("anchor line " + string(i + 1) + ": corrupt JSON");
+            i = i + 1;
+            continue;
+        }
+        checked = checked + 1;
+        if string(rec["prev_anchor_hash"]) != prev {
+            errors.push("anchor chain broken at checkpoint " + string(rec["checkpoint_id"]));
+        }
+        let canon = string(rec["prev_anchor_hash"]) + "|" + string(rec["checkpoint_id"]) + "|" + string(rec["first_seq"]) + "|" + string(rec["last_seq"]) + "|" + string(rec["merkle_root"]) + "|" + string(rec["signature"]);
+        if sha256(canon) != string(rec["anchor_hash"]) {
+            errors.push("anchor hash tamper at checkpoint " + string(rec["checkpoint_id"]));
+        }
+        let cp_canon = "CP|" + string(rec["checkpoint_id"]) + "|" + string(rec["first_seq"]) + "|" + string(rec["last_seq"]) + "|" + string(rec["leaf_count"]) + "|" + string(rec["merkle_root"]) + "|" + string(rec["ts_ms"]);
+        if not ed25519_verify(expected_pubkey_hex, cp_canon, string(rec["signature"])) {
+            errors.push("anchor Ed25519 signature invalid at checkpoint " + string(rec["checkpoint_id"]));
+        }
+        prev = string(rec["anchor_hash"]);
+        i = i + 1;
+    }
+    return map("ok", len(errors) == 0, "anchors_checked", checked, "last_anchor_hash", prev, "errors", errors);
+}

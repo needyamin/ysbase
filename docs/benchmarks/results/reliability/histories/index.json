@@ -1,0 +1,601 @@
+{
+  "schema": "ysbase.m5_t2_history_index/1",
+  "generated_at_utc": "2026-12-28T10:26:23Z",
+  "count": 66,
+  "histories": [
+    {
+      "name": "reg_single_s1",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s1.json",
+      "history_sha256": "e3a253a0eac26875aa273dbbf306f48ed1e90226a687ff9b3e142d0dc4b4e623",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s2",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s2.json",
+      "history_sha256": "9851ad83e073aa27d282b4b92088d5eebd88e222457688dcdb3cd18e375d6e34",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s3",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s3.json",
+      "history_sha256": "655f2044ed80b9c8371a9c46608d722cde5cd626b2c24dd1ecb2136de3e42c9d",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s4",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s4.json",
+      "history_sha256": "8466152e9467b9daa077d17814160049d8870ea4f03ed6664556b8e449391b6e",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s5",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s5.json",
+      "history_sha256": "228e57f1c68429a2efcdcc49c1e1aaa72bdd982025d31dfa2a8b7b071f7f1bcb",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s6",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s6.json",
+      "history_sha256": "c973f1fc640cff0dffdea5748c19d491d0c1d4c41de47d1efb476b1f6a09d3f0",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s7",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s7.json",
+      "history_sha256": "ce81d2684df1870dbc96640e812933985fcade5869961ce7765a28b6833e7a1b",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_s8",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_s8.json",
+      "history_sha256": "07e7ac648e8f3940fe17146a47404d5a8a286e8dd00b0645b99fa803923d6e76",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_restart5_s1",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_restart5_s1.json",
+      "history_sha256": "e3a253a0eac26875aa273dbbf306f48ed1e90226a687ff9b3e142d0dc4b4e623",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_single_restart9_s2",
+      "group": "register_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_single_restart9_s2.json",
+      "history_sha256": "9851ad83e073aa27d282b4b92088d5eebd88e222457688dcdb3cd18e375d6e34",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s1",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s1.json",
+      "history_sha256": "8b2ba812caa1eb124fa6e8e38af44c8a919e7f95094a59129091875c453b5bc7",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s2",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s2.json",
+      "history_sha256": "77f48eb191055f3c50240482ea327dd4f2c77a0bc0633a400d787771c1e434cd",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s3",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s3.json",
+      "history_sha256": "135df0b968ef189c1dd02cab086ec44073accb5b2217d2970ff55a3d47cd8497",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s4",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s4.json",
+      "history_sha256": "c71ab9951d414497bed7e1d255f8d7105b9dfcb6ea4c6c99da3e00d269948f32",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s5",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s5.json",
+      "history_sha256": "9a6f89aa170b71cfd3e9860e9111b98ff94f019fbf770d3061db2d1c5323f3a8",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_cas_s6",
+      "group": "register_cas_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_cas_s6.json",
+      "history_sha256": "1350ceb669f4ff3fdd1794f71ef0cf9daf8a2b3223870340cfe2ffa729bab425",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s1",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s1.json",
+      "history_sha256": "84c18ae00f0dcd1fbf4b32fcab70e38de03277aa0646a6f9eab067c92a0eab6d",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s2",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s2.json",
+      "history_sha256": "1e2ed67e082f82c76e60242499c13634010e691ce9704c58caefed5209176dfc",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s3",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s3.json",
+      "history_sha256": "3c64d3887589e18fc46e5ee4aa264fd9db9160bd7f6c43243c6f0e314d781890",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s4",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s4.json",
+      "history_sha256": "1e64be71eacfe2971e73ed262d5d1302bf097cd12c7a165e0c62544b09db39a6",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s5",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s5.json",
+      "history_sha256": "56985e6c2320e66030bb8d48ad95becaebe757bfe80b94fbd7535feba4524b81",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s6",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s6.json",
+      "history_sha256": "8760af4c2fba78e51eff8d5bf3d6cd70569e3d96dddac2c107cd82b91eb7581f",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s7",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s7.json",
+      "history_sha256": "35eab79f40600d63058d7262eb476e589cf1a10a89459470652353447d09ee59",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_single_s8",
+      "group": "list_single",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_single_s8.json",
+      "history_sha256": "232173d6569cae0d6bd6e08c5b433a1f24f164455aaed7f8007ccd4ac53bffe8",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "elle_single_rc_s1",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s1.json",
+      "history_sha256": "722d93c64f37000878405f34a5a20ef68453fbb3d40fde6a1fa4415972d93f88",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s1",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s1.json",
+      "history_sha256": "8a010e52007345f26078746678e338cc071456b2a5e6241bae6aea0626e0a668",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s2",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s2.json",
+      "history_sha256": "f5722e42540c53beadef1edb7d52ecaade35bea6080a046dc124819fcfa83a18",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s2",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s2.json",
+      "history_sha256": "2de885a5d0f5cdc4debf85bee962d9be854b5f4801e395eb3dc6d390c057ffae",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s3",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s3.json",
+      "history_sha256": "8473ef013539036b1241baecd6a40623147622f1198b9a05ea05b712f3f1ded8",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s3",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s3.json",
+      "history_sha256": "aa4a504295859d92dfd911e2779f3b084c1ef7531630582ff45b3eea8f3bcaa9",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s4",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s4.json",
+      "history_sha256": "eaa969e7159bb9fb746483fa060785a8358e9892976b0eef99b916350416e2f5",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s4",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s4.json",
+      "history_sha256": "e84991dc0a771b513d96714ba799417e8096490b9ce38b3eff7709046f1c5a5f",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s5",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s5.json",
+      "history_sha256": "6ca5f4562604b747d6adf891c1e67839caad05242c1a93f0a61fe6e2804aeb41",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s5",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s5.json",
+      "history_sha256": "d24a016c12455b3dd71259a263e932a91c368238365ed91141079e5e9b40f906",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s6",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s6.json",
+      "history_sha256": "ba2de3442fc4ce54f216b5bdc2f18a4f44b13a5f1ca80c90b4afdbf9229c155b",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s6",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s6.json",
+      "history_sha256": "65140e8db5d8b0d9ce4fccc1242dff506204936a82f015b70ce0df6e9c419c66",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s7",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s7.json",
+      "history_sha256": "5c25c7d73d5154411db6f3da651f2d1787f26cc784d831560bde9f4842dc6517",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s7",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s7.json",
+      "history_sha256": "5a58ebfded7745c34ee19aee4dd6eb97df5122e8536888c5b3f4b02f6c7e5c5b",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rc_s8",
+      "group": "elle_single_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rc_s8.json",
+      "history_sha256": "367a1afc0aa4e852eb4016cd939cf309d6fabdd22c66ab5a13f3990f535ecc23",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "elle_single_rr_s8",
+      "group": "elle_single_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_single_rr_s8.json",
+      "history_sha256": "8f33447164ddcdd3725dc3e20c078448c90b669e63f8ab4e076a97da79c960ee",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 15
+    },
+    {
+      "name": "reg_repl_s1",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s1.json",
+      "history_sha256": "950f5ad4fb090c2c296032814597604a5f58a08de560ae3ee82be3bb16b0bb36",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s2",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s2.json",
+      "history_sha256": "5b23b5cf5bc3bba48bae220741200f37bb6881fd037bb6fe2c40719176bab3b5",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s3",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s3.json",
+      "history_sha256": "da23209b29b0fda3a2b296db72f5fcbdf5c61a7ac9ec4b85a6a5a66db718d419",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s4",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s4.json",
+      "history_sha256": "2f7c18c3f680d1598dda4e6171569ac81b320e76b4dc94eb05a8e5699e26fd7a",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s5",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s5.json",
+      "history_sha256": "f31d8f94119af43bc07ba3ef61cd5eab09d2ada2065651a730a9af379da53947",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s6",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s6.json",
+      "history_sha256": "a779f3636b8cd866671e2286053a996d698067371ae2eec61bdaf3b2a403592e",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s7",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s7.json",
+      "history_sha256": "56926787e532756888624819bbf1566c6f2e17550a7d6cda54bd31d5eaaf5c26",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "reg_repl_s8",
+      "group": "register_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_reg_repl_s8.json",
+      "history_sha256": "54203d34ba5feec53d9e149fe179d6e11d327f5a7e2cb4bf3353a5c9d160c4ec",
+      "archived_ok": true,
+      "events": 36,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s1",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s1.json",
+      "history_sha256": "d4404d2a08755ef755830eccdd18c7e595b4211dd1323abb696119c0c38601fc",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s2",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s2.json",
+      "history_sha256": "923f47bc5f3059b24d0dafdc67169d3414339bbba905034d7ba78f72e33cd68a",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s3",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s3.json",
+      "history_sha256": "5758f21db51b8d6770f16d6a5516fa2f47c3225367fdf4e3dc8182287429ebfe",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s4",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s4.json",
+      "history_sha256": "6d55765155117770eed1811b8091802f566b95fcba2fd0d9ba9d4f4ba89316d2",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s5",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s5.json",
+      "history_sha256": "fe95797f35ab9a86f43f55be019a0c8f9d17c1a8cfa861d97eeed45a99355679",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "list_repl_s6",
+      "group": "list_repl",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_list_repl_s6.json",
+      "history_sha256": "a2d8be3bcb79f172ff41807dd1d9965f846a1be6386dcd30f457369af527a41d",
+      "archived_ok": true,
+      "events": 30,
+      "txs": 0
+    },
+    {
+      "name": "elle_repl_rc_s1",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s1.json",
+      "history_sha256": "466b22a4fc44435215fdf273e6383eb4df6660f058c09545254f95072f2e3c4d",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s1",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s1.json",
+      "history_sha256": "0703b1e064ebad52c2466fb5af54653d9f442621ec7cb6083c449a332d73c499",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rc_s2",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s2.json",
+      "history_sha256": "620604613400897dead73688aefc261ea042836f2733401080ec778ef3f11654",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s2",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s2.json",
+      "history_sha256": "1a29deff56f3d3cee51199d78880e8f335c3259b46a6b48a1e2e5f4883ff4943",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rc_s3",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s3.json",
+      "history_sha256": "22b82cba5d681a85ffbc9e5950b54f28564ab3c9b95289747c297ebc92517478",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s3",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s3.json",
+      "history_sha256": "957562715fc022db7ebf65ec8bd4b8613ee5105b48830e2e73641868335d7ac5",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rc_s4",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s4.json",
+      "history_sha256": "7af71f809b5eaad87df4ec12153d8729bfd462ad334a44d90ac45877ef369c89",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s4",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s4.json",
+      "history_sha256": "390fb489ed94fa7bcb4d46504d6717d09025b57bf2099148546aead7a56ee7de",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rc_s5",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s5.json",
+      "history_sha256": "1eddd29ad7d72808f5400c481719ee693600b36af69b531907c3a8a4ca7502de",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s5",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s5.json",
+      "history_sha256": "0ef6ceb3b0a17b755de109fbe9d18662e4a8a391e09af898ab0eaad23b4efcc1",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rc_s6",
+      "group": "elle_repl_rc",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rc_s6.json",
+      "history_sha256": "e421ed848c6147977eedea4416347496d58cd54aa09938491b652efcde29dd3d",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    },
+    {
+      "name": "elle_repl_rr_s6",
+      "group": "elle_repl_rr",
+      "file": "docs/benchmarks/harness_m5/histories/m5_t2_elle_repl_rr_s6.json",
+      "history_sha256": "627cdb1948e77f742af12962a39fdd7692c3466298c6c47bd4d7db4560e47cf9",
+      "archived_ok": true,
+      "events": 0,
+      "txs": 12
+    }
+  ]
+}

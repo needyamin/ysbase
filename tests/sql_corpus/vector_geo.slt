@@ -1,0 +1,207 @@
+# area: vector_geo
+# baseline: ysbase
+# reason: native vector type/indexes and geodistance have no PostgreSQL 16 baseline; PostgreSQL-compatible point/box cases are marked pg16 individually
+
+# --- PostgreSQL-compatible point/box primitives (validated against PG16) ---
+
+# case: geo_point_literal
+# baseline: pg16
+query T
+SELECT '(1,2)'::point
+----
+(1,2)
+
+# case: geo_point_spaces
+# baseline: pg16
+query T
+SELECT '( 1.5 , -2 )'::point
+----
+(1.5,-2)
+
+# case: geo_point_distance
+# baseline: pg16
+query R
+SELECT '(1,2)'::point <-> '(4,6)'::point
+----
+5
+
+# case: geo_box_normalized
+# baseline: pg16
+query T
+SELECT '((1,2),(3,4))'::box
+----
+(3,4),(1,2)
+
+# case: geo_box_constructor
+# baseline: pg16
+query T
+SELECT box(point(1,2), point(4,6))
+----
+(4,6),(1,2)
+
+# case: geo_box_contains_point
+# baseline: pg16
+query BB
+SELECT '((1,1),(5,5))'::box @> '(2,2)'::point, '((1,1),(5,5))'::box @> '(6,2)'::point
+----
+true	false
+
+# case: geo_point_contained_by_box
+# baseline: pg16
+query B
+SELECT '(2,2)'::point <@ '((1,1),(5,5))'::box
+----
+true
+
+# case: geo_invalid_point
+# baseline: pg16
+statement error 22P02
+SELECT 'abc'::point
+
+# --- YSBASE-native vector surface (no PostgreSQL 16 baseline) ---
+
+# case: vec_type_literal
+query T
+SELECT '[1,2,3]'::vector
+----
+[1,2,3]
+
+# case: vec_type_canonical_spaces
+query T
+SELECT '[1, 2, 3]'::vector
+----
+[1,2,3]
+
+# case: vec_invalid_text
+statement error 22P02
+SELECT 'abc'::vector
+
+# case: vec_distance_operators
+query RRRR
+SELECT '[1,2,3]'::vector <-> '[4,5,6]'::vector, '[1,0]'::vector <=> '[0,1]'::vector, '[1,2]'::vector <#> '[3,4]'::vector, '[1,2]'::vector <+> '[4,6]'::vector
+----
+5.196152422706632	1	-11	7
+
+# case: vec_cosine_zero_norm
+query R
+SELECT '[0,0]'::vector <=> '[1,2]'::vector
+----
+NULL
+
+# case: vec_functions
+query II
+SELECT vector_dims('[1,2,3,4]'::vector), vector_norm('[3,4]'::vector)
+----
+4	5
+
+# case: vec_distance_functions
+query RRRR
+SELECT l2_distance('[1,2]'::vector, '[4,6]'::vector), cosine_distance('[1,0]'::vector, '[1,0]'::vector), inner_product('[1,2]'::vector, '[3,4]'::vector), l1_distance('[1,2]'::vector, '[4,6]'::vector)
+----
+5	0	11	7
+
+# case: vec_operator_type_error
+statement error 42883
+SELECT 'abc'::text <-> 'def'::text
+
+# case: vec_setup_table
+statement ok
+CREATE TABLE vt (id INT PRIMARY KEY, v vector(4))
+
+# case: vec_setup_rows
+statement ok
+INSERT INTO vt VALUES (1, '[0,0,0,0]'), (2, '[1,0,0,0]'), (3, '[2,0,0,0]'), (4, '[0,5,0,0]'), (5, '[0,6,0,0]'), (6, '[0,0,5,0]')
+
+# case: vec_bruteforce_knn
+query I
+SELECT id FROM vt ORDER BY v <-> '[1.2,0,0,0]'::vector LIMIT 3
+----
+2
+3
+1
+
+# case: vec_ivfflat_index
+statement ok
+CREATE INDEX idx_vt_ivf ON vt USING ivfflat (v vector_l2_ops) WITH (lists = 2)
+
+# case: vec_ivfflat_probes
+statement ok
+SET ivfflat.probes = 2
+
+# case: vec_ivfflat_knn
+query I
+SELECT id FROM vt ORDER BY v <-> '[1.2,0,0,0]'::vector LIMIT 2
+----
+2
+3
+
+# case: vec_drop_ivfflat
+statement ok
+DROP INDEX idx_vt_ivf
+
+# case: vec_hnsw_index
+statement ok
+CREATE INDEX idx_vt_hnsw ON vt USING hnsw (v vector_l2_ops) WITH (m = 4, ef_construction = 16)
+
+# case: vec_hnsw_ef_search
+statement ok
+SET hnsw.ef_search = 40
+
+# case: vec_hnsw_knn
+query I
+SELECT id FROM vt ORDER BY v <-> '[1.2,0,0,0]'::vector LIMIT 2
+----
+2
+3
+
+# case: vec_hnsw_maintenance_insert
+statement ok
+INSERT INTO vt VALUES (7, '[1.1,0,0,0]')
+
+# case: vec_hnsw_knn_after_insert
+query I
+SELECT id FROM vt ORDER BY v <-> '[1.2,0,0,0]'::vector LIMIT 2
+----
+7
+2
+
+# case: vec_index_rejects_non_vector
+statement error 42804
+CREATE INDEX idx_bad ON vt USING ivfflat (id)
+
+# case: vec_index_unknown_opclass
+statement error 42704
+CREATE INDEX idx_bad2 ON vt USING ivfflat (v vector_bogus_ops)
+
+# case: vec_pg_am_lists_access_methods
+query T
+SELECT amname FROM pg_am WHERE amname IN ('ivfflat', 'hnsw') ORDER BY amname
+----
+hnsw
+ivfflat
+
+# --- YSBASE geospatial additions (no PostgreSQL 16 baseline) ---
+
+# case: geo_box_four_args
+query T
+SELECT box(1, 2, 4, 6)
+----
+(4,6),(1,2)
+
+# case: geo_geodistance_one_degree_lon
+query R
+SELECT geodistance('(0,0)'::point, '(0,1)'::point)
+----
+111226.27
+
+# case: geo_geodistance_same_point
+query R
+SELECT geodistance('(0,0)'::point, '(0,0)'::point)
+----
+0
+
+# case: geo_geodistance_four_args
+query R
+SELECT geodistance(0, 0, 1, 0)
+----
+111226.27

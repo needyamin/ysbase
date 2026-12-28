@@ -1,0 +1,1 @@
+SELECT id, row_number() OVER (ORDER BY id), lag(a) OVER (ORDER BY id) FROM fz_t

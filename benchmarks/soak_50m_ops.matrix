@@ -1,0 +1,148 @@
+// benchmarks/soak_50m_ops.matrix
+// Phase 1 Gate p1-g2: 50,000,000-op in-memory soak across 4 MODE_CACHE shards
+// proving flat GC heap object count, zero GC pauses, active ping-pong VarSlab
+// compactions, and active LRU evictions/slot recycling under continuous churn.
+
+import "platform/mod" as platform;
+import "memtier/cache" as cache;
+import "txn/shard" as shard;
+
+fn main() -> int {
+    let n_shards = 4;
+    let max_slots = 4096;
+    let max_entries = 2048;
+    // Small 64 KiB ping-pong slab per shard so 50M ops triggers thousands of real compactions!
+    let slab_cap = 65536;
+    let total_ops = 50000000;
+    let ckpt_interval = 5000000;
+
+    let eng = shard.sharded_engine_new(n_shards, shard.MODE_CACHE, max_slots, max_entries, slab_cap, 1000);
+    let counters = cache.atomic_counter_bank_new(n_shards);
+
+    // Pre-populate 1,024 keys per shard so initial reads hit live slots immediately
+    let sid = 0;
+    while sid < n_shards {
+        let sh = eng.shard(sid);
+        let k = 1;
+        while k <= 1024 {
+            let _s = sh.fast_put_u64(k, k * 3, k * 7, 1);
+            k = k + 1;
+        }
+        sid = sid + 1;
+    }
+
+    let gc0 = platform.gc_stats();
+    let t0 = platform.mono_ns();
+    let ops = 0;
+    let checksum = 0;
+    let key_seq = 1;
+    // Every shard sweeps all 4,096 keys (= 2x max_entries=2048) using odd
+    // stride 17 per shard round, guaranteeing continuous LRU eviction churn!
+    let key_mod = 4095;
+
+    println("=== PHASE 1 50M-OP IN-MEMORY SOAK ===");
+    println("config: shards=4 max_slots=4096/shard lru_cap=2048/shard slab=64KiB_pingpong total_ops=50000000");
+    println("gc_start: live_cells=" + string(gc0["live_cells"]) + " minor=" + string(gc0["minor_collections"]) + " full=" + string(gc0["full_collections"]));
+
+    while ops < total_ops {
+        let next_ckpt = ops + ckpt_interval;
+        while ops < next_ckpt {
+            let s_id = ops & 3;
+            let sh = eng.shard(s_id);
+            let op_kind = (ops >> 2) & 7;
+            if op_kind == 0 {
+                // Write + varlen slab churn (triggers ping-pong compactions & LRU evictions)
+                let w_round = ops >> 5;
+                let wk = (((w_round * 17) + (s_id * 101)) & key_mod) + 1;
+                let _sl = sh.fast_put_u64(wk, wk, (wk * 13) & 2147483647, ops + 1);
+                let _a = counters.fetch_add(s_id, 1);
+            } else {
+                // Hot read path (int column + off-heap IoBuf slab u64)
+                let k = (key_seq & key_mod) + 1;
+                let v = sh.fast_get_int0(k);
+                if v >= 0 {
+                    let sv = sh.fast_get_var_u64(k);
+                    checksum = (checksum + (v & 255) + (sv & 255)) & 2147483647;
+                }
+            }
+            key_seq = (key_seq + 17) & 65535;
+            ops = ops + 1;
+        }
+        let now_ns = platform.mono_ns();
+        let gs = platform.gc_stats();
+        let tot_comp = 0;
+        let tot_ev = 0;
+        let si = 0;
+        while si < n_shards {
+            let sh = eng.shard(si);
+            tot_comp = tot_comp + sh.table().slab_compactions();
+            tot_ev = tot_ev + sh.evictions();
+            si = si + 1;
+        }
+        let elapsed_ms = (now_ns - t0) / 1000000;
+        let rate = 0;
+        if now_ns > t0 {
+            rate = (ops * 1000000000) / (now_ns - t0);
+        }
+        println(
+            "ckpt ops=" + string(ops)
+            + " elapsed_ms=" + string(elapsed_ms)
+            + " ops_s=" + string(rate)
+            + " live_cells=" + string(gs["live_cells"])
+            + " minor=" + string(gs["minor_collections"])
+            + " full=" + string(gs["full_collections"])
+            + " compactions=" + string(tot_comp)
+            + " evictions=" + string(tot_ev)
+        );
+    }
+
+    let t1 = platform.mono_ns();
+    let gc1 = platform.gc_stats();
+    let tot_comp = 0;
+    let tot_ev = 0;
+    let tot_writes = 0;
+    let si = 0;
+    while si < n_shards {
+        let sh = eng.shard(si);
+        tot_comp = tot_comp + sh.table().slab_compactions();
+        tot_ev = tot_ev + sh.evictions();
+        tot_writes = tot_writes + sh.writes();
+        si = si + 1;
+    }
+
+    let minor_delta = gc1["minor_collections"] - gc0["minor_collections"];
+    let full_delta = gc1["full_collections"] - gc0["full_collections"];
+    let live_delta = gc1["live_cells"] - gc0["live_cells"];
+    let elapsed_ms = (t1 - t0) / 1000000;
+    let avg_ops_s = 0;
+    if t1 > t0 {
+        avg_ops_s = (total_ops * 1000000000) / (t1 - t0);
+    }
+
+    println("=== SOAK SUMMARY ===");
+    println(
+        "total_ops=" + string(total_ops)
+        + " elapsed_ms=" + string(elapsed_ms)
+        + " avg_ops_s=" + string(avg_ops_s)
+        + " writes=" + string(tot_writes)
+        + " compactions=" + string(tot_comp)
+        + " evictions=" + string(tot_ev)
+        + " checksum=" + string(checksum)
+    );
+    println(
+        "gc_delta: minor=" + string(minor_delta)
+        + " full=" + string(full_delta)
+        + " live_cells_delta=" + string(live_delta)
+        + " live_cells_end=" + string(gc1["live_cells"])
+        + " max_stw_us=" + string(gc1["max_stw_us"])
+    );
+
+    let pass_gc = (minor_delta == 0) and (full_delta == 0) and (live_delta <= 64);
+    let pass_churn = (tot_comp > 0) and (tot_ev > 0);
+    if ops == total_ops and pass_gc and pass_churn {
+        println("SOAK_50M_GATE: PASS");
+        return 0;
+    }
+    println("SOAK_50M_GATE: FAIL (pass_gc=" + string(pass_gc) + ", pass_churn=" + string(pass_churn) + ")");
+    return 1;
+}

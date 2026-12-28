@@ -1,0 +1,205 @@
+# area: expressions
+# baseline: pg16
+# description: scalar expressions, three-valued logic, comparisons, CASE, casts, string/coalesce functions
+
+# case: expr_arith_basic
+query IIIII
+SELECT 5 / 2, -5 / 2, 5 % 2, 2 + 3 * 4, 7 * 2 - 3
+----
+2	-2	1	14	11
+
+# case: expr_arith_float
+query RR
+SELECT 7.0 / 2, 10 / 4.0
+----
+3.5	2.5
+
+# case: expr_arith_int_trunc
+query II
+SELECT 7 / 2, -7 / 2
+----
+3	-3
+
+# case: expr_modulo_negative
+query I
+SELECT -7 % 2
+----
+-1
+
+# case: expr_precedence_parens
+query II
+SELECT (2 + 3) * 4, 2 + 3 * 4
+----
+20	14
+
+# case: expr_unary_minus
+query II
+SELECT -(-5), -(3 + 2)
+----
+5	-5
+
+# case: expr_div_zero
+statement error 22012
+SELECT 7 / 0
+
+# case: expr_null_comparisons
+query BBBB
+SELECT NULL = NULL, NULL IS NULL, NULL IS NOT NULL, 1 IS NOT NULL
+----
+NULL	true	false	true
+
+# case: expr_bool_literals
+query BBBB
+SELECT true AND false, true OR false, NOT true, NOT false
+----
+false	true	false	true
+
+# case: expr_bool_3vl_null
+query BBB
+SELECT NULL AND false, NULL OR true, NOT NULL
+----
+false	true	NULL
+
+# case: expr_bool_3vl_null2
+query BB
+SELECT true AND NULL, false OR NULL
+----
+NULL	NULL
+
+# case: expr_in_list
+query BBB
+SELECT 1 IN (1, 2), 1 IN (2, 3), 1 NOT IN (2, 3)
+----
+true	false	true
+
+# case: expr_in_null
+query BBBB
+SELECT NULL IN (1, 2), NULL NOT IN (1, 2), 1 IN (1, NULL), 1 NOT IN (2, NULL)
+----
+NULL	NULL	true	NULL
+
+# case: expr_between
+query BBB
+SELECT 2 BETWEEN 1 AND 3, 2 BETWEEN 3 AND 4, 2 NOT BETWEEN 3 AND 4
+----
+true	false	true
+
+# case: expr_between_null
+query B
+SELECT 2 BETWEEN NULL AND 3
+----
+NULL
+
+# case: expr_like
+query BBBB
+SELECT 'abc' LIKE 'a%', 'abc' LIKE 'a_c', 'abc' LIKE 'b%', 'abc' NOT LIKE 'b%'
+----
+true	true	false	true
+
+# case: expr_like_null
+query BB
+SELECT NULL LIKE 'a%', 'abc' LIKE NULL
+----
+NULL	NULL
+
+# case: expr_ilike
+query BB
+SELECT 'ABC' ILIKE 'abc', 'ABC' ILIKE 'a%'
+----
+true	true
+
+# case: expr_case_searched
+query TTT
+SELECT CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' ELSE 'c' END, CASE WHEN false THEN 'x' END, CASE WHEN NULL THEN 'y' ELSE 'n' END
+----
+b	NULL	n
+
+# case: expr_case_simple
+query TT
+SELECT CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'other' END, CASE 9 WHEN 1 THEN 'one' ELSE 'other' END
+----
+two	other
+
+# case: expr_cast_basic
+query ITRB
+SELECT '42'::int, 42::text, '3.5'::float8, 'true'::bool
+----
+42	42	3.5	true
+
+# case: expr_cast_chain
+query IT
+SELECT CAST('123' AS INT), CAST(123 AS TEXT)
+----
+123	123
+
+# case: expr_cast_float_to_int
+query II
+SELECT CAST(3.9 AS INT), CAST(-3.9 AS INT)
+----
+4	-4
+
+# case: expr_cast_text_to_bool_false
+query B
+SELECT 'false'::bool
+----
+false
+
+# case: expr_string_concat
+query TTT
+SELECT 'a' || 'b' || 'c', 'a' || 1, 1::text || 2::text
+----
+abc	a1	12
+
+# case: expr_string_concat_null
+query TT
+SELECT 'a' || NULL, NULL || 'a'
+----
+NULL	NULL
+
+# case: expr_string_functions
+query TTIT
+SELECT upper('aBc'), lower('AbC'), length('abcd'), coalesce(NULL, NULL, 'z')
+----
+ABC	abc	4	z
+
+# case: expr_empty_string
+query ITB
+SELECT length(''), '' || '', '' = ''
+----
+0	(empty)	true
+
+# case: expr_coalesce
+query II
+SELECT coalesce(NULL, 7), coalesce(5, 7)
+----
+7	5
+
+# case: expr_abs
+query IR
+SELECT abs(-5), abs(-2.5)
+----
+5	2.5
+
+# case: expr_typed_literals
+query TTT
+SELECT '2024-01-02'::date, '03:04:05'::time, '2024-01-02 03:04:05'::timestamp
+----
+2024-01-02	03:04:05	2024-01-02 03:04:05
+
+# case: expr_comparison_text
+query BBB
+SELECT 'a' < 'b', 'A' < 'a', 'ab' < 'b'
+----
+true	true	true
+
+# case: expr_comparison_bool
+query B
+SELECT true > false
+----
+true
+
+# case: expr_comparison_ne
+query BB
+SELECT 1 <> 2, 1 != 2
+----
+true	true

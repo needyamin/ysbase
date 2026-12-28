@@ -1,0 +1,116 @@
+{
+  "tag": "v0.1.0-baseline",
+  "created_at_utc": "2026-12-26T16:32:01+00:00",
+  "engine": {
+    "name": "ysbase",
+    "version": "0.1.0",
+    "spid3r_version": "1.7.5",
+    "spid3r_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+    "build_command": "spid3r build <entry> --release (AOT, YamLLVM)",
+    "compiler_flags": "spid3r build --release (default release flags; no custom CFLAGS)",
+    "rustc": {
+      "binary": "rustc",
+      "commit-hash": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "commit-date": "2026-10-13",
+      "host": "x86_64-pc-windows-msvc",
+      "release": "1.99.1",
+      "LLVM version": "23.1.1"
+    }
+  },
+  "git": {
+    "commit": "2b4303f97605e966d697a57a036272b302d6539d",
+    "commit_date": "2026-12-26T21:20:51+06:00",
+    "branch": "main",
+    "tracked_worktree_clean": true,
+    "tracked_changes": [],
+    "note": "Tag v0.1.0-baseline points at this commit. M0 artifacts are added to the worktree after the tag and are not part of the tagged tree until the owner commits."
+  },
+  "host": {
+    "hostname": "needyamin",
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "release": "11",
+    "version": "10.0.26300",
+    "cpu_model": "Intel(R) Core(TM) Ultra 7 265K",
+    "physical_cores": 20,
+    "logical_cpus": 20,
+    "ram_gb": 31.5,
+    "disks": [
+      "JMicron Tech|Unspecified|238.5",
+      "Lexar SSD NM620 512GB|SSD|476.9"
+    ],
+    "python": "3.13.14"
+  },
+  "docker": {
+    "available": true,
+    "server_version": "29.8.2",
+    "images": {
+      "postgres:16-alpine": {
+        "id": "sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6",
+        "repo_digest": "postgres@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6"
+      },
+      "redis:7-alpine": {
+        "id": "sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe",
+        "repo_digest": "redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe"
+      },
+      "golang:1.23-alpine": {
+        "id": "sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f",
+        "repo_digest": "golang@sha256:383395b794dffa5b53012a212365d40c8e37109a626ca30d6151c8348d380b5f"
+      },
+      "eclipse-temurin:21-jdk-alpine": {
+        "id": "sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13",
+        "repo_digest": "eclipse-temurin@sha256:c07bb82e004a166b5d3d63b84ad70e2e822f228505e2e0c0b8dfdc2890d22f13"
+      }
+    }
+  },
+  "binaries": [
+    {
+      "path": "build/ysbased.exe",
+      "bytes": 9631744,
+      "sha256": "5cea5bae3c904ca51526ec75b738297994f38714619bef49526113165856e25d"
+    },
+    {
+      "path": "build/ysbase-console.exe",
+      "bytes": 7550976,
+      "sha256": "89068b0d19fa80e5dd41b12a1881e2da3f207dce9d147aed17eb790aab472a6b"
+    },
+    {
+      "path": "build/ysbase-console-desktop.exe",
+      "bytes": 13782777,
+      "sha256": "cb5aa60fe14b2ee96d95a6bd91ebde6b100a574c120d8125920bbd08b8e79960"
+    },
+    {
+      "path": "build/ysbased.elf",
+      "bytes": 10180640,
+      "sha256": "9a620563829d69d75ab85c2eecb1d5eb950f256fbc3a528e995301af287d35d1"
+    }
+  ],
+  "source": {
+    "src_matrix_files": 73,
+    "src_lines": 22714,
+    "test_suites": 15,
+    "test_suite_names": [
+      "test_memtier_and_indexes",
+      "test_mvcc_and_shards",
+      "test_pgwire_db_driver",
+      "test_phase5_crypto_audit",
+      "test_phase5_security_rls",
+      "test_phase6_backup_pitr",
+      "test_phase6_ha_failover",
+      "test_phase7_fuzz",
+      "test_phase7_partition_ops",
+      "test_phase8_yamos_contracts",
+      "test_platform_host",
+      "test_robin_hood",
+      "test_sql_engine",
+      "test_storage_durability",
+      "test_storage_verify"
+    ],
+    "tool_scripts": 17
+  },
+  "platform_boundary": {
+    "command": "python tools/check_platform_boundary.py",
+    "exit_code": 0,
+    "summary": "Platform boundary check PASSED (91 files scanned outside src/platform/, 0 violations)"
+  }
+}

@@ -1,0 +1,136 @@
+{
+  "schema": "ysbase.m5_t6_upgrade/1",
+  "generated_at_utc": "2026-12-28T15:48:12Z",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "python": "3.13.14",
+    "logical_cpus": 20
+  },
+  "engine": {
+    "binary": "build/ysbased.exe",
+    "sha256": "3513e96be3aa332552a7b50c542329e920253eb70bf0e42046f680c1bc903d63",
+    "version": "ysbased 0.1.0-phase8 (platform=host-stage1)",
+    "tool_sha256": "685c7bba2814a4ecc9be827eb4a615b004d7f468d2d2d49b140800d99ffa93d7"
+  },
+  "baseline": {
+    "tag": "v0.1.0-baseline",
+    "commit": "2b4303f97605e966d697a57a036272b302d6539d",
+    "tree_files": 146,
+    "binary": "bench_tmp/m5_t6/run/ysbased_v0.1.0_baseline.exe",
+    "binary_sha256": "2471bda5762c81fac8510c4009e9f88c3b1b4fd5357863cc476557202ae15944",
+    "version": "ysbased 0.1.0-phase8 (platform=host-stage1)",
+    "tool_sha256": "560a71efd6b4b3c85ad521128d874607158cc0967ec56cd863c0b40776dc730c",
+    "tool_source": "tools/m5_t6_engine_tool.matrix",
+    "note": "prior-release engine built from the tagged tree; fixture tool is the shared driver compiled against it"
+  },
+  "fixture": {
+    "rows": 74,
+    "checksum": "c5a60768d337f2a438a7580687659ddb56504bd7eb6b420fe79355e4da31c42a",
+    "gen": 2,
+    "segments": 2,
+    "files": {
+      "MANIFEST": {
+        "size": 8192,
+        "sha256": "0671ad225a8ddfbc18a0a7cc96b588a87ddd7331987204708a4fd4cbf1436bdd"
+      },
+      "seg_1.seg": {
+        "size": 16542,
+        "sha256": "85bf1466aa889e18209fccbef99605858e2b493d7d92833aada176941b04b1c0"
+      },
+      "seg_2.seg": {
+        "size": 16574,
+        "sha256": "9b58d2a06412e2fac7ae69de32cb04137b5e53248127f19a0a49859685700acd"
+      },
+      "wal_3.wal": {
+        "size": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "fixture_dir": "docs/benchmarks/harness_m5/upgrade_fixture_v1",
+  "replication": [
+    {
+      "tag": "v1pri_v2stb",
+      "rows": 40,
+      "checksum": "2e691334320a60bbf3164d220f92ca912533cd8382df4ef6a31faeb2576098f7",
+      "applied_lsn": 80,
+      "primary_lsn": 80,
+      "primary_exe": "m5_t6_tool_v010.exe",
+      "standby_exe": "m5_t6_tool_cur.exe",
+      "standby_tries": 61
+    },
+    {
+      "tag": "v2pri_v1stb",
+      "rows": 40,
+      "checksum": "2e691334320a60bbf3164d220f92ca912533cd8382df4ef6a31faeb2576098f7",
+      "applied_lsn": 80,
+      "primary_lsn": 80,
+      "primary_exe": "m5_t6_tool_cur.exe",
+      "standby_exe": "m5_t6_tool_v010.exe",
+      "standby_tries": 61
+    }
+  ],
+  "steps": [
+    {
+      "id": "baseline_build",
+      "ok": true,
+      "detail": "baseline 2b4303f97605 ysbased 0.1.0-phase8 (platform=host-stage1) sha=2471bda5762c81fa | current sha=3513e96be3aa3325"
+    },
+    {
+      "id": "fixture_v1",
+      "ok": true,
+      "detail": "baseline tool: rows=74 checksum=c5a60768d337f2a4 gen=2 segments=2; files=MANIFEST,seg_1.seg,seg_2.seg,wal_3.wal; MANIFEST sha=0671ad225a8ddfbc; archived docs/benchmarks/harness_m5/upgrade_fixture_v1"
+    },
+    {
+      "id": "current_reads_v1",
+      "ok": true,
+      "detail": "format=1 upgrade_available; verify OK + WARN; read-write open refused (format_upgrade_required); promote refused (format_upgrade_required)"
+    },
+    {
+      "id": "upgrade_in_place",
+      "ok": true,
+      "detail": "upgrade_id=ce454b4f1ee37580 gen 2->4 rollback_files=4 rollback_sha=44af3b265f98b910; verify OK format=2 upgraded_from=1; rows=74 checksum equal"
+    },
+    {
+      "id": "downgrade_guard",
+      "ok": true,
+      "detail": "prior-release verify: manifest_error manifest_corrupt; prior-release dump/fmt: manifest_corrupt (both MANIFEST slots v2)"
+    },
+    {
+      "id": "idempotent_upgrade",
+      "ok": true,
+      "detail": "second upgrade -> already_current, no new rollback snapshot"
+    },
+    {
+      "id": "rollback",
+      "ok": true,
+      "detail": "put 5 rows -> rollback refused (rollback_refused_data_changed) -> --force rolled_back -> prior-release dump rows=74 checksum equal, prior-release verify OK, format 1"
+    },
+    {
+      "id": "sql_wal_v1_replay",
+      "ok": true,
+      "detail": "baseline sql.wal 927 B sha=1afa3d76e687e739; v2 replay rows=5 equal; v2 appended 2 rows -> baseline replay rows=7 equal; format=sql_wal/1/current, upgrade=already_current"
+    },
+    {
+      "id": "combined_dir",
+      "ok": true,
+      "detail": "engine+sql.wal dir upgraded (sql.wal untouched sha=d7f990f811bd943f); verify OK; engine rows=74 checksum equal; serve rows=7; baseline refuses; rollback -> baseline verify OK + serve rows=7"
+    },
+    {
+      "id": "backup_restore",
+      "ok": true,
+      "detail": "prior-release backup (unversioned manifest, 4 files) -> current restore auto-upgrades to format 2 (upgraded_from=1, provenance restore:full1), rows=74 checksum equal; current backup manifest backup_format_version=2 data_format=2; prior-release restore refuses format-2 backup (ysbased restore: restored base failed CRC32C verification: manifest_error: manifest_corrup)"
+    },
+    {
+      "id": "mixed_version_repl",
+      "ok": true,
+      "detail": "v1 primary -> v2 standby: rows=40 checksum=2e691334320a60bb lsn=80; v2 primary -> v1 standby: rows=40 checksum=2e691334320a60bb lsn=80; both equal"
+    }
+  ],
+  "checks": 11,
+  "failed_step": "",
+  "verdict": "PASS",
+  "ok": true
+}

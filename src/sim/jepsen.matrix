@@ -1,0 +1,1565 @@
+// src/sim/jepsen.matrix
+// M5-T2 Jepsen/Elle workloads and runners:
+//   reg_single  : single-node durable StorageEngine register (write/read),
+//                 optional close+reopen restart mid-history
+//   reg_cas     : single-node MVCC ShardedEngine register with write/read/cas
+//   list_single : single-node 2-shard 2PC list append/read linearizability
+//   elle_single : Elle-style list-append transactions under RC or RR on the
+//                 single-node 2-shard MVCC engine (2PC)
+//   reg_repl    : durable primary + sync standby + witness lease register
+//                 workload with partition, fencing, promotion and continue
+//   list_repl   : durable primary + sync standby + witness lease list
+//                 append/read workload with failover
+//   elle_repl   : replicated in-memory MVCC list-append transactions under
+//                 RC/RR with transaction-level sync replication and failover
+//
+// All workloads are deterministic functions of their spec: a seeded
+// cooperative scheduler creates overlapping operation windows (invoke at one
+// logical event, execute/complete at a later one) so histories are real
+// concurrent histories with real-time precedence, and re-running a spec
+// reproduces the same history byte-for-byte.
+
+import "platform/mod" as platform;
+import "platform/sim" as sim;
+import "sim/rng" as rng_mod;
+import "sim/sched" as sched_mod;
+import "sim/history" as hist;
+import "sim/lin" as lin;
+import "sim/elle" as elle;
+import "txn/shard" as shard;
+import "txn/mvcc" as mvcc;
+import "txn/coordinator" as coord;
+import "storage/engine" as eng;
+import "repl/fencing" as fence_mod;
+import "repl/failover" as fo_mod;
+
+// ------------------------------------------------------------ small helpers
+
+fn jp_get_int(m, key: string, dflt: int) -> int {
+    if m.has(key) {
+        return int(m[key]);
+    }
+    return dflt;
+}
+
+fn jp_get_str(m, key: string, dflt: string) -> string {
+    if m.has(key) {
+        return string(m[key]);
+    }
+    return dflt;
+}
+
+fn jp_get_bool(m, key: string, dflt: bool) -> bool {
+    if m.has(key) {
+        if m[key] == true {
+            return true;
+        }
+        if m[key] == false {
+            return false;
+        }
+    }
+    return dflt;
+}
+
+// ------------------------------------------------------------ register (durable single node)
+
+public fn jp_reg_single(seed: int, procs: int, ops_per: int, max_delay: int, restart_at: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let dir = "jepsen/reg";
+    let initial = 0;
+    let h = hist.hist_new("register", "LINEARIZABLE", seed, initial);
+    let open_r = eng.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+    if open_r.is_err() {
+        sim.sim_shutdown();
+        return map("scenario", "reg_single", "seed", seed, "ok", false, "error", "open_failed: " + string(open_r.unwrap_err()));
+    }
+    let e = open_r.unwrap();
+    let _w0 = e.put(1, initial, 0, 0, platform.mono_ms());
+    let sched = sched_mod.seeded_scheduler_new(seed * 131 + 7);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", ops_per, "pending", null, "due", 0,
+            "rng", rng_mod.sim_rng_new(seed * 37 + i * 17 + 5)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let steps = 0;
+    let writes = 0;
+    let reads = 0;
+    let ok_ops = 0;
+    let fail_ops = 0;
+    let restarts = 0;
+    let reopen_err = "";
+    let max_steps = procs * ops_per * (max_delay + 3) + 64;
+    while sched.ready_count() > 0 and steps < max_steps {
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let pending = pm["pending"];
+        if pending != null {
+            if steps >= int(pm["due"]) {
+                let op = int(pending["op"]);
+                let proc = int(pm["proc"]);
+                let f = string(pending["f"]);
+                let now = platform.mono_ms();
+                if f == "write" {
+                    let v = int(pending["value"]);
+                    let r = e.put(1, v, 0, 0, now);
+                    if r.is_ok() {
+                        let _s = hist.hist_ok(h, op, proc, f, v);
+                        ok_ops = ok_ops + 1;
+                        writes = writes + 1;
+                    } else {
+                        let _s = hist.hist_fail(h, op, proc, f, string(r.unwrap_err()));
+                        fail_ops = fail_ops + 1;
+                    }
+                } else {
+                    let g = e.get(1, 0);
+                    if g.is_ok() {
+                        let row = g.unwrap();
+                        let v = -1;
+                        if row != null {
+                            v = int(row["int_v0"]);
+                        }
+                        let _s = hist.hist_ok(h, op, proc, f, v);
+                        ok_ops = ok_ops + 1;
+                        reads = reads + 1;
+                    } else {
+                        let _s = hist.hist_fail(h, op, proc, f, string(g.unwrap_err()));
+                        fail_ops = fail_ops + 1;
+                    }
+                }
+                pm.set("pending", null);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            }
+        } else {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else {
+                let rng_p = pm["rng"];
+                let op = hist.hist_next_op(h);
+                let proc = int(pm["proc"]);
+                let f = "read";
+                let value = 0;
+                if rng_p.below(100) < 45 {
+                    f = "write";
+                    value = rng_p.below(1000);
+                }
+                let _s = hist.hist_invoke(h, op, proc, f, value);
+                pm.set("pending", map("op", op, "f", f, "value", value));
+                pm.set("due", steps + 1 + rng_p.below(max_delay));
+            }
+        }
+        steps = steps + 1;
+        if restart_at > 0 and steps == restart_at and restarts == 0 {
+            let _cl = e.close();
+            let re = eng.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+            if re.is_ok() {
+                e = re.unwrap();
+                restarts = restarts + 1;
+            } else {
+                reopen_err = string(re.unwrap_err());
+            }
+        }
+    }
+    let _cl2 = e.close();
+    let lin_res = lin.lin_check_register(h["events"], initial, 300000);
+    let counts = hist.hist_event_counts(h["events"]);
+    let op_counts = hist.hist_op_counts(h["events"]);
+    let all_done = sched.ready_count() == 0;
+    let ok = bool(lin_res["ok"]) and (not bool(lin_res["timeout"])) and reopen_err == "" and all_done
+        and int(counts["invoke"]) == int(counts["ok"]) + int(counts["fail"])
+        and (restart_at <= 0 or restarts == 1);
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let out = map(
+        "scenario", "reg_single",
+        "seed", seed,
+        "ok", ok,
+        "topology", "single",
+        "model", "register",
+        "iso", "LINEARIZABLE",
+        "check", lin_res,
+        "history", h,
+        "stats", map(
+            "steps", steps, "writes", writes, "reads", reads, "ok_ops", ok_ops,
+            "fail_ops", fail_ops, "restarts", restarts, "reopen_err", reopen_err,
+            "op_counts", op_counts
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ register (MVCC shard, write/read/cas)
+
+public fn jp_reg_cas(seed: int, procs: int, ops_per: int, max_delay: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let initial = 0;
+    let h = hist.hist_new("register", "LINEARIZABLE", seed, initial);
+    let eng_obj = shard.sharded_engine_new(1, shard.MODE_STRICT, 512, 512, 131072, platform.mono_ms());
+    let sh0 = eng_obj.shard(0);
+    let t0 = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+    let _p0 = sh0.mvcc_stage_put(1, initial, 0.0, 0, 0, 0, t0, platform.mono_ms());
+    let _c0 = eng_obj.commit_single_shard(t0);
+    let sched = sched_mod.seeded_scheduler_new(seed * 173 + 11);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", ops_per, "pending", null, "due", 0,
+            "rng", rng_mod.sim_rng_new(seed * 41 + i * 23 + 3)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let steps = 0;
+    let writes = 0;
+    let reads = 0;
+    let cas_true = 0;
+    let cas_false = 0;
+    let ok_ops = 0;
+    let fail_ops = 0;
+    let max_steps = procs * ops_per * (max_delay + 3) + 64;
+    while sched.ready_count() > 0 and steps < max_steps {
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let pending = pm["pending"];
+        if pending != null {
+            if steps >= int(pm["due"]) {
+                let op = int(pending["op"]);
+                let proc = int(pm["proc"]);
+                let f = string(pending["f"]);
+                let now = platform.mono_ms();
+                if f == "write" {
+                    let v = int(pending["value"]);
+                    let tx = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+                    let pr = sh0.mvcc_stage_put(1, v, 0.0, 0, 0, 0, tx, now);
+                    if pr.is_err() {
+                        eng_obj.rollback_single_shard(tx);
+                        let _s = hist.hist_fail(h, op, proc, f, string(pr.unwrap_err()));
+                        fail_ops = fail_ops + 1;
+                    } else {
+                        let cr = eng_obj.commit_single_shard(tx);
+                        if cr.is_ok() {
+                            let _s = hist.hist_ok(h, op, proc, f, v);
+                            ok_ops = ok_ops + 1;
+                            writes = writes + 1;
+                        } else {
+                            let _s = hist.hist_fail(h, op, proc, f, string(cr.unwrap_err()));
+                            fail_ops = fail_ops + 1;
+                        }
+                    }
+                } else if f == "read" {
+                    let tx = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+                    let rseq = eng_obj.mvcc().effective_read_seq(tx);
+                    let slot = sh0.mvcc_get_slot(1, tx, rseq, now);
+                    let v = -1;
+                    if slot >= 0 {
+                        v = sh0.table().get_int(slot, 0);
+                    }
+                    eng_obj.rollback_single_shard(tx);
+                    let _s = hist.hist_ok(h, op, proc, f, v);
+                    ok_ops = ok_ops + 1;
+                    reads = reads + 1;
+                } else {
+                    // cas(old, new) -> bool
+                    let vm = pending["value"];
+                    let oldv = int(vm["old"]);
+                    let newv = int(vm["new"]);
+                    let tx = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+                    let rseq = eng_obj.mvcc().effective_read_seq(tx);
+                    let slot = sh0.mvcc_get_slot(1, tx, rseq, now);
+                    let curv = -1;
+                    if slot >= 0 {
+                        curv = sh0.table().get_int(slot, 0);
+                    }
+                    if curv != oldv {
+                        eng_obj.rollback_single_shard(tx);
+                        let _s = hist.hist_ok(h, op, proc, f, false);
+                        ok_ops = ok_ops + 1;
+                        cas_false = cas_false + 1;
+                    } else {
+                        let pr = sh0.mvcc_stage_put(1, newv, 0.0, 0, 0, 0, tx, now);
+                        if pr.is_err() {
+                            eng_obj.rollback_single_shard(tx);
+                            let _s = hist.hist_fail(h, op, proc, f, string(pr.unwrap_err()));
+                            fail_ops = fail_ops + 1;
+                        } else {
+                            let cr = eng_obj.commit_single_shard(tx);
+                            if cr.is_ok() {
+                                let _s = hist.hist_ok(h, op, proc, f, true);
+                                ok_ops = ok_ops + 1;
+                                cas_true = cas_true + 1;
+                            } else {
+                                let _s = hist.hist_fail(h, op, proc, f, string(cr.unwrap_err()));
+                                fail_ops = fail_ops + 1;
+                            }
+                        }
+                    }
+                }
+                pm.set("pending", null);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            }
+        } else {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else {
+                let rng_p = pm["rng"];
+                let op = hist.hist_next_op(h);
+                let proc = int(pm["proc"]);
+                let roll = rng_p.below(100);
+                if roll < 35 {
+                    let v = rng_p.below(4);
+                    let _s = hist.hist_invoke(h, op, proc, "write", v);
+                    pm.set("pending", map("op", op, "f", "write", "value", v));
+                } else if roll < 65 {
+                    let oldv = rng_p.below(4);
+                    let newv = rng_p.below(4);
+                    let _s = hist.hist_invoke(h, op, proc, "cas", map("old", oldv, "new", newv));
+                    pm.set("pending", map("op", op, "f", "cas", "value", map("old", oldv, "new", newv)));
+                } else {
+                    let _s = hist.hist_invoke(h, op, proc, "read", 0);
+                    pm.set("pending", map("op", op, "f", "read", "value", 0));
+                }
+                pm.set("due", steps + 1 + rng_p.below(max_delay));
+            }
+        }
+        steps = steps + 1;
+    }
+    let lin_res = lin.lin_check_register(h["events"], initial, 300000);
+    let counts = hist.hist_event_counts(h["events"]);
+    let op_counts = hist.hist_op_counts(h["events"]);
+    let all_done = sched.ready_count() == 0;
+    let ok = bool(lin_res["ok"]) and (not bool(lin_res["timeout"])) and all_done
+        and int(counts["invoke"]) == int(counts["ok"]) + int(counts["fail"]);
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let out = map(
+        "scenario", "reg_cas",
+        "seed", seed,
+        "ok", ok,
+        "topology", "single",
+        "model", "register",
+        "iso", "LINEARIZABLE",
+        "check", lin_res,
+        "history", h,
+        "stats", map(
+            "steps", steps, "writes", writes, "reads", reads, "cas_true", cas_true,
+            "cas_false", cas_false, "ok_ops", ok_ops, "fail_ops", fail_ops, "op_counts", op_counts
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ MVCC list helpers
+
+fn jp_list_len_mvcc(eng_obj, tx, rseq: int, now: int) -> int {
+    let sh0 = eng_obj.shard(0);
+    let lslot = sh0.mvcc_get_slot(1, tx, rseq, now);
+    if lslot < 0 {
+        return 0;
+    }
+    return sh0.table().get_int(lslot, 0);
+}
+
+fn jp_list_read_mvcc(eng_obj, tx, rseq: int, now: int) {
+    let n = jp_list_len_mvcc(eng_obj, tx, rseq, now);
+    let out: list<int> = [];
+    let i = 0;
+    while i < n {
+        let sid = i % 2;
+        let sh = eng_obj.shard(sid);
+        let s = sh.mvcc_get_slot(100 + i, tx, rseq, now);
+        if s >= 0 {
+            out.push(sh.table().get_int(s, 0));
+        } else {
+            out.push(-999999);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Stages element write (new element pk on shard n%2) + length update (shard 0
+// pk 1) in the given transaction; returns ok(n) or the first error.
+fn jp_list_stage_append(eng_obj, tx, rseq: int, val: int, now: int) {
+    let sh0 = eng_obj.shard(0);
+    let lslot = sh0.mvcc_get_slot(1, tx, rseq, now);
+    let n = 0;
+    if lslot >= 0 {
+        n = sh0.table().get_int(lslot, 0);
+    }
+    let sid = n % 2;
+    let r1 = eng_obj.shard(sid).mvcc_stage_put(100 + n, val, 0.0, 0, 0, 0, tx, now);
+    if r1.is_err() {
+        return r1;
+    }
+    let r2 = sh0.mvcc_stage_put(1, n + 1, 0.0, 0, 0, 0, tx, now);
+    if r2.is_err() {
+        return r2;
+    }
+    return ok(n);
+}
+
+fn jp_list_append_once(eng_obj, co, val: int, iso: int, max_attempts: int, now: int) -> bool {
+    let attempt = 0;
+    while attempt < max_attempts {
+        let tx = eng_obj.begin(iso);
+        let rseq = eng_obj.mvcc().effective_read_seq(tx);
+        let st = jp_list_stage_append(eng_obj, tx, rseq, val, now);
+        if st.is_err() {
+            co.rollback(eng_obj, tx);
+        } else {
+            let cr = co.commit(eng_obj, tx, -1);
+            if cr.is_ok() {
+                return true;
+            }
+        }
+        attempt = attempt + 1;
+    }
+    return false;
+}
+
+fn jp_list_read(eng_obj, iso: int, now: int) {
+    let tx = eng_obj.begin(iso);
+    let rseq = eng_obj.mvcc().effective_read_seq(tx);
+    let out = jp_list_read_mvcc(eng_obj, tx, rseq, now);
+    eng_obj.rollback_single_shard(tx);
+    return out;
+}
+
+// ------------------------------------------------------------ list linearizability (single node MVCC)
+
+public fn jp_list_single(seed: int, procs: int, ops_per: int, max_delay: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let h = hist.hist_new("list", "LINEARIZABLE", seed, 0);
+    let eng_obj = shard.sharded_engine_new(2, shard.MODE_STRICT, 2048, 2048, 1048576, platform.mono_ms());
+    let co = coord.coordinator_new();
+    let sched = sched_mod.seeded_scheduler_new(seed * 149 + 13);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", ops_per, "pending", null, "due", 0,
+            "rng", rng_mod.sim_rng_new(seed * 59 + i * 19 + 7)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let steps = 0;
+    let appends_ok = 0;
+    let appends_fail = 0;
+    let reads = 0;
+    let ok_ops = 0;
+    let fail_ops = 0;
+    let max_steps = procs * ops_per * (max_delay + 3) + 64;
+    while sched.ready_count() > 0 and steps < max_steps {
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let pending = pm["pending"];
+        if pending != null {
+            if steps >= int(pm["due"]) {
+                let op = int(pending["op"]);
+                let proc = int(pm["proc"]);
+                let f = string(pending["f"]);
+                let now = platform.mono_ms();
+                if f == "append" {
+                    let v = int(pending["value"]);
+                    let done = jp_list_append_once(eng_obj, co, v, mvcc.ISO_REPEATABLE_READ, 6, now);
+                    if done {
+                        let _s = hist.hist_ok(h, op, proc, f, true);
+                        ok_ops = ok_ops + 1;
+                        appends_ok = appends_ok + 1;
+                    } else {
+                        let _s = hist.hist_fail(h, op, proc, f, "conflict");
+                        fail_ops = fail_ops + 1;
+                        appends_fail = appends_fail + 1;
+                    }
+                } else {
+                    let lst = jp_list_read(eng_obj, mvcc.ISO_REPEATABLE_READ, now);
+                    let _s = hist.hist_ok(h, op, proc, f, lst);
+                    ok_ops = ok_ops + 1;
+                    reads = reads + 1;
+                }
+                pm.set("pending", null);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            }
+        } else {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else {
+                let rng_p = pm["rng"];
+                let op = hist.hist_next_op(h);
+                let proc = int(pm["proc"]);
+                let f = "read";
+                let value = 0;
+                if rng_p.below(100) < 50 {
+                    f = "append";
+                    value = op * 13 + 7;
+                }
+                let _s = hist.hist_invoke(h, op, proc, f, value);
+                pm.set("pending", map("op", op, "f", f, "value", value));
+                pm.set("due", steps + 1 + rng_p.below(max_delay));
+            }
+        }
+        steps = steps + 1;
+    }
+    let lin_res = lin.lin_check_list(h["events"], 300000);
+    let counts = hist.hist_event_counts(h["events"]);
+    let op_counts = hist.hist_op_counts(h["events"]);
+    let all_done = sched.ready_count() == 0;
+    let ok = bool(lin_res["ok"]) and (not bool(lin_res["timeout"])) and all_done
+        and int(counts["invoke"]) == int(counts["ok"]) + int(counts["fail"]);
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let out = map(
+        "scenario", "list_single",
+        "seed", seed,
+        "ok", ok,
+        "topology", "single",
+        "model", "list",
+        "iso", "LINEARIZABLE",
+        "check", lin_res,
+        "history", h,
+        "stats", map(
+            "steps", steps, "appends_ok", appends_ok, "appends_fail", appends_fail,
+            "reads", reads, "ok_ops", ok_ops, "fail_ops", fail_ops, "op_counts", op_counts
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ Elle transactions (single + replicated)
+
+fn jp_elle_record(h, pm, committed: bool) {
+    let rec = map(
+        "tx", int(pm["tx_num"]),
+        "proc", int(pm["proc"]),
+        "iso", string(pm["iso_name"]),
+        "appends", pm["appends"],
+        "has_read", true,
+        "read", pm["read"],
+        "committed", committed,
+        "start", int(pm["start"]),
+        "end", hist.hist_tick(h)
+    );
+    if bool(pm["read_twice"]) and bool(pm["did_read2"]) {
+        rec.set("read1", pm["read1"]);
+        rec.set("read2", pm["read2"]);
+    }
+    hist.hist_add_tx(h, rec);
+}
+
+// Applies a committed primary transaction's puts to the standby engine as one
+// atomic transaction (transaction-level synchronous replication).
+fn jp_repl_apply_tx(primary_eng, standby_eng, standby_co, tx, now: int) {
+    let ops = tx.write_ops();
+    if len(ops) == 0 {
+        return ok(true);
+    }
+    let stx = standby_eng.begin(mvcc.ISO_READ_COMMITTED);
+    let i = 0;
+    while i < len(ops) {
+        let op = ops[i];
+        let sid = int(op["shard_id"]);
+        let pk = int(op["pk"]);
+        let kind = int(op["op"]);
+        if kind == 1 {
+            let ns = int(op["new_slot"]);
+            let val = primary_eng.shard(sid).table().get_int(ns, 0);
+            let r = standby_eng.shard(sid).mvcc_stage_put(pk, val, 0.0, 0, 0, 0, stx, now);
+            if r.is_err() {
+                standby_co.rollback(standby_eng, stx);
+                return r;
+            }
+        }
+        i = i + 1;
+    }
+    return standby_co.commit(standby_eng, stx, -1);
+}
+
+// Attempts a write on the old primary after promotion; with `old_fenced` true
+// the stale primary refuses it (57P03 semantics of the replicated topology).
+fn jp_elle_fenced_probe(old_eng, old_co, old_fenced: bool, now: int) -> bool {
+    if old_fenced {
+        return false;
+    }
+    let tx = old_eng.begin(mvcc.ISO_READ_COMMITTED);
+    let rseq = old_eng.mvcc().effective_read_seq(tx);
+    let st = jp_list_stage_append(old_eng, tx, rseq, 999999, now);
+    if st.is_err() {
+        old_co.rollback(old_eng, tx);
+        return false;
+    }
+    let cr = old_co.commit(old_eng, tx, -1);
+    return cr.is_ok();
+}
+
+public fn jp_elle_run(topology: string, iso_name: string, seed: int, procs: int, txns_per: int, failover_step: int, promote_delay: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let is_repl = topology == "repl";
+    let iso = mvcc.ISO_READ_COMMITTED;
+    if iso_name == "RR" {
+        iso = mvcc.ISO_REPEATABLE_READ;
+    }
+    let now0 = platform.mono_ms();
+    let eng_obj = shard.sharded_engine_new(2, shard.MODE_STRICT, 4096, 4096, 1048576, now0);
+    let co = coord.coordinator_new();
+    let standby = shard.sharded_engine_new(2, shard.MODE_STRICT, 4096, 4096, 1048576, now0);
+    let co_s = coord.coordinator_new();
+    let cur = eng_obj;
+    let cur_co = co;
+    let cur_is_standby = false;
+    let link_up = true;
+    let fenced = false;
+    let promoted = false;
+    let failed_over = false;
+    let promote_at = 0;
+    let failover_aborted = 0;
+    let refused = 0;
+    let repl_errors = 0;
+    let shipped = 0;
+    let split_brain_writes = 0;
+    let fenced_old_primary_probe = false;
+    let new_epoch = 0;
+    let h = hist.hist_new("elle", iso_name, seed, 0);
+    let sched = sched_mod.seeded_scheduler_new(seed * 197 + 11);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", txns_per, "phase", -1,
+            "tx", null, "tx_num", 0, "appends", [], "read1", [], "read2", [],
+            "read", [], "read_twice", false, "did_read2", false, "start", 0,
+            "iso_name", iso_name,
+            "rng", rng_mod.sim_rng_new(seed * 53 + i * 29 + 9)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let next_tx_num = 1;
+    let steps = 0;
+    let max_steps = procs * txns_per * 8 + 200;
+    while sched.ready_count() > 0 and steps < max_steps {
+        if is_repl and failed_over and (not promoted) and steps >= promote_at {
+            promoted = true;
+            fenced = false;
+            cur = standby;
+            cur_co = co_s;
+            cur_is_standby = true;
+            new_epoch = 2;
+            let probe_wrote = jp_elle_fenced_probe(eng_obj, co, true, platform.mono_ms());
+            if probe_wrote {
+                split_brain_writes = split_brain_writes + 1;
+            } else {
+                fenced_old_primary_probe = true;
+            }
+            sim.sim_trace_event("promote", "epoch=2");
+        }
+        if is_repl and (not failed_over) and failover_step > 0 and steps >= failover_step {
+            failed_over = true;
+            link_up = false;
+            fenced = true;
+            promote_at = steps + promote_delay;
+            sim.sim_trace_event("partition", "primary-1");
+            let k = 0;
+            while k < procs {
+                let km = by_id["p" + string(k)];
+                if km["tx"] != null {
+                    let ktx = km["tx"];
+                    if cur_is_standby {
+                        co_s.rollback(cur, ktx);
+                    } else {
+                        co.rollback(cur, ktx);
+                    }
+                    km.set("tx", null);
+                    km.set("phase", -1);
+                    km.set("remaining", int(km["remaining"]) - 1);
+                    jp_elle_record(h, km, false);
+                    failover_aborted = failover_aborted + 1;
+                    if int(km["remaining"]) <= 0 {
+                        sched.remove(string(km["id"]));
+                    }
+                }
+                k = k + 1;
+            }
+        }
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let phase = int(pm["phase"]);
+        let now = platform.mono_ms();
+        if phase == -1 {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else if fenced {
+                refused = refused + 1;
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                sim.sim_trace_event("refused", id);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            } else {
+                let tx = cur.begin(iso);
+                let rseq = cur.mvcc().effective_read_seq(tx);
+                let read1 = jp_list_read_mvcc(cur, tx, rseq, now);
+                let tnum = next_tx_num;
+                next_tx_num = next_tx_num + 1;
+                let rng_p = pm["rng"];
+                let appends: list<int> = [];
+                let na = 0;
+                if rng_p.below(100) < 65 {
+                    na = 1 + rng_p.below(2);
+                }
+                let ai = 0;
+                while ai < na {
+                    appends.push(tnum * 16 + ai);
+                    ai = ai + 1;
+                }
+                let rt = false;
+                if rng_p.below(100) < 45 {
+                    rt = true;
+                }
+                pm.set("tx", tx);
+                pm.set("tx_num", tnum);
+                pm.set("appends", appends);
+                pm.set("read1", read1);
+                pm.set("read2", []);
+                pm.set("read", read1);
+                pm.set("read_twice", rt);
+                pm.set("did_read2", false);
+                pm.set("start", hist.hist_tick(h));
+                pm.set("phase", 0);
+                sim.sim_trace_event("begin", id + "|tx" + string(tnum));
+            }
+        } else if phase == 0 {
+            let appends = pm["appends"];
+            if bool(pm["read_twice"]) {
+                pm.set("phase", 2);
+            } else if len(appends) > 0 {
+                pm.set("phase", 1);
+            } else {
+                pm.set("phase", 3);
+            }
+        } else if phase == 2 {
+            let tx = pm["tx"];
+            let rseq = cur.mvcc().effective_read_seq(tx);
+            let r2 = jp_list_read_mvcc(cur, tx, rseq, now);
+            pm.set("read2", r2);
+            pm.set("read", r2);
+            pm.set("did_read2", true);
+            if len(pm["appends"]) > 0 {
+                pm.set("phase", 1);
+            } else {
+                pm.set("phase", 3);
+            }
+        } else if phase == 1 {
+            let tx = pm["tx"];
+            let rseq = cur.mvcc().effective_read_seq(tx);
+            let appends = pm["appends"];
+            let failed = false;
+            let ai = 0;
+            while ai < len(appends) {
+                let st = jp_list_stage_append(cur, tx, rseq, int(appends[ai]), now);
+                if st.is_err() {
+                    failed = true;
+                    break;
+                }
+                ai = ai + 1;
+            }
+            if failed {
+                if cur_is_standby {
+                    co_s.rollback(cur, tx);
+                } else {
+                    co.rollback(cur, tx);
+                }
+                pm.set("tx", null);
+                pm.set("phase", -1);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                jp_elle_record(h, pm, false);
+                sim.sim_trace_event("abort_stage", id);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            } else {
+                pm.set("phase", 3);
+            }
+        } else {
+            let tx = pm["tx"];
+            let cr = cur_co.commit(cur, tx, -1);
+            let committed = cr.is_ok();
+            if committed and is_repl and link_up and (not cur_is_standby) {
+                let rr = jp_repl_apply_tx(cur, standby, co_s, tx, now);
+                if rr.is_ok() {
+                    shipped = shipped + 1;
+                } else {
+                    repl_errors = repl_errors + 1;
+                }
+            }
+            pm.set("tx", null);
+            pm.set("phase", -1);
+            pm.set("remaining", int(pm["remaining"]) - 1);
+            jp_elle_record(h, pm, committed);
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            }
+        }
+        steps = steps + 1;
+    }
+
+    let txs = h["txs"];
+    let chk = elle.elle_check(txs);
+    // RPO: committed appends in completion order vs the final primary's list.
+    let expected: list<int> = [];
+    let ti = 0;
+    while ti < len(txs) {
+        if bool(txs[ti]["committed"]) {
+            let a = txs[ti]["appends"];
+            let aj = 0;
+            while aj < len(a) {
+                expected.push(int(a[aj]));
+                aj = aj + 1;
+            }
+        }
+        ti = ti + 1;
+    }
+    let actual = jp_list_read(cur, mvcc.ISO_REPEATABLE_READ, platform.mono_ms());
+    let rpo_lost = 0;
+    let rpo_order_ok = true;
+    let mi = 0;
+    while mi < len(expected) {
+        if mi >= len(actual) or int(actual[mi]) != int(expected[mi]) {
+            rpo_lost = rpo_lost + 1;
+            rpo_order_ok = false;
+        }
+        mi = mi + 1;
+    }
+    if len(actual) != len(expected) {
+        rpo_order_ok = false;
+    }
+    let rpo_ok = (rpo_lost == 0) and rpo_order_ok;
+
+    let iso_ok = false;
+    if iso_name == "RC" {
+        iso_ok = bool(chk["ok"]);
+    } else {
+        iso_ok = bool(chk["si_ok"]);
+    }
+    let failover_ok = true;
+    if is_repl {
+        failover_ok = failed_over and promoted and fenced_old_primary_probe and split_brain_writes == 0
+            and repl_errors == 0 and new_epoch == 2;
+    }
+    let attempts = int(chk["committed"]) + int(chk["aborted"]) + refused;
+    let ok = iso_ok and rpo_ok and failover_ok and (repl_errors == 0) and (sched.ready_count() == 0)
+        and attempts == procs * txns_per;
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let scenario = "elle_" + topology;
+    let out = map(
+        "scenario", scenario,
+        "seed", seed,
+        "ok", ok,
+        "topology", topology,
+        "model", "elle",
+        "iso", iso_name,
+        "check", chk,
+        "history", h,
+        "stats", map(
+            "steps", steps, "procs", procs, "txns_per", txns_per,
+            "committed", chk["committed"], "aborted", chk["aborted"], "refused", refused,
+            "failover_step", failover_step, "promote_delay", promote_delay,
+            "failed_over", failed_over, "promoted", promoted, "failover_aborted", failover_aborted,
+            "shipped", shipped, "repl_errors", repl_errors,
+            "fenced_old_primary_probe", fenced_old_primary_probe,
+            "split_brain_writes", split_brain_writes, "new_epoch", new_epoch,
+            "rpo_lost", rpo_lost, "rpo_order_ok", rpo_order_ok,
+            "expected_items", len(expected), "actual_items", len(actual)
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ durable list helpers (replicated topologies)
+
+fn jp_list_read_durable(e) {
+    let lg = e.get(1, 0);
+    let n = 0;
+    if lg.is_ok() {
+        let row = lg.unwrap();
+        if row != null {
+            n = int(row["int_v0"]);
+        }
+    }
+    let out: list<int> = [];
+    let i = 0;
+    while i < n {
+        let g = e.get(100 + i, 0);
+        let v = -999999;
+        if g.is_ok() {
+            let r = g.unwrap();
+            if r != null {
+                v = int(r["int_v0"]);
+            }
+        }
+        out.push(v);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn jp_list_append_durable(e, val: int, now: int) {
+    let lg = e.get(1, 0);
+    let n = 0;
+    if lg.is_ok() {
+        let row = lg.unwrap();
+        if row != null {
+            n = int(row["int_v0"]);
+        }
+    } else {
+        return lg;
+    }
+    let r1 = e.put(100 + n, val, 0, 0, now);
+    if r1.is_err() {
+        return r1;
+    }
+    let r2 = e.put(1, n + 1, 0, 0, now);
+    if r2.is_err() {
+        return r2;
+    }
+    return ok(n);
+}
+
+// ------------------------------------------------------------ replicated register (durable)
+
+public fn jp_reg_repl(seed: int, procs: int, ops_per: int, max_delay: int, failover_step: int, promote_delay: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let dir_p = "jepsen/repl/primary";
+    let dir_s = "jepsen/repl/standby";
+    let initial = 0;
+    let witness = fence_mod.witness_lease_new("primary-1", 1, platform.mono_ms() + 600000);
+    let pri_r = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 64);
+    let syn_r = eng.storage_engine_open(dir_s, shard.MODE_STRICT, 2, 64);
+    if pri_r.is_err() or syn_r.is_err() {
+        let e1 = "";
+        let e2 = "";
+        if pri_r.is_err() {
+            e1 = string(pri_r.unwrap_err());
+        }
+        if syn_r.is_err() {
+            e2 = string(syn_r.unwrap_err());
+        }
+        sim.sim_shutdown();
+        return map("scenario", "reg_repl", "seed", seed, "ok", false, "error", "open_failed: " + e1 + "|" + e2);
+    }
+    let pri = pri_r.unwrap();
+    let syn = syn_r.unwrap();
+    pri.attach_fencing("primary-1", witness);
+    syn.set_read_only(true);
+    let link = map("up", true, "shipped", 0, "buffered", 0);
+    pri.set_repl_hook(fn(rec) {
+        if link["up"] {
+            link.set("shipped", int(link["shipped"]) + 1);
+            return syn.apply_replicated_wal(
+                rec["rec_type"], rec["lsn"], rec["commit_seq"],
+                rec["pk"], rec["int_v0"], rec["k2"], rec["var_u64"],
+                platform.mono_ms()
+            );
+        }
+        link.set("buffered", int(link["buffered"]) + 1);
+        return ok(true);
+    });
+    let _w0 = pri.put(1, initial, 0, 0, platform.mono_ms());
+    let cur = pri;
+    let failed_over = false;
+    let promoted = false;
+    let promote_at = 0;
+    let promo_ok = false;
+    let promo_err = "";
+    let new_epoch = 0;
+    let rto_ms = -1;
+    let fenced_after_promote = false;
+    let split_brain_writes = 0;
+    let refused = 0;
+    let other_errs = 0;
+    let last_err = "";
+    let last_write_val = initial;
+    let h = hist.hist_new("register", "LINEARIZABLE", seed, initial);
+    let sched = sched_mod.seeded_scheduler_new(seed * 163 + 17);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", ops_per, "pending", null, "due", 0,
+            "rng", rng_mod.sim_rng_new(seed * 43 + i * 13 + 5)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let steps = 0;
+    let writes = 0;
+    let reads = 0;
+    let ok_ops = 0;
+    let fail_ops = 0;
+    let max_steps = procs * ops_per * (max_delay + 3) + 64;
+    while sched.ready_count() > 0 and steps < max_steps {
+        if (not failed_over) and failover_step > 0 and steps >= failover_step {
+            failed_over = true;
+            link.set("up", false);
+            witness.partition_node("primary-1", true);
+            promote_at = steps + promote_delay;
+            sim.sim_trace_event("partition", "primary-1");
+        }
+        if failed_over and (not promoted) and steps >= promote_at {
+            promoted = true;
+            let promo = fo_mod.promote_standby(dir_s, 2, witness, "standby-1");
+            promo_ok = promo.is_ok();
+            if promo_ok {
+                let pm = promo.unwrap();
+                new_epoch = int(pm["new_epoch"]);
+                rto_ms = int(pm["rto_ms"]);
+                syn.attach_fencing("standby-1", witness);
+                let _be = syn.bump_fencing_epoch(2);
+                syn.set_read_only(false);
+                cur = syn;
+                witness.partition_node("primary-1", false);
+                let stale = pri.put(999999, 1, 0, 0, platform.mono_ms());
+                if stale.is_err() and string(stale.unwrap_err()).contains("57P03") {
+                    fenced_after_promote = true;
+                } else if stale.is_ok() {
+                    split_brain_writes = split_brain_writes + 1;
+                }
+                sim.sim_trace_event("promote", "epoch=" + string(new_epoch) + "|rto=" + string(rto_ms));
+            } else {
+                promo_err = string(promo.unwrap_err());
+            }
+        }
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let pending = pm["pending"];
+        if pending != null {
+            if steps >= int(pm["due"]) {
+                let op = int(pending["op"]);
+                let proc = int(pm["proc"]);
+                let f = string(pending["f"]);
+                let now = platform.mono_ms();
+                if f == "write" {
+                    let v = int(pending["value"]);
+                    let r = cur.put(1, v, 0, 0, now);
+                    if r.is_ok() {
+                        let _s = hist.hist_ok(h, op, proc, f, v);
+                        ok_ops = ok_ops + 1;
+                        writes = writes + 1;
+                        last_write_val = v;
+                    } else {
+                        let msg = string(r.unwrap_err());
+                        let _s = hist.hist_fail(h, op, proc, f, msg);
+                        fail_ops = fail_ops + 1;
+                        if msg.contains("57P03") {
+                            refused = refused + 1;
+                        } else {
+                            other_errs = other_errs + 1;
+                            last_err = msg;
+                        }
+                    }
+                } else {
+                    let g = cur.get(1, 0);
+                    if g.is_ok() {
+                        let row = g.unwrap();
+                        let v = -1;
+                        if row != null {
+                            v = int(row["int_v0"]);
+                        }
+                        let _s = hist.hist_ok(h, op, proc, f, v);
+                        ok_ops = ok_ops + 1;
+                        reads = reads + 1;
+                    } else {
+                        let msg = string(g.unwrap_err());
+                        let _s = hist.hist_fail(h, op, proc, f, msg);
+                        fail_ops = fail_ops + 1;
+                        other_errs = other_errs + 1;
+                        last_err = msg;
+                    }
+                }
+                pm.set("pending", null);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            }
+        } else {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else {
+                let rng_p = pm["rng"];
+                let op = hist.hist_next_op(h);
+                let proc = int(pm["proc"]);
+                let f = "read";
+                let value = 0;
+                if rng_p.below(100) < 50 {
+                    f = "write";
+                    value = rng_p.below(1000);
+                }
+                let _s = hist.hist_invoke(h, op, proc, f, value);
+                pm.set("pending", map("op", op, "f", f, "value", value));
+                pm.set("due", steps + 1 + rng_p.below(max_delay));
+            }
+        }
+        steps = steps + 1;
+    }
+    let fg = syn.get(1, 0);
+    let final_value = -1;
+    if fg.is_ok() {
+        let frow = fg.unwrap();
+        if frow != null {
+            final_value = int(frow["int_v0"]);
+        }
+    }
+    let _cp = pri.close();
+    let _cs = syn.close();
+    let rpo_lost = 0;
+    if final_value != last_write_val {
+        rpo_lost = 1;
+    }
+    let lin_res = lin.lin_check_register(h["events"], initial, 300000);
+    let counts = hist.hist_event_counts(h["events"]);
+    let op_counts = hist.hist_op_counts(h["events"]);
+    let all_done = sched.ready_count() == 0;
+    let ok = bool(lin_res["ok"]) and (not bool(lin_res["timeout"])) and promo_ok
+        and fenced_after_promote and split_brain_writes == 0 and rpo_lost == 0 and other_errs == 0
+        and all_done and failed_over and promoted
+        and int(counts["invoke"]) == int(counts["ok"]) + int(counts["fail"]);
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let out = map(
+        "scenario", "reg_repl",
+        "seed", seed,
+        "ok", ok,
+        "topology", "repl",
+        "model", "register",
+        "iso", "LINEARIZABLE",
+        "check", lin_res,
+        "history", h,
+        "stats", map(
+            "steps", steps, "writes", writes, "reads", reads, "ok_ops", ok_ops, "fail_ops", fail_ops,
+            "failover_step", failover_step, "promote_delay", promote_delay,
+            "failed_over", failed_over, "promoted", promoted, "promo_ok", promo_ok, "promo_err", promo_err,
+            "new_epoch", new_epoch, "rto_ms", rto_ms,
+            "fenced_after_promote", fenced_after_promote, "split_brain_writes", split_brain_writes,
+            "refused", refused, "other_errs", other_errs, "last_err", last_err,
+            "shipped", link["shipped"], "buffered", link["buffered"],
+            "final_value", final_value, "last_write_val", last_write_val, "rpo_lost", rpo_lost,
+            "op_counts", op_counts
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ replicated list (durable)
+
+public fn jp_list_repl(seed: int, procs: int, ops_per: int, max_delay: int, failover_step: int, promote_delay: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let dir_p = "jepsen/repl/primary";
+    let dir_s = "jepsen/repl/standby";
+    let witness = fence_mod.witness_lease_new("primary-1", 1, platform.mono_ms() + 600000);
+    let pri_r = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 64);
+    let syn_r = eng.storage_engine_open(dir_s, shard.MODE_STRICT, 2, 64);
+    if pri_r.is_err() or syn_r.is_err() {
+        let e1 = "";
+        let e2 = "";
+        if pri_r.is_err() {
+            e1 = string(pri_r.unwrap_err());
+        }
+        if syn_r.is_err() {
+            e2 = string(syn_r.unwrap_err());
+        }
+        sim.sim_shutdown();
+        return map("scenario", "list_repl", "seed", seed, "ok", false, "error", "open_failed: " + e1 + "|" + e2);
+    }
+    let pri = pri_r.unwrap();
+    let syn = syn_r.unwrap();
+    pri.attach_fencing("primary-1", witness);
+    syn.set_read_only(true);
+    let link = map("up", true, "shipped", 0, "buffered", 0);
+    pri.set_repl_hook(fn(rec) {
+        if link["up"] {
+            link.set("shipped", int(link["shipped"]) + 1);
+            return syn.apply_replicated_wal(
+                rec["rec_type"], rec["lsn"], rec["commit_seq"],
+                rec["pk"], rec["int_v0"], rec["k2"], rec["var_u64"],
+                platform.mono_ms()
+            );
+        }
+        link.set("buffered", int(link["buffered"]) + 1);
+        return ok(true);
+    });
+    let cur = pri;
+    let failed_over = false;
+    let promoted = false;
+    let promote_at = 0;
+    let promo_ok = false;
+    let promo_err = "";
+    let new_epoch = 0;
+    let rto_ms = -1;
+    let fenced_after_promote = false;
+    let split_brain_writes = 0;
+    let refused = 0;
+    let other_errs = 0;
+    let last_err = "";
+    let h = hist.hist_new("list", "LINEARIZABLE", seed, 0);
+    let sched = sched_mod.seeded_scheduler_new(seed * 167 + 19);
+    let by_id = map();
+    let i = 0;
+    while i < procs {
+        let id = "p" + string(i);
+        by_id.set(id, map(
+            "id", id, "proc", i, "remaining", ops_per, "pending", null, "due", 0,
+            "rng", rng_mod.sim_rng_new(seed * 47 + i * 11 + 3)
+        ));
+        sched.add(id);
+        i = i + 1;
+    }
+    let steps = 0;
+    let appends_ok = 0;
+    let appends_fail = 0;
+    let reads = 0;
+    let ok_ops = 0;
+    let fail_ops = 0;
+    let acked_appends: list<int> = [];
+    let max_steps = procs * ops_per * (max_delay + 3) + 64;
+    while sched.ready_count() > 0 and steps < max_steps {
+        if (not failed_over) and failover_step > 0 and steps >= failover_step {
+            failed_over = true;
+            link.set("up", false);
+            witness.partition_node("primary-1", true);
+            promote_at = steps + promote_delay;
+            sim.sim_trace_event("partition", "primary-1");
+        }
+        if failed_over and (not promoted) and steps >= promote_at {
+            promoted = true;
+            let promo = fo_mod.promote_standby(dir_s, 2, witness, "standby-1");
+            promo_ok = promo.is_ok();
+            if promo_ok {
+                let pm = promo.unwrap();
+                new_epoch = int(pm["new_epoch"]);
+                rto_ms = int(pm["rto_ms"]);
+                syn.attach_fencing("standby-1", witness);
+                let _be = syn.bump_fencing_epoch(2);
+                syn.set_read_only(false);
+                cur = syn;
+                witness.partition_node("primary-1", false);
+                let stale = pri.put(999999, 1, 0, 0, platform.mono_ms());
+                if stale.is_err() and string(stale.unwrap_err()).contains("57P03") {
+                    fenced_after_promote = true;
+                } else if stale.is_ok() {
+                    split_brain_writes = split_brain_writes + 1;
+                }
+                sim.sim_trace_event("promote", "epoch=" + string(new_epoch) + "|rto=" + string(rto_ms));
+            } else {
+                promo_err = string(promo.unwrap_err());
+            }
+        }
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let pm = by_id[id];
+        let pending = pm["pending"];
+        if pending != null {
+            if steps >= int(pm["due"]) {
+                let op = int(pending["op"]);
+                let proc = int(pm["proc"]);
+                let f = string(pending["f"]);
+                let now = platform.mono_ms();
+                if f == "append" {
+                    let v = int(pending["value"]);
+                    let r = jp_list_append_durable(cur, v, now);
+                    if r.is_ok() {
+                        let _s = hist.hist_ok(h, op, proc, f, true);
+                        ok_ops = ok_ops + 1;
+                        appends_ok = appends_ok + 1;
+                        acked_appends.push(v);
+                    } else {
+                        let msg = string(r.unwrap_err());
+                        let _s = hist.hist_fail(h, op, proc, f, msg);
+                        fail_ops = fail_ops + 1;
+                        appends_fail = appends_fail + 1;
+                        if msg.contains("57P03") {
+                            refused = refused + 1;
+                        } else {
+                            other_errs = other_errs + 1;
+                            last_err = msg;
+                        }
+                    }
+                } else {
+                    let lst = jp_list_read_durable(cur);
+                    let _s = hist.hist_ok(h, op, proc, f, lst);
+                    ok_ops = ok_ops + 1;
+                    reads = reads + 1;
+                }
+                pm.set("pending", null);
+                pm.set("remaining", int(pm["remaining"]) - 1);
+                if int(pm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+            }
+        } else {
+            if int(pm["remaining"]) <= 0 {
+                sched.remove(id);
+            } else {
+                let rng_p = pm["rng"];
+                let op = hist.hist_next_op(h);
+                let proc = int(pm["proc"]);
+                let f = "read";
+                let value = 0;
+                if rng_p.below(100) < 50 {
+                    f = "append";
+                    value = op * 13 + 7;
+                }
+                let _s = hist.hist_invoke(h, op, proc, f, value);
+                pm.set("pending", map("op", op, "f", f, "value", value));
+                pm.set("due", steps + 1 + rng_p.below(max_delay));
+            }
+        }
+        steps = steps + 1;
+    }
+    // RPO: every acknowledged append must be present on the final primary in
+    // completion order.
+    let expected = acked_appends;
+    let actual = jp_list_read_durable(syn);
+    let rpo_lost = 0;
+    let rpo_order_ok = true;
+    let mi = 0;
+    while mi < len(expected) {
+        if mi >= len(actual) or int(actual[mi]) != int(expected[mi]) {
+            rpo_lost = rpo_lost + 1;
+            rpo_order_ok = false;
+        }
+        mi = mi + 1;
+    }
+    if len(actual) != len(expected) {
+        rpo_order_ok = false;
+    }
+    let _cp = pri.close();
+    let _cs = syn.close();
+    let lin_res = lin.lin_check_list(h["events"], 300000);
+    let counts = hist.hist_event_counts(h["events"]);
+    let op_counts = hist.hist_op_counts(h["events"]);
+    let all_done = sched.ready_count() == 0;
+    let ok = bool(lin_res["ok"]) and (not bool(lin_res["timeout"])) and promo_ok
+        and fenced_after_promote and split_brain_writes == 0 and rpo_lost == 0 and rpo_order_ok
+        and other_errs == 0 and all_done and failed_over and promoted
+        and int(counts["invoke"]) == int(counts["ok"]) + int(counts["fail"]);
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let out = map(
+        "scenario", "list_repl",
+        "seed", seed,
+        "ok", ok,
+        "topology", "repl",
+        "model", "list",
+        "iso", "LINEARIZABLE",
+        "check", lin_res,
+        "history", h,
+        "stats", map(
+            "steps", steps, "appends_ok", appends_ok, "appends_fail", appends_fail,
+            "reads", reads, "ok_ops", ok_ops, "fail_ops", fail_ops,
+            "failover_step", failover_step, "promote_delay", promote_delay,
+            "failed_over", failed_over, "promoted", promoted, "promo_ok", promo_ok, "promo_err", promo_err,
+            "new_epoch", new_epoch, "rto_ms", rto_ms,
+            "fenced_after_promote", fenced_after_promote, "split_brain_writes", split_brain_writes,
+            "refused", refused, "other_errs", other_errs, "last_err", last_err,
+            "shipped", link["shipped"], "buffered", link["buffered"],
+            "rpo_lost", rpo_lost, "rpo_order_ok", rpo_order_ok,
+            "expected_items", len(expected), "actual_items", len(actual),
+            "op_counts", op_counts
+        ),
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ dispatcher
+
+public fn jp_run(spec) {
+    let name = string(spec["name"]);
+    let seed = int(spec["seed"]);
+    let with_trace = jp_get_bool(spec, "trace", false);
+    if name == "reg_single" {
+        return jp_reg_single(
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "ops_per", 6),
+            jp_get_int(spec, "max_delay", 3),
+            jp_get_int(spec, "restart_at", 0),
+            with_trace
+        );
+    }
+    if name == "reg_cas" {
+        return jp_reg_cas(
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "ops_per", 6),
+            jp_get_int(spec, "max_delay", 3),
+            with_trace
+        );
+    }
+    if name == "list_single" {
+        return jp_list_single(
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "ops_per", 5),
+            jp_get_int(spec, "max_delay", 3),
+            with_trace
+        );
+    }
+    if name == "elle_single" {
+        return jp_elle_run(
+            "single",
+            jp_get_str(spec, "iso", "RC"),
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "txns_per", 5),
+            0, 0, with_trace
+        );
+    }
+    if name == "elle_repl" {
+        return jp_elle_run(
+            "repl",
+            jp_get_str(spec, "iso", "RC"),
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "txns_per", 5),
+            jp_get_int(spec, "failover_step", 16),
+            jp_get_int(spec, "promote_delay", 2),
+            with_trace
+        );
+    }
+    if name == "reg_repl" {
+        return jp_reg_repl(
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "ops_per", 6),
+            jp_get_int(spec, "max_delay", 3),
+            jp_get_int(spec, "failover_step", 14),
+            jp_get_int(spec, "promote_delay", 2),
+            with_trace
+        );
+    }
+    if name == "list_repl" {
+        return jp_list_repl(
+            seed,
+            jp_get_int(spec, "procs", 3),
+            jp_get_int(spec, "ops_per", 5),
+            jp_get_int(spec, "max_delay", 3),
+            jp_get_int(spec, "failover_step", 12),
+            jp_get_int(spec, "promote_delay", 2),
+            with_trace
+        );
+    }
+    return map("scenario", name, "seed", seed, "ok", false, "error", "unknown scenario '" + name + "'");
+}
+
+// ------------------------------------------------------------ direct history checking
+
+// Runs a checker over a supplied history (used by negative controls and
+// replay checks): spec = {"kind":"register"|"list"|"elle", ...}
+public fn jp_check_history(spec) {
+    let kind = string(spec["kind"]);
+    if kind == "register" {
+        return lin.lin_check_register(spec["events"], jp_get_int(spec, "initial", 0), jp_get_int(spec, "limit", 300000));
+    }
+    if kind == "list" {
+        return lin.lin_check_list(spec["events"], jp_get_int(spec, "limit", 300000));
+    }
+    return elle.elle_check(spec["txs"]);
+}

@@ -1,0 +1,258 @@
+// tests/test_sql_core_pg.matrix
+// M4-T1 SQL:2023 core expansion differential tests:
+//   - FULL OUTER JOIN / RIGHT JOIN / USING / comma joins
+//   - GROUPING SETS / ROLLUP / CUBE + GROUPING()
+//   - WITH RECURSIVE (UNION / UNION ALL, column aliases, cycle termination)
+//   - Window functions: row_number, rank, dense_rank, sum/count/avg/min/max OVER
+//     (PARTITION BY / ORDER BY / ROWS frames), lag/lead, first_value/last_value
+//   - LATERAL subqueries (correlated)
+//   - MERGE (WHEN MATCHED UPDATE/DELETE, WHEN NOT MATCHED INSERT)
+//   - GENERATED ALWAYS AS (...) STORED columns
+//   - Wider ALTER TABLE (ADD COLUMN DEFAULT/NOT NULL, RENAME COLUMN, TYPE,
+//     SET/DROP NOT NULL, SET/DROP DEFAULT, ADD/DROP CONSTRAINT)
+//   - ORDER BY NULLS FIRST/LAST
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- FULL OUTER JOIN
+    assert(run_q("CREATE TABLE m4_l (id INT8 PRIMARY KEY, lv TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE m4_r (id INT8 PRIMARY KEY, rv TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_l VALUES (1, 'a'), (2, 'b'), (3, 'c')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_r VALUES (2, 'x'), (3, 'y'), (4, 'z')", [], c, pl, sess).is_ok());
+    let fj = run_q("SELECT l.id, l.lv, r.id, r.rv FROM m4_l l FULL OUTER JOIN m4_r r ON l.id = r.id ORDER BY l.id NULLS LAST, r.id", [], c, pl, sess).unwrap();
+    assert_eq(len(fj["rows"]), 4);
+    assert_eq(fj["rows"][0][0], 1);
+    assert_eq(fj["rows"][0][2], null);
+    assert_eq(fj["rows"][1][0], 2);
+    assert_eq(fj["rows"][1][3], "x");
+    assert_eq(fj["rows"][2][0], 3);
+    assert_eq(fj["rows"][3][0], null);
+    assert_eq(fj["rows"][3][2], 4);
+    assert_eq(fj["rows"][3][3], "z");
+    let rj = run_q("SELECT l.id, r.id FROM m4_l l RIGHT JOIN m4_r r ON l.id = r.id ORDER BY r.id", [], c, pl, sess).unwrap();
+    assert_eq(len(rj["rows"]), 3);
+    assert_eq(rj["rows"][0][0], 2);
+    assert_eq(rj["rows"][2][0], null);
+    assert_eq(rj["rows"][2][1], 4);
+    // USING join
+    let uj = run_q("SELECT lv, rv FROM m4_l JOIN m4_r USING (id) ORDER BY lv", [], c, pl, sess).unwrap();
+    assert_eq(len(uj["rows"]), 2);
+    assert_eq(uj["rows"][0][0], "b");
+    // comma join
+    let cj = run_q("SELECT l.id, r.id FROM m4_l l, m4_r r WHERE l.id = r.id ORDER BY l.id", [], c, pl, sess).unwrap();
+    assert_eq(len(cj["rows"]), 2);
+
+    // ---------------------------------------------------------------- GROUPING SETS / ROLLUP / CUBE
+    assert(run_q("CREATE TABLE m4_sales (region TEXT, product TEXT, amount INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_sales VALUES ('east', 'pen', 10), ('east', 'book', 20), ('west', 'pen', 5), ('west', 'book', 15)", [], c, pl, sess).is_ok());
+    let rl = run_q("SELECT region, product, SUM(amount) FROM m4_sales GROUP BY ROLLUP(region, product) ORDER BY region NULLS LAST, product NULLS LAST", [], c, pl, sess).unwrap();
+    // (east,book),(east,pen),(east,NULL),(west,book),(west,pen),(west,NULL),(NULL,NULL) = 7
+    assert_eq(len(rl["rows"]), 7);
+    assert_eq(rl["rows"][2][0], "east");
+    assert_eq(rl["rows"][2][1], null);
+    assert_eq(rl["rows"][2][2], 30);
+    assert_eq(rl["rows"][6][0], null);
+    assert_eq(rl["rows"][6][1], null);
+    assert_eq(rl["rows"][6][2], 50);
+    let cb = run_q("SELECT region, product, SUM(amount) FROM m4_sales GROUP BY CUBE(region, product)", [], c, pl, sess).unwrap();
+    // 4 detail + 2 region subtotals + 2 product subtotals + 1 grand total = 9
+    assert_eq(len(cb["rows"]), 9);
+    let gs = run_q("SELECT region, product, SUM(amount), GROUPING(region), GROUPING(product) FROM m4_sales GROUP BY GROUPING SETS ((region, product), (region), ()) ORDER BY region NULLS LAST, product NULLS LAST", [], c, pl, sess).unwrap();
+    assert_eq(len(gs["rows"]), 7);
+    assert_eq(gs["rows"][0][3], 0);
+    assert_eq(gs["rows"][0][4], 0);
+    assert_eq(gs["rows"][2][3], 0);
+    assert_eq(gs["rows"][2][4], 1);
+    assert_eq(gs["rows"][6][3], 1);
+    assert_eq(gs["rows"][6][4], 1);
+    // ROLLUP over empty table -> grand total row only
+    let rl0 = run_q("SELECT region, COUNT(*) FROM m4_sales WHERE region = 'north' GROUP BY ROLLUP(region)", [], c, pl, sess).unwrap();
+    assert_eq(len(rl0["rows"]), 1);
+    assert_eq(rl0["rows"][0][0], null);
+    assert_eq(rl0["rows"][0][1], 0);
+
+    // ---------------------------------------------------------------- WITH RECURSIVE
+    let rec = run_q("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums ORDER BY n", [], c, pl, sess).unwrap();
+    assert_eq(len(rec["rows"]), 5);
+    assert_eq(rec["rows"][4][0], 5);
+    // UNION (distinct) terminates on a cycle
+    assert(run_q("CREATE TABLE m4_graph (src INT8, dst INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_graph VALUES (1, 2), (2, 3), (3, 1), (3, 4)", [], c, pl, sess).is_ok());
+    let reach = run_q("WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT g.dst FROM m4_graph g JOIN reach r ON g.src = r.node) SELECT node FROM reach ORDER BY node", [], c, pl, sess).unwrap();
+    assert_eq(len(reach["rows"]), 4);
+    assert_eq(reach["rows"][3][0], 4);
+    // recursive term with aggregation
+    let fact = run_q("WITH RECURSIVE f(n, v) AS (SELECT 1, 1 UNION ALL SELECT n + 1, v * (n + 1) FROM f WHERE n < 5) SELECT v FROM f WHERE n = 5", [], c, pl, sess).unwrap();
+    assert_eq(fact["rows"][0][0], 120);
+
+    // ---------------------------------------------------------------- Window functions
+    assert(run_q("CREATE TABLE m4_w (dept TEXT, emp TEXT, sal INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_w VALUES ('a', 'e1', 100), ('a', 'e2', 200), ('a', 'e3', 200), ('a', 'e4', 300), ('b', 'e5', 50), ('b', 'e6', 150)", [], c, pl, sess).is_ok());
+    let w1 = run_q("SELECT emp, dept, sal, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal, emp), RANK() OVER (PARTITION BY dept ORDER BY sal), DENSE_RANK() OVER (PARTITION BY dept ORDER BY sal), SUM(sal) OVER (PARTITION BY dept) FROM m4_w ORDER BY dept, sal, emp", [], c, pl, sess).unwrap();
+    assert_eq(len(w1["rows"]), 6);
+    // dept a: e1 100, e2 200, e3 200, e4 300
+    assert_eq(w1["rows"][0][3], 1);
+    assert_eq(w1["rows"][1][3], 2);
+    assert_eq(w1["rows"][1][4], 2);
+    assert_eq(w1["rows"][2][3], 3);
+    assert_eq(w1["rows"][2][4], 2);
+    assert_eq(w1["rows"][2][5], 2);
+    assert_eq(w1["rows"][3][4], 4);
+    assert_eq(w1["rows"][3][5], 3);
+    assert_eq(w1["rows"][3][6], 800);
+    assert_eq(w1["rows"][5][6], 200);
+    // running sum with default frame (RANGE peers included)
+    let w2 = run_q("SELECT emp, SUM(sal) OVER (PARTITION BY dept ORDER BY sal) FROM m4_w ORDER BY dept, sal, emp", [], c, pl, sess).unwrap();
+    assert_eq(w2["rows"][0][1], 100);
+    assert_eq(w2["rows"][1][1], 500); // 100 + 200 + 200 (peers)
+    assert_eq(w2["rows"][2][1], 500);
+    assert_eq(w2["rows"][3][1], 800);
+    // ROWS frame: sliding window
+    let w3 = run_q("SELECT emp, SUM(sal) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM m4_w ORDER BY dept, sal, emp", [], c, pl, sess).unwrap();
+    assert_eq(w3["rows"][0][1], 300); // 100+200
+    assert_eq(w3["rows"][1][1], 500); // 100+200+200
+    assert_eq(w3["rows"][2][1], 700); // 200+200+300
+    assert_eq(w3["rows"][3][1], 500); // 200+300
+    // ROWS UNBOUNDED PRECEDING .. CURRENT ROW
+    let w4 = run_q("SELECT emp, COUNT(*) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM m4_w ORDER BY dept, sal, emp", [], c, pl, sess).unwrap();
+    assert_eq(w4["rows"][0][1], 1);
+    assert_eq(w4["rows"][3][1], 4);
+    // lag / lead / first_value / last_value
+    let w5 = run_q("SELECT emp, LAG(sal) OVER (PARTITION BY dept ORDER BY sal, emp), LEAD(sal) OVER (PARTITION BY dept ORDER BY sal, emp), FIRST_VALUE(sal) OVER (PARTITION BY dept ORDER BY sal, emp), LAST_VALUE(sal) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING), LAG(sal, 1, -1) OVER (PARTITION BY dept ORDER BY sal, emp) FROM m4_w ORDER BY dept, sal, emp", [], c, pl, sess).unwrap();
+    assert_eq(w5["rows"][0][1], null);
+    assert_eq(w5["rows"][0][2], 200);
+    assert_eq(w5["rows"][0][3], 100);
+    assert_eq(w5["rows"][0][4], 300);
+    assert_eq(w5["rows"][0][5], -1);
+    assert_eq(w5["rows"][3][1], 200);
+    assert_eq(w5["rows"][3][2], null);
+    // window inside expression + ORDER BY alias
+    let w6 = run_q("SELECT emp, ROW_NUMBER() OVER (ORDER BY emp) AS rn FROM m4_w ORDER BY rn", [], c, pl, sess).unwrap();
+    assert_eq(w6["rows"][0][0], "e1");
+    assert_eq(w6["rows"][5][1], 6);
+    // window over aggregate query -> deterministic 0A000
+    assert_sqlstate(run_q("SELECT dept, SUM(sal), RANK() OVER (ORDER BY SUM(sal)) FROM m4_w GROUP BY dept", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+
+    // ---------------------------------------------------------------- LATERAL
+    let lat = run_q("SELECT d.dept, x.emp FROM (SELECT DISTINCT dept FROM m4_w) d, LATERAL (SELECT emp FROM m4_w w WHERE w.dept = d.dept ORDER BY sal DESC, emp LIMIT 1) x ORDER BY d.dept", [], c, pl, sess).unwrap();
+    assert_eq(len(lat["rows"]), 2);
+    assert_eq(lat["rows"][0][0], "a");
+    assert_eq(lat["rows"][0][1], "e4");
+    assert_eq(lat["rows"][1][0], "b");
+    assert_eq(lat["rows"][1][1], "e6");
+    let lat2 = run_q("SELECT d.dept, x.cnt FROM (SELECT DISTINCT dept FROM m4_w) d JOIN LATERAL (SELECT COUNT(*) AS cnt FROM m4_w w WHERE w.dept = d.dept) x ON true ORDER BY d.dept", [], c, pl, sess).unwrap();
+    assert_eq(lat2["rows"][0][1], 4);
+    assert_eq(lat2["rows"][1][1], 2);
+
+    // ---------------------------------------------------------------- MERGE
+    assert(run_q("CREATE TABLE m4_tgt (id INT8 PRIMARY KEY, name TEXT, qty INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE m4_src (id INT8 PRIMARY KEY, name TEXT, qty INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_tgt VALUES (1, 'one', 10), (2, 'two', 20), (3, 'three', 30)", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_src VALUES (1, 'ONE', 11), (2, 'TWO', 22), (4, 'four', 40), (5, 'five', 50)", [], c, pl, sess).is_ok());
+    let mg = run_q("MERGE INTO m4_tgt t USING m4_src s ON t.id = s.id WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = s.name, qty = t.qty + s.qty WHEN MATCHED THEN DELETE WHEN NOT MATCHED AND s.id = 4 THEN INSERT (id, name, qty) VALUES (s.id, s.name, s.qty)", [], c, pl, sess).unwrap();
+    assert_eq(mg["tag"], "MERGE 3");
+    let tgt = run_q("SELECT id, name, qty FROM m4_tgt ORDER BY id", [], c, pl, sess).unwrap();
+    // id 1 updated, id 2 deleted, id 3 (unmatched target) untouched, id 4 inserted, id 5 skipped
+    assert_eq(len(tgt["rows"]), 3);
+    assert_eq(tgt["rows"][0][0], 1);
+    assert_eq(tgt["rows"][0][1], "ONE");
+    assert_eq(tgt["rows"][0][2], 21);
+    assert_eq(tgt["rows"][1][0], 3);
+    assert_eq(tgt["rows"][1][1], "three");
+    assert_eq(tgt["rows"][2][0], 4);
+    assert_eq(tgt["rows"][2][2], 40);
+
+    // ---------------------------------------------------------------- GENERATED columns
+    assert(run_q("CREATE TABLE m4_gen (id INT8 PRIMARY KEY, w INT8, h INT8, area INT8 GENERATED ALWAYS AS (w * h) STORED, label TEXT GENERATED ALWAYS AS ('r' || w) STORED) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_gen (id, w, h) VALUES (1, 3, 4)", [], c, pl, sess).is_ok());
+    let g1 = run_q("SELECT id, w, h, area, label FROM m4_gen WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(g1["rows"][0][3], 12);
+    assert_eq(g1["rows"][0][4], "r3");
+    assert(run_q("UPDATE m4_gen SET w = 5 WHERE id = 1", [], c, pl, sess).is_ok());
+    let g2 = run_q("SELECT area, label FROM m4_gen WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(g2["rows"][0][0], 20);
+    assert_eq(g2["rows"][0][1], "r5");
+    assert_sqlstate(run_q("INSERT INTO m4_gen (id, w, h, area) VALUES (2, 1, 1, 99)", [], c, pl, sess), "428C9");
+    assert_sqlstate(run_q("UPDATE m4_gen SET area = 1 WHERE id = 1", [], c, pl, sess), "428C9");
+
+    // ---------------------------------------------------------------- Wider ALTER TABLE
+    assert(run_q("CREATE TABLE m4_alt (id INT8 PRIMARY KEY, name TEXT, score INT4) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_alt VALUES (1, 'a', 10), (2, 'b', 20)", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE m4_alt ADD COLUMN status TEXT DEFAULT 'new' NOT NULL", [], c, pl, sess).is_ok());
+    let a1 = run_q("SELECT id, status FROM m4_alt ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(a1["rows"][0][1], "new");
+    assert_eq(a1["rows"][1][1], "new");
+    assert(run_q("ALTER TABLE m4_alt ADD COLUMN IF NOT EXISTS status TEXT", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE m4_alt RENAME COLUMN status TO state", [], c, pl, sess).is_ok());
+    let a2 = run_q("SELECT state FROM m4_alt WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(a2["rows"][0][0], "new");
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN score TYPE INT8", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN state SET DEFAULT 'ok'", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_alt (id, name, score) VALUES (3, 'c', 30)", [], c, pl, sess).is_ok());
+    let a3 = run_q("SELECT state, score FROM m4_alt WHERE id = 3", [], c, pl, sess).unwrap();
+    assert_eq(a3["rows"][0][0], "ok");
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN name SET NOT NULL", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_alt (id, name, score) VALUES (4, NULL, 1)", [], c, pl, sess), sqlerr.ERR_NOT_NULL);
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN name DROP NOT NULL", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_alt (id, name, score) VALUES (4, NULL, 1)", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN state DROP DEFAULT", [], c, pl, sess).is_ok());
+    // state is still NOT NULL, so an insert without it now fails
+    assert_sqlstate(run_q("INSERT INTO m4_alt (id, name, score) VALUES (9, 'z', 1)", [], c, pl, sess), sqlerr.ERR_NOT_NULL);
+    assert(run_q("INSERT INTO m4_alt (id, name, score, state) VALUES (5, 'e', 50, 'x')", [], c, pl, sess).is_ok());
+    let a4 = run_q("SELECT state FROM m4_alt WHERE id = 5", [], c, pl, sess).unwrap();
+    assert_eq(a4["rows"][0][0], "x");
+    assert(run_q("ALTER TABLE m4_alt ALTER COLUMN state DROP NOT NULL", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_alt (id, name, score) VALUES (8, 'y', 5)", [], c, pl, sess).is_ok());
+    let a5 = run_q("SELECT state FROM m4_alt WHERE id = 8", [], c, pl, sess).unwrap();
+    assert_eq(a5["rows"][0][0], null);
+    // constraints via ALTER TABLE
+    assert(run_q("ALTER TABLE m4_alt ADD CONSTRAINT chk_score CHECK (score >= 0)", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_alt (id, name, score) VALUES (6, 'f', -1)", [], c, pl, sess), sqlerr.ERR_CHECK);
+    assert(run_q("ALTER TABLE m4_alt ADD CONSTRAINT uq_name UNIQUE (name)", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_alt (id, name, score) VALUES (7, 'a', 5)", [], c, pl, sess), sqlerr.ERR_UNIQUE);
+    assert(run_q("ALTER TABLE m4_alt DROP CONSTRAINT chk_score", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_alt (id, name, score) VALUES (6, 'f', -1)", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("ALTER TABLE m4_alt DROP CONSTRAINT nope", [], c, pl, sess), "42704");
+    assert(run_q("ALTER TABLE m4_alt DROP CONSTRAINT IF EXISTS nope", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("ALTER TABLE m4_alt ADD COLUMN bad INT4 NOT NULL", [], c, pl, sess), sqlerr.ERR_NOT_NULL);
+
+    // ---------------------------------------------------------------- ORDER BY NULLS
+    let n1 = run_q("SELECT id FROM m4_alt WHERE name IS NULL ORDER BY name NULLS FIRST, id", [], c, pl, sess).unwrap();
+    assert_eq(n1["rows"][0][0], 4);
+
+    // ---------------------------------------------------------------- cached AST re-execution (windows)
+    let prw = parser.parse_sql("SELECT emp, ROW_NUMBER() OVER (ORDER BY emp) FROM m4_w ORDER BY emp").unwrap();
+    let b1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x1 = exec_mod.execute_stmt(prw, [], c, pl, sess, b1).unwrap();
+    let b2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x2 = exec_mod.execute_stmt(prw, [], c, pl, sess, b2).unwrap();
+    assert_eq(len(x1["rows"]), 6);
+    assert_eq(len(x2["rows"]), 6);
+    assert_eq(x2["rows"][5][1], 6);
+
+    println("SQL_M4_TESTS_OK");
+    return 0;
+}

@@ -1,0 +1,26 @@
+{
+  "schema": "ysbase.m5_t6_fixture/1",
+  "produced_by": "tag v0.1.0-baseline engine (tools/m5_t6_engine_tool.matrix make 60)",
+  "rows": 74,
+  "checksum": "c5a60768d337f2a438a7580687659ddb56504bd7eb6b420fe79355e4da31c42a",
+  "generation": 2,
+  "segments": 2,
+  "files": {
+    "MANIFEST": {
+      "size": 8192,
+      "sha256": "0671ad225a8ddfbc18a0a7cc96b588a87ddd7331987204708a4fd4cbf1436bdd"
+    },
+    "seg_1.seg": {
+      "size": 16542,
+      "sha256": "85bf1466aa889e18209fccbef99605858e2b493d7d92833aada176941b04b1c0"
+    },
+    "seg_2.seg": {
+      "size": 16574,
+      "sha256": "9b58d2a06412e2fac7ae69de32cb04137b5e53248127f19a0a49859685700acd"
+    },
+    "wal_3.wal": {
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  }
+}

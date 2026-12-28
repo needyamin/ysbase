@@ -1,0 +1,373 @@
+// tests/test_sql_json_fts_types.matrix
+// M4-T3 JSON path, full-text search with inverted index, arrays and ranges:
+//   - jsonb canonical text, operators (-> ->> #> #>> @> <@ ? ?| ?& || - @@ @?)
+//   - jsonb_path_query / _exists / _match / _first / _array + FROM table functions
+//   - tsvector / tsquery literals + to_tsvector / to_tsquery / plainto / phraseto
+//   - @@ matching (AND / OR / NOT / phrase) and GIN inverted index maintenance
+//   - int[]/text[] literals, ARRAY[...], @> <@ && ||, subscript, ANY/ALL, unnest
+//   - int4range / int8range / numrange constructors, bounds, operators, functions
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn q1(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r.unwrap()["rows"][0][0];
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- jsonb canonical form
+    assert_eq(q1("SELECT '{\"b\":1,\"a\":[1,2,3],\"c\":{\"d\":\"x\"}}'::jsonb", c, pl, sess), "{\"a\": [1, 2, 3], \"b\": 1, \"c\": {\"d\": \"x\"}}");
+    assert_eq(q1("SELECT '{\"bb\":1,\"a\":2,\"cc\":3,\"dddd\":4,\"b\":5}'::jsonb", c, pl, sess), "{\"a\": 2, \"b\": 5, \"bb\": 1, \"cc\": 3, \"dddd\": 4}");
+    assert_eq(q1("SELECT '{\"z\":1,\"aa\":2,\"m\":3,\"bbb\":4}'::jsonb", c, pl, sess), "{\"m\": 3, \"z\": 1, \"aa\": 2, \"bbb\": 4}");
+    assert_eq(q1("SELECT '[1, 2.5, true, null, \"x\"]'::jsonb", c, pl, sess), "[1, 2.5, true, null, \"x\"]");
+    assert_eq(q1("SELECT '{\"a\": \"x\\\"y\"}'::jsonb", c, pl, sess), "{\"a\": \"x\\\"y\"}");
+    assert_sqlstate(run_q("SELECT 'not json'::jsonb", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    assert_sqlstate(run_q("SELECT '{bad'::jsonb", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    assert_eq(q1("SELECT jsonb_typeof('{\"a\":1}')", c, pl, sess), "object");
+    assert_eq(q1("SELECT jsonb_typeof('[1]')", c, pl, sess), "array");
+    assert_eq(q1("SELECT jsonb_typeof('\"x\"')", c, pl, sess), "string");
+    assert_eq(q1("SELECT jsonb_typeof('1')", c, pl, sess), "number");
+    assert_eq(q1("SELECT jsonb_typeof('true')", c, pl, sess), "boolean");
+    assert_eq(q1("SELECT jsonb_typeof('null')", c, pl, sess), "null");
+    assert_eq(q1("SELECT jsonb_array_length('[1,2,3]')", c, pl, sess), 3);
+    assert_eq(q1("SELECT jsonb_array_length('[]')", c, pl, sess), 0);
+    assert_sqlstate(run_q("SELECT jsonb_array_length('{\"a\":1}')", [], c, pl, sess), "22023");
+    assert_sqlstate(run_q("SELECT jsonb_array_length('1')", [], c, pl, sess), "22023");
+    assert_eq(q1("SELECT jsonb_build_object('b', 1, 'a', 'x')", c, pl, sess), "{\"a\": \"x\", \"b\": 1}");
+    assert_eq(q1("SELECT jsonb_build_array(1, 'x', true, null)", c, pl, sess), "[1, \"x\", true, null]");
+    assert_eq(q1("SELECT to_jsonb(42)", c, pl, sess), "42");
+    assert_eq(q1("SELECT to_jsonb('hi')", c, pl, sess), "\"hi\"");
+    assert_eq(q1("SELECT to_jsonb(true)", c, pl, sess), "true");
+    assert_eq(q1("SELECT jsonb_extract_path('{\"a\":{\"b\":1}}', 'a', 'b')", c, pl, sess), "1");
+    assert_eq(q1("SELECT jsonb_extract_path_text('{\"a\":{\"b\":\"x\"}}', 'a', 'b')", c, pl, sess), "x");
+    assert_eq(q1("SELECT jsonb_extract_path('{\"a\":1}', 'zz')", c, pl, sess), null);
+
+    // ---------------------------------------------------------------- jsonb operators
+    assert_eq(q1("SELECT '{\"b\":1,\"a\":2}'::jsonb -> 'a'", c, pl, sess), "2");
+    assert_eq(q1("SELECT '{\"b\":1,\"a\":2}'::jsonb ->> 'a'", c, pl, sess), "2");
+    assert_eq(q1("SELECT '[10,20,30]'::jsonb -> 1", c, pl, sess), "20");
+    assert_eq(q1("SELECT '[10,20,30]'::jsonb -> -1", c, pl, sess), "30");
+    assert_eq(q1("SELECT '[10,20,30]'::jsonb ->> 1", c, pl, sess), "20");
+    assert_eq(q1("SELECT '[1,2,3]'::jsonb -> 5", c, pl, sess), null);
+    assert_eq(q1("SELECT '{\"a\":null}'::jsonb -> 'a'", c, pl, sess), "null");
+    assert_eq(q1("SELECT '{\"a\":null}'::jsonb ->> 'a'", c, pl, sess), null);
+    assert_eq(q1("SELECT '{\"a\":\"s\"}'::jsonb ->> 'a'", c, pl, sess), "s");
+    assert_eq(q1("SELECT '[true,false,null,\"s\",1,2.5]'::jsonb ->> 0", c, pl, sess), "true");
+    assert_eq(q1("SELECT '[true,false,null,\"s\",1,2.5]'::jsonb ->> 2", c, pl, sess), null);
+    assert_eq(q1("SELECT '[true,false,null,\"s\",1,2.5]'::jsonb ->> 5", c, pl, sess), "2.5");
+    assert_eq(q1("SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,b,1}'", c, pl, sess), "2");
+    assert_eq(q1("SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb #>> '{a,b,1}'", c, pl, sess), "2");
+    assert_eq(q1("SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,zz}'", c, pl, sess), null);
+    // containment
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb @> '{\"a\":1}'::jsonb", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{}}'::jsonb", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{\"c\":2,\"d\":3}}'::jsonb", c, pl, sess), false);
+    assert_eq(q1("SELECT '[1,2,3]'::jsonb @> '[2,1]'::jsonb", c, pl, sess), true);
+    assert_eq(q1("SELECT '[{\"a\":1},{\"b\":2}]'::jsonb @> '[{\"a\":1}]'::jsonb", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb <@ '{\"a\":1,\"b\":2}'::jsonb", c, pl, sess), true);
+    // key existence
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb ? 'a'", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb ? 'z'", c, pl, sess), false);
+    assert_eq(q1("SELECT '[1,\"a\",true]'::jsonb ? 'a'", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb ?| array['x','b']", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb ?| array['b','c']", c, pl, sess), false);
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb ?& array['a','b']", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb ?& array['a','b']", c, pl, sess), false);
+    // concat / delete
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb || '{\"b\":2}'::jsonb", c, pl, sess), "{\"a\": 1, \"b\": 2}");
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb || '{\"b\":3}'::jsonb", c, pl, sess), "{\"a\": 1, \"b\": 3}");
+    assert_eq(q1("SELECT '[1,2]'::jsonb || '[3]'::jsonb", c, pl, sess), "[1, 2, 3]");
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb || '5'::jsonb", c, pl, sess), "[{\"a\": 1}, 5]");
+    assert_eq(q1("SELECT '[1,2]'::jsonb || '5'::jsonb", c, pl, sess), "[1, 2, 5]");
+    assert_eq(q1("SELECT '5'::jsonb || '[1,2]'::jsonb", c, pl, sess), "[5, 1, 2]");
+    assert_eq(q1("SELECT '{\"a\":1,\"b\":2}'::jsonb - 'a'", c, pl, sess), "{\"b\": 2}");
+    assert_eq(q1("SELECT '[1,2,3]'::jsonb - 2", c, pl, sess), "[1, 2]");
+    assert_eq(q1("SELECT '[1,2]'::jsonb - 5", c, pl, sess), "[1, 2]");
+    assert_sqlstate(run_q("SELECT '{\"a\":1}'::jsonb - 5", [], c, pl, sess), "22023");
+
+    // ---------------------------------------------------------------- JSONPath
+    let jq1 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2,3]}', '$.a[*]')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq1["rows"]), 3);
+    assert_eq(jq1["rows"][0][0], "1");
+    assert_eq(jq1["rows"][2][0], "3");
+    let jq2 = run_q("SELECT p.jsonb_path_query FROM jsonb_path_query('{\"a\":1,\"b\":2}', '$.*') AS p ORDER BY p.jsonb_path_query", [], c, pl, sess).unwrap();
+    assert_eq(len(jq2["rows"]), 2);
+    let jq3 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1,\"c\":2}}', '$.**.b')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq3["rows"]), 1);
+    assert_eq(jq3["rows"][0][0], "1");
+    let jq4 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1},\"x\":[1,2]}', '$.**')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq4["rows"]), 6);
+    let jq5 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('[10,20,30]', '$[0 to 1]')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq5["rows"]), 2);
+    assert_eq(q1("SELECT jsonb_path_query_first('[10,20,30]', '$[last]')", c, pl, sess), "30");
+    let jq6 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"items\":[{\"name\":\"a\",\"price\":5},{\"name\":\"b\",\"price\":15}]}', '$.items[*] ? (@.price > 10).name')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq6["rows"]), 1);
+    assert_eq(jq6["rows"][0][0], "\"b\"");
+    assert_eq(q1("SELECT jsonb_path_query_array('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')", c, pl, sess), "[2, 3]");
+    assert_eq(q1("SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')", c, pl, sess), "2");
+    assert_eq(q1("SELECT jsonb_path_query_first('{\"a\":1}', '$.b')", c, pl, sess), null);
+    assert_eq(q1("SELECT jsonb_path_exists('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 2)')", c, pl, sess), true);
+    assert_eq(q1("SELECT jsonb_path_exists('{\"a\":1}', '$.b')", c, pl, sess), false);
+    assert_eq(q1("SELECT jsonb_path_match('{\"a\":1}', '$.a == 1')", c, pl, sess), true);
+    assert_eq(q1("SELECT jsonb_path_match('{\"a\":1}', '$.a > 0')", c, pl, sess), true);
+    assert_eq(q1("SELECT jsonb_path_match('{\"a\":1}', '$.a < 0')", c, pl, sess), false);
+    let jq7 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a ? (exists (@[*]))')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq7["rows"]), 2);
+    let jq8 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (!(@ == 1))')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq8["rows"]), 1);
+    assert_eq(jq8["rows"][0][0], "2");
+    let jq9 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (@ == 1 || @ == 2)')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq9["rows"]), 2);
+    let jq10 = run_q("SELECT jsonb_path_query FROM jsonb_path_query('1', '$[*]')", [], c, pl, sess).unwrap();
+    assert_eq(len(jq10["rows"]), 1);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb @@ '$.a == 1'", c, pl, sess), true);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb @? '$.b'", c, pl, sess), false);
+    assert_eq(q1("SELECT '{\"a\":1}'::jsonb @? '$.a'", c, pl, sess), true);
+    assert_sqlstate(run_q("SELECT jsonb_path_exists('{\"a\":1}', '$.[')", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("SELECT jsonb_path_exists('{\"a\":1}', 'bad')", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("SELECT jsonb_path_exists('{\"a\":1}', '$.a[')", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("SELECT jsonb_path_query('{\"a\":1}', '$.a')", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    // array / key table functions
+    let je = run_q("SELECT value FROM jsonb_array_elements('[1,2]')", [], c, pl, sess).unwrap();
+    assert_eq(len(je["rows"]), 2);
+    assert_eq(je["rows"][1][0], "2");
+    let jet = run_q("SELECT value FROM jsonb_array_elements_text('[1,\"x\"]')", [], c, pl, sess).unwrap();
+    assert_eq(jet["rows"][1][0], "x");
+    let jok = run_q("SELECT jsonb_object_keys FROM jsonb_object_keys('{\"b\":1,\"a\":2}')", [], c, pl, sess).unwrap();
+    assert_eq(len(jok["rows"]), 2);
+    assert_eq(jok["rows"][0][0], "a");
+    assert_sqlstate(run_q("SELECT jsonb_array_elements FROM jsonb_array_elements('{\"a\":1}')", [], c, pl, sess), "22023");
+
+    // ---------------------------------------------------------------- full-text search
+    assert_eq(q1("SELECT to_tsvector('simple', 'The cat sat on the mat')", c, pl, sess), "'cat':2 'mat':6 'on':4 'sat':3 'the':1,5");
+    assert_eq(q1("SELECT to_tsvector('simple', 'a a a')", c, pl, sess), "'a':1,2,3");
+    assert_eq(q1("SELECT to_tsvector('simple', '')", c, pl, sess), "");
+    assert_eq(q1("SELECT to_tsvector('The Cat')", c, pl, sess), "'cat':2 'the':1");
+    assert_eq(q1("SELECT 'a:1 b:2'::tsvector", c, pl, sess), "'a':1 'b':2");
+    assert_eq(q1("SELECT 'the cat'::tsvector", c, pl, sess), "'cat' 'the'");
+    assert_eq(q1("SELECT ''::tsvector", c, pl, sess), "");
+    assert_eq(q1("SELECT to_tsquery('simple', 'cat & sat')", c, pl, sess), "'cat' & 'sat'");
+    assert_eq(q1("SELECT to_tsquery('simple', 'cat | dog')", c, pl, sess), "'cat' | 'dog'");
+    assert_eq(q1("SELECT to_tsquery('simple', '!cat')", c, pl, sess), "!'cat'");
+    assert_eq(q1("SELECT to_tsquery('simple', 'cat <-> sat')", c, pl, sess), "'cat' <-> 'sat'");
+    assert_eq(q1("SELECT to_tsquery('simple', 'a & b | c')", c, pl, sess), "'a' & 'b' | 'c'");
+    assert_eq(q1("SELECT to_tsquery('simple', 'a | b & c')", c, pl, sess), "'a' | 'b' & 'c'");
+    assert_eq(q1("SELECT to_tsquery('simple', '(a | b) & c')", c, pl, sess), "( 'a' | 'b' ) & 'c'");
+    assert_eq(q1("SELECT plainto_tsquery('simple', 'the cat sat')", c, pl, sess), "'the' & 'cat' & 'sat'");
+    assert_eq(q1("SELECT phraseto_tsquery('simple', 'the cat sat')", c, pl, sess), "'the' <-> 'cat' <-> 'sat'");
+    assert_eq(q1("SELECT to_tsquery('simple', '')", c, pl, sess), "");
+    assert_eq(q1("SELECT 'cat & sat'::tsquery", c, pl, sess), "'cat' & 'sat'");
+    assert_eq(q1("SELECT 'cat & sat'::tsquery @@ 'the cat sat'::tsvector", c, pl, sess), true);
+    assert_sqlstate(run_q("SELECT to_tsquery('simple', 'a &')", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("SELECT 'a &'::tsquery", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("SELECT 'cat:1'::tsquery", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    // matching
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & sat')", c, pl, sess), true);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & dog')", c, pl, sess), false);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat | dog')", c, pl, sess), true);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> sat')", c, pl, sess), true);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> the')", c, pl, sess), false);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!dog')", c, pl, sess), true);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!cat')", c, pl, sess), false);
+    assert_eq(q1("SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '')", c, pl, sess), false);
+    assert_eq(q1("SELECT to_tsquery('simple', 'cat') @@ to_tsvector('simple', 'the cat')", c, pl, sess), true);
+    assert_sqlstate(run_q("SELECT to_tsvector('simple', 'a') @@ 'a &'", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+
+    // ---------------------------------------------------------------- GIN inverted index
+    assert(run_q("CREATE TABLE docs (id INT8 PRIMARY KEY, body TSVECTOR) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO docs VALUES (1, 'the cat sat'), (2, 'the dog ran'), (3, 'a cat and a dog')", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CREATE INDEX docs_bad_gin ON docs USING GIN (id)", [], c, pl, sess), "42704");
+    assert_sqlstate(run_q("CREATE INDEX docs_bad_am ON docs USING gist (id)", [], c, pl, sess), "42704");
+    assert(run_q("CREATE INDEX docs_body_gin ON docs USING GIN (body)", [], c, pl, sess).is_ok());
+    let defr = run_q("SELECT indexdef FROM pg_catalog.pg_indexes WHERE indexname = 'docs_body_gin'", [], c, pl, sess).unwrap();
+    assert(string(defr["rows"][0][0]).contains("USING gin"));
+    // direct inverted-index probe: posting lists reflect rows
+    let dtbl = c.get_table("docs");
+    let g1 = dtbl.gin_search_slots("body", "'cat' & 'sat'").unwrap();
+    assert_eq(g1["found"], true);
+    assert_eq(g1["usable"], true);
+    assert_eq(len(g1["slots"]), 1);
+    assert_eq(g1["slots"][0], 0);
+    let g2 = dtbl.gin_search_slots("body", "'cat'").unwrap();
+    assert_eq(len(g2["slots"]), 2);
+    let g3 = dtbl.gin_search_slots("body", "'cat' | 'ran'").unwrap();
+    assert_eq(len(g3["slots"]), 3);
+    let g4 = dtbl.gin_search_slots("body", "cat <-> sat").unwrap();
+    assert_eq(len(g4["slots"]), 1);
+    let g5 = dtbl.gin_search_slots("body", "!'cat'").unwrap();
+    assert_eq(g5["usable"], false);
+    // executor queries through the index
+    let dq1 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat & sat') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq1["rows"]), 1);
+    assert_eq(dq1["rows"][0][0], 1);
+    let dq2 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq2["rows"]), 2);
+    assert_eq(dq2["rows"][1][0], 3);
+    let dq3 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') AND id > 1 ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq3["rows"]), 1);
+    assert_eq(dq3["rows"][0][0], 3);
+    let dq4 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', '!cat') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq4["rows"]), 1);
+    assert_eq(dq4["rows"][0][0], 2);
+    // index maintenance on UPDATE and DELETE
+    assert(run_q("UPDATE docs SET body = 'quiet mouse' WHERE id = 1", [], c, pl, sess).is_ok());
+    let g6 = dtbl.gin_search_slots("body", "'cat'").unwrap();
+    assert_eq(len(g6["slots"]), 1);
+    assert_eq(g6["slots"][0], 2);
+    let dq5 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq5["rows"]), 1);
+    assert_eq(dq5["rows"][0][0], 3);
+    let dq6 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'mouse') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(dq6["rows"][0][0], 1);
+    assert(run_q("DELETE FROM docs WHERE id = 2", [], c, pl, sess).is_ok());
+    let g7 = dtbl.gin_search_slots("body", "'dog'").unwrap();
+    assert_eq(len(g7["slots"]), 1);
+    assert_eq(g7["slots"][0], 2);
+    let dq7 = run_q("SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'dog') ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(dq7["rows"]), 1);
+    assert_eq(dq7["rows"][0][0], 3);
+
+    // ---------------------------------------------------------------- arrays
+    assert_eq(q1("SELECT '{1,2,3}'::int[]", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT '{ 1 , 2 }'::int[]", c, pl, sess), "{1,2}");
+    assert_eq(q1("SELECT ARRAY[1,2,3]", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT ARRAY['a','b c','d\"e','',NULL]", c, pl, sess), "{a,\"b c\",\"d\\\"e\",\"\",NULL}");
+    assert_eq(q1("SELECT '{a,\"b c\",NULL}'::text[]", c, pl, sess), "{a,\"b c\",NULL}");
+    assert_eq(q1("SELECT '{1,2,3}'::int[] @> '{2,1}'::int[]", c, pl, sess), true);
+    assert_eq(q1("SELECT '{1,2,3}'::int[] @> '{4}'::int[]", c, pl, sess), false);
+    assert_eq(q1("SELECT '{1,2}'::int[] <@ '{1,2,3}'::int[]", c, pl, sess), true);
+    assert_eq(q1("SELECT '{1,2}'::int[] && '{2,3}'::int[]", c, pl, sess), true);
+    assert_eq(q1("SELECT '{1,2}'::int[] && '{3,4}'::int[]", c, pl, sess), false);
+    assert_eq(q1("SELECT '{1,2}'::int[] || '{3}'::int[]", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT '{1,2}'::int[] || 3", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT 0 || '{1,2}'::int[]", c, pl, sess), "{0,1,2}");
+    assert_eq(q1("SELECT ('{10,20,30}'::int[])[2]", c, pl, sess), 20);
+    assert_eq(q1("SELECT ('{10,20,30}'::int[])[5]", c, pl, sess), null);
+    assert_eq(q1("SELECT (ARRAY['a','b'])[1]", c, pl, sess), "a");
+    assert_eq(q1("SELECT '{1,2}'::int[] = '{1,2}'::int[]", c, pl, sess), true);
+    assert_eq(q1("SELECT '{1,2}'::int[] = '{2,1}'::int[]", c, pl, sess), false);
+    // ANY / ALL
+    assert_eq(q1("SELECT 2 = ANY('{1,2,3}'::int[])", c, pl, sess), true);
+    assert_eq(q1("SELECT 5 = ANY('{1,2,3}'::int[])", c, pl, sess), false);
+    assert_eq(q1("SELECT 5 <> ALL('{1,2,3}'::int[])", c, pl, sess), true);
+    assert_eq(q1("SELECT 2 <> ALL('{1,2,3}'::int[])", c, pl, sess), false);
+    assert_eq(q1("SELECT 5 = ANY('{}'::int[])", c, pl, sess), false);
+    assert_eq(q1("SELECT 'a' = ANY(ARRAY['a','b'])", c, pl, sess), true);
+    assert_eq(q1("SELECT 1 = ANY('{NULL,1}'::int[])", c, pl, sess), true);
+    assert_eq(q1("SELECT 2 = ANY('{NULL,1}'::int[])", c, pl, sess), null);
+    assert_eq(q1("SELECT NULL = ANY('{1,2}'::int[])", c, pl, sess), null);
+    assert_sqlstate(run_q("SELECT 1 = ANY(1)", [], c, pl, sess), "42809");
+    // array functions
+    assert_eq(q1("SELECT array_length('{1,2,3}'::int[], 1)", c, pl, sess), 3);
+    assert_eq(q1("SELECT array_length('{}'::int[], 1)", c, pl, sess), null);
+    assert_eq(q1("SELECT array_upper('{1,2,3}'::int[], 1)", c, pl, sess), 3);
+    assert_eq(q1("SELECT array_lower('{1,2,3}'::int[], 1)", c, pl, sess), 1);
+    assert_eq(q1("SELECT array_position('{10,20,30}'::int[], 20)", c, pl, sess), 2);
+    assert_eq(q1("SELECT array_position('{10,20,30}'::int[], 99)", c, pl, sess), null);
+    assert_eq(q1("SELECT array_append('{1,2}'::int[], 3)", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT array_prepend(0, '{1,2}'::int[])", c, pl, sess), "{0,1,2}");
+    assert_eq(q1("SELECT array_cat('{1}'::int[], '{2,3}'::int[])", c, pl, sess), "{1,2,3}");
+    assert_eq(q1("SELECT array_remove('{1,2,1}'::int[], 1)", c, pl, sess), "{2}");
+    assert_eq(q1("SELECT cardinality('{1,2,3}'::int[])", c, pl, sess), 3);
+    assert_eq(q1("SELECT cardinality('{}'::int[])", c, pl, sess), 0);
+    assert_eq(q1("SELECT array_dims('{1,2,3}'::int[])", c, pl, sess), "[1:3]");
+    assert_eq(q1("SELECT array_to_string('{1,2,3}'::int[], '-')", c, pl, sess), "1-2-3");
+    assert_eq(q1("SELECT string_to_array('a,b,c', ',')", c, pl, sess), "{a,b,c}");
+    let un1 = run_q("SELECT unnest FROM unnest('{1,2,3}'::int[])", [], c, pl, sess).unwrap();
+    assert_eq(len(un1["rows"]), 3);
+    assert_eq(un1["rows"][2][0], 3);
+    let un2 = run_q("SELECT t.unnest FROM unnest(ARRAY['x','y']) AS t", [], c, pl, sess).unwrap();
+    assert_eq(len(un2["rows"]), 2);
+    assert_eq(un2["rows"][1][0], "y");
+    assert_sqlstate(run_q("SELECT unnest(1)", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("SELECT '{1,{2,3}}'::int[]", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+
+    // ---------------------------------------------------------------- ranges
+    assert_eq(q1("SELECT int4range(1, 10)", c, pl, sess), "[1,10)");
+    assert_eq(q1("SELECT int4range(1, 10, '[]')", c, pl, sess), "[1,11)");
+    assert_eq(q1("SELECT int4range(1, 10, '(]')", c, pl, sess), "[2,11)");
+    assert_eq(q1("SELECT int4range(1, 1)", c, pl, sess), "empty");
+    assert_eq(q1("SELECT int8range(1, 5)", c, pl, sess), "[1,5)");
+    assert_eq(q1("SELECT numrange(1.5, 2.5)", c, pl, sess), "[1.5,2.5)");
+    assert_eq(q1("SELECT numrange(1.5, 2.5, '(]')", c, pl, sess), "(1.5,2.5]");
+    assert_eq(q1("SELECT '[1,10)'::int4range", c, pl, sess), "[1,10)");
+    assert_eq(q1("SELECT '(,5]'::int4range", c, pl, sess), "(,6)");
+    assert_eq(q1("SELECT '[1,)'::int4range", c, pl, sess), "[1,)");
+    assert_eq(q1("SELECT 'empty'::int4range", c, pl, sess), "empty");
+    assert_eq(q1("SELECT '[1,5]'::int4range", c, pl, sess), "[1,6)");
+    assert_eq(q1("SELECT '[1,5]'::numrange", c, pl, sess), "[1,5]");
+    assert_eq(q1("SELECT '[1,5)'::int4range = int4range(1,5)", c, pl, sess), true);
+    assert_sqlstate(run_q("SELECT int4range(5, 1)", [], c, pl, sess), "22000");
+    assert_sqlstate(run_q("SELECT '[5,1)'::numrange", [], c, pl, sess), "22000");
+    assert_sqlstate(run_q("SELECT 'abc'::int4range", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    // operators
+    assert_eq(q1("SELECT int4range(1,10) @> 5", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,10) @> 10", c, pl, sess), false);
+    assert_eq(q1("SELECT int4range(1,10) @> int4range(2,5)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(2,5) <@ int4range(1,10)", c, pl, sess), true);
+    assert_eq(q1("SELECT 5 <@ int4range(1,10)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,5) && int4range(3,8)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,5) && int4range(5,8)", c, pl, sess), false);
+    assert_eq(q1("SELECT int4range(1,5) << int4range(5,8)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(5,8) >> int4range(1,5)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,5) &< int4range(3,8)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(3,8) &> int4range(1,5)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,5) -|- int4range(5,8)", c, pl, sess), true);
+    assert_eq(q1("SELECT int4range(1,5) + int4range(5,8)", c, pl, sess), "[1,8)");
+    assert_eq(q1("SELECT int4range(1,5) * int4range(3,8)", c, pl, sess), "[3,5)");
+    assert_eq(q1("SELECT int4range(1,10) - int4range(1,3)", c, pl, sess), "[3,10)");
+    assert_eq(q1("SELECT int4range(1,10) - int4range(8,10)", c, pl, sess), "[1,8)");
+    assert_sqlstate(run_q("SELECT int4range(1,10) - int4range(3,5)", [], c, pl, sess), "22000");
+    assert_sqlstate(run_q("SELECT int4range(1,5) + int4range(8,10)", [], c, pl, sess), "22000");
+    assert_eq(q1("SELECT numrange(1.0, 5.0) @> 2.5", c, pl, sess), true);
+    assert_eq(q1("SELECT numrange(1.5, 2.5) @> 2.5", c, pl, sess), false);
+    assert_eq(q1("SELECT numrange(1.5, 2.5, '[]') @> 2.5", c, pl, sess), true);
+    // functions
+    assert_eq(q1("SELECT lower(int4range(1,10))", c, pl, sess), 1);
+    assert_eq(q1("SELECT upper(int4range(1,10))", c, pl, sess), 10);
+    assert_eq(q1("SELECT lower('ABC')", c, pl, sess), "abc");
+    assert_eq(q1("SELECT upper('abc')", c, pl, sess), "ABC");
+    assert_eq(q1("SELECT lower_inc(int4range(1,10))", c, pl, sess), true);
+    assert_eq(q1("SELECT upper_inc(int4range(1,10))", c, pl, sess), false);
+    assert_eq(q1("SELECT lower_inf('(,5]'::int4range)", c, pl, sess), true);
+    assert_eq(q1("SELECT upper_inf('(,5]'::int4range)", c, pl, sess), false);
+    assert_eq(q1("SELECT upper_inf('[1,)'::int4range)", c, pl, sess), true);
+    assert_eq(q1("SELECT isempty('empty'::int4range)", c, pl, sess), true);
+    assert_eq(q1("SELECT isempty(int4range(1,5))", c, pl, sess), false);
+    assert_eq(q1("SELECT range_merge(int4range(1,3), int4range(5,8))", c, pl, sess), "[1,8)");
+
+    // ---------------------------------------------------------------- cached AST re-execution
+    let prf = parser.parse_sql("SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')").unwrap();
+    let b1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x1 = exec_mod.execute_stmt(prf, [], c, pl, sess, b1).unwrap();
+    let b2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x2 = exec_mod.execute_stmt(prf, [], c, pl, sess, b2).unwrap();
+    assert_eq(x1["rows"][0][0], "2");
+    assert_eq(x2["rows"][0][0], "2");
+
+    println("SQL_M4_T3_TESTS_OK");
+    return 0;
+}

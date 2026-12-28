@@ -1,0 +1,94 @@
+# area: columnar
+# baseline: ysbase
+# reason: MODE COLUMN is YSBASE-specific DDL (no PostgreSQL baseline); query results must match row-store semantics
+
+# case: col_create_table
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, grp TEXT, qty INT) MODE COLUMN
+
+# case: col_insert_rows
+statement ok
+INSERT INTO c VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5), (4, 'b', 15), (5, 'c', 30)
+
+# case: col_aggregate
+query II
+SELECT COUNT(*), SUM(qty) FROM c
+----
+5	80
+
+# case: col_group_by
+query TI
+SELECT grp, SUM(qty) FROM c GROUP BY grp ORDER BY grp
+----
+a	30
+b	20
+c	30
+
+# case: col_filter_order
+query I
+SELECT id FROM c WHERE qty >= 15 ORDER BY id
+----
+2
+4
+5
+
+# case: col_filter_order_limit
+query II
+SELECT id, qty FROM c WHERE grp = 'b' ORDER BY qty DESC LIMIT 1
+----
+4	15
+
+# case: col_filter_no_match
+query I
+SELECT id FROM c WHERE qty > 100 ORDER BY id
+----
+
+# case: col_join
+statement ok
+CREATE TABLE c2 (grp TEXT, label TEXT) MODE CACHE
+
+# case: col_join_rows
+statement ok
+INSERT INTO c2 VALUES ('a', 'alpha'), ('b', 'beta'), ('c', 'gamma')
+
+# case: col_join_query
+query TTI
+SELECT c.grp, c2.label, SUM(c.qty) FROM c JOIN c2 ON c.grp = c2.grp GROUP BY c.grp, c2.label ORDER BY c.grp
+----
+a	alpha	30
+b	beta	20
+c	gamma	30
+
+# case: col_update_row
+statement ok
+UPDATE c SET qty = 25 WHERE id = 3
+
+# case: col_after_update
+query I
+SELECT SUM(qty) FROM c
+----
+100
+
+# case: col_delete_row
+statement ok
+DELETE FROM c WHERE id = 1
+
+# case: col_after_delete
+query II
+SELECT COUNT(*), MAX(qty) FROM c
+----
+4	30
+
+# case: col_min_after_delete
+query I
+SELECT MIN(qty) FROM c
+----
+15
+
+# case: col_ttl_rejected
+statement error 0A000
+CREATE TABLE c_ttl (id INT PRIMARY KEY) MODE COLUMN TTL 1h
+
+# case: col_partition_rejected
+statement error 0A000
+CREATE TABLE c_part (id INT PRIMARY KEY) MODE COLUMN PARTITION BY RANGE (id)

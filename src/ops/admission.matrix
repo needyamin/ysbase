@@ -67,6 +67,12 @@ public class AdmissionController {
 
         let tid = tenant_id.trim().lower();
         if tid == "" { tid = "__default__"; }
+        // M2 fast path: when no per-tenant quota is configured, skip the global
+        // tenant mutex entirely (avoids serialising every query across connections).
+        if self._tenant_max_qps <= 0 and self._tenant_max_mem_bytes <= 0 {
+            let _ad0 = self._admitted_queries.fetch_add(1);
+            return ok(true);
+        }
         let now_s = platform.unix_time_s();
         let reject_msg = "";
 
@@ -108,6 +114,9 @@ public class AdmissionController {
     public fn release_query(self, tenant_id: string, est_mem_bytes: int) {
         let prev = self._active_queries.fetch_sub(1);
         if prev <= 0 { self._active_queries.store(0); }
+        if self._tenant_max_qps <= 0 and self._tenant_max_mem_bytes <= 0 {
+            return ok(true);
+        }
 
         let tid = tenant_id.trim().lower();
         if tid == "" { tid = "__default__"; }

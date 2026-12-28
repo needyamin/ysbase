@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_sql_engine.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.19
+
+--- stdout ---
+SQL_ENGINE_TESTS_OK
+
+--- stderr ---
+

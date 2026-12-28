@@ -1,0 +1,373 @@
+// src/sim/elle.matrix
+// Elle-style dependency / anomaly checker for list append+read transaction
+// histories (M5-T2).
+//
+// Transaction records (from history.matrix `txs`):
+//   {"tx":N,"proc":P,"iso":"RC"|"RR","appends":[items],"has_read":B,
+//    "read":[items] (snapshot used for dependency analysis; for read-twice txs
+//    this is the last read), "read1":[..],"read2":[..] (optional),
+//    "committed":B,"start":S,"end":E}
+//
+// Dependency edges inferred from the observed list:
+//   wr : T appended items that R's read observed (T -> R)
+//   rw : R's read did NOT observe an item T appended (R -> T)
+//   rt : T committed before R started (T -> R)
+//   ww : two committed txs appended the same item, ordered by completion
+//
+// Anomaly classes (Elle naming):
+//   G0       cycle of ww edges (dirty write)
+//   G1a      read observed an item appended by an aborted tx
+//   G1b      read observed only part of a committed tx's appends
+//   G1c      cycle of wr/ww edges (dirty write / circular dependency)
+//   G-single cycle with exactly one rw edge (forbidden by snapshot isolation)
+//   G2-item  cycle containing at least one rw edge (forbidden by serializability,
+//            allowed by snapshot isolation as write skew)
+//
+// `ok` reports the isolation-independent core: no G0/G1a/G1b/G1c.
+
+import "sim/history" as hist;
+
+fn elle_contains_int(list, x: int) -> bool {
+    let i = 0;
+    while i < len(list) {
+        if int(list[i]) == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn elle_make_set(list) {
+    let s = map();
+    let i = 0;
+    while i < len(list) {
+        s.set(string(int(list[i])), true);
+        i = i + 1;
+    }
+    return s;
+}
+
+fn elle_add_edge(edges, u: int, v: int, kind: string) {
+    edges.push(map("u", u, "v", v, "kind", kind));
+}
+
+// Reachability over edges whose kind is allowed by `allow` (map kind->true).
+fn elle_reach(edges, from: int, to: int, allow) -> bool {
+    if from == to {
+        return true;
+    }
+    let visited = map();
+    let stack = [from];
+    visited.set(string(from), true);
+    while len(stack) > 0 {
+        let cur = int(stack[len(stack) - 1]);
+        stack.pop();
+        let i = 0;
+        while i < len(edges) {
+            let e = edges[i];
+            if int(e["u"]) == cur and allow.has(string(e["kind"])) {
+                let nxt = int(e["v"]);
+                if nxt == to {
+                    return true;
+                }
+                if not visited.has(string(nxt)) {
+                    visited.set(string(nxt), true);
+                    stack.push(nxt);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn elle_allow(kinds) {
+    let m = map();
+    let i = 0;
+    while i < len(kinds) {
+        m.set(string(kinds[i]), true);
+        i = i + 1;
+    }
+    return m;
+}
+
+fn elle_note(anoms, cls: string, detail: string) {
+    if len(anoms) < 40 {
+        anoms.push(map("class", cls, "detail", detail));
+    }
+}
+
+// Builds owner maps and returns map("owner", committed owner map,
+// "aborted_owner", aborted owner map, "appenders", item -> list of tx idx).
+fn elle_owners(txs) {
+    let owner = map();
+    let aborted_owner = map();
+    let appenders = map();
+    let i = 0;
+    while i < len(txs) {
+        let t = txs[i];
+        let appends = t["appends"];
+        let committed = bool(t["committed"]);
+        let j = 0;
+        while j < len(appends) {
+            let item = int(appends[j]);
+            let key = string(item);
+            if committed {
+                owner.set(key, i);
+                if appenders.has(key) {
+                    let lst = appenders[key];
+                    lst.push(i);
+                    appenders.set(key, lst);
+                } else {
+                    appenders.set(key, [i]);
+                }
+            } else {
+                if not aborted_owner.has(key) {
+                    aborted_owner.set(key, i);
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return map("owner", owner, "aborted_owner", aborted_owner, "appenders", appenders);
+}
+
+fn elle_tx_label(txs, idx: int) -> string {
+    return "tx" + string(int(txs[idx]["tx"]));
+}
+
+// Observed read versions of a transaction: read1/read2 when the transaction
+// read twice, otherwise the single `read`.
+fn elle_read_versions(rt) {
+    let vs = [];
+    if rt.has("read1") {
+        vs.push(rt["read1"]);
+    }
+    if rt.has("read2") {
+        vs.push(rt["read2"]);
+    }
+    if len(vs) == 0 and rt.has("read") {
+        vs.push(rt["read"]);
+    }
+    return vs;
+}
+
+fn elle_dep_edges(txs, owners) {
+    let edges = [];
+    let aborted_owner = owners["aborted_owner"];
+    let anoms = [];
+    let non_repeatable = 0;
+    let r = 0;
+    while r < len(txs) {
+        let rt = txs[r];
+        let r_committed = bool(rt["committed"]);
+        if bool(rt["has_read"]) {
+            // non-repeatable read within one committed transaction
+            if r_committed and rt.has("read1") and rt.has("read2") {
+                if not hist.hist_int_list_eq(rt["read1"], rt["read2"]) {
+                    non_repeatable = non_repeatable + 1;
+                    elle_note(anoms, "non_repeatable", elle_tx_label(txs, r) + " read1 != read2");
+                }
+            }
+            let versions = elle_read_versions(rt);
+            let vi = 0;
+            while vi < len(versions) {
+                let rd = versions[vi];
+                let read_set = elle_make_set(rd);
+                // G1a: read saw an item from an aborted tx
+                let ri = 0;
+                while ri < len(rd) {
+                    let item = int(rd[ri]);
+                    if aborted_owner.has(string(item)) {
+                        elle_note(anoms, "G1a", elle_tx_label(txs, r) + " read aborted item " + string(item));
+                    }
+                    ri = ri + 1;
+                }
+                // wr / rw / G1b against every committed appender
+                let t = 0;
+                while t < len(txs) {
+                    let tt = txs[t];
+                    if t != r and bool(tt["committed"]) and len(tt["appends"]) > 0 {
+                        let seen = 0;
+                        let ai = 0;
+                        while ai < len(tt["appends"]) {
+                            if read_set.has(string(int(tt["appends"][ai]))) {
+                                seen = seen + 1;
+                            }
+                            ai = ai + 1;
+                        }
+                        if seen == len(tt["appends"]) {
+                            if r_committed {
+                                elle_add_edge(edges, t, r, "wr");
+                            }
+                        } else if seen == 0 {
+                            if r_committed {
+                                elle_add_edge(edges, r, t, "rw");
+                            }
+                        } else {
+                            elle_note(anoms, "G1b", elle_tx_label(txs, r) + " saw " + string(seen) + "/" + string(len(tt["appends"])) + " of " + elle_tx_label(txs, t));
+                            if r_committed {
+                                elle_add_edge(edges, t, r, "wr");
+                            }
+                        }
+                    }
+                    t = t + 1;
+                }
+                vi = vi + 1;
+            }
+        }
+        r = r + 1;
+    }
+    return map("edges", edges, "anomalies", anoms, "non_repeatable", non_repeatable);
+}
+
+fn elle_rt_ww_edges(txs, owners) {
+    let edges = [];
+    let i = 0;
+    while i < len(txs) {
+        if bool(txs[i]["committed"]) {
+            let j = 0;
+            while j < len(txs) {
+                if i != j and bool(txs[j]["committed"]) {
+                    if int(txs[i]["end"]) < int(txs[j]["start"]) {
+                        elle_add_edge(edges, i, j, "rt");
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    // ww: same item appended by several committed txs. The observed list
+    // cannot order two writes of the same item, so both directions are added;
+    // any duplicate append therefore forms a ww cycle (G0 dirty write).
+    let appenders = owners["appenders"];
+    for key in appenders.keys() {
+        let lst = appenders[key];
+        if len(lst) > 1 {
+            let n = len(lst);
+            let a = 0;
+            while a < n {
+                let b = a + 1;
+                while b < n {
+                    let ia = int(lst[a]);
+                    let ib = int(lst[b]);
+                    elle_add_edge(edges, ia, ib, "ww");
+                    elle_add_edge(edges, ib, ia, "ww");
+                    b = b + 1;
+                }
+                a = a + 1;
+            }
+        }
+    }
+    return edges;
+}
+
+fn elle_cycle_counts(txs, edges, anoms) {
+    let allow_ww = elle_allow(["ww"]);
+    let allow_g1c = elle_allow(["wr", "ww"]);
+    let allow_single = elle_allow(["wr", "ww", "rt"]);
+    let allow_all = elle_allow(["rw", "wr", "ww", "rt"]);
+    let g0 = 0;
+    let g1c = 0;
+    let g_single = 0;
+    let g2_item = 0;
+    let i = 0;
+    while i < len(edges) {
+        let e = edges[i];
+        let u = int(e["u"]);
+        let v = int(e["v"]);
+        let k = string(e["kind"]);
+        if k == "ww" {
+            if elle_reach(edges, v, u, allow_ww) {
+                g0 = g0 + 1;
+                elle_note(anoms, "G0", elle_tx_label(txs, u) + "->" + elle_tx_label(txs, v) + " ww cycle");
+            }
+        }
+        if k == "wr" or k == "ww" {
+            if elle_reach(edges, v, u, allow_g1c) {
+                g1c = g1c + 1;
+                elle_note(anoms, "G1c", elle_tx_label(txs, u) + "->" + elle_tx_label(txs, v) + " " + k + " cycle");
+            }
+        }
+        if k == "rw" {
+            if elle_reach(edges, v, u, allow_single) {
+                g_single = g_single + 1;
+                elle_note(anoms, "G-single", elle_tx_label(txs, u) + "->rw " + elle_tx_label(txs, v) + " closes wr/ww/rt path");
+            }
+            if elle_reach(edges, v, u, allow_all) {
+                g2_item = g2_item + 1;
+                elle_note(anoms, "G2-item", elle_tx_label(txs, u) + "->rw " + elle_tx_label(txs, v) + " closes dependency cycle");
+            }
+        }
+        i = i + 1;
+    }
+    return map("g0", g0, "g1c", g1c, "g_single", g_single, "g2_item", g2_item);
+}
+
+public fn elle_check(txs) {
+    let owners = elle_owners(txs);
+    let dep = elle_dep_edges(txs, owners);
+    let edges = dep["edges"];
+    let anoms = dep["anomalies"];
+    let more = elle_rt_ww_edges(txs, owners);
+    let mi = 0;
+    while mi < len(more) {
+        edges.push(more[mi]);
+        mi = mi + 1;
+    }
+    let g1a = 0;
+    let g1b = 0;
+    let ai = 0;
+    while ai < len(anoms) {
+        let cls = string(anoms[ai]["class"]);
+        if cls == "G1a" {
+            g1a = g1a + 1;
+        }
+        if cls == "G1b" {
+            g1b = g1b + 1;
+        }
+        ai = ai + 1;
+    }
+    let cyc = elle_cycle_counts(txs, edges, anoms);
+    let g0 = int(cyc["g0"]);
+    let g1c = int(cyc["g1c"]);
+    let g_single = int(cyc["g_single"]);
+    let g2_item = int(cyc["g2_item"]);
+    let committed = 0;
+    let aborted = 0;
+    let ti = 0;
+    while ti < len(txs) {
+        if bool(txs[ti]["committed"]) {
+            committed = committed + 1;
+        } else {
+            aborted = aborted + 1;
+        }
+        ti = ti + 1;
+    }
+    let non_rep = int(dep["non_repeatable"]);
+    let core_ok = (g0 == 0) and (g1a == 0) and (g1b == 0) and (g1c == 0);
+    // Snapshot isolation (REPEATABLE READ here): no G0/G1*, no G-single and no
+    // non-repeatable read. G2-item (write skew, >= 2 rw edges) is allowed by SI
+    // and only forbidden for serializability.
+    let si_ok = core_ok and (g_single == 0) and (non_rep == 0);
+    return map(
+        "ok", core_ok,
+        "si_ok", si_ok,
+        "serializable_ok", si_ok and (g2_item == 0),
+        "txs", len(txs),
+        "committed", committed,
+        "aborted", aborted,
+        "edges", len(edges),
+        "g0", g0,
+        "g1a", g1a,
+        "g1b", g1b,
+        "g1c", g1c,
+        "g_single", g_single,
+        "g2_item", g2_item,
+        "non_repeatable", non_rep,
+        "anomalies", anoms
+    );
+}

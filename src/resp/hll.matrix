@@ -1,0 +1,113 @@
+// src/resp/hll.matrix
+// HyperLogLog (PFADD / PFCOUNT / PFMERGE) for the RESP3 service (M3-T4).
+//   - 2^14 = 16,384 one-byte registers, standard alpha_m estimator with linear
+//     counting for the small range.
+//   - 63-bit element hash built from two independent 32-bit FNV-1a passes
+//     (deterministic across runs and platforms; no randomized hashing).
+//   - Stored as a Redis-string-compatible binary value: "YHLL1" + 16,384 bytes.
+
+import "platform/mod" as platform;
+
+public let HLL_HDR = 5;
+public let HLL_M = 16384;
+public let HLL_TOTAL = 16389;
+
+fn hll_fnv1a32(b, seed: int) -> int {
+    let h = seed & 4294967295;
+    let i = 0;
+    let n = len(b);
+    while i < n {
+        h = (h ^ b.get(i)) & 4294967295;
+        h = (h * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return h;
+}
+
+// 63-bit non-negative hash: top 31 bits from pass 1, low 32 bits from pass 2.
+public fn hll_hash63(b) -> int {
+    let h1 = hll_fnv1a32(b, 2166136261) & 2147483647;
+    let h2 = hll_fnv1a32(b, 3339675911);
+    return h1 * 4294967296 + h2;
+}
+
+// Leading-zero rank over the low 49 bits of the hash.
+fn hll_rank49(w: int) -> int {
+    if w == 0 { return 50; }
+    let i = 0;
+    while i < 49 {
+        if ((w >> (48 - i)) & 1) == 1 {
+            return i + 1;
+        }
+        i = i + 1;
+    }
+    return 50;
+}
+
+public fn hll_new() {
+    let b = bytes(HLL_TOTAL, 0);
+    b.set(0, 89);  // Y
+    b.set(1, 72);  // H
+    b.set(2, 76);  // L
+    b.set(3, 76);  // L
+    b.set(4, 49);  // 1
+    return b;
+}
+
+public fn hll_valid(b) -> bool {
+    if b == null { return false; }
+    if len(b) != HLL_TOTAL { return false; }
+    return b.get(0) == 89 and b.get(1) == 72 and b.get(2) == 76 and b.get(3) == 76 and b.get(4) == 49;
+}
+
+// Adds one element to the register array in place; returns true when a register grew.
+public fn hll_add_raw(raw, elem) -> bool {
+    let h = hll_hash63(elem);
+    let idx = int(h >> 49);
+    let w = h & 562949953421311;
+    let rank = hll_rank49(w);
+    let pos = HLL_HDR + idx;
+    if rank > raw.get(pos) {
+        raw.set(pos, rank);
+        return true;
+    }
+    return false;
+}
+
+public fn hll_merge_raws(raws) {
+    let out = hll_new();
+    let k = 0;
+    while k < len(raws) {
+        let r = raws[k];
+        let i = 0;
+        while i < HLL_M {
+            let v = r.get(HLL_HDR + i);
+            if v > out.get(HLL_HDR + i) {
+                out.set(HLL_HDR + i, v);
+            }
+            i = i + 1;
+        }
+        k = k + 1;
+    }
+    return out;
+}
+
+public fn hll_estimate(raw) -> int {
+    let m = 16384.0;
+    let sum = 0.0;
+    let zeros = 0;
+    let i = 0;
+    while i < HLL_M {
+        let r = raw.get(HLL_HDR + i);
+        if r == 0 { zeros = zeros + 1; }
+        sum = sum + pow(2.0, -float(r));
+        i = i + 1;
+    }
+    let alpha = 0.7213 / (1.0 + 1.079 / m);
+    let est = alpha * m * m / sum;
+    if est <= 2.5 * m and zeros > 0 {
+        est = m * ln(m / float(zeros));
+    }
+    if est < 0.0 { est = 0.0; }
+    return int(est + 0.5);
+}

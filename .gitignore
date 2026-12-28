@@ -1,5 +1,7 @@
 build/
 bench_tmp/
+.workbuddy-ai/
+data/
 *.exe
 *.obj
 *.o
@@ -9,3 +11,7 @@ bench_tmp/
 *.seg
 __pycache__/
 *.pyc
+**/bin/
+**/obj/
+**/target/
+node_modules/

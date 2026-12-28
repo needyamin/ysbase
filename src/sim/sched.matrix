@@ -1,0 +1,73 @@
+// src/sim/sched.matrix
+// Seeded cooperative scheduler for the deterministic simulation harness
+// (M5-T1). Nodes are opaque string ids; pick() chooses the next runnable node
+// from the ready set using the seeded SimRng, so a (seed, node set, step
+// sequence) tuple always reproduces the exact same schedule.
+
+import "sim/rng" as rng;
+
+public class SeededScheduler {
+    private let _rng;
+    private let _ready;
+    private let _seed;
+    private let _picks;
+
+    fn new(seed: int) {
+        self._seed = seed;
+        self._rng = rng.SimRng(seed);
+        self._ready = [];
+        self._picks = 0;
+    }
+
+    public fn seed(self) -> int {
+        return self._seed;
+    }
+
+    public fn picks(self) -> int {
+        return self._picks;
+    }
+
+    public fn rng_state(self) -> int {
+        return self._rng.state();
+    }
+
+    public fn add(self, node: string) {
+        let i = 0;
+        while i < len(self._ready) {
+            if string(self._ready[i]) == node {
+                return;
+            }
+            i = i + 1;
+        }
+        self._ready.push(node);
+    }
+
+    public fn remove(self, node: string) {
+        let out = [];
+        let i = 0;
+        while i < len(self._ready) {
+            if string(self._ready[i]) != node {
+                out.push(self._ready[i]);
+            }
+            i = i + 1;
+        }
+        self._ready = out;
+    }
+
+    public fn ready_count(self) -> int {
+        return len(self._ready);
+    }
+
+    public fn pick(self) -> string {
+        if len(self._ready) == 0 {
+            return "";
+        }
+        let idx = self._rng.below(len(self._ready));
+        self._picks = self._picks + 1;
+        return string(self._ready[idx]);
+    }
+}
+
+public fn seeded_scheduler_new(seed: int) {
+    return SeededScheduler(seed);
+}

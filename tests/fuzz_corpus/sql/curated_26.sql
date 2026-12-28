@@ -1,0 +1,1 @@
+PREPARE p1 AS SELECT id FROM fz_t WHERE id = $1

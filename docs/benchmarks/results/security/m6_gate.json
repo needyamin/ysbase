@@ -1,0 +1,51 @@
+{
+  "schema": "ysbase.m6_gate/1",
+  "gate": "M6",
+  "generated_at_utc": "2026-12-28T17:50:09Z",
+  "local_engineering_verdict": "OK",
+  "external_pending": [
+    "Independent third-party penetration test & signed summary letter (m6-t5)",
+    "Owner sign-off on COMPLIANCE_CONTROL_MATRIX.md (m6-t4 / M6-G1)",
+    "Stage-1 native-tls server-side mTLS client_ca (upstream Spid3r OBS-002; proxy template provided)",
+    "Production Ed25519 release signing key ceremony & security.txt live email",
+    "FIPS 140-3 CAVP/CMVP lab evaluation if required (NON-CLAIM)"
+  ],
+  "ok": true,
+  "checks": [
+    {
+      "name": "test_enterprise_security",
+      "pass": true,
+      "detail": "M6_GROUP_OK audit_segment_tamper | M6_SECURITY_TESTS_OK"
+    },
+    {
+      "name": "test_crypto_audit",
+      "pass": true,
+      "detail": "PHASE5_CRYPTO_AUDIT_TESTS_OK"
+    },
+    {
+      "name": "test_security_rls",
+      "pass": true,
+      "detail": "PHASE5_SECURITY_RLS_TESTS_OK"
+    },
+    {
+      "name": "audit_checkpoint_verifier_drill",
+      "pass": true,
+      "detail": "clean_rc=0 tamper_rc=1"
+    },
+    {
+      "name": "sbom_scan",
+      "pass": true,
+      "detail": "files=113 deps=0 crit_high=0"
+    },
+    {
+      "name": "internal_security_assessment",
+      "pass": true,
+      "detail": "passed=7 failed=0 crit_high_open=0"
+    },
+    {
+      "name": "m6_docs_and_non_claims",
+      "pass": true,
+      "detail": "8/8 docs valid"
+    }
+  ]
+}

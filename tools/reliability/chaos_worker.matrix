@@ -1,0 +1,363 @@
+// tools/reliability/chaos_worker.matrix
+// Real-process chaos worker for M5-T3.
+//   steps   <data_dir> <ack_file> <scenario> <pause_ms>
+//       Deterministic commit/WAL/checkpoint/compact step sequence. Before each
+//       step it prints "STEP <k> <name>" and sleeps pause_ms so the harness can
+//       kill -9 the process at every step boundary.
+//   storm   <data_dir> <ack_file> <scenario> <start_pk>
+//       Continuous STRICT puts (wal_storm | checkpoint_storm | compact_storm)
+//       for mid-operation kill -9 rounds. The ack file records pk,val only
+//       after put() returned ok.
+//   recover <data_dir> <ack_file>
+//       Reopen the engine, verify every acked row (exact value), verify the
+//       data directory and print one JSON line.
+//   sql_mem <work_mem_bytes>
+//       In-process SQL memory-pressure scenario: tiny work_mem makes UPDATE hit
+//       the 53200 out_of_memory budget error; the statement must roll back and
+//       succeed after work_mem is restored.
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn cw_put_step(e, afd, pk: int) -> int {
+    let val = pk * 37 + 13;
+    let r = e.put(pk, val, pk % 64, val + 1, platform.mono_ms());
+    if r.is_err() {
+        println("WORKER_PUT_ERR " + string(r.unwrap_err()));
+        return 1;
+    }
+    let line = string(pk) + "," + string(val) + "\n";
+    let lb = bytes(line);
+    let _wr = platform.file_write(afd, lb, 0, len(lb));
+    let _fl = platform.file_flush(afd);
+    println("ACKED " + string(pk));
+    return 0;
+}
+
+fn cw_step_begin(k: int, name: string, pause_ms: int) {
+    println("STEP " + string(k) + " " + name);
+    if pause_ms > 0 {
+        sleep_ms(pause_ms);
+    }
+}
+
+fn cw_steps(data_dir: string, ack_file: string, pause_ms: int) -> int {
+    let afd = platform.file_open(ack_file, "a").unwrap();
+    cw_step_begin(0, "open", pause_ms);
+    let e_res = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64);
+    if e_res.is_err() {
+        println("WORKER_ERR open " + string(e_res.unwrap_err()));
+        return 1;
+    }
+    let e = e_res.unwrap();
+    let rc = 0;
+
+    cw_step_begin(1, "put1", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 1); }
+    cw_step_begin(2, "put2", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 2); }
+    cw_step_begin(3, "put3", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 3); }
+
+    cw_step_begin(4, "checkpoint1", pause_ms);
+    if rc == 0 {
+        let c1 = e.checkpoint(false);
+        if c1.is_err() {
+            println("WORKER_CKPT_ERR " + string(c1.unwrap_err()));
+            rc = 1;
+        }
+    }
+    cw_step_begin(5, "put4", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 4); }
+    cw_step_begin(6, "put5", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 5); }
+
+    cw_step_begin(7, "checkpoint2_compress", pause_ms);
+    if rc == 0 {
+        let c2 = e.checkpoint(true);
+        if c2.is_err() {
+            println("WORKER_CKPT_ERR " + string(c2.unwrap_err()));
+            rc = 1;
+        }
+    }
+    cw_step_begin(8, "put6", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 6); }
+    cw_step_begin(9, "put7", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 7); }
+
+    cw_step_begin(10, "compact", pause_ms);
+    if rc == 0 {
+        let cm = e.compact(e.commit_seq(), 4194304, false);
+        if cm.is_err() {
+            println("WORKER_COMPACT_ERR " + string(cm.unwrap_err()));
+            rc = 1;
+        }
+    }
+    cw_step_begin(11, "put8", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 8); }
+
+    cw_step_begin(12, "checkpoint3", pause_ms);
+    if rc == 0 {
+        let c3 = e.checkpoint(false);
+        if c3.is_err() {
+            println("WORKER_CKPT_ERR " + string(c3.unwrap_err()));
+            rc = 1;
+        }
+    }
+    cw_step_begin(13, "put9", pause_ms);
+    if rc == 0 { rc = cw_put_step(e, afd, 9); }
+
+    cw_step_begin(14, "close", pause_ms);
+    let _ac = platform.file_close(afd);
+    let _ec = e.close();
+    println("STEPS_DONE");
+    return rc;
+}
+
+fn cw_storm(data_dir: string, ack_file: string, scenario: string, start_pk: int) -> int {
+    let e_res = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64);
+    if e_res.is_err() {
+        println("WORKER_ERR open " + string(e_res.unwrap_err()));
+        return 1;
+    }
+    let e = e_res.unwrap();
+    let afd = platform.file_open(ack_file, "a").unwrap();
+    let pk = start_pk;
+    let n = 0;
+    while n < 50000 {
+        let val = pk * 37 + 13;
+        let r = e.put(pk, val, pk % 64, val + 1, platform.mono_ms());
+        if r.is_err() {
+            println("WORKER_PUT_ERR " + string(r.unwrap_err()));
+            return 1;
+        }
+        let line = string(pk) + "," + string(val) + "\n";
+        let lb = bytes(line);
+        let _wr = platform.file_write(afd, lb, 0, len(lb));
+        let _fl = platform.file_flush(afd);
+        n = n + 1;
+        if scenario == "checkpoint_storm" and (n % 15) == 0 {
+            let ck = e.checkpoint(false);
+            if ck.is_err() {
+                println("WORKER_CKPT_ERR " + string(ck.unwrap_err()));
+                return 1;
+            }
+        } else if scenario == "compact_storm" {
+            if (n % 12) == 0 {
+                let ck = e.checkpoint(false);
+                if ck.is_err() {
+                    println("WORKER_CKPT_ERR " + string(ck.unwrap_err()));
+                    return 1;
+                }
+            }
+            if e.active_segment_count() >= 2 {
+                let cm = e.compact(e.commit_seq(), 4194304, (n % 40) == 0);
+                if cm.is_err() {
+                    println("WORKER_COMPACT_ERR " + string(cm.unwrap_err()));
+                    return 1;
+                }
+            }
+            if (n % 60) == 0 {
+                let ck2 = e.checkpoint(true);
+                if ck2.is_err() {
+                    println("WORKER_CKPT_ERR " + string(ck2.unwrap_err()));
+                    return 1;
+                }
+            }
+        }
+        if (n % 5) == 0 {
+            println("ACKED " + string(pk));
+        }
+        pk = pk + 1;
+    }
+    let _ac = platform.file_close(afd);
+    let _ec = e.close();
+    return 0;
+}
+
+fn cw_recover(data_dir: string, ack_file: string) -> int {
+    let t0 = platform.mono_ms();
+    let e_res = eng.storage_engine_open(data_dir, shard.MODE_STRICT, 2, 64);
+    if e_res.is_err() {
+        println(json_stringify(map("recover_ok", false, "error", "open_failed: " + string(e_res.unwrap_err()))));
+        return 1;
+    }
+    let e = e_res.unwrap();
+    let replay_ms = platform.mono_ms() - t0;
+    let verified = 0;
+    let lost = 0;
+    let corrupt = 0;
+    if platform.file_exists(ack_file) {
+        let sz = platform.file_size(ack_file).unwrap();
+        if sz > 0 {
+            let afd = platform.file_open(ack_file, "r").unwrap();
+            let raw = platform.file_read(afd, sz).unwrap().utf8();
+            let _ac = platform.file_close(afd);
+            let lines = raw.split("\n");
+            let i = 0;
+            while i < len(lines) {
+                let ln = string(lines[i]).trim();
+                if ln != "" {
+                    let parts = ln.split(",");
+                    if len(parts) == 2 {
+                        let pk = int(parts[0]);
+                        let want = int(parts[1]);
+                        let gr = e.get(pk, 0);
+                        if gr.is_ok() {
+                            let row = gr.unwrap();
+                            if row == null {
+                                lost = lost + 1;
+                            } else if int(row["int_v0"]) != want {
+                                corrupt = corrupt + 1;
+                            } else {
+                                verified = verified + 1;
+                            }
+                        } else {
+                            lost = lost + 1;
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    let cs = e.compute_table_checksum();
+    let trunc = e.truncated_tail();
+    let _ec = e.close();
+    let vr = verifier.verify_data_dir(data_dir);
+    let ok = lost == 0 and corrupt == 0 and vr["ok"];
+    println(json_stringify(map(
+        "recover_ok", ok,
+        "verified", verified,
+        "lost", lost,
+        "corrupt", corrupt,
+        "recovered_rows", cs["row_count"],
+        "verify_ok", vr["ok"],
+        "verify_errors", vr["errors"],
+        "replay_ms", replay_ms,
+        "truncated_tail", trunc
+    )));
+    let rc = 1;
+    if ok { rc = 0; }
+    return rc;
+}
+
+// ------------------------------------------------------------ SQL memory pressure
+
+fn cw_run_sql(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn cw_sql_mem(work_mem: int) -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+    let ddl = cw_run_sql("CREATE TABLE t (id INT8 PRIMARY KEY, v INT8) MODE CACHE", [], c, pl, sess);
+    let ins_errs = 0;
+    let i = 0;
+    while i < 100 {
+        let r = cw_run_sql("INSERT INTO t (id, v) VALUES (" + string(i) + ", 10)", [], c, pl, sess);
+        if r.is_err() { ins_errs = ins_errs + 1; }
+        i = i + 1;
+    }
+    let sum_before = -1;
+    let sb = cw_run_sql("SELECT SUM(v) FROM t", [], c, pl, sess);
+    if sb.is_ok() {
+        let rows = sb.unwrap()["rows"];
+        if len(rows) > 0 { sum_before = int(rows[0][0]); }
+    }
+    sess.set_var("work_mem", string(work_mem));
+    let oom_res = cw_run_sql("UPDATE t SET v = v + 1", [], c, pl, sess);
+    let oom_err = "";
+    let oom_code = "";
+    if oom_res.is_err() {
+        oom_err = string(oom_res.unwrap_err());
+        try {
+            let pe = sqlerr.parse_sql_err(oom_err);
+            oom_code = string(pe["code"]);
+        } catch (e) {
+            let _e = e;
+        }
+    }
+    // Statement atomicity: a failed UPDATE must not leave partial row changes.
+    let sum_after_oom = -1;
+    let s1 = cw_run_sql("SELECT SUM(v) FROM t", [], c, pl, sess);
+    if s1.is_ok() {
+        let rows1 = s1.unwrap()["rows"];
+        if len(rows1) > 0 { sum_after_oom = int(rows1[0][0]); }
+    }
+    sess.set_var("work_mem", "4194304");
+    let retry_res = cw_run_sql("UPDATE t SET v = v + 1", [], c, pl, sess);
+    let retry_ok = retry_res.is_ok();
+    let sum_after_retry = -1;
+    let s2 = cw_run_sql("SELECT SUM(v) FROM t", [], c, pl, sess);
+    if s2.is_ok() {
+        let rows2 = s2.unwrap()["rows"];
+        if len(rows2) > 0 { sum_after_retry = int(rows2[0][0]); }
+    }
+    let rolled_back = (sum_before == sum_after_oom) and (sum_before > 0);
+    let ok = ddl.is_ok() and ins_errs == 0 and oom_code == "53200" and rolled_back and retry_ok and (sum_after_retry == sum_before + 100);
+    println(json_stringify(map(
+        "scenario", "sql_mem",
+        "work_mem", work_mem,
+        "ok", ok,
+        "ddl_ok", ddl.is_ok(),
+        "insert_errs", ins_errs,
+        "oom_code", oom_code,
+        "oom_err", oom_err,
+        "sum_before", sum_before,
+        "sum_after_oom", sum_after_oom,
+        "rolled_back", rolled_back,
+        "retry_ok", retry_ok,
+        "sum_after_retry", sum_after_retry
+    )));
+    let rc = 1;
+    if ok { rc = 0; }
+    return rc;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 2 {
+        println("usage: chaos_worker <steps|storm|recover|sql_mem> ...");
+        return 2;
+    }
+    let mode = argv[0];
+    if mode == "steps" {
+        let pause_ms = 30;
+        if len(argv) >= 4 {
+            pause_ms = int(argv[3]);
+        }
+        return cw_steps(argv[1], argv[2], pause_ms);
+    }
+    if mode == "storm" {
+        let scen = "wal_storm";
+        if len(argv) >= 4 {
+            scen = argv[3];
+        }
+        let start_pk = 1;
+        if len(argv) >= 5 {
+            start_pk = int(argv[4]);
+        }
+        return cw_storm(argv[1], argv[2], scen, start_pk);
+    }
+    if mode == "recover" {
+        return cw_recover(argv[1], argv[2]);
+    }
+    if mode == "sql_mem" {
+        return cw_sql_mem(int(argv[1]));
+    }
+    println("unknown mode: " + mode);
+    return 2;
+}

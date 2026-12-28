@@ -1,0 +1,257 @@
+// tests/test_sql_parallel_spill.matrix
+// M4-T4 parallel execution, vectorized batches, hash join & aggregate spill:
+//   - hash join (INNER/LEFT/RIGHT/FULL, USING, multi-key, residual, non-equi fallback)
+//   - hash aggregate (GROUP BY, HAVING, aggregates over expressions, empty input)
+//   - vectorized columnar batch scan/filter/project fast path
+//   - intra-query parallel workers (scan, hash join probe, partial hash aggregate)
+//   - grace hash join spill + hash aggregate spill within work_mem
+//   - deterministic cancellation (57014) and spill file cleanup
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "exec/spill" as spill;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn rows_of(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r.unwrap()["rows"];
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- hash join
+    assert(run_q("CREATE TABLE l (id INT8 PRIMARY KEY, k INT8, v INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE r (id INT8 PRIMARY KEY, k INT8, w INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO l VALUES (1, 1, 10), (2, 2, 20), (3, 2, 30), (4, 4, 40), (5, null, 50)", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO r VALUES (1, 1, 100), (2, 2, 200), (3, 2, 300), (4, 5, 400), (5, null, 500)", [], c, pl, sess).is_ok());
+    let ij = rows_of("SELECT l.id, l.k, r.id, r.w FROM l JOIN r ON l.k = r.k ORDER BY l.id, r.id", c, pl, sess);
+    assert_eq(len(ij), 5);
+    assert_eq(json_stringify(ij), "[[1,1,1,100],[2,2,2,200],[2,2,3,300],[3,2,2,200],[3,2,3,300]]");
+    let lj = rows_of("SELECT l.id, r.id FROM l LEFT JOIN r ON l.k = r.k ORDER BY l.id, r.id", c, pl, sess);
+    assert_eq(len(lj), 7);
+    assert_eq(json_stringify(lj[5]), "[4,null]");
+    assert_eq(json_stringify(lj[6]), "[5,null]");
+    let rj = rows_of("SELECT l.id, r.id FROM l RIGHT JOIN r ON l.k = r.k ORDER BY r.id, l.id", c, pl, sess);
+    assert_eq(len(rj), 7);
+    assert_eq(json_stringify(rj[5]), "[null,4]");
+    assert_eq(json_stringify(rj[6]), "[null,5]");
+    let fj = rows_of("SELECT l.id, r.id FROM l FULL OUTER JOIN r ON l.k = r.k ORDER BY l.id NULLS LAST, r.id", c, pl, sess);
+    assert_eq(len(fj), 9);
+    assert_eq(json_stringify(fj[7]), "[null,4]");
+    let uj = rows_of("SELECT l.id, r.id FROM l JOIN r USING (k) ORDER BY l.id, r.id", c, pl, sess);
+    assert_eq(len(uj), 5);
+    // residual (non-equi) predicate after key match
+    let res1 = rows_of("SELECT l.id, r.id FROM l JOIN r ON l.k = r.k AND r.w > 200 ORDER BY l.id, r.id", c, pl, sess);
+    assert_eq(len(res1), 2);
+    assert_eq(json_stringify(res1), "[[2,3],[3,3]]");
+    // multi-key join
+    assert(run_q("CREATE TABLE mk1 (a INT8, b INT8, tag TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE mk2 (a INT8, b INT8, tag2 TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO mk1 VALUES (1, 1, 'x'), (1, 2, 'y'), (2, 1, 'z')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO mk2 VALUES (1, 1, 'p'), (1, 2, 'q'), (2, 2, 'r')", [], c, pl, sess).is_ok());
+    let mk = rows_of("SELECT mk1.tag, mk2.tag2 FROM mk1 JOIN mk2 ON mk1.a = mk2.a AND mk1.b = mk2.b ORDER BY mk1.tag", c, pl, sess);
+    assert_eq(len(mk), 2);
+    assert_eq(json_stringify(mk), "[[\"x\",\"p\"],[\"y\",\"q\"]]");
+    // non-equi joins fall back to nested loops
+    let ne = rows_of("SELECT l.id, r.id FROM l JOIN r ON l.v < r.w ORDER BY l.id, r.id LIMIT 3", c, pl, sess);
+    assert_eq(len(ne), 3);
+    assert_eq(json_stringify(ne[0]), "[1,1]");
+    let cj = rows_of("SELECT COUNT(*) FROM l CROSS JOIN r", c, pl, sess);
+    assert_eq(cj[0][0], 25);
+    // 3-table join + subquery source
+    let tj = rows_of("SELECT l.id, r.id, mk1.tag FROM l JOIN r ON l.k = r.k JOIN mk1 ON mk1.a = l.k ORDER BY l.id, r.id, mk1.tag", c, pl, sess);
+    assert_eq(len(tj), 6);
+    let sj = rows_of("SELECT l.id, x.w FROM l JOIN (SELECT k, w FROM r WHERE w > 150) x ON l.k = x.k ORDER BY l.id, x.w", c, pl, sess);
+    assert_eq(len(sj), 4);
+
+    // ---------------------------------------------------------------- hash aggregate
+    let ag1 = rows_of("SELECT k, COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM l GROUP BY k ORDER BY k NULLS LAST", c, pl, sess);
+    assert_eq(len(ag1), 4);
+    assert_eq(json_stringify(ag1), "[[1,1,10,10.0,10,10],[2,2,50,25.0,20,30],[4,1,40,40.0,40,40],[null,1,50,50.0,50,50]]");
+    let ag2 = rows_of("SELECT k, SUM(v) AS s FROM l GROUP BY k HAVING SUM(v) > 20 ORDER BY s", c, pl, sess);
+    assert_eq(json_stringify(ag2), "[[4,40],[2,50],[null,50]]");
+    let ag3 = rows_of("SELECT k, SUM(v) + 1, COUNT(*) * 2, CASE WHEN SUM(v) > 45 THEN 'hi' ELSE 'lo' END FROM l GROUP BY k ORDER BY k NULLS LAST", c, pl, sess);
+    assert_eq(json_stringify(ag3), "[[1,11,2,\"lo\"],[2,51,4,\"hi\"],[4,41,2,\"lo\"],[null,51,2,\"hi\"]]");
+    // COUNT(col) skips NULLs
+    assert(run_q("CREATE TABLE nagg (g TEXT, x INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO nagg VALUES ('a', 1), ('a', null), ('b', null)", [], c, pl, sess).is_ok());
+    let ag4 = rows_of("SELECT g, COUNT(*), COUNT(x), SUM(x), AVG(x), MIN(x), MAX(x) FROM nagg GROUP BY g ORDER BY g", c, pl, sess);
+    assert_eq(json_stringify(ag4), "[[\"a\",2,1,1,1.0,1,1],[\"b\",1,0,null,null,null,null]]");
+    // GROUP BY expression
+    let ag5 = rows_of("SELECT v % 3 AS m, COUNT(*) FROM l GROUP BY v % 3 ORDER BY m", c, pl, sess);
+    assert_eq(len(ag5), 3);
+    // whole-table aggregate + empty input
+    let ag6 = rows_of("SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM l", c, pl, sess);
+    assert_eq(json_stringify(ag6), "[[5,150,30.0,10,50]]");
+    let ag7 = rows_of("SELECT COUNT(*), SUM(v), AVG(v), MIN(v), MAX(v) FROM l WHERE v > 9999", c, pl, sess);
+    assert_eq(json_stringify(ag7), "[[0,null,null,null,null]]");
+    let ag8 = rows_of("SELECT k, COUNT(*) FROM l WHERE v > 9999 GROUP BY k", c, pl, sess);
+    assert_eq(len(ag8), 0);
+    // DISTINCT aggregates are rejected deterministically (never silently wrong)
+    assert_sqlstate(run_q("SELECT COUNT(DISTINCT k) FROM l", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("SELECT k, COUNT(DISTINCT v) FROM l GROUP BY k", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    // ROLLUP path unchanged
+    let rl = rows_of("SELECT k, COUNT(*) FROM l GROUP BY ROLLUP(k) ORDER BY k NULLS LAST", c, pl, sess);
+    assert_eq(len(rl), 5);
+    assert_eq(json_stringify(rl[4]), "[null,5]");
+
+    // ---------------------------------------------------------------- vectorized batch + parallel
+    assert(run_q("CREATE TABLE big (id INT8 PRIMARY KEY, grp INT8, v INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE PROCEDURE seedbig(n INT) LANGUAGE spid3r AS $$ let i = 1; while i <= n { insert into big (id, grp, v) values (i, i % 7, i); set i = i + 1; } $$", [], c, pl, sess).is_ok());
+    assert(run_q("CALL seedbig(600)", [], c, pl, sess).is_ok());
+    // batched fast path with parallel workers
+    let bm = run_q("SELECT id, v FROM big WHERE grp = 3 AND v > 100 ORDER BY id LIMIT 5", [], c, pl, sess).unwrap();
+    assert(bm["batched"] == true);
+    assert(int(bm["workers_used"]) > 0);
+    assert_eq(json_stringify(bm["rows"]), "[[101,101],[108,108],[115,115],[122,122],[129,129]]");
+    // OFFSET
+    let bo = run_q("SELECT id FROM big WHERE grp = 3 AND v > 100 ORDER BY id LIMIT 3 OFFSET 2", [], c, pl, sess).unwrap();
+    assert_eq(json_stringify(bo["rows"]), "[[115],[122],[129]]");
+    // reversed operand comparison
+    let br = run_q("SELECT id FROM big WHERE 596 < v AND grp = 3 ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(json_stringify(br["rows"]), "[[598]]");
+    // force the general path with an expression projection and compare
+    let gen = run_q("SELECT id + 0, v FROM big WHERE grp = 3 AND v > 100 ORDER BY id LIMIT 5", [], c, pl, sess).unwrap();
+    assert(not gen.has("batched"));
+    assert_eq(json_stringify(gen["rows"]), json_stringify(bm["rows"]));
+    // OR predicate falls back to general path but stays correct
+    let orq = run_q("SELECT id FROM big WHERE grp = 3 OR id = 1 ORDER BY id LIMIT 3", [], c, pl, sess).unwrap();
+    assert_eq(json_stringify(orq["rows"]), "[[1],[3],[10]]");
+    // parallel aggregate
+    let pa = run_q("SELECT grp, COUNT(*), SUM(v) FROM big GROUP BY grp ORDER BY grp", [], c, pl, sess).unwrap();
+    assert(int(pa["workers_used"]) > 0);
+    assert_eq(len(pa["rows"]), 7);
+    assert_eq(pa["spilled"], false);
+    let pa_par = run_q("SELECT grp, COUNT(*), SUM(v) FROM big GROUP BY grp", [], c, pl, sess).unwrap();
+    assert(int(pa_par["workers_used"]) > 0);
+    assert_eq(len(pa_par["rows"]), 7);
+    // parallel join probe (self equi-join on id)
+    let pj = run_q("SELECT COUNT(*) FROM big a JOIN big b ON a.id = b.id", [], c, pl, sess).unwrap();
+    assert_eq(pj["rows"][0][0], 600);
+    assert(int(pj["workers_used"]) > 0);
+    // disable parallelism -> identical results, zero workers
+    assert(run_q("SET max_parallel_workers_per_gather = 0", [], c, pl, sess).is_ok());
+    let bm0 = run_q("SELECT id, v FROM big WHERE grp = 3 AND v > 100 ORDER BY id LIMIT 5", [], c, pl, sess).unwrap();
+    assert_eq(int(bm0["workers_used"]), 0);
+    assert_eq(json_stringify(bm0["rows"]), json_stringify(bm["rows"]));
+    let pa0 = run_q("SELECT grp, COUNT(*), SUM(v) FROM big GROUP BY grp ORDER BY grp", [], c, pl, sess).unwrap();
+    assert_eq(int(pa0["workers_used"]), 0);
+    assert_eq(json_stringify(pa0["rows"]), json_stringify(pa["rows"]));
+    let pa0_no = run_q("SELECT grp, COUNT(*), SUM(v) FROM big GROUP BY grp", [], c, pl, sess).unwrap();
+    assert_eq(int(pa0_no["workers_used"]), 0);
+    assert_eq(json_stringify(pa0_no["rows"]), json_stringify(pa_par["rows"]));
+    let pj0 = run_q("SELECT COUNT(*) FROM big a JOIN big b ON a.id = b.id", [], c, pl, sess).unwrap();
+    assert_eq(int(pj0["workers_used"]), 0);
+    assert_eq(json_stringify(pj0["rows"]), json_stringify(pj["rows"]));
+    // deterministic output order without ORDER BY: parallel vs serial identical
+    let det1 = rows_of("SELECT grp, COUNT(*), MIN(v) FROM big GROUP BY grp", c, pl, sess);
+    let det2 = rows_of("SELECT a.id, b.id FROM big a JOIN big b ON a.grp = b.grp AND a.id = b.id", c, pl, sess);
+    assert(run_q("SET max_parallel_workers_per_gather = 2", [], c, pl, sess).is_ok());
+    let det1p = rows_of("SELECT grp, COUNT(*), MIN(v) FROM big GROUP BY grp", c, pl, sess);
+    let det2p = rows_of("SELECT a.id, b.id FROM big a JOIN big b ON a.grp = b.grp AND a.id = b.id", c, pl, sess);
+    assert_eq(json_stringify(det1), json_stringify(det1p));
+    assert_eq(json_stringify(det2), json_stringify(det2p));
+    assert_eq(len(det1p), 7);
+
+    // ---------------------------------------------------------------- spill within work_mem
+    assert(run_q("CREATE TABLE j1 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE j2 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE PROCEDURE sj() LANGUAGE spid3r AS $$ let i = 1; while i <= 300 { insert into j1 (id, k) values (i, i % 20); insert into j2 (id, k) values (i, i % 20); set i = i + 1; } $$", [], c, pl, sess).is_ok());
+    assert(run_q("CALL sj()", [], c, pl, sess).is_ok());
+    // skewed LEFT/RIGHT spill source: j3 has keys 0..9 only
+    assert(run_q("CREATE TABLE j3 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE PROCEDURE sj3() LANGUAGE spid3r AS $$ let i = 1; while i <= 150 { insert into j3 (id, k) values (i, i % 10); set i = i + 1; } $$", [], c, pl, sess).is_ok());
+    assert(run_q("CALL sj3()", [], c, pl, sess).is_ok());
+    let jc_mem = run_q("SELECT COUNT(*) FROM j1 JOIN j2 ON j1.k = j2.k", [], c, pl, sess).unwrap();
+    assert_eq(jc_mem["rows"][0][0], 4500);
+    assert_eq(jc_mem["spilled"], false);
+    let ag_mem = run_q("SELECT k, COUNT(*), SUM(id) FROM j1 GROUP BY k ORDER BY k", [], c, pl, sess).unwrap();
+    assert_eq(ag_mem["spilled"], false);
+    assert_eq(len(ag_mem["rows"]), 20);
+    assert_eq(json_stringify(ag_mem["rows"][0]), "[0,15,2400]");
+    assert_eq(json_stringify(ag_mem["rows"][19]), "[19,15,2385]");
+    // tiny work_mem forces spilling on both operators
+    assert(run_q("SET work_mem = 2048", [], c, pl, sess).is_ok());
+    let jc_sp = run_q("SELECT COUNT(*) FROM j1 JOIN j2 ON j1.k = j2.k", [], c, pl, sess).unwrap();
+    assert_eq(jc_sp["rows"][0][0], 4500);
+    assert_eq(jc_sp["spilled"], true);
+    let jfull = run_q("SELECT COUNT(*) FROM j1 FULL OUTER JOIN j2 ON j1.k = j2.k", [], c, pl, sess).unwrap();
+    assert_eq(jfull["rows"][0][0], 4500);
+    assert_eq(jfull["spilled"], true);
+    let jleft = run_q("SELECT COUNT(*) FROM j3 LEFT JOIN j2 ON j3.k = j2.k", [], c, pl, sess).unwrap();
+    assert_eq(jleft["rows"][0][0], 2250);
+    assert_eq(jleft["spilled"], true);
+    let jright = run_q("SELECT COUNT(*) FROM j3 RIGHT JOIN j2 ON j3.k = j2.k", [], c, pl, sess).unwrap();
+    assert_eq(jright["rows"][0][0], 2400);
+    assert_eq(jright["spilled"], true);
+    let ag_sp = run_q("SELECT k, COUNT(*), SUM(id) FROM j1 GROUP BY k ORDER BY k", [], c, pl, sess).unwrap();
+    assert_eq(ag_sp["spilled"], true);
+    assert_eq(json_stringify(ag_sp["rows"]), json_stringify(ag_mem["rows"]));
+    // empty GROUP BY with spill threshold does not create groups
+    let ag_sp0 = run_q("SELECT k, COUNT(*) FROM j1 WHERE k > 999 GROUP BY k", [], c, pl, sess).unwrap();
+    assert_eq(len(ag_sp0["rows"]), 0);
+    // spill files are removed after the query
+    let ctx = spill.spill_ctx_new("m4t4_unit");
+    let prt = spill.spill_open_part(ctx);
+    assert(prt.is_err() == false);
+    let part = prt.unwrap();
+    assert(spill.spill_write_line(ctx, part, json_stringify([1, "a"])).is_ok());
+    assert(spill.spill_close_part(ctx, part).is_ok());
+    assert(platform.file_exists(part["path"]));
+    let rr = spill.spill_read_rows(ctx, part["path"]);
+    assert_eq(json_stringify(rr.unwrap()), "[[1,\"a\"]]");
+    assert(spill.spill_cleanup(ctx).is_ok());
+    assert(platform.file_exists(part["path"]) == false);
+    // restore default work_mem
+    assert(run_q("SET work_mem = 4194304", [], c, pl, sess).is_ok());
+
+    // ---------------------------------------------------------------- deterministic cancellation
+    sess.cancel_flag().store(1);
+    assert_sqlstate(run_q("SELECT id FROM big WHERE grp = 3", [], c, pl, sess), sqlerr.ERR_CANCELED);
+    assert_sqlstate(run_q("SELECT grp, COUNT(*) FROM big GROUP BY grp", [], c, pl, sess), sqlerr.ERR_CANCELED);
+    assert_sqlstate(run_q("SELECT COUNT(*) FROM big a JOIN big b ON a.id = b.id", [], c, pl, sess), sqlerr.ERR_CANCELED);
+    assert(run_q("SET work_mem = 2048", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("SELECT COUNT(*) FROM j1 JOIN j2 ON j1.k = j2.k", [], c, pl, sess), sqlerr.ERR_CANCELED);
+    assert_sqlstate(run_q("SELECT k, COUNT(*) FROM j1 GROUP BY k", [], c, pl, sess), sqlerr.ERR_CANCELED);
+    sess.cancel_flag().store(0);
+    assert(run_q("SET work_mem = 4194304", [], c, pl, sess).is_ok());
+    assert(run_q("SELECT COUNT(*) FROM j1 JOIN j2 ON j1.k = j2.k", [], c, pl, sess).is_ok());
+
+    // ---------------------------------------------------------------- cached AST re-execution
+    let prj = parser.parse_sql("SELECT l.id, r.id FROM l JOIN r ON l.k = r.k ORDER BY l.id, r.id").unwrap();
+    let b1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x1 = exec_mod.execute_stmt(prj, [], c, pl, sess, b1).unwrap();
+    let b2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x2 = exec_mod.execute_stmt(prj, [], c, pl, sess, b2).unwrap();
+    assert_eq(json_stringify(x1["rows"]), json_stringify(x2["rows"]));
+    let pra = parser.parse_sql("SELECT k, SUM(v) + 1 FROM l GROUP BY k ORDER BY k NULLS LAST").unwrap();
+    let b3 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let y1 = exec_mod.execute_stmt(pra, [], c, pl, sess, b3).unwrap();
+    let b4 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let y2 = exec_mod.execute_stmt(pra, [], c, pl, sess, b4).unwrap();
+    assert_eq(json_stringify(y1["rows"]), json_stringify(y2["rows"]));
+
+    println("SQL_M4_T4_TESTS_OK");
+    return 0;
+}

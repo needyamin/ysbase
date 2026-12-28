@@ -1,0 +1,21 @@
+$ C:\Users\needyamin\AppData\Local\Python\pythoncore-3.15-64\python.exe benchmarks/bench_harness_v2.py --suite all --runs 1 --allow-gate-fail --out C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\harness_smoke --report C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\harness_smoke\HARNESS_V2_SMOKE.md
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=1.91
+
+--- stdout ---
+[pin] SetProcessAffinityMask cpu=0 applied=True (pinned to logical CPU 0 (P-core on hybrid CPUs))
+[phase7] 7/7 rows passed -> gate PASS (artifact docs/benchmarks/ci/2026-12-28-m8-final/harness_smoke/phase7-embedded-20261228T170920Z.json)
+  pk_get                 CACHE      median= 1,218,127.7  delta=+1.5%  PASS
+  incr                   CACHE      median= 1,607,293.3  delta=-1.3%  PASS
+  upsert                 TURBO      median=   151,175.0  delta=+14.4%  PASS
+  upsert                 STRICT_B1  median=       810.0  delta=+5.3%  PASS
+  upsert                 STRICT_B64 median=    42,438.1  delta=+3.8%  PASS
+  pk_get_cold            STRICT     median=    26,578.8  delta=+6.5%  PASS
+  partition_pruned_scan  STRICT     median=     1,899.6  delta=-1.0%  PASS
+[co] artifact docs/benchmarks/ci/2026-12-28-m8-final/harness_smoke/co-latency-20261228T170921Z.json
+  pk_get     target=250,000/s achieved=249,929.7/s raw_p99=0.8us co_p99=1107.967us late=13.69%
+  incr       target=400,000/s achieved=400,029.6/s raw_p99=0.4us co_p99=67.071us late=6.675%
+[OK] report: C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\harness_smoke\HARNESS_V2_SMOKE.md
+
+--- stderr ---
+

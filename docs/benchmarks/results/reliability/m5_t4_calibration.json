@@ -1,0 +1,95 @@
+{
+  "schema": "ysbase.m5_t4_calibration/1",
+  "generated_at_utc": "2026-12-28T11:20:44Z",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "python": "3.13.14",
+    "logical_cpus": 20
+  },
+  "workload": "m5_soak_oltp_v1",
+  "definition": "Reference peak P = measured closed-loop peak service rate of the declared soak mix (80% durable STRICT StorageEngine put, 19% verified get, 1% SQL FORCE-RLS SELECT, time-based checkpoint + compact) on this host. The soak ladder runs at 2 x P offered load: slots are scheduled at 1/(2P); slots the single in-flight worker cannot start on schedule are shed and counted (never queued), latency is measured from the scheduled slot (coordinated-omission corrected).",
+  "params": {
+    "duration_s": 30,
+    "keyspace": 4096,
+    "ckpt_ms": 10000,
+    "compact_bytes": 8388608
+  },
+  "measurement": {
+    "kind": "m5_t4_calibration_run",
+    "duration_ms": 30095,
+    "ops": 27280,
+    "ops_per_s": 906.4594369254073,
+    "p50_us": 1344,
+    "p99_us": 1968,
+    "p999_us": 3744,
+    "max_us": 10413,
+    "errors": 0,
+    "puts": 21840,
+    "gets": 5168,
+    "sql_checks": 272,
+    "ckpts": [
+      {
+        "t_ms": 10022,
+        "ok": true,
+        "disk_bytes": 1200694,
+        "flushed_rows": 7742,
+        "new_segs": 1,
+        "compacted_segs": 0,
+        "gc_max_stw_us": 0,
+        "gc_minor": 0,
+        "gc_full": 0
+      },
+      {
+        "t_ms": 20114,
+        "ok": true,
+        "disk_bytes": 944436,
+        "flushed_rows": 7061,
+        "new_segs": 1,
+        "compacted_segs": 2,
+        "gc_max_stw_us": 0,
+        "gc_minor": 0,
+        "gc_full": 0
+      },
+      {
+        "t_ms": 30091,
+        "ok": true,
+        "disk_bytes": 958552,
+        "flushed_rows": 7036,
+        "new_segs": 1,
+        "compacted_segs": 2,
+        "gc_max_stw_us": 0,
+        "gc_minor": 0,
+        "gc_full": 0
+      }
+    ],
+    "ckpts_done": 3,
+    "compacts_done": 2,
+    "verify": {
+      "reopen_ok": true,
+      "final_ckpt_ok": true,
+      "verify_ok": true,
+      "verify_errors": 0,
+      "pages_checked": 14,
+      "rows_checked": 4097,
+      "expected_rows": 4096,
+      "matched_rows": 4096,
+      "lost_strict": 0
+    },
+    "gc": {
+      "minor_collections": 0,
+      "full_collections": 0,
+      "max_stw_us": 0,
+      "last_stw_us": 0,
+      "max_minor_us": 0,
+      "max_full_us": 0,
+      "live_cells": 134,
+      "tenured_cells": 0
+    }
+  },
+  "reference_peak_ops_s": 906.4594369254073,
+  "offered_multiplier": 2.0,
+  "offered_ops_s": 1812.9188738508146,
+  "wall_s": 30.23
+}

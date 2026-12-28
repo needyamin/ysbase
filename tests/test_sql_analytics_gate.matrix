@@ -1,0 +1,141 @@
+// tests/test_sql_analytics_gate.matrix
+// M4-G2 gate regression tests for the fixes found by the PostgreSQL 16
+// differential corpus:
+//   - statement-level atomicity (autocommit + explicit transaction):
+//     failing multi-row INSERT/UPDATE and CALL with RAISE EXCEPTION roll back
+//     every row change and buffered CDC record made by the statement
+//   - trigger firing order: same-event triggers fire in alphabetical order
+//     by trigger name (PostgreSQL 16 semantics), not creation order
+//   - WITH RECURSIVE with several non-recursive arms (UNION ALL / UNION)
+//   - recursive CTE as the left side of a JOIN (shared cols array must not be
+//     mutated by join column appends across iterations)
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- statement atomicity: INSERT
+    assert(run_q("CREATE TABLE g2_acc (id INT8 PRIMARY KEY, bal INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION g2_chk() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { raise exception 'neg'; } return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER g2_chk_t BEFORE INSERT ON g2_acc FOR EACH ROW EXECUTE FUNCTION g2_chk()", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO g2_acc VALUES (1, 10), (2, -5), (3, 30)", [], c, pl, sess), "P0001");
+    let cnt0 = run_q("SELECT COUNT(*) FROM g2_acc", [], c, pl, sess).unwrap();
+    assert_eq(cnt0["rows"][0][0], 0);
+    assert(run_q("INSERT INTO g2_acc VALUES (1, 10), (3, 30)", [], c, pl, sess).is_ok());
+    let cnt1 = run_q("SELECT COUNT(*) FROM g2_acc", [], c, pl, sess).unwrap();
+    assert_eq(cnt1["rows"][0][0], 2);
+
+    // ---------------------------------------------------------------- statement atomicity: UPDATE
+    assert(run_q("CREATE FUNCTION g2_uchk() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { raise exception 'neg'; } return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER g2_uchk_t BEFORE UPDATE ON g2_acc FOR EACH ROW EXECUTE FUNCTION g2_uchk()", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("UPDATE g2_acc SET bal = bal - 20 WHERE id >= 1", [], c, pl, sess), "P0001");
+    let after_upd = run_q("SELECT id, bal FROM g2_acc ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(after_upd["rows"][0][1], 10);
+    assert_eq(after_upd["rows"][1][1], 30);
+
+    // ---------------------------------------------------------------- statement atomicity: CALL
+    assert(run_q("CREATE PROCEDURE g2_partial(k INT) LANGUAGE spid3r AS $$ insert into g2_acc (id, bal) values (k, 1); raise exception 'boom'; $$", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CALL g2_partial(900)", [], c, pl, sess), "P0001");
+    let cnt_p = run_q("SELECT COUNT(*) FROM g2_acc WHERE id = 900", [], c, pl, sess).unwrap();
+    assert_eq(cnt_p["rows"][0][0], 0);
+    // a succeeding CALL still commits its DML in autocommit mode
+    assert(run_q("CREATE PROCEDURE g2_ok(k INT) LANGUAGE spid3r AS $$ insert into g2_acc (id, bal) values (k, 2); $$", [], c, pl, sess).is_ok());
+    assert(run_q("CALL g2_ok(901)", [], c, pl, sess).is_ok());
+    let cnt_ok = run_q("SELECT COUNT(*) FROM g2_acc WHERE id = 901", [], c, pl, sess).unwrap();
+    assert_eq(cnt_ok["rows"][0][0], 1);
+
+    // ---------------------------------------------------------------- explicit transaction: statement rollback, tx kept
+    assert(run_q("BEGIN", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO g2_acc VALUES (50, 5)", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO g2_acc VALUES (51, 6), (52, -1)", [], c, pl, sess), "P0001");
+    // earlier tx row survives, failed statement's first row rolled back
+    let tx_cnt = run_q("SELECT COUNT(*) FROM g2_acc WHERE id IN (50, 51, 52)", [], c, pl, sess).unwrap();
+    assert_eq(tx_cnt["rows"][0][0], 1);
+    assert(run_q("COMMIT", [], c, pl, sess).is_ok());
+    let tx_after = run_q("SELECT COUNT(*) FROM g2_acc WHERE id = 50", [], c, pl, sess).unwrap();
+    assert_eq(tx_after["rows"][0][0], 1);
+
+    // ---------------------------------------------------------------- CDC: failed statement emits no change records
+    assert(run_q("CREATE PUBLICATION g2_pub FOR TABLE g2_acc", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO g2_acc VALUES (60, 7), (61, -1)", [], c, pl, sess), "P0001");
+    let cdc_fail = run_q("SELECT COUNT(*) FROM ys_cdc_changes('g2_pub')", [], c, pl, sess).unwrap();
+    assert_eq(cdc_fail["rows"][0][0], 0);
+    assert(run_q("INSERT INTO g2_acc VALUES (62, 8)", [], c, pl, sess).is_ok());
+    let cdc_ok = run_q("SELECT COUNT(*) FROM ys_cdc_changes('g2_pub')", [], c, pl, sess).unwrap();
+    assert_eq(cdc_ok["rows"][0][0], 1);
+
+    // ---------------------------------------------------------------- trigger firing order: alphabetical by name
+    assert(run_q("CREATE TABLE g2_ord (id INT8 PRIMARY KEY, tag TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    // created OUT of alphabetical order: z_tag first, then a_tag
+    assert(run_q("CREATE FUNCTION g2_z() RETURNS INT LANGUAGE spid3r AS $$ set new.tag = new.tag || 'Z'; return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER z_tag BEFORE INSERT ON g2_ord FOR EACH ROW EXECUTE FUNCTION g2_z()", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION g2_a() RETURNS INT LANGUAGE spid3r AS $$ set new.tag = new.tag || 'A'; return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER a_tag BEFORE INSERT ON g2_ord FOR EACH ROW EXECUTE FUNCTION g2_a()", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO g2_ord VALUES (1, 'x')", [], c, pl, sess).is_ok());
+    let ord = run_q("SELECT tag FROM g2_ord WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(ord["rows"][0][0], "xAZ");
+
+    // ---------------------------------------------------------------- WITH RECURSIVE: several non-recursive arms
+    let ma = run_q("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 5 UNION ALL SELECT n + 1 FROM t WHERE n < 8) SELECT n FROM t ORDER BY n", [], c, pl, sess).unwrap();
+    assert_eq(len(ma["rows"]), 12);
+    assert_eq(ma["rows"][0][0], 1);
+    assert_eq(ma["rows"][4][0], 5);
+    assert_eq(ma["rows"][5][0], 5);
+    assert_eq(ma["rows"][11][0], 8);
+    let mad = run_q("WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT 5 UNION SELECT n + 1 FROM t WHERE n < 8) SELECT n FROM t ORDER BY n", [], c, pl, sess).unwrap();
+    assert_eq(len(mad["rows"]), 8);
+    assert_eq(mad["rows"][7][0], 8);
+    // union without any recursive reference is still a plain CTE
+    let plain_u = run_q("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2) SELECT n FROM t ORDER BY n", [], c, pl, sess).unwrap();
+    assert_eq(len(plain_u["rows"]), 2);
+    assert_eq(plain_u["rows"][1][0], 2);
+
+    // ---------------------------------------------------------------- WITH RECURSIVE on the left side of a JOIN
+    assert(run_q("CREATE TABLE g2_org (id INT8 PRIMARY KEY, mgr INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO g2_org VALUES (1, NULL), (2, 1), (3, 1), (4, 2)", [], c, pl, sess).is_ok());
+    let q_left = "WITH RECURSIVE tree(id, lvl) AS (SELECT id, 0 FROM g2_org WHERE id = 1 UNION ALL SELECT o.id, t.lvl + 1 FROM tree t JOIN g2_org o ON o.mgr = t.id WHERE t.lvl < 2) SELECT id, lvl FROM tree ORDER BY lvl, id";
+    let jl1 = run_q(q_left, [], c, pl, sess).unwrap();
+    assert_eq(len(jl1["rows"]), 4);
+    assert_eq(jl1["rows"][0][0], 1);
+    assert_eq(jl1["rows"][0][1], 0);
+    assert_eq(jl1["rows"][1][0], 2);
+    assert_eq(jl1["rows"][1][1], 1);
+    assert_eq(jl1["rows"][2][0], 3);
+    assert_eq(jl1["rows"][2][1], 1);
+    assert_eq(jl1["rows"][3][0], 4);
+    assert_eq(jl1["rows"][3][1], 2);
+    // re-execute the same parsed AST: shared CTE cols must not have been mutated
+    let pr_ast = parser.parse_sql(q_left).unwrap();
+    let bj1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let rj1 = exec_mod.execute_stmt(pr_ast, [], c, pl, sess, bj1).unwrap();
+    let bj2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let rj2 = exec_mod.execute_stmt(pr_ast, [], c, pl, sess, bj2).unwrap();
+    assert_eq(len(rj1["rows"]), 4);
+    assert_eq(len(rj2["rows"]), 4);
+    assert_eq(rj2["rows"][3][0], 4);
+    assert_eq(rj2["rows"][3][1], 2);
+
+    println("SQL_M4_G2_TESTS_OK");
+    return 0;
+}

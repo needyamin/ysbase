@@ -1,0 +1,1080 @@
+// src/resp/server.matrix
+// RESP3 server for YSBASE's Redis-class in-memory service (M3-T1).
+//   - TCP listener (+ optional implicit-TLS listener via platform.tls_listen)
+//   - Buffered per-connection pipelined I/O (RespConn 64 KiB read/write buffers)
+//   - Connection limits through the shared AdmissionController
+//   - AUTH + ACL users, pub/sub fanout with per-connection write mutex,
+//     active TTL expiry, AOF persistence (CACHE/TURBO/STRICT), graceful shutdown
+//   - Serialises command execution on the keyspace mutex; AOF records are
+//     appended under that mutex so log order always equals mutation order and
+//     fdatasync happens after unlocking (group commit coalesces concurrent writers).
+
+import "platform/mod" as platform;
+import "ops/admission" as adm_mod;
+import "resp/protocol" as rp;
+import "resp/store" as store;
+import "resp/client" as client_mod;
+import "resp/acl" as acl_mod;
+import "resp/commands" as cmds;
+import "resp/aof" as aof_mod;
+import "sql/error" as sqlerr;
+
+// M2-T1: maximum pipelined commands processed in one multiplexer turn before
+// the connection yields back to the worker (bounded turn quantum).
+public let RESP_TURN_QUANTUM = 32;
+
+public class RespServer {
+    private let _store;
+    private let _mu;
+    private let _acl;
+    private let _cmd_table;
+    private let _aof;
+    private let _aof_mode: string;
+    private let _config;
+    private let _running;
+    private let _listener: int;
+    private let _tls_listener: int;
+    private let _addr: string;
+    private let _tls_addr: string;
+    private let _admission;
+    private let _adm_shared: bool;
+    private let _max_conns: int;
+    private let _resp_conns;
+    private let _mux;
+    private let _clients;
+    private let _clients_mu;
+    private let _next_id;
+    private let _channels;      // map channel_hex -> map(client_id -> true)
+    private let _patterns;      // map pattern_str -> map(client_id -> true)
+    private let _pubsub_mu;
+    private let _started_ms: int;
+    private let _total_commands;
+    private let _total_connections;
+    private let _shutdown_flag;
+
+    fn new() {
+        self._store = store.resp_store_new();
+        self._mu = mutex(0);
+        self._acl = acl_mod.resp_acl_new("", "", "");
+        self._cmd_table = cmds.resp_cmd_table();
+        self._aof = null;
+        self._aof_mode = "cache";
+        self._max_conns = 512;
+        self._config = map(
+            "maxmemory", "0",
+            "maxmemory-policy", "noeviction",
+            "appendonly", "no",
+            "appendfsync", "no",
+            "save", "",
+            "timeout", "0",
+            "databases", "1",
+            "proto-max-bulk-len", string(rp.RESP_MAX_BULK),
+            "maxclients", "512",
+            "tcp-keepalive", "300",
+            "hz", "10",
+            "ysbase-persist-mode", "cache"
+        );
+        self._running = atomic_int(0);
+        self._listener = -1;
+        self._tls_listener = -1;
+        self._addr = "";
+        self._tls_addr = "";
+        self._admission = adm_mod.admission_controller_new(512, 256, 0, 0);
+        self._adm_shared = false;
+        self._resp_conns = atomic_int(0);
+        self._mux = null;
+        self._clients = map();
+        self._clients_mu = mutex(0);
+        self._next_id = atomic_int(1);
+        self._channels = map();
+        self._patterns = map();
+        self._pubsub_mu = mutex(0);
+        self._started_ms = 0;
+        self._total_commands = atomic_int(0);
+        self._total_connections = atomic_int(0);
+        self._shutdown_flag = atomic_int(0);
+    }
+
+    public fn store(self) { return self._store; }
+    public fn acl(self) { return self._acl; }
+    public fn cmd_table(self) { return self._cmd_table; }
+    public fn addr(self) -> string { return self._addr; }
+    public fn tls_addr(self) -> string { return self._tls_addr; }
+    public fn aof(self) { return self._aof; }
+    public fn persist_mode(self) -> string { return self._aof_mode; }
+
+    public fn set_auth(self, requirepass: string, ro_user: string, ro_pass: string) {
+        self._acl = acl_mod.resp_acl_new(requirepass, ro_user, ro_pass);
+    }
+
+    public fn set_max_conns(self, n: int) {
+        self._max_conns = n;
+        if not self._adm_shared {
+            self._admission = adm_mod.admission_controller_new(n, 256, 0, 0);
+        }
+        self._config.set("maxclients", string(n));
+    }
+
+    // M2-T1/M3-T1: share the process-wide admission controller and connection
+    // multiplexer with the pgwire server so both protocols share connection caps,
+    // per-tenant query admission and the same N worker event loops.
+    public fn set_admission(self, adm) {
+        self._admission = adm;
+        self._adm_shared = true;
+    }
+    public fn admission(self) { return self._admission; }
+    public fn set_mux(self, m) { self._mux = m; }
+    public fn mux(self) { return self._mux; }
+
+    // Opens the AOF (unless mode == "cache"), replays effects into the store,
+    // and configures durability semantics for subsequent writes.
+    public fn attach_aof(self, aof_path: string, mode: string) {
+        let m = mode.lower();
+        if m == "cache" or m == "none" or m == "" {
+            self._aof_mode = "cache";
+            self._config.set("appendonly", "no");
+            self._config.set("appendfsync", "no");
+            self._config.set("ysbase-persist-mode", "cache");
+            return ok(0);
+        }
+        let open_r = aof_mod.resp_aof_open_raw(aof_path);
+        if open_r.is_err() { return open_r; }
+        let info = open_r.unwrap();
+        let payloads = info["payloads"];
+        let applied = 0;
+        let i = 0;
+        while i < len(payloads) {
+            let cmds_list = aof_mod.resp_parse_multibulk_payload(payloads[i]);
+            let j = 0;
+            while j < len(cmds_list) {
+                let _ok = cmds.resp_apply_effect(self._store, cmds_list[j]);
+                applied = applied + 1;
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        self._aof = info["aof"];
+        if m == "strict" {
+            self._aof_mode = "strict";
+            self._config.set("appendonly", "yes");
+            self._config.set("appendfsync", "always");
+            self._config.set("ysbase-persist-mode", "strict");
+        } else {
+            self._aof_mode = "turbo";
+            self._config.set("appendonly", "yes");
+            self._config.set("appendfsync", "everysec");
+            self._config.set("ysbase-persist-mode", "turbo");
+        }
+        return ok(applied);
+    }
+
+    public fn aof_stats(self) {
+        if self._aof == null { return map("mode", self._aof_mode, "records", 0, "bytes", 0); }
+        let st = self._aof.stats();
+        return map("mode", self._aof_mode, "records", st["records"], "bytes", st["bytes"], "truncated_tail", st["truncated_tail"]);
+    }
+
+    public fn listen(self, bind_addr: string) {
+        let lr = platform.tcp_listen_opts(bind_addr, map("backlog", 512));
+        if lr.is_err() { return lr; }
+        self._listener = lr.unwrap();
+        let ar = platform.tcp_local_addr(self._listener);
+        if ar.is_ok() { self._addr = ar.unwrap(); } else { self._addr = bind_addr; }
+        self._running.store(1);
+        self._started_ms = platform.unix_time_ms();
+        return ok(self._addr);
+    }
+
+    public fn listen_tls(self, bind_addr: string, cert_path: string, key_pass: string) {
+        let lr = platform.tls_listen(cert_path, key_pass, bind_addr, map("min_protocol", "tls1.3"));
+        if lr.is_err() { return lr; }
+        self._tls_listener = lr.unwrap();
+        let ar = platform.tcp_local_addr(self._tls_listener);
+        if ar.is_ok() { self._tls_addr = ar.unwrap(); } else { self._tls_addr = bind_addr; }
+        return ok(self._tls_addr);
+    }
+
+    public fn stop(self) {
+        self._running.store(0);
+        // Wake every blocked reader so idle connections end cleanly.
+        let cm = self._clients_mu.lock();
+        for cid in self._clients.keys() {
+            self._clients[cid].conn().mark_closing();
+        }
+        self._clients_mu.unlock();
+        if self._listener >= 0 {
+            let _c = platform.tcp_close(self._listener);
+            self._listener = -1;
+        }
+        if self._tls_listener >= 0 {
+            let _c = platform.tcp_close(self._tls_listener);
+            self._tls_listener = -1;
+        }
+    }
+
+    public fn request_shutdown(self) {
+        self._shutdown_flag.store(1);
+        self.stop();
+    }
+
+    public fn shutdown_requested(self) -> bool {
+        return self._shutdown_flag.load() == 1;
+    }
+
+    // Graceful shutdown: stop accepting, sync + close the AOF. Returns a summary.
+    public fn close(self) {
+        self.stop();
+        let aof_synced = false;
+        if self._aof != null {
+            let _s = self._aof.sync();
+            let _c = self._aof.close();
+            aof_synced = true;
+        }
+        return map("aof_synced", aof_synced, "commands", self._total_commands.load(), "connections", self._total_connections.load());
+    }
+
+    // ------------------------------------------------------------- AOF append
+
+    // Called while holding the keyspace mutex: encodes all effect commands of one
+    // client command into a single CRC32C-protected AOF record (atomic for EXEC).
+    fn _append_props(self, props) -> int {
+        if self._aof == null or len(props) == 0 { return -1; }
+        let total = 0;
+        let i = 0;
+        while i < len(props) {
+            total = total + rp.enc_multibulk_len(props[i]);
+            i = i + 1;
+        }
+        let buf = platform.alloc_iobuf(total + 64);
+        let off = 0;
+        i = 0;
+        while i < len(props) {
+            off = rp.enc_multibulk(buf, off, props[i]);
+            i = i + 1;
+        }
+        let payload = buf.slice(0, off).to_bytes();
+        let ar = self._aof.append(payload, false);
+        if ar.is_err() { return -1; }
+        return ar.unwrap();
+    }
+
+    // ------------------------------------------------------------- client registry
+
+    fn _register_client(self, c) {
+        let cm = self._clients_mu.lock();
+        self._clients.set(c.id(), c);
+        self._clients_mu.unlock();
+    }
+
+    fn _unregister_client(self, c) {
+        let cm = self._clients_mu.lock();
+        if self._clients.has(c.id()) { self._clients.remove(c.id()); }
+        self._clients_mu.unlock();
+    }
+
+    fn _get_client(self, cid: int) {
+        let cm = self._clients_mu.lock();
+        let out = null;
+        if self._clients.has(cid) { out = self._clients[cid]; }
+        self._clients_mu.unlock();
+        return out;
+    }
+
+    // ------------------------------------------------------------- pub/sub
+
+    fn _sub_reply(self, c, kind: string, channel_bytes, count: int) {
+        let w = c.w();
+        w.w_push_header(3);
+        w.w_bulk_str(kind);
+        if channel_bytes == null { w.w_null(); } else { w.w_bulk(channel_bytes); }
+        w.w_int(count);
+    }
+
+    public fn subscribe(self, c, channels) {
+        let pm = self._pubsub_mu.lock();
+        let i = 0;
+        while i < len(channels) {
+            let ch = channels[i];
+            let hex = ch.to_hex();
+            let reg = map();
+            if self._channels.has(hex) { reg = self._channels[hex]; }
+            reg.set(string(c.id()), true);
+            self._channels.set(hex, reg);
+            c.sub_add(hex);
+            self._sub_reply(c, "subscribe", ch, c.sub_count());
+            i = i + 1;
+        }
+        self._pubsub_mu.unlock();
+    }
+
+    public fn psubscribe(self, c, patterns) {
+        let pm = self._pubsub_mu.lock();
+        let i = 0;
+        while i < len(patterns) {
+            let pb = patterns[i];
+            let pat = "";
+            try { pat = pb.utf8(); } catch _e { pat = ""; }
+            let reg = map();
+            if self._patterns.has(pat) { reg = self._patterns[pat]; }
+            reg.set(string(c.id()), true);
+            self._patterns.set(pat, reg);
+            c.psub_add(pat);
+            self._sub_reply(c, "psubscribe", pb, c.sub_count());
+            i = i + 1;
+        }
+        self._pubsub_mu.unlock();
+    }
+
+    public fn unsubscribe(self, c, channels) {
+        let pm = self._pubsub_mu.lock();
+        if len(channels) == 0 {
+            let hs = c.subs().keys();
+            if len(hs) == 0 {
+                self._sub_reply(c, "unsubscribe", null, c.sub_count());
+            } else {
+                let i = 0;
+                while i < len(hs) {
+                    let hex = hs[i];
+                    let chb = bytes("").from_hex(hex);
+                    c.sub_remove(hex);
+                    if self._channels.has(hex) {
+                        let reg = self._channels[hex];
+                        if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                        if len(reg) == 0 { self._channels.remove(hex); }
+                    }
+                    self._sub_reply(c, "unsubscribe", chb, c.sub_count());
+                    i = i + 1;
+                }
+            }
+        } else {
+            let i = 0;
+            while i < len(channels) {
+                let ch = channels[i];
+                let hex = ch.to_hex();
+                c.sub_remove(hex);
+                if self._channels.has(hex) {
+                    let reg = self._channels[hex];
+                    if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                    if len(reg) == 0 { self._channels.remove(hex); }
+                }
+                self._sub_reply(c, "unsubscribe", ch, c.sub_count());
+                i = i + 1;
+            }
+        }
+        self._pubsub_mu.unlock();
+    }
+
+    public fn punsubscribe(self, c, patterns) {
+        let pm = self._pubsub_mu.lock();
+        if len(patterns) == 0 {
+            let ps = c.psubs().keys();
+            if len(ps) == 0 {
+                self._sub_reply(c, "punsubscribe", null, c.sub_count());
+            } else {
+                let i = 0;
+                while i < len(ps) {
+                    let pat = ps[i];
+                    c.psub_remove(pat);
+                    if self._patterns.has(pat) {
+                        let reg = self._patterns[pat];
+                        if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                        if len(reg) == 0 { self._patterns.remove(pat); }
+                    }
+                    self._sub_reply(c, "punsubscribe", bytes(pat), c.sub_count());
+                    i = i + 1;
+                }
+            }
+        } else {
+            let i = 0;
+            while i < len(patterns) {
+                let pb = patterns[i];
+                let pat = "";
+                try { pat = pb.utf8(); } catch _e { pat = ""; }
+                c.psub_remove(pat);
+                if self._patterns.has(pat) {
+                    let reg = self._patterns[pat];
+                    if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                    if len(reg) == 0 { self._patterns.remove(pat); }
+                }
+                self._sub_reply(c, "punsubscribe", pb, c.sub_count());
+                i = i + 1;
+            }
+        }
+        self._pubsub_mu.unlock();
+    }
+
+    // Removes every subscription of a client (disconnect / RESET), no replies.
+    public fn unsubscribe_all(self, c) {
+        let pm = self._pubsub_mu.lock();
+        for hex in c.subs().keys() {
+            if self._channels.has(hex) {
+                let reg = self._channels[hex];
+                if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                if len(reg) == 0 { self._channels.remove(hex); }
+            }
+            c.sub_remove(hex);
+        }
+        for pat in c.psubs().keys() {
+            if self._patterns.has(pat) {
+                let reg = self._patterns[pat];
+                if reg.has(string(c.id())) { reg.remove(string(c.id())); }
+                if len(reg) == 0 { self._patterns.remove(pat); }
+            }
+            c.psub_remove(pat);
+        }
+        self._pubsub_mu.unlock();
+    }
+
+    fn _encode_push(self, parts, proto: int) {
+        let total = 32;
+        let i = 0;
+        while i < len(parts) {
+            total = total + len(parts[i]) + 16;
+            i = i + 1;
+        }
+        let out = platform.alloc_iobuf(total + 24);
+        let marker = 42;
+        if proto >= 3 { marker = 62; }
+        out.set(0, marker);
+        let cbytes = bytes(string(len(parts)));
+        out.copy_from(cbytes, 0, 1, len(cbytes));
+        out.set(1 + len(cbytes), 13);
+        out.set(2 + len(cbytes), 10);
+        let q = 3 + len(cbytes);
+        i = 0;
+        while i < len(parts) {
+            q = rp.enc_bulk(out, q, parts[i]);
+            i = i + 1;
+        }
+        return out.slice(0, q).to_bytes();
+    }
+
+    // Returns the number of receivers (channel subscribers + pattern matches).
+    public fn publish(self, channel, message) -> int {
+        let hex = channel.to_hex();
+        let pm = self._pubsub_mu.lock();
+        let chan_ids = [];
+        if self._channels.has(hex) {
+            let reg = self._channels[hex];
+            for cid in reg.keys() { chan_ids.push(cid); }
+        }
+        let pat_hits = []; // list of [pattern_bytes, client_id_str]
+        for pat in self._patterns.keys() {
+            let pb = null;
+            try { pb = bytes(pat); } catch _e { pb = null; }
+            if pb != null and store.rp_glob_match(pb, channel) {
+                let reg = self._patterns[pat];
+                for cid in reg.keys() { pat_hits.push([pat, cid]); }
+            }
+        }
+        self._pubsub_mu.unlock();
+        let receivers = len(chan_ids) + len(pat_hits);
+        let i = 0;
+        while i < len(chan_ids) {
+            let cid = int(chan_ids[i]);
+            let tc = self._get_client(cid);
+            if tc != null {
+                let msg = self._encode_push([bytes("message"), channel, message], tc.conn().proto());
+                let _r = tc.conn().push_raw(msg, len(msg));
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(pat_hits) {
+            let pat = pat_hits[i][0];
+            let cid = int(pat_hits[i][1]);
+            let tc = self._get_client(cid);
+            if tc != null {
+                let msg = self._encode_push([bytes("pmessage"), bytes(pat), channel, message], tc.conn().proto());
+                let _r = tc.conn().push_raw(msg, len(msg));
+            }
+            i = i + 1;
+        }
+        return receivers;
+    }
+
+    fn _handle_pubsub(self, c, args, name: string) {
+        let w = c.w();
+        let argc = len(args);
+        if name == "SUBSCRIBE" {
+            self.subscribe(c, args.slice(1, argc));
+            return;
+        }
+        if name == "PSUBSCRIBE" {
+            self.psubscribe(c, args.slice(1, argc));
+            return;
+        }
+        if name == "UNSUBSCRIBE" {
+            self.unsubscribe(c, args.slice(1, argc));
+            return;
+        }
+        if name == "PUNSUBSCRIBE" {
+            self.punsubscribe(c, args.slice(1, argc));
+            return;
+        }
+        if name == "PUBLISH" {
+            let n = self.publish(args[1], args[2]);
+            w.w_int(n);
+            return;
+        }
+        if name == "PUBSUB" {
+            let sub = "";
+            try { sub = args[1].utf8().upper(); } catch _e { sub = ""; }
+            if sub == "CHANNELS" {
+                let pat = "";
+                if argc >= 3 { try { pat = args[2].utf8(); } catch _e { pat = ""; } }
+                let out = [];
+                let pm = self._pubsub_mu.lock();
+                for hex in self._channels.keys() {
+                    let chb = bytes("").from_hex(hex);
+                    if pat == "" or store.rp_glob_match(bytes(pat), chb) { out.push(chb); }
+                }
+                self._pubsub_mu.unlock();
+                w.w_array_header(len(out));
+                let i = 0;
+                while i < len(out) { w.w_bulk(out[i]); i = i + 1; }
+                return;
+            }
+            if sub == "NUMSUB" {
+                w.w_array_header((argc - 2) * 2);
+                let i = 2;
+                let pm = self._pubsub_mu.lock();
+                while i < argc {
+                    let hex = args[i].to_hex();
+                    let n = 0;
+                    if self._channels.has(hex) { n = len(self._channels[hex]); }
+                    w.w_bulk(args[i]);
+                    w.w_int(n);
+                    i = i + 1;
+                }
+                self._pubsub_mu.unlock();
+                return;
+            }
+            if sub == "NUMPAT" {
+                let pm = self._pubsub_mu.lock();
+                let n = len(self._patterns);
+                self._pubsub_mu.unlock();
+                w.w_int(n);
+                return;
+            }
+            w.w_error("ERR Unknown PUBSUB subcommand or wrong number of arguments for '" + sub + "'");
+            return;
+        }
+    }
+
+    // ------------------------------------------------------------- blocking XREAD
+
+    fn _handle_xread_block(self, c, args, name: string) {
+        let w = c.w();
+        let argc = len(args);
+        let count = 0;
+        let block_ms = 0;
+        let i = 1;
+        let saw_streams = false;
+        while i < argc {
+            let opt = "";
+            try { opt = args[i].utf8().upper(); } catch _e { opt = ""; }
+            if opt == "COUNT" and i + 1 < argc {
+                let ci = rp.rp_parse_int_bytes(args[i + 1]);
+                if not ci["ok"] { w.w_error("ERR value is not an integer or out of range"); return; }
+                count = ci["val"];
+                i = i + 2;
+            } else if opt == "BLOCK" and i + 1 < argc {
+                let bi = rp.rp_parse_int_bytes(args[i + 1]);
+                if not bi["ok"] or bi["val"] < 0 { w.w_error("ERR timeout is not an integer or out of range"); return; }
+                block_ms = bi["val"];
+                i = i + 2;
+            } else if opt == "STREAMS" {
+                i = i + 1;
+                saw_streams = true;
+                break;
+            } else {
+                w.w_error("ERR syntax error");
+                return;
+            }
+        }
+        let rest = argc - i;
+        if not saw_streams or rest < 2 or rest % 2 != 0 {
+            w.w_error("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.");
+            return;
+        }
+        let nk = int(rest / 2);
+        let keys = args.slice(i, i + nk);
+        let ids = args.slice(i + nk, argc);
+        // Resolve "$" to the current last id once, before blocking.
+        let resolved = [];
+        let ri = 0;
+        while ri < len(ids) {
+            let id_s = "";
+            try { id_s = ids[ri].utf8(); } catch _e { id_s = ""; }
+            if id_s == "$" {
+                let lg13 = self._mu.lock();
+                let e = self._store.lookup(keys[ri], self._store.now_ms());
+                let last_s = "0-0";
+                if e != null and e["t"] == store.RT_STREAM {
+                    last_s = string(e["v"]["last_ms"]) + "-" + string(e["v"]["last_seq"]);
+                }
+                self._mu.unlock();
+                resolved.push(bytes(last_s));
+            } else {
+                resolved.push(ids[ri]);
+            }
+            ri = ri + 1;
+        }
+        let start_ms = platform.mono_ms();
+        while true {
+            let lg14 = self._mu.lock();
+            let res = cmds.resp_xread_collect(self._store, keys, resolved, count, self._store.now_ms());
+            self._mu.unlock();
+            if res["err"] != "" {
+                w.w_error(res["err"]);
+                return;
+            }
+            if res["any"] {
+                cmds.resp_write_xread_reply(w, c, res["items"]);
+                return;
+            }
+            if self._running.load() == 0 {
+                w.w_null_array();
+                return;
+            }
+            if block_ms > 0 and (platform.mono_ms() - start_ms) >= block_ms {
+                w.w_null_array();
+                return;
+            }
+            sleep_ms(2);
+        }
+    }
+
+    // ------------------------------------------------------------- command path
+
+    fn _process(self, c, args, name: string) {
+        let w = c.w();
+        let argc = len(args);
+        self._total_commands.fetch_add(1);
+        c.set_last_ms(platform.unix_time_ms());
+
+        // RESP2 subscribed-mode restriction.
+        if c.is_subscribed() and c.conn().proto() == 2 {
+            let allowed_here = name == "SUBSCRIBE" or name == "UNSUBSCRIBE" or name == "PSUBSCRIBE"
+                or name == "PUNSUBSCRIBE" or name == "PING" or name == "QUIT" or name == "RESET";
+            if not allowed_here {
+                w.w_error("ERR Can't execute '" + name.lower() + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context");
+                return;
+            }
+        }
+
+        // MULTI queueing.
+        if c.in_multi() {
+            let special = name == "EXEC" or name == "DISCARD" or name == "MULTI" or name == "WATCH"
+                or name == "UNWATCH" or name == "RESET" or name == "QUIT";
+            if not special {
+                let cerr = cmds.resp_check(self, c, name);
+                if cerr != "" {
+                    c.set_multi_error(true);
+                    w.w_error(cerr);
+                    return;
+                }
+                if not self._cmd_table.has(name) {
+                    c.set_multi_error(true);
+                    w.w_error(cmds.unknown_command_error(args));
+                    return;
+                }
+                let lim = self._cmd_table[name];
+                if argc < lim[0] or (lim[1] >= 0 and argc > lim[1]) {
+                    c.set_multi_error(true);
+                    w.w_error("ERR wrong number of arguments for '" + name.lower() + "' command");
+                    return;
+                }
+                if name == "SUBSCRIBE" or name == "UNSUBSCRIBE" or name == "PSUBSCRIBE"
+                    or name == "PUNSUBSCRIBE" or name == "PUBLISH" or name == "PUBSUB"
+                    or name == "SHUTDOWN" or name == "XREAD" or name == "EVAL" {
+                    c.set_multi_error(true);
+                    w.w_error("ERR " + name + " is not allowed inside MULTI");
+                    return;
+                }
+                c.multi_push(args);
+                w.w_simple("QUEUED");
+                return;
+            }
+        }
+
+        // Non-locking / server-level commands.
+        if name == "SUBSCRIBE" or name == "UNSUBSCRIBE" or name == "PSUBSCRIBE"
+            or name == "PUNSUBSCRIBE" or name == "PUBLISH" or name == "PUBSUB" {
+            let cerr = cmds.resp_check(self, c, name);
+            if cerr != "" {
+                w.w_error(cerr);
+                return;
+            }
+            self._handle_pubsub(c, args, name);
+            return;
+        }
+        if name == "XREAD" {
+            let cerr = cmds.resp_check(self, c, name);
+            if cerr != "" {
+                w.w_error(cerr);
+                return;
+            }
+            // Detect BLOCK option.
+            let has_block = false;
+            let bi = 1;
+            while bi < argc {
+                let opt = "";
+                try { opt = args[bi].utf8().upper(); } catch _e { opt = ""; }
+                if opt == "STREAMS" { break; }
+                if opt == "BLOCK" { has_block = true; }
+                bi = bi + 1;
+            }
+            if has_block {
+                self._handle_xread_block(c, args, name);
+                return;
+            }
+        }
+        if name == "SHUTDOWN" {
+            let cerr = cmds.resp_check(self, c, name);
+            if cerr != "" {
+                w.w_error(cerr);
+                return;
+            }
+            w.w_ok();
+            let _f = w.flush();
+            c.set_closed(true);
+            self.request_shutdown();
+            return;
+        }
+
+        // Standard path: serialise on the keyspace mutex, append AOF under it,
+        // then fdatasync outside it (STRICT) so concurrent writers coalesce.
+        let lg15 = self._mu.lock();
+        let props = [];
+        try {
+            props = cmds.resp_exec_locked(self, c, args, name);
+        } catch _e {
+            w.w_error("ERR internal error");
+        }
+        let lsn = self._append_props(props);
+        self._mu.unlock();
+        if lsn >= 0 and self._aof_mode == "strict" and self._aof != null {
+            let _s = self._aof.sync_to(lsn);
+        }
+    }
+
+    // ------------------------------------------------------------- connection loop
+
+    fn _handle_conn(self, conn: int, is_tls: bool) {
+        let _nd = platform.tcp_set_nodelay(conn, true);
+        let _to = platform.tcp_set_timeout(conn, 0);
+        let adm_c = self._admission.try_acquire_conn();
+        if adm_c.is_err() {
+            let msg = bytes("-ERR max number of clients reached\r\n");
+            let _w = rp.rp_write_all(conn, msg, 0, len(msg));
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+        // Per-server RESP client cap (maxclients) in addition to the shared cap.
+        let c_cur = self._resp_conns.fetch_add(1) + 1;
+        if self._max_conns > 0 and c_cur > self._max_conns {
+            let _d = self._resp_conns.fetch_sub(1);
+            let msg = bytes("-ERR max number of clients reached\r\n");
+            let _w = rp.rp_write_all(conn, msg, 0, len(msg));
+            self._admission.release_conn();
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+        self._total_connections.fetch_add(1);
+        let rc = rp.resp_conn_new(conn);
+        rc.set_tls_mode(is_tls, 0);
+        let cid = self._next_id.fetch_add(1);
+        let peer = "unknown";
+        let pa = platform.tcp_peer_addr(conn);
+        if pa.is_ok() { peer = pa.unwrap(); }
+        if is_tls { peer = "tls:" + peer; }
+        let def_authed = not self._acl.default_needs_auth();
+        let c = client_mod.resp_client_new(rc, cid, "default", def_authed, peer);
+        c.set_created_ms(platform.unix_time_ms());
+        self._register_client(c);
+        let closer = fn() {
+            self.unsubscribe_all(c);
+            self._unregister_client(c);
+            self._admission.release_conn();
+            let _d = self._resp_conns.fetch_sub(1);
+            rc.close();
+        };
+        if self._mux != null {
+            let turn = fn() -> string {
+                return self._resp_turn(rc, c);
+            };
+            if self._mux.adopt(conn, c.user(), turn, closer) {
+                return;
+            }
+            let msg = bytes("-ERR max number of clients reached\r\n");
+            let _w = rp.rp_write_all(conn, msg, 0, len(msg));
+            closer();
+            return;
+        }
+        // Fallback when no multiplexer is attached: dedicated-thread loop.
+        while self._running.load() == 1 and not c.closed() {
+            let cmd = rc.read_command();
+            let sr = self._apply_cmd(rc, c, cmd);
+            if sr == "closed" { break; }
+            if not rc.command_available() or rc.pending() > 32768 {
+                let _f = rc.flush();
+                if rc.write_failed() { break; }
+            }
+        }
+        closer();
+    }
+
+    // M2-T1/M3-T1: one multiplexer turn for a RESP connection. Processes up to
+    // RESP_TURN_QUANTUM buffered commands (pipelined bursts complete in one
+    // turn). Returns "idle" (parked in the worker poller), "busy" (more
+    // pipelined commands buffered or held by the TLS stack) or "closed".
+    fn _resp_turn(self, rc, c) -> string {
+        if self._running.load() != 1 or c.closed() { return "closed"; }
+        let n = 0;
+        while n < RESP_TURN_QUANTUM {
+            let cmd = rc.try_read_command();
+            if cmd["kind"] == "again" {
+                if rc.pending() > 0 {
+                    let _f = rc.flush();
+                    if rc.write_failed() { return "closed"; }
+                }
+                return "idle";
+            }
+            let sr = self._apply_cmd(rc, c, cmd);
+            if sr == "closed" { return "closed"; }
+            n = n + 1;
+            if rc.pending() > 32768 {
+                let _f = rc.flush();
+                if rc.write_failed() { return "closed"; }
+            }
+        }
+        if rc.pending() > 0 {
+            let _f = rc.flush();
+            if rc.write_failed() { return "closed"; }
+        }
+        let pm = rc.probe_more();
+        if pm < 0 { return "closed"; }
+        if pm > 0 { return "busy"; }
+        return "idle";
+    }
+
+    // Applies one parsed RESP command through per-tenant admission control.
+    // Returns "ok" or "closed".
+    fn _apply_cmd(self, rc, c, cmd) -> string {
+        let kind = cmd["kind"];
+        if kind == "eof" { return "closed"; }
+        if kind == "skip" { return "ok"; }
+        if kind == "proto_err" {
+            rc.w_error(cmd["err"]);
+            let _f = rc.flush();
+            return "closed";
+        }
+        let args = cmd["args"];
+        let name = cmd["name"];
+        let tenant = c.user();
+        let q_adm = self._admission.try_admit_query(tenant, 1024);
+        if q_adm.is_err() {
+            let pe = sqlerr.parse_sql_err(string(q_adm.unwrap_err()));
+            rc.w_error("ERR " + pe["message"]);
+        } else {
+            try {
+                self._process(c, args, name);
+            } catch _e {
+                rc.w_error("ERR internal error");
+            }
+            self._admission.release_query(tenant, 1024);
+        }
+        if c.closed() { return "closed"; }
+        if rc.write_failed() { return "closed"; }
+        return "ok";
+    }
+
+    public fn serve_forever(self) {
+        // Background tasks: active TTL expiry + TURBO AOF group sync.
+        let _exp_task = spawn fn() {
+            while self._running.load() == 1 {
+                sleep_ms(100);
+                let lg16 = self._mu.lock();
+                let _n = self._store.expire_cycle(self._store.now_ms(), 200);
+                self._mu.unlock();
+                if self._aof_mode == "turbo" and self._aof != null {
+                    let _s = self._aof.sync();
+                }
+            }
+            return 0;
+        };
+        while self._running.load() == 1 {
+            if self._listener >= 0 {
+                let cr = platform.tcp_accept_timeout(self._listener, 100);
+                if cr != null and cr.is_ok() {
+                    let conn = cr.unwrap();
+                    if conn != null {
+                        if self._mux != null {
+                            self._handle_conn(conn, false);
+                        } else {
+                            let _task = spawn fn() {
+                                self._handle_conn(conn, false);
+                                return 0;
+                            };
+                        }
+                    }
+                }
+            }
+            if self._tls_listener >= 0 {
+                let tr = platform.tls_accept(self._tls_listener, 20);
+                if tr != null and tr.is_ok() {
+                    let tconn = tr.unwrap();
+                    if tconn != null {
+                        if self._mux != null {
+                            self._handle_conn(tconn, true);
+                        } else {
+                            let _ttask = spawn fn() {
+                                self._handle_conn(tconn, true);
+                                return 0;
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let _s = self._aof_sync_close();
+        return ok(true);
+    }
+
+    fn _aof_sync_close(self) {
+        if self._aof != null {
+            let _s = self._aof.sync();
+            let _c = self._aof.close();
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------- INFO / CLIENT
+
+    public fn config_get(self, patterns) {
+        let out = [];
+        let keys = self._config.keys();
+        keys.sort();
+        let ki = 0;
+        while ki < len(keys) {
+            let k = keys[ki];
+            let kb = bytes(k.lower());
+            let matched = false;
+            let pi = 0;
+            while pi < len(patterns) {
+                let pat = "";
+                try { pat = patterns[pi].utf8().lower(); } catch _e { pat = ""; }
+                if store.rp_glob_match(bytes(pat), kb) { matched = true; }
+                pi = pi + 1;
+            }
+            if matched { out.push([k, self._config[k]]); }
+            ki = ki + 1;
+        }
+        return out;
+    }
+
+    public fn client_info_line(self, c) -> string {
+        let age = 0;
+        if c.created_ms() > 0 { age = int((platform.unix_time_ms() - c.created_ms()) / 1000); }
+        let flags = "N";
+        if c.in_multi() { flags = "x"; }
+        if c.is_subscribed() { flags = "P"; }
+        return "id=" + string(c.id()) + " addr=" + c.peer() + " name=" + c.name()
+            + " age=" + string(age) + " idle=0 flags=" + flags + " db=0 sub=" + string(len(c.subs()))
+            + " psub=" + string(len(c.psubs())) + " multi=" + string(len(c.multi_queue()))
+            + " cmd=" + c.last_cmd() + " user=" + c.user();
+    }
+
+    public fn client_list_text(self) -> string {
+        let lines = [];
+        let cm = self._clients_mu.lock();
+        for cid in self._clients.keys() {
+            lines.push(self.client_info_line(self._clients[cid]));
+        }
+        self._clients_mu.unlock();
+        return lines.join("\n") + "\n";
+    }
+
+    public fn info_text(self, c, section: string) {
+        let sec = section.lower();
+        let want_all = sec == "default" or sec == "all" or sec == "everything" or sec == "";
+        let now = platform.unix_time_ms();
+        let uptime = 0;
+        if self._started_ms > 0 { uptime = int((now - self._started_ms) / 1000); }
+        let st = self._store.stats();
+        let lines = [];
+        if want_all or sec == "server" {
+            lines.push("# Server");
+            lines.push("redis_version:7.0.0");
+            lines.push("ysbase_version:0.3.0-resp3");
+            lines.push("redis_mode:standalone");
+            lines.push("server_name:ysbase");
+            lines.push("os:" + platform.platform_name());
+            lines.push("process_id:" + string(platform.unix_time_s() % 65536));
+            lines.push("tcp_port:0");
+            lines.push("uptime_in_seconds:" + string(uptime));
+            lines.push("uptime_in_days:" + string(int(uptime / 86400)));
+        }
+        if want_all or sec == "clients" {
+            lines.push("# Clients");
+            let cm = self._clients_mu.lock();
+            let ncl = len(self._clients);
+            self._clients_mu.unlock();
+            lines.push("connected_clients:" + string(ncl));
+            lines.push("blocked_clients:0");
+            lines.push("maxclients:" + string(self._max_conns));
+        }
+        if want_all or sec == "memory" {
+            lines.push("# Memory");
+            lines.push("used_memory:0");
+            lines.push("used_memory_human:0B");
+            lines.push("maxmemory:0");
+            lines.push("maxmemory_policy:noeviction");
+        }
+        if want_all or sec == "persistence" {
+            lines.push("# Persistence");
+            let aof_enabled = 0;
+            if self._aof_mode != "cache" { aof_enabled = 1; }
+            lines.push("loading:0");
+            lines.push("rdb_changes_since_last_save:0");
+            lines.push("aof_enabled:" + string(aof_enabled));
+            lines.push("aof_rewrite_in_progress:0");
+            let ast = self.aof_stats();
+            lines.push("aof_current_size:" + string(ast["bytes"]));
+            lines.push("aof_persist_mode:" + self._aof_mode);
+        }
+        if want_all or sec == "stats" {
+            lines.push("# Stats");
+            lines.push("total_connections_received:" + string(self._total_connections.load()));
+            lines.push("total_commands_processed:" + string(self._total_commands.load()));
+            lines.push("expired_keys:" + string(st["expired_total"]));
+            lines.push("keyspace_hits:0");
+            lines.push("keyspace_misses:0");
+        }
+        if want_all or sec == "replication" {
+            lines.push("# Replication");
+            lines.push("role:master");
+            lines.push("connected_slaves:0");
+            lines.push("master_repl_offset:0");
+        }
+        if want_all or sec == "cpu" {
+            lines.push("# CPU");
+            lines.push("used_cpu_sys:0.0");
+            lines.push("used_cpu_user:0.0");
+        }
+        if want_all or sec == "keyspace" {
+            lines.push("# Keyspace");
+            let nk = self._store.dbsize(now);
+            if nk > 0 {
+                lines.push("db0:keys=" + string(nk) + ",expires=" + string(st["expires"]) + ",avg_ttl=0");
+            }
+        }
+        return lines.join("\r\n") + "\r\n";
+    }
+}
+
+public fn resp_server_new() {
+    return RespServer();
+}

@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}-ysbase
+  labels:
+    app.kubernetes.io/name: ysbase
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  serviceName: {{ .Release.Name }}-ysbase-headless
+  replicas: {{ .Values.replicaCount }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ysbase
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ysbase
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.service.metricsPort }}"
+        prometheus.io/path: "/metrics"
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ysbased
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --listen
+            - "0.0.0.0:{{ .Values.service.pgwirePort }}"
+            - --data-dir
+            - /var/lib/ysbase
+            - --metrics-listen
+            - "127.0.0.1:{{ .Values.service.metricsPort }}"
+            - --max-conns
+            - "{{ .Values.admission.maxConns }}"
+            - --max-queue
+            - "{{ .Values.admission.maxQueue }}"
+            - --tenant-qps
+            - "{{ .Values.admission.tenantQps }}"
+            - --tenant-mem-mb
+            - "{{ .Values.admission.tenantMemMb }}"
+            - --slow-query-ms
+            - "{{ .Values.admission.slowQueryMs }}"
+            - --disk-cap-mb
+            - "{{ .Values.admission.diskCapMb }}"
+          ports:
+            - { name: pgwire, containerPort: {{ .Values.service.pgwirePort }} }
+            - { name: resp3, containerPort: {{ .Values.service.respPort }} }
+            - { name: repl, containerPort: {{ .Values.service.replPort }} }
+            - { name: metrics, containerPort: {{ .Values.service.metricsPort }} }
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          livenessProbe:
+            httpGet: { path: /health, port: metrics, host: 127.0.0.1 }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet: { path: /health, port: metrics, host: 127.0.0.1 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/ysbase }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}

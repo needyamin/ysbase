@@ -1,0 +1,42 @@
+replicaCount: 3
+
+image:
+  repository: ghcr.io/needyamin/ysbased
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  pgwirePort: 5432
+  respPort: 6379
+  replPort: 5433
+  metricsPort: 9090
+
+admission:
+  maxConns: 512
+  maxQueue: 256
+  tenantQps: 1000
+  tenantMemMb: 64
+  slowQueryMs: 100
+  diskCapMb: 10240
+
+persistence:
+  enabled: true
+  size: 20Gi
+  storageClass: ""
+
+tls:
+  enabled: true
+  existingSecret: ysbase-tls-p12
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: 4000m
+    memory: 8Gi
+
+podDisruptionBudget:
+  minAvailable: 2
+
+terminationGracePeriodSeconds: 60

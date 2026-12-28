@@ -1,0 +1,60 @@
+groups:
+  - name: ysbase-slo-99.95
+    interval: 30s
+    rules:
+      - alert: YsbaseHighShedRate
+        expr: rate(ysbase_shed_conn_cap_total[5m]) + rate(ysbase_shed_queue_depth_total[5m]) > 10
+        for: 2m
+        labels: { severity: warning, slo: "99.95" }
+        annotations:
+          summary: "YSBASE admission control shedding connections/queries"
+          description: "Sustained shed rate above 10/s for 2m — scale replicas or raise caps."
+
+      - alert: YsbaseDiskWatermarkWarn
+        expr: ysbase_disk_utilization_pct >= 70 and ysbase_disk_utilization_pct < 85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "YSBASE disk utilization >= 70% (WARN watermark)"
+
+      - alert: YsbaseDiskWatermarkCritical
+        expr: ysbase_disk_utilization_pct >= 85
+        for: 1m
+        labels: { severity: critical, slo: "99.95" }
+        annotations:
+          summary: "YSBASE disk utilization >= 85% (CRITICAL watermark)"
+
+      - alert: YsbaseWalWatermarkCritical
+        expr: ysbase_wal_utilization_pct >= 85
+        for: 1m
+        labels: { severity: critical, slo: "99.95" }
+        annotations:
+          summary: "YSBASE WAL utilization >= 85% — check checkpoint & archiving"
+
+      - alert: YsbaseCompactionBacklogCritical
+        expr: ysbase_compaction_utilization_pct >= 85
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "YSBASE compaction backlog >= 85%"
+
+      - alert: YsbaseDown
+        expr: up{job="ysbase"} == 0
+        for: 30s
+        labels: { severity: critical, slo: "99.95" }
+        annotations:
+          summary: "YSBASE instance unreachable for 30s (error-budget burn)"
+
+      - alert: YsbasePageCacheHitLow
+        expr: ysbase_page_cache_hit_ratio < 0.85
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "YSBASE page cache hit ratio below 85%"
+
+      - alert: YsbaseRlsDenialSpike
+        expr: rate(ysbase_rls_denials_total[5m]) > 50
+        for: 2m
+        labels: { severity: warning, security: "rls" }
+        annotations:
+          summary: "YSBASE cross-tenant RLS denial spike detected"

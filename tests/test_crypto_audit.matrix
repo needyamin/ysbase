@@ -1,0 +1,202 @@
+// tests/test_crypto_audit.matrix
+// Phase 5 Gate p5-g2:
+//   - Master-key 0600 ACL loader & versioned HKDF DEK ring
+//   - AES-256-GCM per-page & per-WAL-frame encryption with AAD & tamper detection
+//   - Online live key rotation (v1 -> v2 -> v3) under concurrent write load with
+//     zero plaintext spills and zero client errors
+//   - Client SDK envelope field encryption, HMAC blind index, & crypto-shredding
+//   - SHA-256 hash-chained audit segments (statement fingerprinting, ZERO secrets
+//     logged), Ed25519 Merkle checkpoints, and 1-byte tamper detection.
+
+import "platform/mod" as platform;
+import "crypto/keystore" as ks_mod;
+import "crypto/page_enc" as pe_mod;
+import "crypto/envelope" as env_mod;
+import "audit/chain" as audit_mod;
+
+fn test_keystore_and_page_wal_enc() {
+    let _mk = platform.dir_create("bench_tmp");
+    let kpath = "bench_tmp/p5_master.key";
+    let kr = ks_mod.keyring_create_file(kpath).unwrap();
+    assert_eq(kr.active_version(), 1);
+    let kr2 = ks_mod.keyring_from_file(kpath).unwrap();
+    assert_eq(kr2.active_version(), 1);
+    let _rm = platform.file_delete(kpath);
+
+    let pt = bytes("SECRET_TENANT_PAGE_PAYLOAD_42");
+    let enc_p = pe_mod.encrypt_page(kr, 7, 3, pt).unwrap();
+    assert_eq(pe_mod.peek_key_version(enc_p), 1);
+    // Zero plaintext leakage on disk (hex check handles arbitrary binary ciphertext)
+    assert(not enc_p.to_hex().contains(bytes("SECRET_TENANT").to_hex()));
+
+    let dec_p = pe_mod.decrypt_page(kr, 7, 3, enc_p).unwrap();
+    assert_eq(dec_p["key_version"], 1);
+    assert_eq(dec_p["plaintext"].utf8(), "SECRET_TENANT_PAGE_PAYLOAD_42");
+
+    // Wrong AAD (different page_idx) must fail
+    assert(pe_mod.decrypt_page(kr, 7, 4, enc_p).is_err());
+
+    // 1-byte tamper must fail AES-256-GCM auth tag
+    let tbuf = platform.alloc_iobuf(len(enc_p));
+    tbuf.copy_from(enc_p, 0, 0, len(enc_p));
+    tbuf.set(len(enc_p) - 1, tbuf.get(len(enc_p) - 1) ^ 1);
+    assert(pe_mod.decrypt_page(kr, 7, 3, tbuf.slice(0, len(enc_p)).to_bytes()).is_err());
+
+    // WAL frame round-trip
+    let wenc = pe_mod.encrypt_wal_frame(kr, 1001, bytes("WAL_RECORD_DATA")).unwrap();
+    let wdec = pe_mod.decrypt_wal_frame(kr, 1001, wenc).unwrap();
+    assert_eq(wdec["plaintext"].utf8(), "WAL_RECORD_DATA");
+    assert(pe_mod.decrypt_wal_frame(kr, 1002, wenc).is_err());
+}
+
+fn test_online_key_rotation_under_load() {
+    let kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    let store = pe_mod.encrypted_page_store_new(kr);
+
+    // Seed 24 pages under key v1
+    let i = 0;
+    while i < 24 {
+        assert(store.put_page(1, i, bytes("ROW_V1_" + string(i))).is_ok());
+        i = i + 1;
+    }
+    assert_eq(store.min_key_version(), 1);
+
+    // Rotate v1 -> v2 while a background writer keeps writing & reading
+    let v2 = kr.rotate_key();
+    assert_eq(v2, 2);
+
+    let writer = spawn fn() {
+        let j = 0;
+        while j < 40 {
+            let p = j % 24;
+            let wr = store.put_page(1, p, bytes("LIVE_W_" + string(j)));
+            if wr.is_err() { return 0; }
+            let rr = store.get_page(1, p);
+            if rr.is_err() { return 0; }
+            let raw = store.raw_blob(1, p);
+            if raw == null or pe_mod.peek_key_version(raw) < 1 { return 0; }
+            j = j + 1;
+        }
+        return 1;
+    };
+
+    let r1 = store.rotate_all_online();
+    assert(r1.is_ok());
+    assert_eq(writer.join(), 1);
+
+    // Rotate v2 -> v3 and complete full sweep so zero old-version pages remain
+    let v3 = kr.rotate_key();
+    assert_eq(v3, 3);
+    let r2 = store.rotate_all_online();
+    assert(r2.is_ok());
+    assert_eq(store.min_key_version(), 3);
+
+    // Confirm no plaintext exists in any raw encrypted blob & all pages decrypt cleanly
+    i = 0;
+    while i < 24 {
+        let blob = store.raw_blob(1, i);
+        assert_eq(pe_mod.peek_key_version(blob), 3);
+        let d = store.get_page(1, i).unwrap();
+        assert_eq(d["key_version"], 3);
+        i = i + 1;
+    }
+}
+
+fn test_envelope_and_crypto_shred() {
+    let kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    let vault = env_mod.tenant_key_vault_new(kr);
+    assert(vault.provision_tenant("acme").is_ok());
+    assert(vault.provision_tenant("globex").is_ok());
+
+    let ct_a = vault.field_encrypt("acme", "email", "alice@acme.io").unwrap();
+    assert(not ct_a.contains("alice@acme.io"));
+    assert_eq(vault.field_decrypt("acme", "email", ct_a).unwrap(), "alice@acme.io");
+    // Cross-tenant decrypt must fail
+    assert(vault.field_decrypt("globex", "email", ct_a).is_err());
+
+    // Deterministic blind index per tenant & field
+    let bi1 = vault.blind_index("acme", "email", "Alice@Acme.io").unwrap();
+    let bi2 = vault.blind_index("acme", "email", "alice@acme.io").unwrap();
+    let bi_g = vault.blind_index("globex", "email", "alice@acme.io").unwrap();
+    assert_eq(bi1, bi2);
+    assert(bi1 != bi_g);
+
+    // Crypto-shred tenant acme -> irreversible loss for acme, globex untouched
+    assert(vault.crypto_shred_tenant("acme"));
+    assert(vault.field_decrypt("acme", "email", ct_a).is_err());
+    assert(vault.blind_index("acme", "email", "alice@acme.io").is_err());
+    let ct_g = vault.field_encrypt("globex", "email", "bob@globex.io").unwrap();
+    assert_eq(vault.field_decrypt("globex", "email", ct_g).unwrap(), "bob@globex.io");
+}
+
+fn test_audit_chain_and_tamper() {
+    let _mk = platform.dir_create("bench_tmp");
+    let adir = "bench_tmp/p5_audit_test";
+    // Clean any old files if re-running
+    let old = platform.list_dir(adir);
+    if old.is_ok() {
+        let ol = old.unwrap();
+        let oi = 0;
+        while oi < len(ol) {
+            let _d = platform.file_delete(adir + "/" + string(ol[oi]));
+            oi = oi + 1;
+        }
+    }
+
+    let fp = audit_mod.fingerprint_sql("SELECT * FROM users WHERE email = 'SUPER_SECRET@corp.io' AND age > 21");
+    assert(not fp["skeleton"].contains("SUPER_SECRET"));
+    assert(not fp["skeleton"].contains("21"));
+
+    let au = audit_mod.audit_log_new(adir, 2); // small segment size to force multi-segment chain
+    assert(au.record("ys_admin", "acme", "r1", "insert", "INSERT INTO users VALUES (1, 'TOP_SECRET_VAL')", "ok").is_ok());
+    assert(au.record("ys_admin", "acme", "r2", "select", "SELECT * FROM users WHERE id = 1", "ok").is_ok());
+    assert(au.record("ys_editor", "globex", "r3", "update", "UPDATE users SET name = 'bob' WHERE id = 2", "ok").is_ok());
+    let cp1 = au.seal_checkpoint().unwrap();
+    assert(cp1 != null);
+    assert(au.record("ys_readonly", "acme", "r4", "select", "SELECT id FROM users", "ok").is_ok());
+    let _cp2 = au.seal_checkpoint().unwrap();
+
+    // Ensure raw secret never leaked to segment 1
+    let seg1_path = adir + "/audit_seg_1.jsonl";
+    let seg1_bytes = platform.read_bytes(seg1_path).unwrap();
+    assert(not seg1_bytes.utf8().contains("TOP_SECRET_VAL"));
+
+    // Clean verification MUST pass
+    let v_ok = audit_mod.verify_audit_dir(adir, au.pubkey_hex());
+    assert(v_ok["ok"]);
+    assert_eq(v_ok["entries_checked"], 4);
+    assert_eq(v_ok["checkpoints_checked"], 2);
+
+    // Tamper 1 byte in older segment audit_seg_1.jsonl -> MUST FAIL!
+    let tbuf = platform.alloc_iobuf(len(seg1_bytes));
+    tbuf.copy_from(seg1_bytes, 0, 0, len(seg1_bytes));
+    // Flip a byte inside the first record's role/outcome field
+    let idx = seg1_bytes.utf8().index_of("ys_admin");
+    assert(idx > 0);
+    tbuf.set(idx, tbuf.get(idx) ^ 1);
+    assert(platform.write_bytes(seg1_path, tbuf.slice(0, len(seg1_bytes)).to_bytes()).is_ok());
+
+    let v_bad = audit_mod.verify_audit_dir(adir, au.pubkey_hex());
+    assert(not v_bad["ok"]);
+    assert(len(v_bad["errors"]) >= 1);
+
+    // Cleanup temp audit files
+    let rem = platform.list_dir(adir);
+    if rem.is_ok() {
+        let rl = rem.unwrap();
+        let ri = 0;
+        while ri < len(rl) {
+            let _d = platform.file_delete(adir + "/" + string(rl[ri]));
+            ri = ri + 1;
+        }
+    }
+}
+
+fn main() -> int {
+    test_keystore_and_page_wal_enc();
+    test_online_key_rotation_under_load();
+    test_envelope_and_crypto_shred();
+    test_audit_chain_and_tamper();
+    println("PHASE5_CRYPTO_AUDIT_TESTS_OK");
+    return 0;
+}

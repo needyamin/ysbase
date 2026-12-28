@@ -1,0 +1,74 @@
+// src/ops/throttle.matrix
+// Token-bucket I/O rate limiter for compaction & backup throttling plus
+// capacity-planning calculator primitives (M7-T5).
+
+import "platform/mod" as platform;
+
+public class IoThrottle {
+    private let _rate_bps: int;
+    private let _burst_bytes: int;
+    private let _mu;
+
+    fn new(rate_bytes_per_s: int, burst_bytes: int) {
+        self._rate_bps = rate_bytes_per_s;
+        let b = burst_bytes;
+        if b < 1 { b = rate_bytes_per_s; }
+        self._burst_bytes = b;
+        self._mu = mutex(map("tokens", float(b), "last_ms", platform.mono_ms(), "throttled_ops", 0, "allowed_bytes", 0));
+    }
+
+    public fn consume(self, nbytes: int, now_ms: int) {
+        if self._rate_bps <= 0 or nbytes <= 0 {
+            return map("allowed", true, "wait_ms", 0);
+        }
+        let st = self._mu.lock();
+        let last = int(st["last_ms"]);
+        let elapsed = now_ms - last;
+        if elapsed < 0 { elapsed = 0; }
+        let refill = (float(elapsed) * float(self._rate_bps)) / 1000.0;
+        let toks = float(st["tokens"]) + refill;
+        if toks > float(self._burst_bytes) { toks = float(self._burst_bytes); }
+        st.set("last_ms", now_ms);
+        if float(nbytes) <= toks {
+            st.set("tokens", toks - float(nbytes));
+            st.set("allowed_bytes", int(st["allowed_bytes"]) + nbytes);
+            self._mu.unlock();
+            return map("allowed", true, "wait_ms", 0);
+        }
+        let deficit = float(nbytes) - toks;
+        let wait_ms = int((deficit * 1000.0) / float(self._rate_bps)) + 1;
+        st.set("tokens", toks);
+        st.set("throttled_ops", int(st["throttled_ops"]) + 1);
+        self._mu.unlock();
+        return map("allowed", false, "wait_ms", wait_ms);
+    }
+
+    public fn stats(self) {
+        let st = self._mu.lock();
+        let out = map("rate_bps", self._rate_bps, "burst_bytes", self._burst_bytes, "throttled_ops", int(st["throttled_ops"]), "allowed_bytes", int(st["allowed_bytes"]));
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn io_throttle_new(rate_bytes_per_s: int, burst_bytes: int) {
+    return IoThrottle(rate_bytes_per_s, burst_bytes);
+}
+
+public fn capacity_estimate(hot_rows: int, avg_row_bytes: int, cold_rows: int, write_qps: int, retention_days: int, replicas: int) {
+    let hot_raw_mb = (float(hot_rows) * float(avg_row_bytes)) / 1048576.0;
+    let ram_mb = hot_raw_mb * 1.45 + 512.0; // index + MVCC + OS headroom
+    let cold_disk_mb = ((float(cold_rows) * float(avg_row_bytes)) / 1048576.0) * 0.35; // ~3x deflate estimate
+    let wal_day_mb = (float(write_qps) * 160.0 * 86400.0) / 1048576.0;
+    let total_disk_gb = ((hot_raw_mb + cold_disk_mb + wal_day_mb * 2.0) * 1.5) / 1024.0;
+    let backup_gb = (total_disk_gb * 0.8 + (wal_day_mb * float(retention_days)) / 1024.0) * 1.1;
+    let cluster_disk_gb = total_disk_gb * float(replicas);
+    return map(
+        "ram_gb_recommended", ram_mb / 1024.0,
+        "node_disk_gb_recommended", total_disk_gb,
+        "cluster_disk_gb_total", cluster_disk_gb,
+        "wal_per_day_gb", wal_day_mb / 1024.0,
+        "backup_storage_gb", backup_gb,
+        "replicas", replicas
+    );
+}

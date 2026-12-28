@@ -1,0 +1,178 @@
+// tests/test_ha_failover.matrix
+// Phase 6 Gate p6-g1:
+//   - Two-instance Primary + Sync Standby + Async Read Replica over live TCP WAL streaming
+//   - WitnessLease monotonic fencing_epoch & active STRICT commits with sync ACK (RPO 0)
+//   - Network partition + operator promote_standby (epoch 1 -> 2), RTO measured (<< 15 min)
+//   - Partitioned old primary stale writes refused (57P03 FENCED, 0 split-brain writes)
+//   - Rebuild old primary as read-only standby at epoch 2 matching exact row_count & checksum
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng_mod;
+import "storage/verify" as verifier;
+import "repl/fencing" as fence_mod;
+import "repl/stream" as stream_mod;
+import "repl/failover" as fo_mod;
+
+fn rm_dir_files(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let _d = platform.file_delete(dir + "/" + string(xs[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn main() -> int {
+    let _mk0 = platform.dir_create("bench_tmp");
+    let d_pri = "bench_tmp/p6_pri";
+    let d_syn = "bench_tmp/p6_syn";
+    let d_asy = "bench_tmp/p6_asy";
+    rm_dir_files(d_pri);
+    rm_dir_files(d_syn);
+    rm_dir_files(d_asy);
+
+    let now = platform.mono_ms();
+    let witness = fence_mod.witness_lease_new("primary-1", 1, now + 60000);
+
+    let pri = eng_mod.storage_engine_open(d_pri, shard.MODE_STRICT, 2, 32).unwrap();
+    let syn = eng_mod.storage_engine_open(d_syn, shard.MODE_STRICT, 2, 32).unwrap();
+    let asy = eng_mod.storage_engine_open(d_asy, shard.MODE_STRICT, 2, 32).unwrap();
+
+    pri.attach_fencing("primary-1", witness);
+    syn.set_read_only(true);
+    asy.set_read_only(true);
+
+    // Direct write to read-only standby MUST fail (25006)
+    let ro_err = syn.put(999, 1, 0, 0, platform.mono_ms());
+    assert(ro_err.is_err());
+    assert(string(ro_err.unwrap_err()).contains("25006"));
+
+    // Start live TCP WAL streaming primary + sync standby + async replica
+    let tok = "repl-secret-tok-123";
+    let rpri = stream_mod.repl_primary_new(tok, 1, 4000);
+    let raddr = rpri.listen("127.0.0.1:0", "", "").unwrap();
+    let p_task = spawn fn() {
+        let _r = rpri.serve_forever();
+        return 0;
+    };
+
+    let rsyn = stream_mod.repl_standby_new("standby-sync", "sync", tok, syn);
+    assert(rsyn.connect(raddr).is_ok());
+    let s_task = spawn fn() {
+        let _r = rsyn.run_loop();
+        return 0;
+    };
+
+    let rasy = stream_mod.repl_standby_new("replica-async", "async", tok, asy);
+    assert(rasy.connect(raddr).is_ok());
+    let a_task = spawn fn() {
+        let _r = rasy.run_loop();
+        return 0;
+    };
+
+    // Wait briefly for both replicas to finish handshake
+    let w = 0;
+    while w < 50 and rpri.connected_count() < 2 {
+        sleep_ms(10);
+        w = w + 1;
+    }
+    assert_eq(rpri.connected_count(), 2);
+
+    // Hook synchronous standby ack barrier onto primary STRICT writes (RPO 0!)
+    pri.set_repl_hook(fn(rec) {
+        return rpri.ship_record(rec);
+    });
+
+    // Write 10 STRICT committed transactions -> all ACKed synchronously by standby
+    let i = 1;
+    while i <= 10 {
+        let pr = pri.put(i, i * 100, i, 0, platform.mono_ms());
+        assert(pr.is_ok());
+        i = i + 1;
+    }
+    // Verify sync standby already has ALL 10 rows immediately (RPO 0)
+    let pri_cs1 = pri.compute_table_checksum();
+    let syn_cs1 = syn.compute_table_checksum();
+    assert_eq(pri_cs1["row_count"], 10);
+    assert_eq(syn_cs1["row_count"], 10);
+    assert_eq(syn_cs1["checksum"], pri_cs1["checksum"]);
+
+    // Wait briefly for async replica to catch up & check lag metrics
+    let aw = 0;
+    while aw < 100 and asy.compute_table_checksum()["row_count"] < 10 {
+        sleep_ms(10);
+        aw = aw + 1;
+    }
+    let lags = rpri.lag_metrics();
+    assert_eq(len(lags), 2);
+    assert_eq(asy.compute_table_checksum()["checksum"], pri_cs1["checksum"]);
+
+    // --- Simulate network partition + operator-assisted failover ---
+    witness.partition_node("primary-1", true);
+    rpri.set_partitioned("standby-sync", true);
+
+    // Partitioned old primary tries to write -> MUST be refused (57P03 FENCED)!
+    let stale1 = pri.put(100, 999, 0, 0, platform.mono_ms());
+    assert(stale1.is_err());
+    assert(string(stale1.unwrap_err()).contains("57P03"));
+
+    // Stop streaming on old primary & close standby handle before manifest promote
+    rpri.stop();
+    rsyn.stop();
+    rasy.stop();
+    let _p_j = p_task.join();
+    let _s_j = s_task.join();
+    let _a_j = a_task.join();
+    let _c_pri = pri.close();
+    let _c_syn = syn.close();
+    let _c_asy = asy.close();
+
+    // Promote standby to new primary (epoch 1 -> 2)
+    let promo = fo_mod.promote_standby(d_syn, 2, witness, "standby-sync").unwrap();
+    assert_eq(promo["old_epoch"], 1);
+    assert_eq(promo["new_epoch"], 2);
+    assert(int(promo["rto_ms"]) <= 900000); // << 15 min RTO gate
+
+    // Reopen old primary (still epoch 1!) -> stale writes still refused (57P03)
+    let old_pri = eng_mod.storage_engine_open(d_pri, shard.MODE_STRICT, 2, 32).unwrap();
+    old_pri.attach_fencing("primary-1", witness);
+    let stale2 = old_pri.put(101, 999, 0, 0, platform.mono_ms());
+    assert(stale2.is_err());
+    assert(string(stale2.unwrap_err()).contains("57P03"));
+    let _c_old = old_pri.close();
+
+    // Open promoted new primary (epoch 2) -> accepts new writes with RPO 0!
+    let new_pri = eng_mod.storage_engine_open(d_syn, shard.MODE_STRICT, 2, 32).unwrap();
+    assert_eq(new_pri.fencing_epoch(), 2);
+    new_pri.attach_fencing("standby-sync", witness);
+    assert(new_pri.put(11, 1100, 11, 0, platform.mono_ms()).is_ok());
+    assert(new_pri.put(12, 1200, 12, 0, platform.mono_ms()).is_ok());
+    let new_cs = new_pri.compute_table_checksum();
+    assert_eq(new_cs["row_count"], 12);
+    let _c_np = new_pri.close();
+
+    // Rebuild old primary as standby at epoch 2
+    let reb = fo_mod.rebuild_as_standby(d_pri, d_syn, 2).unwrap();
+    assert(reb["ok"]);
+    let rebuilt = eng_mod.storage_engine_open(d_pri, shard.MODE_STRICT, 2, 32).unwrap();
+    rebuilt.set_read_only(true);
+    assert_eq(rebuilt.fencing_epoch(), 2);
+    let reb_cs = rebuilt.compute_table_checksum();
+    assert_eq(reb_cs["row_count"], 12);
+    assert_eq(reb_cs["checksum"], new_cs["checksum"]);
+    assert(rebuilt.put(999, 1, 0, 0, platform.mono_ms()).is_err());
+    let _c_rb = rebuilt.close();
+
+    assert(verifier.verify_data_dir(d_pri)["ok"]);
+    assert(verifier.verify_data_dir(d_syn)["ok"]);
+
+    rm_dir_files(d_pri);
+    rm_dir_files(d_syn);
+    rm_dir_files(d_asy);
+    println("PHASE6_HA_FAILOVER_TESTS_OK rto_ms=" + string(promo["rto_ms"]));
+    return 0;
+}

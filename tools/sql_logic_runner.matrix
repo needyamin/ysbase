@@ -1,0 +1,77 @@
+// tools/sql_logic_runner.matrix
+// Statement executor for the SQL logic corpus (M4-T8). Reads a JSONL file
+// where each line is {"id": "...", "sql": "..."}, executes every statement in
+// order against one fresh catalog/session (one file = one connection), and
+// prints one JSON line per input record:
+//   {"id":"...","ok":true,"tag":"...","rows":[[...]]}
+//   {"id":"...","ok":false,"code":"SQLSTATE","message":"..."}
+// Runtime exceptions raised by the executor are caught and reported as
+// code "XX000" so one failing statement never aborts the whole corpus file.
+
+import "fs";
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: sql_logic_runner <jsonl-file>");
+        return 2;
+    }
+    let tr = read_file(argv[0]);
+    if tr.is_err() {
+        println(json_stringify(map("id", "", "ok", false, "code", "IO", "message", string(tr.unwrap_err()))));
+        return 1;
+    }
+    let text = string(tr.unwrap());
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+    let lines = text.split("\n");
+    let li = 0;
+    while li < len(lines) {
+        let line = string(lines[li]).trim();
+        li = li + 1;
+        if line == "" { continue; }
+        let rec = null;
+        try {
+            rec = json_parse(line);
+        } catch (e) {
+            let _e = e;
+            println(json_stringify(map("id", "", "ok", false, "code", "XX000", "message", "corrupt JSONL record")));
+            continue;
+        }
+        let rid = string(rec["id"]);
+        let sql_text = string(rec["sql"]);
+        let pr = parser.parse_sql(sql_text);
+        if pr.is_err() {
+            let pe = sqlerr.parse_sql_err(string(pr.unwrap_err()));
+            println(json_stringify(map("id", rid, "ok", false, "code", pe["code"], "message", pe["message"])));
+            continue;
+        }
+        let b = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+        let res = null;
+        let caught = "";
+        try {
+            res = exec_mod.execute_stmt(pr.unwrap(), [], c, pl, sess, b);
+        } catch (e) {
+            caught = string(e);
+        }
+        if caught != "" {
+            println(json_stringify(map("id", rid, "ok", false, "code", "XX000", "message", "runtime error: " + caught)));
+            continue;
+        }
+        if res.is_err() {
+            let pe2 = sqlerr.parse_sql_err(string(res.unwrap_err()));
+            println(json_stringify(map("id", rid, "ok", false, "code", pe2["code"], "message", pe2["message"])));
+            continue;
+        }
+        let m = res.unwrap();
+        println(json_stringify(map("id", rid, "ok", true, "tag", m["tag"], "rows", m["rows"])));
+    }
+    return 0;
+}

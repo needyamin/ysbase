@@ -1,0 +1,140 @@
+# area: constraints
+# baseline: pg16
+# description: PK/UNIQUE/NOT NULL/CHECK/FK enforcement, unique indexes, defaults, generated columns
+
+statement ok
+CREATE TABLE c (id INT PRIMARY KEY, u TEXT UNIQUE, n INT NOT NULL, k INT CHECK (k > 0))
+
+# case: con_insert_valid
+statement ok
+INSERT INTO c VALUES (1, 'a', 5, 3)
+
+# case: con_insert_valid_select
+query ITII
+SELECT id, u, n, k FROM c
+----
+1	a	5	3
+
+# case: con_duplicate_pk
+statement error 23505
+INSERT INTO c VALUES (1, 'b', 5, 3)
+
+# case: con_duplicate_unique
+statement error 23505
+INSERT INTO c VALUES (2, 'a', 5, 3)
+
+# case: con_not_null
+statement error 23502
+INSERT INTO c VALUES (3, 'c', NULL, 3)
+
+# case: con_check
+statement error 23514
+INSERT INTO c VALUES (4, 'd', 5, -1)
+
+# case: con_update_check
+statement error 23514
+UPDATE c SET k = -5 WHERE id = 1
+
+# case: con_update_pk_duplicate
+statement ok
+INSERT INTO c VALUES (5, 'e', 1, 1)
+
+# case: con_update_pk_conflict
+statement error 23505
+UPDATE c SET id = 1 WHERE id = 5
+
+statement ok
+CREATE TABLE p (id INT PRIMARY KEY)
+
+statement ok
+CREATE TABLE ch (id INT PRIMARY KEY, pid INT REFERENCES p(id))
+
+statement ok
+INSERT INTO p VALUES (1)
+
+# case: con_fk_valid
+statement ok
+INSERT INTO ch VALUES (1, 1)
+
+# case: con_fk_violation
+statement error 23503
+INSERT INTO ch VALUES (2, 99)
+
+# case: con_fk_null_allowed
+statement ok
+INSERT INTO ch VALUES (3, NULL)
+
+# case: con_unique_index_insert_ok
+statement ok
+CREATE TABLE ui (id INT PRIMARY KEY, code TEXT)
+
+statement ok
+CREATE UNIQUE INDEX uq_ui_code ON ui (code)
+
+statement ok
+INSERT INTO ui VALUES (1, 'a')
+
+statement ok
+INSERT INTO ui VALUES (2, 'b')
+
+# case: con_unique_index_reject
+statement error 23505
+INSERT INTO ui VALUES (3, 'a')
+
+# case: con_unique_index_update_reject
+statement error 23505
+UPDATE ui SET code = 'a' WHERE id = 2
+
+# case: con_unique_index_unchanged
+query IT
+SELECT id, code FROM ui ORDER BY id
+----
+1	a
+2	b
+
+# case: con_drop_unique_index
+statement ok
+DROP INDEX uq_ui_code
+
+# case: con_unique_index_dropped_allows_dup
+statement ok
+INSERT INTO ui VALUES (3, 'a')
+
+# case: con_unique_index_dropped_select
+query IT
+SELECT id, code FROM ui ORDER BY id
+----
+1	a
+2	b
+3	a
+
+statement ok
+CREATE TABLE g (id INT PRIMARY KEY, w INT, h INT, area INT GENERATED ALWAYS AS (w * h) STORED)
+
+# case: con_generated_insert
+statement ok
+INSERT INTO g (id, w, h) VALUES (1, 3, 4)
+
+# case: con_generated_value
+query I
+SELECT area FROM g WHERE id = 1
+----
+12
+
+# case: con_generated_recompute
+statement ok
+UPDATE g SET w = 5 WHERE id = 1
+
+# case: con_generated_after_update
+query I
+SELECT area FROM g WHERE id = 1
+----
+20
+
+# case: con_generated_explicit_write_rejected
+statement error 428C9
+INSERT INTO g (id, w, h, area) VALUES (2, 1, 1, 99)
+
+# case: con_generated_explicit_update_rejected
+statement error 428C9
+UPDATE g SET area = 1 WHERE id = 1

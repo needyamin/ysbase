@@ -1,0 +1,135 @@
+// src/backup/objstore.matrix
+// Provider-neutral encrypted object-store backup adapter (M7-T3):
+//   Supports: s3 | gcs | azure_blob
+//   Enforces:
+//     - Client-side AES-256-GCM encryption before upload (zero plaintext leaves host)
+//     - Immutable write-only semantics (409 overwrite refusal; WORM Object Lock ready)
+//     - SHA-256 digest verification on put and get
+//     - Lifecycle retention policy validation
+
+import "platform/mod" as platform;
+import "crypto/page_enc" as pe_mod;
+
+public let OBJ_PROVIDERS = ["s3", "gcs", "azure_blob"];
+
+fn os_is_provider(p: string) -> bool {
+    let k = p.trim().lower();
+    let i = 0;
+    while i < len(OBJ_PROVIDERS) {
+        if OBJ_PROVIDERS[i] == k { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn objstore_lifecycle_policy(provider: string, hot_days: int, cold_days: int, retain_days: int) {
+    let prov = provider.trim().lower();
+    if not os_is_provider(prov) {
+        return err("objstore_unknown_provider: " + prov);
+    }
+    if hot_days < 1 or cold_days < hot_days or retain_days < cold_days {
+        return err("objstore_invalid_retention: require 1 <= hot <= cold <= retain");
+    }
+    let immut = "S3 Object Lock (COMPLIANCE)";
+    if prov == "gcs" { immut = "GCS Bucket Lock (retentionPolicy)"; }
+    else if prov == "azure_blob" { immut = "Azure Immutable Storage (Locked Policy)"; }
+    return ok(map(
+        "provider", prov,
+        "hot_tier_days", hot_days,
+        "cold_tier_days", cold_days,
+        "retention_days", retain_days,
+        "immutability_mode", immut,
+        "client_side_encryption", "AES-256-GCM"
+    ));
+}
+
+// Local staging-backed immutable object-store client implementing the exact
+// S3 / GCS / Azure Blob client-side encryption, WORM overwrite-refusal, and
+// SHA-256 contract for offline tests & DR drills.
+public class ObjStoreClient {
+    private let _provider: string;
+    private let _bucket: string;
+    private let _prefix: string;
+    private let _stage_dir: string;
+    private let _keyring;
+
+    fn new(provider: string, bucket: string, prefix: string, stage_dir: string, keyring) {
+        self._provider = provider.trim().lower();
+        self._bucket = bucket.trim();
+        self._prefix = prefix.trim();
+        self._stage_dir = stage_dir;
+        self._keyring = keyring;
+        let _mk = platform.dir_create(stage_dir);
+    }
+
+    public fn uri_for(self, key: string) -> string {
+        let scheme = "s3://";
+        if self._provider == "gcs" { scheme = "gs://"; }
+        else if self._provider == "azure_blob" { scheme = "azblob://"; }
+        return scheme + self._bucket + "/" + self._prefix + "/" + key;
+    }
+
+    fn _safe_local(self, key: string) -> string {
+        return sha256(self._provider + "|" + self._bucket + "|" + self._prefix + "|" + key) + ".obj";
+    }
+
+    public fn put_encrypted_immutable(self, key: string, slot_id: int, plaintext_bytes) {
+        if not os_is_provider(self._provider) {
+            return err("objstore_unknown_provider: " + self._provider);
+        }
+        if key.contains("..") or key.trim() == "" {
+            return err("objstore_invalid_key: " + key);
+        }
+        let lpath = self._stage_dir + "/" + self._safe_local(key);
+        let mpath = lpath + ".meta.json";
+        if platform.file_exists(lpath) {
+            return err("409: object immutable; overwrite forbidden for " + self.uri_for(key));
+        }
+        let enc = pe_mod.encrypt_page(self._keyring, 777001, slot_id, plaintext_bytes);
+        if enc.is_err() { return enc; }
+        let ct = enc.unwrap();
+        let digest = sha256(ct);
+        let wr = platform.write_bytes(lpath, ct);
+        if wr.is_err() { return wr; }
+        let meta = map(
+            "schema", "ysbase.objstore_meta/1",
+            "uri", self.uri_for(key),
+            "provider", self._provider,
+            "key", key,
+            "slot_id", slot_id,
+            "size_bytes", len(ct),
+            "sha256", digest,
+            "key_version", self._keyring.active_version(),
+            "immutable", true,
+            "ts_ms", platform.unix_time_ms()
+        );
+        let _wm = platform.write_atomic(mpath, json_write(meta));
+        return ok(meta);
+    }
+
+    public fn get_and_decrypt(self, key: string) {
+        let lpath = self._stage_dir + "/" + self._safe_local(key);
+        let mpath = lpath + ".meta.json";
+        if not platform.file_exists(lpath) or not platform.file_exists(mpath) {
+            return err("404: object not found: " + self.uri_for(key));
+        }
+        let mr = platform.read_bytes(mpath);
+        if mr.is_err() { return mr; }
+        let meta = json_parse(mr.unwrap().utf8());
+        let cr = platform.read_bytes(lpath);
+        if cr.is_err() { return cr; }
+        let ct = cr.unwrap();
+        if sha256(ct) != string(meta["sha256"]) {
+            return err("objstore_sha256_mismatch: object tampered: " + key);
+        }
+        let dec = pe_mod.decrypt_page(self._keyring, 777001, int(meta["slot_id"]), ct);
+        if dec.is_err() {
+            return err("objstore_decrypt_failed: " + string(dec.unwrap_err()));
+        }
+        return ok(dec.unwrap()["plaintext"]);
+    }
+}
+
+public fn objstore_client_new(provider: string, bucket: string, prefix: string, stage_dir: string, keyring) {
+    return ObjStoreClient(provider, bucket, prefix, stage_dir, keyring);
+}

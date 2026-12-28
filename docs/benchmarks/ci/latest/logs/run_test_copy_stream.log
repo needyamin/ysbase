@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_copy_stream.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=2.03
+
+--- stdout ---
+COPY_STREAM_OK
+
+--- stderr ---
+

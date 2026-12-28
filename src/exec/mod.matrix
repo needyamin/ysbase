@@ -19,3 +19,7 @@ public fn session_new(pid: int, secret: int) {
 public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
     return exec_mod.execute_stmt(stmt, params, catalog, planner, session, budget);
 }
+
+public fn copy_out_cursor_new(tbl, catalog, planner, session, budget) {
+    return exec_mod.copy_out_cursor_new(tbl, catalog, planner, session, budget);
+}

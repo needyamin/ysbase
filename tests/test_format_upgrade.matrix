@@ -1,0 +1,622 @@
+// tests/test_format_upgrade.matrix
+// M5-T6: on-disk format versioning, upgrade contract and rollback manifest.
+//
+// Groups:
+//   1. registry            format registry, version gate, feature gate, backup manifest version
+//   2. manifest_versions   v1/v2 encode+decode round-trip, dual-slot v1 -> v2, mf_next_state, seg caps
+//   3. format_refusal      newer/older versions, unknown required/optional features, ext magic, CRC
+//   4. upgrade_rollback    v1 dir -> upgrade -> data equal -> rollback, idempotency, tamper, data-changed refusal
+//   5. incomplete_upgrade  crash between slot writes is finished; both slots end at v2
+//   6. sql_wal_and_corrupt sql.wal-only dir info, corrupt dir refused by upgrade, dry-run
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng_mod;
+import "storage/manifest" as mf;
+import "storage/verify" as verifier;
+import "storage/format" as fmt;
+
+let BASE = "bench_tmp/m5_t6_test";
+
+fn t_reset_dir(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let p = dir + "/" + string(xs[i]);
+            let st = platform.fs_stat(p);
+            if st.is_ok() and st.unwrap()["is_file"] == true {
+                let _d = platform.file_delete(p);
+            }
+            i = i + 1;
+        }
+    }
+    let _mk = platform.dir_create(dir);
+}
+
+fn t_read_bytes(path: string) {
+    let r = platform.read_bytes(path);
+    return r.unwrap();
+}
+
+fn t_checksum(dir: string) {
+    let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+    if er.is_err() {
+        return "ERR:" + string(er.unwrap_err());
+    }
+    let e = er.unwrap();
+    let cs = e.compute_table_checksum();
+    let out = string(int(cs["row_count"])) + ":" + string(cs["checksum"]);
+    let _cl = e.close();
+    return out;
+}
+
+// Build a real data dir with rows + segments + WAL, then rewrite its MANIFEST
+// as data format 1 (v1 slots) so it is a valid prior-release layout dir.
+// Returns the live-row checksum computed before the v1 rewrite.
+fn t_make_v1_dir(dir: string, n: int) -> string {
+    t_reset_dir(dir);
+    let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+    let e = er.unwrap();
+    let i = 1;
+    while i <= n {
+        let _r = e.put(i, i * 7 + 3, i % 5, i * 1000003, 1000);
+        i = i + 1;
+    }
+    let _c1 = e.checkpoint(false);
+    let j = 1;
+    while j <= 10 {
+        let pk = n + j;
+        let _r = e.put(pk, pk * 7 + 3, pk % 5, pk * 1000003, 1000);
+        j = j + 1;
+    }
+    let _c2 = e.checkpoint(false);
+    let cs = e.compute_table_checksum();
+    let cs_s = string(int(cs["row_count"])) + ":" + string(cs["checksum"]);
+    let _cl = e.close();
+    let ml = mf.manifest_load(dir).unwrap();
+    let cur = ml["active"];
+    let g = int(cur["generation"]);
+    let s1 = mf.manifest_make_state_v1(g + 1, int(cur["checkpoint_lsn"]), int(cur["fencing_epoch"]), int(cur["commit_seq"]), int(cur["wal_seq"]), int(cur["next_seg_id"]), cur["active_seg_ids"]);
+    let _w1 = mf.manifest_write(dir, s1);
+    let s2 = mf.manifest_make_state_v1(g + 2, int(cur["checkpoint_lsn"]), int(cur["fencing_epoch"]), int(cur["commit_seq"]), int(cur["wal_seq"]), int(cur["next_seg_id"]), cur["active_seg_ids"]);
+    let _w2 = mf.manifest_write(dir, s2);
+    return cs_s;
+}
+
+fn t_copy_files(src: string, dst: string) {
+    t_reset_dir(dst);
+    let ls = platform.list_dir(src);
+    let xs = ls.unwrap();
+    let i = 0;
+    while i < len(xs) {
+        let nm = string(xs[i]);
+        let st = platform.fs_stat(src + "/" + nm);
+        if st.is_ok() and st.unwrap()["is_file"] == true {
+            let _w = platform.write_bytes(dst + "/" + nm, t_read_bytes(src + "/" + nm));
+        }
+        i = i + 1;
+    }
+}
+
+// Checksum of a format-1 data dir: copy it, upgrade the copy, open the copy.
+fn t_checksum_v1(dir: string) {
+    let cp = dir + "_chk";
+    t_copy_files(dir, cp);
+    let up = fmt.fmt_upgrade_data_dir(cp, "", null);
+    if up.is_err() {
+        return "UPGRADE_ERR:" + string(up.unwrap_err());
+    }
+    return t_checksum(cp);
+}
+
+// Craft one 4,096-byte MANIFEST slot with an arbitrary version / feature mask
+// and a valid CRC, following the v2 layout (v1 fields at identical offsets).
+fn t_craft_slot(ver: int, gen: int, segs, ext_magic: int, ext_ver: int, df: int, mr: int, rf: int, of: int, uf: int, uid: string, cb: string) {
+    let buf = platform.alloc_iobuf(mf.MANIFEST_SLOT_SIZE);
+    buf.fill(0, 0, mf.MANIFEST_SLOT_SIZE);
+    buf.write_u32_le(0, mf.MANIFEST_MAGIC);
+    buf.write_u32_le(4, ver);
+    buf.write_i64_le(8, gen);
+    buf.write_i64_le(16, 100);
+    buf.write_i64_le(24, 1);
+    buf.write_i64_le(32, 50);
+    buf.write_i64_le(40, 1);
+    buf.write_u32_le(48, len(segs));
+    buf.write_u32_le(52, 1);
+    let i = 0;
+    while i < len(segs) {
+        buf.write_i64_le(56 + i * 8, segs[i]);
+        i = i + 1;
+    }
+    let x = mf.MANIFEST_EXT_OFF;
+    buf.write_u32_le(x, ext_magic);
+    buf.write_u32_le(x + 4, ext_ver);
+    buf.write_u32_le(x + 8, df);
+    buf.write_u32_le(x + 12, mr);
+    buf.write_u64_le(x + 16, rf);
+    buf.write_u64_le(x + 24, of);
+    buf.write_u32_le(x + 32, uf);
+    buf.write_u32_le(x + 36, 0);
+    buf.write_i64_le(x + 40, 0);
+    let ub = bytes(uid);
+    if len(ub) > 0 {
+        let n = len(ub);
+        if n > 16 { n = 16; }
+        buf.copy_from(ub, 0, x + 48, n);
+    }
+    let cbb = bytes(cb);
+    if len(cbb) > 0 {
+        let n2 = len(cbb);
+        if n2 > 32 { n2 = 32; }
+        buf.copy_from(cbb, 0, x + 64, n2);
+    }
+    let crc = platform.crc32c(buf, 0, mf.MANIFEST_SLOT_SIZE - 4);
+    buf.write_u32_le(mf.MANIFEST_SLOT_SIZE - 4, crc);
+    return buf;
+}
+
+fn t_write_manifest_slots(dir: string, s0, s1) {
+    let _mk = platform.dir_create(dir);
+    let both = platform.alloc_iobuf(mf.MANIFEST_FILE_SIZE);
+    both.fill(0, 0, mf.MANIFEST_FILE_SIZE);
+    both.copy_from(s0.slice(0, mf.MANIFEST_SLOT_SIZE).to_bytes(), 0, 0, mf.MANIFEST_SLOT_SIZE);
+    both.copy_from(s1.slice(0, mf.MANIFEST_SLOT_SIZE).to_bytes(), 0, mf.MANIFEST_SLOT_SIZE, mf.MANIFEST_SLOT_SIZE);
+    let _w = platform.write_bytes(dir + "/MANIFEST", both.slice(0, mf.MANIFEST_FILE_SIZE).to_bytes());
+}
+
+// ------------------------------------------------------------------ 1. registry
+
+fn test_registry() {
+    let reg = fmt.fmt_registry();
+    assert_eq(len(reg), 5);
+    let seen = map();
+    let i = 0;
+    while i < len(reg) {
+        let e = reg[i];
+        let a = string(e["artifact"]);
+        seen.set(a, 1);
+        assert(int(e["version"]) >= int(e["min_readable"]));
+        assert(int(e["min_readable"]) >= 1);
+        assert(string(e["compat"]) != "");
+        i = i + 1;
+    }
+    assert(seen.has("manifest") and seen.has("segment") and seen.has("wal_record") and seen.has("sql_wal_record") and seen.has("backup_manifest"));
+    assert_eq(fmt.FMT_DATA_CURRENT, 2);
+    assert_eq(fmt.FMT_DATA_MIN_READABLE, 1);
+    assert_eq(fmt.FMT_MANIFEST_MAX, 2);
+    assert_eq(fmt.FMT_BACKUP_MAX, 2);
+
+    // version gate
+    assert(fmt.fmt_check_reader(2, 2, 1).is_ok());
+    assert(fmt.fmt_check_reader(1, 2, 1).is_ok());
+    let nw = fmt.fmt_check_reader(3, 2, 1);
+    assert(nw.is_err());
+    assert(string(nw.unwrap_err()).starts_with("format_newer_than_supported:version=3"));
+    let od = fmt.fmt_check_reader(0, 2, 1);
+    assert(od.is_err());
+    assert(string(od.unwrap_err()).starts_with("format_too_old:version=0"));
+
+    // feature gate: unknown required -> refuse, unknown optional -> ignored
+    assert(fmt.fmt_check_features(0, 0).is_ok());
+    let fr = fmt.fmt_check_features(1, 0);
+    assert(fr.is_err());
+    assert(string(fr.unwrap_err()).starts_with("format_unsupported_feature:required=1"));
+    let fo = fmt.fmt_check_features(0, 1);
+    assert(fo.is_ok());
+    assert_eq(int(fo.unwrap()["unknown_optional"]), 1);
+    assert(fmt.fmt_check_features(0, 255).is_ok());
+
+    // backup manifest version: missing key = 1 (prior release), 2 = current, 3 = newer
+    let b1 = fmt.fmt_backup_manifest_version(map("backup_id", "x"));
+    assert(b1.is_ok());
+    assert_eq(int(b1.unwrap()), 1);
+    let b2 = fmt.fmt_backup_manifest_version(map("backup_format_version", 2));
+    assert(b2.is_ok());
+    assert_eq(int(b2.unwrap()), 2);
+    let b3 = fmt.fmt_backup_manifest_version(map("backup_format_version", 3));
+    assert(b3.is_err());
+    assert(string(b3.unwrap_err()).starts_with("format_newer_than_supported"));
+}
+
+// ------------------------------------------------------------------ 2. manifest versions
+
+fn test_manifest_versions() {
+    let dir = BASE + "/m_versions";
+    t_reset_dir(dir);
+
+    // v1 state round-trip
+    let v1 = mf.manifest_make_state_v1(0, 10, 2, 7, 1, 3, [1, 2]);
+    assert_eq(mf.manifest_write(dir, v1).unwrap(), 0);
+    let l1 = mf.manifest_load(dir).unwrap();
+    let a1 = l1["active"];
+    assert_eq(int(a1["manifest_version"]), 1);
+    assert_eq(int(a1["data_format"]), 1);
+    assert_eq(int(a1["generation"]), 0);
+    assert_eq(int(a1["checkpoint_lsn"]), 10);
+    assert_eq(int(a1["fencing_epoch"]), 2);
+    assert_eq(int(a1["commit_seq"]), 7);
+    assert_eq(int(a1["wal_seq"]), 1);
+    assert_eq(int(a1["next_seg_id"]), 3);
+    assert_eq(len(a1["active_seg_ids"]), 2);
+    assert_eq(int(a1["active_seg_ids"][1]), 2);
+    assert_eq(int(l1["slot0_version"]), 1);
+    assert_eq(int(l1["slot1_version"]), 0);
+
+    // v2 state round-trip (fresh)
+    let v2 = mf.manifest_make_state(1, 20, 3, 9, 2, 5, [4, 5, 6]);
+    assert_eq(mf.manifest_write(dir, v2).unwrap(), 1);
+    let l2 = mf.manifest_load(dir).unwrap();
+    let a2 = l2["active"];
+    assert_eq(int(a2["manifest_version"]), 2);
+    assert_eq(int(a2["data_format"]), 2);
+    assert_eq(int(a2["generation"]), 1);
+    assert_eq(int(a2["required_features"]), 0);
+    assert_eq(int(a2["optional_features"]), 0);
+    assert_eq(int(a2["upgraded_from"]), 0);
+    assert_eq(string(a2["upgrade_id"]), "");
+    assert(string(a2["created_by"]), mf.MANIFEST_CREATED_BY);
+    assert_eq(int(l2["slot0_version"]), 1);
+    assert_eq(int(l2["slot1_version"]), 2);
+    assert_eq(int(l2["active_slot"]), 1);
+
+    // v2 with upgrade provenance + features round-trip
+    let v3 = mf.manifest_make_state(2, 20, 3, 9, 2, 5, [4, 5, 6]);
+    v3.set("upgraded_from", 1);
+    v3.set("upgraded_at_ms", 1767000000000);
+    v3.set("upgrade_id", "0123456789abcdef");
+    v3.set("optional_features", 1);
+    assert_eq(mf.manifest_write(dir, v3).unwrap(), 0);
+    let l3 = mf.manifest_load(dir).unwrap();
+    let a3 = l3["active"];
+    assert_eq(int(a3["generation"]), 2);
+    assert_eq(int(a3["upgraded_from"]), 1);
+    assert_eq(int(a3["upgraded_at_ms"]), 1767000000000);
+    assert_eq(string(a3["upgrade_id"]), "0123456789abcdef");
+    assert_eq(int(a3["optional_features"]), 1);
+    assert_eq(string(a3["created_by"]), mf.MANIFEST_CREATED_BY);
+    assert_eq(int(l3["slot0_version"]), 2);
+    assert_eq(int(l3["slot1_version"]), 2);
+
+    // mf_next_state carries format fields forward (including v1 states)
+    let nx1 = mf.mf_next_state(v1, 1, 11, 2, 8, 1, 3, [1, 2]);
+    assert_eq(int(nx1["manifest_version"]), 1);
+    assert_eq(int(nx1["data_format"]), 1);
+    let nx3 = mf.mf_next_state(v3, 3, 21, 3, 10, 2, 5, [4, 5, 6]);
+    assert_eq(int(nx3["manifest_version"]), 2);
+    assert_eq(int(nx3["upgraded_from"]), 1);
+    assert_eq(string(nx3["upgrade_id"]), "0123456789abcdef");
+    assert_eq(int(nx3["optional_features"]), 1);
+
+    // segment capacity: v1 allows 500, v2 allows 480 (481 refused)
+    let dir2 = BASE + "/m_caps";
+    t_reset_dir(dir2);
+    let many = [];
+    let i = 0;
+    while i < 500 { many.push(i + 1); i = i + 1; }
+    let sv1 = mf.manifest_make_state_v1(0, 0, 1, 1, 1, 1, many);
+    assert(mf.manifest_write(dir2, sv1).is_ok());
+    let lc = mf.manifest_load(dir2).unwrap();
+    assert_eq(len(lc["active"]["active_seg_ids"]), 500);
+    // the v2 writer refuses > 480
+    let sv2 = mf.manifest_make_state(1, 0, 1, 1, 1, 1, many);
+    let wr = mf.manifest_write(dir2, sv2);
+    assert(wr.is_err());
+    assert_eq(string(wr.unwrap_err()), "manifest_too_many_segments");
+    let many480 = [];
+    let j = 0;
+    while j < 480 { many480.push(j + 1); j = j + 1; }
+    let sv2b = mf.manifest_make_state(1, 0, 1, 1, 1, 1, many480);
+    assert(mf.manifest_write(dir2, sv2b).is_ok());
+    let lc2 = mf.manifest_load(dir2).unwrap();
+    assert_eq(int(lc2["active"]["generation"]), 1);
+    assert_eq(len(lc2["active"]["active_seg_ids"]), 480);
+}
+
+// ------------------------------------------------------------------ 3. format refusal
+
+fn test_format_refusal() {
+    let dir = BASE + "/m_refusal";
+    t_reset_dir(dir);
+    let good_v2 = t_craft_slot(2, 4, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 2, 0, 0, 0, "", mf.MANIFEST_CREATED_BY);
+    let bad_magic = t_craft_slot(2, 3, [1], 0, 1, 2, 2, 0, 0, 0, "", "");
+
+    // newer manifest version (3) with a valid CRC -> format_newer_than_supported
+    let s_v3 = t_craft_slot(3, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 2, 0, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_v3);
+    let r1 = mf.manifest_load(dir);
+    assert(r1.is_err());
+    assert(string(r1.unwrap_err()).starts_with("format_newer_than_supported:manifest_version=3"));
+
+    // older manifest version (0) -> format_too_old
+    let s_v0 = t_craft_slot(0, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 2, 0, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_v0);
+    let r2 = mf.manifest_load(dir);
+    assert(r2.is_err());
+    assert(string(r2.unwrap_err()).starts_with("format_too_old:manifest_version=0"));
+
+    // v2 with unknown required feature bit -> format_unsupported_feature
+    let s_feat = t_craft_slot(2, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 2, 1, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_feat);
+    let r3 = mf.manifest_load(dir);
+    assert(r3.is_err());
+    assert(string(r3.unwrap_err()).starts_with("format_unsupported_feature:required=1"));
+
+    // v2 with unknown OPTIONAL feature bit -> accepted, bit reported
+    let s_opt = t_craft_slot(2, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 2, 0, 5, 1, "abc", "rel");
+    t_write_manifest_slots(dir, bad_magic, s_opt);
+    let r4 = mf.manifest_load(dir).unwrap();
+    assert_eq(int(r4["active"]["optional_features"]), 5);
+    assert_eq(string(r4["active"]["upgrade_id"]), "abc");
+    assert_eq(string(r4["active"]["created_by"]), "rel");
+
+    // v2 with data_format 3 / min_reader_format 3 / ext_version 2 -> newer
+    let s_df3 = t_craft_slot(2, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 3, 2, 0, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_df3);
+    assert(string(mf.manifest_load(dir).unwrap_err()).starts_with("format_newer_than_supported:data_format=3"));
+    let s_mr3 = t_craft_slot(2, 5, [1], mf.MANIFEST_EXT_MAGIC, 1, 2, 3, 0, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_mr3);
+    assert(string(mf.manifest_load(dir).unwrap_err()).starts_with("format_newer_than_supported:min_reader_format=3"));
+    let s_xv2 = t_craft_slot(2, 5, [1], mf.MANIFEST_EXT_MAGIC, 2, 2, 2, 0, 0, 0, "", "");
+    t_write_manifest_slots(dir, bad_magic, s_xv2);
+    assert(string(mf.manifest_load(dir).unwrap_err()).starts_with("format_newer_than_supported:manifest_ext_version=2"));
+
+    // v2 with a bad extension magic (valid CRC) -> manifest_bad_ext_magic
+    // (single-slot decoder for the precise reason; manifest_load collapses
+    // non-format slot errors to manifest_corrupt when no slot is valid)
+    let s_xm = t_craft_slot(2, 5, [1], 12345, 1, 2, 2, 0, 0, 0, "", "");
+    assert_eq(string(mf.mf_decode_slot(s_xm).unwrap_err()), "manifest_bad_ext_magic");
+    t_write_manifest_slots(dir, bad_magic, s_xm);
+    assert_eq(string(mf.manifest_load(dir).unwrap_err()), "manifest_corrupt");
+    // precise single-slot errors
+    assert_eq(string(mf.mf_decode_slot(s_v3).unwrap_err()), "format_newer_than_supported:manifest_version=3");
+    assert_eq(string(mf.mf_decode_slot(s_v0).unwrap_err()), "format_too_old:manifest_version=0");
+    assert(string(mf.mf_decode_slot(s_feat).unwrap_err()).starts_with("format_unsupported_feature:required=1"));
+    assert(mf.mf_decode_slot(s_opt).is_ok());
+    assert_eq(string(mf.mf_decode_slot(bad_magic).unwrap_err()), "manifest_bad_ext_magic");
+
+    // a valid v2 slot next to a corrupt slot still loads (dual-slot fallback)
+    t_write_manifest_slots(dir, good_v2, bad_magic);
+    let r5 = mf.manifest_load(dir).unwrap();
+    assert_eq(int(r5["active"]["generation"]), 4);
+    assert_eq(int(r5["slot0_version"]), 2);
+    assert_eq(int(r5["slot1_version"]), 0);
+
+    // both slots corrupt -> manifest_corrupt (not a format_* error)
+    t_write_manifest_slots(dir, bad_magic, bad_magic);
+    assert_eq(string(mf.manifest_load(dir).unwrap_err()), "manifest_corrupt");
+
+    // fmt_check_reader mirrors the reader bounds for data format 1/2/3
+    assert(fmt.fmt_check_reader(1, fmt.FMT_DATA_CURRENT, fmt.FMT_DATA_MIN_READABLE).is_ok());
+    assert(fmt.fmt_check_reader(2, fmt.FMT_DATA_CURRENT, fmt.FMT_DATA_MIN_READABLE).is_ok());
+    assert(fmt.fmt_check_reader(3, fmt.FMT_DATA_CURRENT, fmt.FMT_DATA_MIN_READABLE).is_err());
+}
+
+// ------------------------------------------------------------------ 4. upgrade + rollback
+
+fn test_upgrade_rollback() {
+    let dir = BASE + "/u_dir";
+    let rb = BASE + "/u_rb";
+    let rb2 = BASE + "/u_rb2";
+    t_reset_dir(rb);
+    t_reset_dir(rb2);
+    let cs0 = t_make_v1_dir(dir, 40);
+
+    // format detection: v1, upgrade available; read-write open refused
+    let info0 = fmt.fmt_data_dir_info(dir).unwrap();
+    assert_eq(int(info0["format_version"]), 1);
+    assert_eq(string(info0["status"]), "upgrade_available");
+    assert_eq(int(info0["manifest_version"]), 1);
+    let or1 = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+    assert(or1.is_err());
+    assert(string(or1.unwrap_err()).starts_with("format_upgrade_required"));
+    // read-only verify accepts v1 and flags the upgrade
+    let vr0 = verifier.verify_data_dir(dir);
+    assert(vr0["ok"]);
+    assert_eq(int(vr0["format_version"]), 1);
+    assert(string(vr0["warnings"][0]).starts_with("format_1_upgrade_available"));
+
+    // dry run changes nothing
+    let dry = fmt.fmt_upgrade_data_dir(dir, rb, map("dry_run", true)).unwrap();
+    assert_eq(string(dry["result"]), "dry_run");
+    assert_eq(int(fmt.fmt_data_dir_info(dir).unwrap()["format_version"]), 1);
+
+    // real upgrade
+    let up = fmt.fmt_upgrade_data_dir(dir, rb, map("provenance", "test")).unwrap();
+    assert_eq(string(up["result"]), "upgraded");
+    assert_eq(int(up["from_format"]), 1);
+    assert_eq(int(up["to_format"]), 2);
+    assert_eq(len(string(up["upgrade_id"])), 16);
+    assert(platform.file_exists(dir + "/UPGRADE.json"));
+    assert(platform.file_exists(rb + "/ROLLBACK.json"));
+    let info1 = fmt.fmt_data_dir_info(dir).unwrap();
+    assert_eq(int(info1["format_version"]), 2);
+    assert_eq(string(info1["status"]), "current");
+    assert_eq(int(info1["manifest_version"]), 2);
+    assert_eq(int(info1["upgraded_from"]), 1);
+    assert_eq(string(info1["upgrade_id"]), string(up["upgrade_id"]));
+    assert_eq(int(info1["slot0_version"]), 2);
+    assert_eq(int(info1["slot1_version"]), 2);
+    assert_eq(int(info1["generation"]), int(up["generation"]));
+    // data equal after upgrade
+    assert_eq(t_checksum(dir), cs0);
+    let vr1 = verifier.verify_data_dir(dir);
+    assert(vr1["ok"]);
+    assert_eq(int(vr1["format_version"]), 2);
+    assert_eq(len(vr1["warnings"]), 0);
+    // rollback manifest verifies
+    let rbv = fmt.fmt_verify_rollback_manifest(rb).unwrap();
+    assert(rbv["ok"]);
+    assert(int(rbv["files"]) >= 3);
+
+    // idempotent upgrade: already current, rollback dir untouched
+    let up2 = fmt.fmt_upgrade_data_dir(dir, rb2, null).unwrap();
+    assert_eq(string(up2["result"]), "already_current");
+    assert(not platform.file_exists(rb2 + "/ROLLBACK.json"));
+
+    // rollback without post-upgrade writes succeeds
+    let rbk = fmt.fmt_rollback_data_dir(dir, rb, false).unwrap();
+    assert_eq(string(rbk["result"]), "rolled_back");
+    assert_eq(int(rbk["from_format"]), 2);
+    assert_eq(int(rbk["to_format"]), 1);
+    assert(not platform.file_exists(dir + "/UPGRADE.json"));
+    let info2 = fmt.fmt_data_dir_info(dir).unwrap();
+    assert_eq(int(info2["format_version"]), 1);
+    assert_eq(int(info2["manifest_version"]), 1);
+    assert_eq(int(info2["slot0_version"]), 1);
+    assert_eq(int(info2["slot1_version"]), 1);
+    assert_eq(t_checksum_v1(dir), cs0);
+    // engine refuses read-write again, verify accepts
+    assert(eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64).is_err());
+    assert(verifier.verify_data_dir(dir)["ok"]);
+
+    // upgrade again into rb2, write rows, rollback must refuse without force
+    let up3 = fmt.fmt_upgrade_data_dir(dir, rb2, null).unwrap();
+    assert_eq(string(up3["result"]), "upgraded");
+    let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64).unwrap();
+    let _p = er.put(9001, 11, 2, 33, 1000);
+    let _c = er.checkpoint(false);
+    let _cl = er.close();
+    let cs_written = t_checksum(dir);
+    assert(cs_written != cs0);
+    let rref = fmt.fmt_rollback_data_dir(dir, rb2, false);
+    assert(rref.is_err());
+    assert(string(rref.unwrap_err()).starts_with("rollback_refused_data_changed"));
+    let rforce = fmt.fmt_rollback_data_dir(dir, rb2, true).unwrap();
+    assert_eq(string(rforce["result"]), "rolled_back");
+    assert(rforce["changed"]);
+    assert(rforce["forced"]);
+    assert_eq(t_checksum_v1(dir), cs0);
+
+    // non-empty rollback dir is refused by upgrade (dir is v1 after the forced rollback)
+    let up6 = fmt.fmt_upgrade_data_dir(dir, rb, null);
+    assert(up6.is_err());
+    assert(string(up6.unwrap_err()).starts_with("format_rollback_dir_not_empty"));
+
+    // tampered rollback snapshot -> refused (fresh v1 dir + fresh snapshot)
+    let tdir = BASE + "/u_tdir";
+    let trb = BASE + "/u_trb";
+    t_reset_dir(trb);
+    let tcs = t_make_v1_dir(tdir, 20);
+    let up4 = fmt.fmt_upgrade_data_dir(tdir, trb, null).unwrap();
+    assert_eq(string(up4["result"]), "upgraded");
+    assert_eq(t_checksum(tdir), tcs);
+    let segp = trb + "/" + string(up4["rollback_files"][1]);
+    let orig = t_read_bytes(segp);
+    let bad = platform.alloc_iobuf(len(orig));
+    bad.copy_from(orig, 0, 0, len(orig));
+    bad.write_u32_le(0, 0);
+    let _wb = platform.write_bytes(segp, bad.slice(0, len(orig)).to_bytes());
+    let tv = fmt.fmt_verify_rollback_manifest(trb);
+    assert(tv.is_err());
+    assert(string(tv.unwrap_err()).starts_with("rollback_manifest_tampered"));
+    let rbt = fmt.fmt_rollback_data_dir(tdir, trb, false);
+    assert(rbt.is_err());
+    assert(string(rbt.unwrap_err()).starts_with("rollback_manifest_tampered"));
+}
+
+// ------------------------------------------------------------------ 5. incomplete upgrade
+
+fn test_incomplete_upgrade() {
+    // Simulate a crash between the two manifest slot writes: slot for gen g is
+    // still v1, the alternate slot holds v2 gen g+1. A v2 reader opens the dir
+    // (active = v2), upgrade must finish the second slot instead of no-op.
+    let dir = BASE + "/inc_dir";
+    let rb = BASE + "/inc_rb";
+    t_reset_dir(rb);
+    t_reset_dir(dir);
+    let v1 = mf.manifest_make_state_v1(0, 0, 1, 1, 1, 1, []);
+    let _w0 = mf.manifest_write(dir, v1);
+    let v2 = mf.manifest_make_state(1, 0, 1, 1, 1, 1, []);
+    v2.set("upgraded_from", 1);
+    v2.set("upgrade_id", "abcdef0123456789");
+    let _w1 = mf.manifest_write(dir, v2);
+    let info0 = fmt.fmt_data_dir_info(dir).unwrap();
+    assert_eq(int(info0["format_version"]), 2);
+    assert_eq(int(info0["slot0_version"]), 1);
+    assert_eq(int(info0["slot1_version"]), 2);
+    // verify accepts (v2 active) but the mixed slots are visible
+    assert(verifier.verify_data_dir(dir)["ok"]);
+    // upgrade finishes the v1 slot
+    let fin = fmt.fmt_upgrade_data_dir(dir, rb, null).unwrap();
+    assert_eq(string(fin["result"]), "finished_incomplete_upgrade");
+    assert(fin["changed"]);
+    let info1 = fmt.fmt_data_dir_info(dir).unwrap();
+    assert_eq(int(info1["slot0_version"]), 2);
+    assert_eq(int(info1["slot1_version"]), 2);
+    assert_eq(int(info1["format_version"]), 2);
+    assert_eq(int(info1["upgraded_from"]), 1);
+    assert_eq(string(info1["upgrade_id"]), "abcdef0123456789");
+    assert_eq(int(info1["generation"]), 3);
+    // now a second upgrade is a no-op
+    let fin2 = fmt.fmt_upgrade_data_dir(dir, rb, null).unwrap();
+    assert_eq(string(fin2["result"]), "already_current");
+}
+
+// ------------------------------------------------------------------ 6. sql_wal + corrupt + dry-run
+
+fn test_sql_wal_and_corrupt() {
+    // sql.wal-only dir: format 1 source, status current, nothing to upgrade
+    let sdir = BASE + "/sql_only";
+    t_reset_dir(sdir);
+    let _w = platform.write_bytes(sdir + "/sql.wal", bytes("not-a-real-record"));
+    let info = fmt.fmt_data_dir_info(sdir).unwrap();
+    assert_eq(string(info["source"]), "sql_wal", "source");
+    assert_eq(int(info["format_version"]), 1, "format_version");
+    assert_eq(string(info["status"]), "current", "status");
+    let up = fmt.fmt_upgrade_data_dir(sdir, "", null);
+    assert(up.is_err());
+    assert(string(up.unwrap_err()).starts_with("format_upgrade_no_manifest"));
+
+    // empty dir -> format_no_data_dir
+    let edir = BASE + "/empty_dir";
+    t_reset_dir(edir);
+    let ei = fmt.fmt_data_dir_info(edir);
+    assert(ei.is_err());
+    assert(string(ei.unwrap_err()).starts_with("format_no_data_dir"));
+
+    // corrupt v1 dir (segment page bytes overwritten): upgrade refused by pre-flight verify
+    let cdir = BASE + "/corrupt_dir";
+    t_reset_dir(BASE + "/corrupt_rb");
+    t_make_v1_dir(cdir, 30);
+    let segp = cdir + "/seg_1.seg";
+    let sb = t_read_bytes(segp);
+    let bad = platform.alloc_iobuf(len(sb));
+    bad.copy_from(sb, 0, 0, len(sb));
+    bad.write_u32_le(20, 12345);
+    let _wb = platform.write_bytes(segp, bad.slice(0, len(sb)).to_bytes());
+    let cu = fmt.fmt_upgrade_data_dir(cdir, BASE + "/corrupt_rb", null);
+    assert(cu.is_err(), "corrupt upgrade must fail");
+    assert(string(cu.unwrap_err()).starts_with("upgrade refused: data dir failed verification"), "corrupt msg: " + string(cu.unwrap_err()));
+    assert_eq(int(fmt.fmt_data_dir_info(cdir).unwrap()["format_version"]), 1, "still v1");
+
+    // backup manifest version gate used by restore (missing = 1, newer refused)
+    assert(fmt.fmt_backup_manifest_version(map("kind", "full")).is_ok());
+    assert(fmt.fmt_backup_manifest_version(map("backup_format_version", 9)).is_err());
+}
+
+fn t_group(name: string, f) {
+    let ok = true;
+    try {
+        f();
+    } catch e {
+        ok = false;
+        println("M5_T6_GROUP_FAIL " + name + ": " + string(e));
+    }
+    if ok {
+        println("M5_T6_GROUP_OK " + name);
+    }
+}
+
+fn main() -> int {
+    let _mk = platform.dir_create(BASE);
+    t_group("registry", fn() { test_registry(); });
+    t_group("manifest_versions", fn() { test_manifest_versions(); });
+    t_group("format_refusal", fn() { test_format_refusal(); });
+    t_group("upgrade_rollback", fn() { test_upgrade_rollback(); });
+    t_group("incomplete_upgrade", fn() { test_incomplete_upgrade(); });
+    t_group("sql_wal_and_corrupt", fn() { test_sql_wal_and_corrupt(); });
+    println("M5_T6_TESTS_OK");
+    return 0;
+}

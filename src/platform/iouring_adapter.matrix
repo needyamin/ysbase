@@ -1,0 +1,71 @@
+// src/platform/iouring_adapter.matrix
+// Linux io_uring backend contract & portable ring state machine behind
+// src/platform/ (M8-T6). Zero engine changes outside src/platform/.
+//
+// On non-Linux hosts (Windows, macOS, YamOS), capability probe fails closed
+// with `io_uring_unavailable: requires Linux >= 5.10` so callers stay on the
+// portable poller / YamRing backend without silent stub behavior.
+
+public let IOURING_MIN_KERNEL_MAJOR = 5;
+public let IOURING_MIN_KERNEL_MINOR = 10;
+
+public let IOURING_OP_NOP = 0;
+public let IOURING_OP_READ = 22;
+public let IOURING_OP_WRITE = 23;
+public let IOURING_OP_FSYNC = 3;
+public let IOURING_OP_POLL_ADD = 6;
+
+public fn iouring_probe(os_name: string, kernel_major: int, kernel_minor: int) {
+    let os_l = os_name.trim().lower();
+    if os_l != "linux" {
+        return err("io_uring_unavailable: host OS '" + os_name + "' is not Linux");
+    }
+    if kernel_major < IOURING_MIN_KERNEL_MAJOR or (kernel_major == IOURING_MIN_KERNEL_MAJOR and kernel_minor < IOURING_MIN_KERNEL_MINOR) {
+        return err("io_uring_unavailable: Linux kernel " + string(kernel_major) + "." + string(kernel_minor) + " < 5.10");
+    }
+    return ok(map(
+        "backend", "linux-io_uring",
+        "kernel", string(kernel_major) + "." + string(kernel_minor),
+        "supported_ops", ["NOP", "READ", "WRITE", "FSYNC", "POLL_ADD"]
+    ));
+}
+
+public class IoUringSpecRing {
+    private let _entries: int;
+    private let _sq;
+    private let _cq;
+    private let _submitted: int;
+    private let _completed: int;
+
+    fn new(entries: int) {
+        let cap = entries;
+        if cap < 8 { cap = 8; }
+        self._entries = cap;
+        self._sq = [];
+        self._cq = [];
+        self._submitted = 0;
+        self._completed = 0;
+    }
+
+    public fn entries(self) -> int { return self._entries; }
+    public fn sq_depth(self) -> int { return len(self._sq); }
+    public fn cq_ready(self) -> int { return len(self._cq); }
+
+    public fn submit(self, opcode: int, fd: int, length: int, offset: int, user_data: int) {
+        if len(self._sq) >= self._entries {
+            return err("io_uring_sq_full");
+        }
+        self._sq.push(map("op", opcode, "fd", fd, "len", length, "off", offset, "ud", user_data));
+        self._submitted = self._submitted + 1;
+        return ok(self._submitted);
+    }
+
+    public fn flush_mock_error(self) {
+        // Explicit fail-closed helper for non-Linux hosts: never fakes completions.
+        return err("io_uring_unavailable: real kernel submission requires Linux >= 5.10");
+    }
+}
+
+public fn iouring_spec_ring_new(entries: int) {
+    return IoUringSpecRing(entries);
+}

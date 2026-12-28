@@ -20,6 +20,13 @@ public fn verify_data_dir(data_dir: string) {
     let manifest_gen = -1;
     let ckpt_lsn = -1;
     let fencing_epoch = -1;
+    let fmt_version = 0;
+    let fmt_manifest_version = 0;
+    let fmt_required_features = 0;
+    let fmt_optional_features = 0;
+    let fmt_upgraded_from = 0;
+    let fmt_upgrade_id = "";
+    let fmt_created_by = "";
 
     if not platform.file_exists(data_dir) {
         errors.push("data_dir_missing: " + data_dir);
@@ -34,7 +41,14 @@ public fn verify_data_dir(data_dir: string) {
             "wal_files_checked", 0,
             "wal_records_checked", 0,
             "errors", errors,
-            "warnings", warnings
+            "warnings", warnings,
+            "format_version", fmt_version,
+            "manifest_version", fmt_manifest_version,
+            "required_features", fmt_required_features,
+            "optional_features", fmt_optional_features,
+            "upgraded_from", fmt_upgraded_from,
+            "upgrade_id", fmt_upgrade_id,
+            "created_by", fmt_created_by
         );
     }
 
@@ -53,7 +67,14 @@ public fn verify_data_dir(data_dir: string) {
             "wal_files_checked", 0,
             "wal_records_checked", 0,
             "errors", errors,
-            "warnings", warnings
+            "warnings", warnings,
+            "format_version", fmt_version,
+            "manifest_version", fmt_manifest_version,
+            "required_features", fmt_required_features,
+            "optional_features", fmt_optional_features,
+            "upgraded_from", fmt_upgraded_from,
+            "upgrade_id", fmt_upgrade_id,
+            "created_by", fmt_created_by
         );
     }
     let mres = ml.unwrap();
@@ -61,6 +82,16 @@ public fn verify_data_dir(data_dir: string) {
     manifest_gen = active["generation"];
     ckpt_lsn = active["checkpoint_lsn"];
     fencing_epoch = active["fencing_epoch"];
+    fmt_version = int(active["data_format"]);
+    fmt_manifest_version = int(active["manifest_version"]);
+    fmt_required_features = int(active["required_features"]);
+    fmt_optional_features = int(active["optional_features"]);
+    fmt_upgraded_from = int(active["upgraded_from"]);
+    fmt_upgrade_id = string(active["upgrade_id"]);
+    fmt_created_by = string(active["created_by"]);
+    if fmt_version < 2 {
+        warnings.push("format_1_upgrade_available: run 'ysbased upgrade --data-dir <dir>' to move to data format 2");
+    }
 
     if not mres["slot0_ok"] {
         warnings.push("manifest_slot_0_invalid_or_empty");
@@ -172,6 +203,13 @@ public fn verify_data_dir(data_dir: string) {
         "wal_files_checked", wal_files_checked,
         "wal_records_checked", wal_records_checked,
         "errors", errors,
-        "warnings", warnings
+        "warnings", warnings,
+        "format_version", fmt_version,
+        "manifest_version", fmt_manifest_version,
+        "required_features", fmt_required_features,
+        "optional_features", fmt_optional_features,
+        "upgraded_from", fmt_upgraded_from,
+        "upgrade_id", fmt_upgrade_id,
+        "created_by", fmt_created_by
     );
 }

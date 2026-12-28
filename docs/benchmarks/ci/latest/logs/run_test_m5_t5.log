@@ -1,0 +1,15 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m5_t5.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.67
+
+--- stdout ---
+M5_T5_GROUP_OK primitives
+M5_T5_GROUP_OK mutation
+M5_T5_GROUP_OK repair_and_hardening
+M5_T5_GROUP_OK partition_between_regression
+M5_T5_GROUP_OK targets
+M5_T5_GROUP_OK minifuzz
+M5_T5_TESTS_OK
+
+--- stderr ---
+

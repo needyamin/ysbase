@@ -1,0 +1,146 @@
+// benchmarks/columnar_olap.matrix
+// Benchmark tier B5 (derived TPC-H subset, NOT an official TPC result):
+// columnar MODE COLUMN vs row-mode MODE CACHE on synthetic lineitem/orders/customer data.
+// Queries are TPC-H Q1/Q6/Q3-inspired but simplified and run on synthetic data
+// (integer prices/discounts) generated deterministically in this file.
+//
+// Usage: spid3r build benchmarks/columnar_olap.matrix --release -o build/columnar_olap.exe && ./build/columnar_olap.exe
+
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn exec_once(stmt, c, pl, sess) {
+    let b = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    return exec_mod.execute_stmt(stmt, [], c, pl, sess, b);
+}
+
+fn q(sql_text: string, c, pl, sess) {
+    let pr = parser.parse_sql(sql_text);
+    assert(pr.is_ok());
+    return exec_once(pr.unwrap(), c, pl, sess);
+}
+
+fn bench(label: string, stmt, reps: int, c, pl, sess) {
+    let w = exec_once(stmt, c, pl, sess);
+    assert(w.is_ok());
+    let rows = len(w.unwrap()["rows"]);
+    let best = 9223372036854775807;
+    let r = 0;
+    while r < reps {
+        let t0 = platform.mono_ms();
+        let res = exec_once(stmt, c, pl, sess);
+        let dt = platform.mono_ms() - t0;
+        assert(res.is_ok());
+        if dt < best { best = dt; }
+        r = r + 1;
+    }
+    if best <= 0 { best = 1; }
+    println("BENCH " + label + " best_ms=" + string(best) + " result_rows=" + string(rows));
+    return best;
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+    let nl = 30000;
+    let no = 3000;
+    let nc = 300;
+
+    println("B5 tier: derived TPC-H subset on synthetic data (NOT an official TPC result)");
+    println("DATA lineitem=" + string(nl) + " orders=" + string(no) + " customer=" + string(nc));
+
+    // ---- schemas (identical row vs columnar lineitem)
+    assert(q("CREATE TABLE lineitem_col (l_orderkey INT8, l_partkey INT8, l_suppkey INT8, l_quantity INT8, l_extendedprice INT8, l_discount INT8, l_tax INT8, l_returnflag TEXT, l_linestatus TEXT, l_shipdate TEXT) MODE COLUMN", c, pl, sess).is_ok());
+    assert(q("CREATE TABLE lineitem_row (l_orderkey INT8, l_partkey INT8, l_suppkey INT8, l_quantity INT8, l_extendedprice INT8, l_discount INT8, l_tax INT8, l_returnflag TEXT, l_linestatus TEXT, l_shipdate TEXT) MODE CACHE", c, pl, sess).is_ok());
+    assert(q("CREATE TABLE orders (o_orderkey INT8 PRIMARY KEY, o_custkey INT8, o_orderdate TEXT, o_orderpriority TEXT) MODE CACHE", c, pl, sess).is_ok());
+    assert(q("CREATE TABLE customer (c_custkey INT8 PRIMARY KEY, c_mktsegment TEXT) MODE CACHE", c, pl, sess).is_ok());
+
+    // ---- deterministic synthetic data (TPC-H-like value domains)
+    let segs = ["BUILDING", "AUTOMOBILE", "MACHINERY", "HOUSEHOLD"];
+    let prio = ["1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW"];
+    let flags = ["A", "N", "R"];
+    let lstat = ["F", "O"];
+    let cust_parts = ["INSERT INTO customer VALUES "];
+    let k = 1;
+    while k <= nc {
+        if k > 1 { cust_parts.push(", "); }
+        cust_parts.push("(" + string(k) + ", '" + segs[k % 4] + "')");
+        k = k + 1;
+    }
+    assert(q(cust_parts.join(""), c, pl, sess).is_ok());
+    let ord_parts = ["INSERT INTO orders VALUES "];
+    let o = 1;
+    while o <= no {
+        if o > 1 { ord_parts.push(", "); }
+        let od = "199" + string(4 + o % 5) + "-0" + string(1 + o % 9) + "-" + string(10 + o % 18);
+        ord_parts.push("(" + string(o) + ", " + string((o % nc) + 1) + ", '" + od + "', '" + prio[o % 5] + "')");
+        o = o + 1;
+    }
+    assert(q(ord_parts.join(""), c, pl, sess).is_ok());
+
+    let li_col = ["INSERT INTO lineitem_col VALUES "];
+    let li_row = ["INSERT INTO lineitem_row VALUES "];
+    let i = 1;
+    while i <= nl {
+        if i > 1 {
+            li_col.push(", ");
+            li_row.push(", ");
+        }
+        // TPC-H-like: shipdate grows roughly with row order (clustered dates)
+        let yr = 1994 + (i * 5) / nl;
+        let sd = string(yr) + "-0" + string(1 + i % 9) + "-" + string(10 + i % 18);
+        let row = "(" + string((i % no) + 1) + ", " + string(i % 200) + ", " + string(i % 100) + ", " + string(1 + i % 50) + ", " + string(1000 + (i * 37) % 5000) + ", " + string(i % 10) + ", " + string(i % 8) + ", '" + flags[i % 3] + "', '" + lstat[i % 2] + "', '" + sd + "')";
+        li_col.push(row);
+        li_row.push(row);
+        i = i + 1;
+    }
+    assert(q(li_col.join(""), c, pl, sess).is_ok());
+    assert(q(li_row.join(""), c, pl, sess).is_ok());
+
+    // ---- derived queries
+    let q1_tpl = "SELECT l_returnflag, l_linestatus, COUNT(*), SUM(l_quantity), SUM(l_extendedprice), SUM(l_extendedprice * (100 - l_discount) / 100) FROM LINEITEM WHERE l_shipdate <= '1997-12-31' GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus";
+    let q6_tpl = "SELECT SUM(l_extendedprice * l_discount) FROM LINEITEM WHERE l_shipdate >= '1995-01-01' AND l_shipdate < '1996-01-01' AND l_discount >= 5 AND l_discount <= 7 AND l_quantity < 24";
+    let q3_tpl = "SELECT o.o_orderpriority, COUNT(*), SUM(l.l_extendedprice) FROM customer c JOIN orders o ON c.c_custkey = o.o_custkey JOIN LINEITEM l ON o.o_orderkey = l.l_orderkey WHERE o.o_orderdate < '1995-03-15' AND l.l_shipdate > '1995-03-15' AND c.c_mktsegment = 'BUILDING' GROUP BY o.o_orderpriority ORDER BY o.o_orderpriority";
+
+    let q1_row = parser.parse_sql(q1_tpl.replace("LINEITEM", "lineitem_row")).unwrap();
+    let q1_col = parser.parse_sql(q1_tpl.replace("LINEITEM", "lineitem_col")).unwrap();
+    let q6_row = parser.parse_sql(q6_tpl.replace("LINEITEM", "lineitem_row")).unwrap();
+    let q6_col = parser.parse_sql(q6_tpl.replace("LINEITEM", "lineitem_col")).unwrap();
+    let q3_row = parser.parse_sql(q3_tpl.replace("LINEITEM", "lineitem_row")).unwrap();
+    let q3_col = parser.parse_sql(q3_tpl.replace("LINEITEM", "lineitem_col")).unwrap();
+
+    // parity check before timing
+    assert_eq(json_stringify(exec_once(q1_row, c, pl, sess).unwrap()["rows"]), json_stringify(exec_once(q1_col, c, pl, sess).unwrap()["rows"]));
+    assert_eq(json_stringify(exec_once(q6_row, c, pl, sess).unwrap()["rows"]), json_stringify(exec_once(q6_col, c, pl, sess).unwrap()["rows"]));
+    assert_eq(json_stringify(exec_once(q3_row, c, pl, sess).unwrap()["rows"]), json_stringify(exec_once(q3_col, c, pl, sess).unwrap()["rows"]));
+
+    // ensure columnar segments are built before timing
+    assert(q("SET max_parallel_workers_per_gather = 0", c, pl, sess).is_ok());
+    let warmup_res = q("SELECT COUNT(*) FROM lineitem_col", c, pl, sess);
+    assert(warmup_res.is_ok());
+
+    println("--- Q1-derived: pricing summary (group by returnflag, linestatus) ---");
+    let q1r = bench("B5_Q1_row_cache", q1_row, 5, c, pl, sess);
+    let q1c = bench("B5_Q1_columnar", q1_col, 5, c, pl, sess);
+    println("--- Q6-derived: revenue scan (shipdate range + discount + quantity) ---");
+    let q6r = bench("B5_Q6_row_cache", q6_row, 5, c, pl, sess);
+    let q6c = bench("B5_Q6_columnar", q6_col, 5, c, pl, sess);
+    println("--- Q3-derived: 3-table join (customer/orders/lineitem) ---");
+    let q3r = bench("B5_Q3_row_cache", q3_row, 5, c, pl, sess);
+    let q3c = bench("B5_Q3_columnar", q3_col, 5, c, pl, sess);
+
+    // ---- columnar storage evidence
+    let tbl = c.get_table("lineitem_col");
+    tbl.columnar_reset_scan_stats();
+    assert(exec_once(q6_col, c, pl, sess).is_ok());
+    let st = tbl.columnar_stats();
+    println("COLSTATS segments=" + string(st["segments"]) + " rows=" + string(st["rows"]) + " raw_bytes=" + string(st["raw_bytes"]) + " comp_bytes=" + string(st["comp_bytes"]) + " ratio=" + string(st["ratio"]) + " rle_cols=" + string(st["rle_cols"]) + " plain_cols=" + string(st["plain_cols"]) + " build_ms=" + string(st["build_ms"]));
+    println("Q6_SCAN scanned_segments=" + string(st["scanned"]) + " pruned_segments=" + string(st["pruned"]) + " columns_decoded=" + string(st["decoded"]) + " rows_materialized=" + string(st["materialized"]));
+    println("SPEEDUP Q1_col_vs_row=" + string((q1r * 1000) / q1c) + "permille Q6_col_vs_row=" + string((q6r * 1000) / q6c) + "permille Q3_col_vs_row=" + string((q3r * 1000) / q3c) + "permille");
+    return 0;
+}

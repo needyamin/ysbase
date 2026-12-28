@@ -1,0 +1,227 @@
+{
+  "schema": "ysbase.ci_gate/1",
+  "run_id": "ci-gate-20261228T170140Z",
+  "started_at_utc": "2026-12-28T17:01:40Z",
+  "finished_at_utc": "2026-12-28T17:12:54Z",
+  "commit": "2b4303f97605e966d697a57a036272b302d6539d",
+  "spid3r_binary": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "python": "3.15.0",
+    "logical_cpus": 20
+  },
+  "build_from_source": true,
+  "overall": "PASS",
+  "summary": {
+    "passed": 10,
+    "failed": 0,
+    "skipped": 0,
+    "total": 10
+  },
+  "steps": [
+    {
+      "name": "platform_boundary",
+      "status": "PASS",
+      "detail": "Platform boundary check PASSED (169 files scanned outside src/platform/, 0 violations)",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 0.38,
+      "log": "logs/boundary.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/check_platform_boundary.py"
+      ]
+    },
+    {
+      "name": "engine_build",
+      "status": "PASS",
+      "detail": "built C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\build\\ysbased.exe (x86_64-pc-windows-msvc 64 bit, release)",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 8.54,
+      "log": "logs/engine_build.log",
+      "command": [
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe",
+        "build",
+        "src/main.matrix",
+        "--release",
+        "-o",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\build\\ysbased.exe"
+      ]
+    },
+    {
+      "name": "aot_tests",
+      "status": "PASS",
+      "detail": "40/40 AOT suites passed",
+      "passed": 40,
+      "total": 40,
+      "failed": [],
+      "cases": [
+        "test_copy_recovery: PASS",
+        "test_copy_stream: PASS",
+        "test_m5_t1: PASS",
+        "test_m5_t2: PASS",
+        "test_m5_t3: PASS",
+        "test_m5_t4: PASS",
+        "test_m5_t5: PASS",
+        "test_m5_t6: PASS",
+        "test_m5_t7: PASS",
+        "test_m6_security: PASS",
+        "test_m7_ops: PASS",
+        "test_m8_platform: PASS",
+        "test_memtier_and_indexes: PASS",
+        "test_mux: PASS",
+        "test_mvcc_and_shards: PASS",
+        "test_pg_catalog: PASS",
+        "test_pgwire_db_driver: PASS",
+        "test_phase5_crypto_audit: PASS",
+        "test_phase5_security_rls: PASS",
+        "test_phase6_backup_pitr: PASS",
+        "test_phase6_ha_failover: PASS",
+        "test_phase7_fuzz: PASS",
+        "test_phase7_partition_ops: PASS",
+        "test_phase8_yamos_contracts: PASS",
+        "test_platform_host: PASS",
+        "test_resp_protocol: PASS",
+        "test_resp_server: PASS",
+        "test_robin_hood: PASS",
+        "test_sql_engine: PASS",
+        "test_sql_m4: PASS",
+        "test_sql_m4_g2: PASS",
+        "test_sql_m4_t2: PASS",
+        "test_sql_m4_t3: PASS",
+        "test_sql_m4_t4: PASS",
+        "test_sql_m4_t5: PASS",
+        "test_sql_m4_t6: PASS",
+        "test_sql_m4_t7: PASS",
+        "test_sql_parser_surface: PASS",
+        "test_storage_durability: PASS",
+        "test_storage_verify: PASS"
+      ],
+      "duration_s": 444.66
+    },
+    {
+      "name": "fuzz_smoke",
+      "status": "PASS",
+      "detail": "iterations=300 duration_s=2 -> PHASE7_FUZZ_OK pgwire=14700 sql=14700 plan=158 wal=14700 page=14700 bloom=14700 errors_handled=14474 seeds=12",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 2.04,
+      "log": "logs/fuzz_smoke.log",
+      "command": [
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\build\\ci\\test_phase7_fuzz.exe",
+        "300",
+        "2"
+      ]
+    },
+    {
+      "name": "fuzz_m5",
+      "status": "PASS",
+      "detail": "M5_T5_SMOKE_PASS",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 4.28,
+      "log": "logs/fuzz_m5.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/run_m5_fuzz.py",
+        "run",
+        "--stage",
+        "smoke",
+        "--duration-s",
+        "2",
+        "--max-iters",
+        "60",
+        "--seed",
+        "1",
+        "--max-new",
+        "8",
+        "--evolved-dir",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\docs\\benchmarks\\ci\\2026-12-28-m8-final\\fuzz_m5\\corpus",
+        "--work-root",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\docs\\benchmarks\\ci\\2026-12-28-m8-final\\fuzz_m5\\work",
+        "--out",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\docs\\benchmarks\\ci\\2026-12-28-m8-final\\fuzz_m5\\smoke.json"
+      ]
+    },
+    {
+      "name": "harness_smoke",
+      "status": "PASS",
+      "detail": "phase7 rows=7, co rows=2, artifacts validated",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 1.91,
+      "log": "logs/harness_smoke.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "benchmarks/bench_harness_v2.py",
+        "--suite",
+        "all",
+        "--runs",
+        "1",
+        "--allow-gate-fail",
+        "--out",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\docs\\benchmarks\\ci\\2026-12-28-m8-final\\harness_smoke",
+        "--report",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\YSBASE\\docs\\benchmarks\\ci\\2026-12-28-m8-final\\harness_smoke\\HARNESS_V2_SMOKE.md"
+      ],
+      "artifacts": "docs/benchmarks/ci/2026-12-28-m8-final/harness_smoke"
+    },
+    {
+      "name": "static_gate",
+      "status": "PASS",
+      "detail": "[static] gate=PASS blocking=0",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 11.48,
+      "log": "logs/static_gate.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/static_gate.py"
+      ]
+    },
+    {
+      "name": "coverage",
+      "status": "PASS",
+      "detail": "[coverage] suites 40/40 passed | src 65.94% | core 81.60%",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 184.08,
+      "log": "logs/coverage_report.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/coverage_report.py"
+      ]
+    },
+    {
+      "name": "sql_corpus",
+      "status": "PASS",
+      "detail": "cases=459 pass=457 known_diff=2 fail=0 strict=99.56% declared=100.00% stale_kd=0 orphan_kd=0",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 4.63,
+      "log": "logs/sql_corpus.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/sql_corpus_runner.py",
+        "--spid3r",
+        "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\target\\release\\spid3r.exe"
+      ]
+    },
+    {
+      "name": "driver_matrix",
+      "status": "PASS",
+      "detail": "7 driver checks PASS",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_s": 12.06,
+      "log": "logs/driver_matrix.log",
+      "command": [
+        "C:\\Users\\needyamin\\AppData\\Local\\Python\\pythoncore-3.15-64\\python.exe",
+        "tools/run_driver_matrix.py"
+      ],
+      "pass_count": 7
+    }
+  ]
+}

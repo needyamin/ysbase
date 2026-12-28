@@ -1,0 +1,73 @@
+name: ci-gates
+
+# Mandatory M0 gates: platform boundary, AOT suites, fuzz smoke, harness v2
+# smoke and the 6-driver matrix on Windows and Linux. Artifacts are retained
+# per run and every gate is mandatory (a FAIL fails the job).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-gates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5 (general-purpose language toolchain)
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain pinned by Spid3r
+        shell: bash
+        run: |
+          cd spid3r-src
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup show active-toolchain
+
+      - name: Build Spid3r (release)
+        shell: bash
+        run: |
+          cd spid3r-src
+          cargo build --release --locked
+
+      - name: Prepare driver caches
+        shell: bash
+        run: |
+          python -m pip install --target build/drv_cache/py "psycopg[binary]==3.3.11"
+          mkdir -p build/drv_cache/jdbc build/drv_cache/node
+          curl -fsSL -o build/drv_cache/jdbc/postgresql.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar
+          npm install --prefix build/drv_cache/node pg@^8.23.1
+
+      - name: Run mandatory gates
+        shell: bash
+        run: python tools/ci_gate.py --build --artifacts-dir artifacts/ci
+
+      - name: Upload gate artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-gates-${{ matrix.os }}
+          path: artifacts/ci
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,15 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m5_t7.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.44
+
+--- stdout ---
+M5_T7_GROUP_OK format2_metadata
+M5_T7_GROUP_OK full_inc_archive
+M5_T7_GROUP_OK pitr_cutoffs
+M5_T7_GROUP_OK pitr_no_archive
+M5_T7_GROUP_OK corruption_detection
+M5_T7_GROUP_OK key_rotation
+M5_T7_TESTS_OK
+
+--- stderr ---
+

@@ -19,7 +19,7 @@ Checks performed against booted `yamkernel.iso` (`qemu-system-x86_64 -machine q3
        - Runs DDL/DML/MVCC/RLS/prepared-query checks
        - Runs `migrate_pg16d_to_ysbase.py` cutover & SHA-256 verification against live guest YSBASE
        - Measures Stage-2 QEMU pgwire point-write & point-read latency/throughput
-  7. Writes `build/p8_qemu_probe.json` and `docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md`.
+  7. Writes `build/p8_qemu_probe.json` and `docs/benchmarks/yamos_qemu.md`.
 """
 from __future__ import annotations
 
@@ -631,7 +631,7 @@ def main() -> int:
     }
     out_json = YSBASE_ROOT / "build" / "p8_qemu_probe.json"
     out_json.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    out_md = YSBASE_ROOT / "docs" / "benchmarks" / "PHASE8_YAMOS_QEMU_REPORT.md"
+    out_md = YSBASE_ROOT / "docs" / "benchmarks" / "yamos_qemu.md"
     write_markdown_report(summary, out_md)
     print(f"\n[P8-QEMU] RESULT: {passed}/{total} passed in {summary['duration_s']}s")
     return 0 if passed == total else 1

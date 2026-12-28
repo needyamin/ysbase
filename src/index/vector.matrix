@@ -1,0 +1,544 @@
+// src/index/vector.matrix
+// M4-T7 native vector indexes: IVFFlat (k-means lists + probe) and HNSW
+// (multi-layer proximity graph, deterministic level assignment, beam search).
+// Both are exact-vector ("flat") stores keyed by row slot, maintained on DML.
+
+import "sql/vector" as vector;
+
+public let HNSW_LN2 = 0.6931471805599453;
+
+fn vln(x: float) -> float {
+    return log2(x) * HNSW_LN2;
+}
+
+fn v_sort_by_dist(items) {
+    // insertion sort ascending by "dist"
+    let i = 1;
+    while i < len(items) {
+        let cur = items[i];
+        let j = i - 1;
+        while j >= 0 and float(items[j]["dist"]) > float(cur["dist"]) {
+            items[j + 1] = items[j];
+            j = j - 1;
+        }
+        items[j + 1] = cur;
+        i = i + 1;
+    }
+    return items;
+}
+
+// ================================================================ IVFFlat
+public fn ivf_new(dim: int, lists: int, metric: string) {
+    return map(
+        "kind", "ivfflat", "dim", dim, "lists", lists, "metric", metric,
+        "centroids", [], "members", [], "slot_list", map(), "vecs", map(), "trained", false
+    );
+}
+
+// entries: list of [slot, vector_text]; deterministic k-means (8 Lloyd passes).
+public fn ivf_train(ivf, entries) {
+    let n = len(entries);
+    let want = int(ivf["lists"]);
+    let k = want;
+    if n < k { k = n; }
+    let metric = string(ivf["metric"]);
+    let centroids = [];
+    let members = [];
+    if k <= 0 {
+        ivf.set("centroids", []);
+        ivf.set("members", []);
+        ivf.set("trained", true);
+        return ivf;
+    }
+    let i = 0;
+    while i < k {
+        let idx = (i * n) / k;
+        centroids.push(vector.vec_parse(entries[idx][1]).unwrap());
+        members.push([]);
+        i = i + 1;
+    }
+    let parsed = [];
+    let ei = 0;
+    while ei < n {
+        parsed.push(vector.vec_parse(entries[ei][1]).unwrap());
+        ei = ei + 1;
+    }
+    let iter = 0;
+    while iter < 8 {
+        let sums = [];
+        let counts = [];
+        let ci = 0;
+        while ci < k {
+            let zeros = [];
+            let z = 0;
+            let d = int(ivf["dim"]);
+            while z < d { zeros.push(0.0); z = z + 1; }
+            sums.push(zeros);
+            counts.push(0);
+            ci = ci + 1;
+        }
+        let pi = 0;
+        while pi < n {
+            let pv = parsed[pi];
+            let best = 0;
+            let best_d = vector.vec_list_dist(metric, pv, centroids[0]);
+            let cj = 1;
+            while cj < k {
+                let dj = vector.vec_list_dist(metric, pv, centroids[cj]);
+                if dj < best_d { best_d = dj; best = cj; }
+                cj = cj + 1;
+            }
+            let sv = sums[best];
+            let dim2 = len(pv);
+            let q = 0;
+            while q < dim2 {
+                sv[q] = sv[q] + pv[q];
+                q = q + 1;
+            }
+            counts[best] = counts[best] + 1;
+            pi = pi + 1;
+        }
+        let ck = 0;
+        while ck < k {
+            if counts[ck] > 0 {
+                let sv2 = sums[ck];
+                let cnt = float(counts[ck]);
+                let q2 = 0;
+                while q2 < len(sv2) {
+                    sv2[q2] = sv2[q2] / cnt;
+                    q2 = q2 + 1;
+                }
+                centroids[ck] = sv2;
+            }
+            ck = ck + 1;
+        }
+        iter = iter + 1;
+    }
+    let slot_list = map();
+    let vecs = map();
+    let pi2 = 0;
+    while pi2 < n {
+        let pv2 = parsed[pi2];
+        let best2 = 0;
+        let best_d2 = vector.vec_list_dist(metric, pv2, centroids[0]);
+        let cj2 = 1;
+        while cj2 < k {
+            let dj2 = vector.vec_list_dist(metric, pv2, centroids[cj2]);
+            if dj2 < best_d2 { best_d2 = dj2; best2 = cj2; }
+            cj2 = cj2 + 1;
+        }
+        let slot = int(entries[pi2][0]);
+        members[best2].push(slot);
+        slot_list.set(string(slot), best2);
+        vecs.set(string(slot), pv2);
+        pi2 = pi2 + 1;
+    }
+    ivf.set("centroids", centroids);
+    ivf.set("members", members);
+    ivf.set("slot_list", slot_list);
+    ivf.set("vecs", vecs);
+    ivf.set("trained", true);
+    return ivf;
+}
+
+fn ivf_nearest(ivf, pv) -> int {
+    let centroids = ivf["centroids"];
+    let metric = string(ivf["metric"]);
+    let best = 0;
+    let best_d = vector.vec_list_dist(metric, pv, centroids[0]);
+    let ci = 1;
+    while ci < len(centroids) {
+        let d = vector.vec_list_dist(metric, pv, centroids[ci]);
+        if d < best_d { best_d = d; best = ci; }
+        ci = ci + 1;
+    }
+    return best;
+}
+
+public fn ivf_add(ivf, slot: int, vec_text: string) {
+    if ivf["trained"] != true or len(ivf["centroids"]) == 0 { return true; }
+    let pv = vector.vec_parse(vec_text).unwrap();
+    let li = ivf_nearest(ivf, pv);
+    let members = ivf["members"];
+    members[li].push(slot);
+    ivf["slot_list"].set(string(slot), li);
+    ivf["vecs"].set(string(slot), pv);
+    return true;
+}
+
+public fn ivf_remove(ivf, slot: int) {
+    let key = string(slot);
+    let sl = ivf["slot_list"];
+    if not sl.has(key) { return true; }
+    let li = int(sl[key]);
+    let members = ivf["members"];
+    if li < len(members) {
+        let src = members[li];
+        let out = [];
+        let i = 0;
+        while i < len(src) {
+            if int(src[i]) != slot { out.push(src[i]); }
+            i = i + 1;
+        }
+        members[li] = out;
+    }
+    sl.remove(key);
+    ivf["vecs"].remove(key);
+    return true;
+}
+
+// Returns list of map("slot", slot, "dist", dist) sorted by distance.
+public fn ivf_search(ivf, qvec_text: string, k: int, probes: int) {
+    let out = [];
+    if ivf["trained"] != true or len(ivf["centroids"]) == 0 { return out; }
+    let qp = vector.vec_parse(qvec_text);
+    if qp.is_err() { return out; }
+    let q = qp.unwrap();
+    let centroids = ivf["centroids"];
+    let metric = string(ivf["metric"]);
+    let ranked = [];
+    let ci = 0;
+    while ci < len(centroids) {
+        ranked.push(map("list", ci, "dist", vector.vec_list_dist(metric, q, centroids[ci])));
+        ci = ci + 1;
+    }
+    ranked = v_sort_by_dist(ranked);
+    let np = probes;
+    if np < 1 { np = 1; }
+    if np > len(ranked) { np = len(ranked); }
+    let vecs = ivf["vecs"];
+    let members = ivf["members"];
+    let pi = 0;
+    while pi < np {
+        let li = int(ranked[pi]["list"]);
+        let slots = members[li];
+        let si = 0;
+        while si < len(slots) {
+            let slot = int(slots[si]);
+            let v = vecs[string(slot)];
+            if v != null {
+                out.push(map("slot", slot, "dist", vector.vec_list_dist(metric, q, v)));
+            }
+            si = si + 1;
+        }
+        pi = pi + 1;
+    }
+    out = v_sort_by_dist(out);
+    if len(out) > k {
+        let cut = [];
+        let i = 0;
+        while i < k {
+            cut.push(out[i]);
+            i = i + 1;
+        }
+        return cut;
+    }
+    return out;
+}
+
+// ================================================================ HNSW
+public fn hnsw_new(dim: int, m: int, efc: int, metric: string) {
+    let mm = m;
+    if mm < 2 { mm = 2; }
+    return map(
+        "kind", "hnsw", "dim", dim, "m", mm, "efc", efc, "metric", metric,
+        "levels", [], "vecs", map(), "entry", -1, "max_level", -1,
+        "ml", 1.0 / vln(float(mm)), "nins", 0
+    );
+}
+
+fn hnsw_level(h) {
+    let c = int(h["nins"]);
+    h.set("nins", c + 1);
+    let x = ((c * 2654435761 + 12345) & 1048575) + 1;
+    let u = float(x) / 1048577.0;
+    let l = int(floor((0.0 - vln(u)) * float(h["ml"])));
+    if l < 0 { l = 0; }
+    if l > 12 { l = 12; }
+    return l;
+}
+
+// Greedy descent on one layer: move to a closer neighbor while possible.
+fn hnsw_greedy(h, qvec, start_key: string, lc: int) -> string {
+    let graph = h["levels"][lc];
+    let vecs = h["vecs"];
+    let metric = string(h["metric"]);
+    let cur = start_key;
+    let cur_d = vector.vec_list_dist(metric, qvec, vecs[cur]);
+    let improved = true;
+    while improved {
+        improved = false;
+        if graph.has(cur) {
+            let nbs = graph[cur];
+            let i = 0;
+            while i < len(nbs) {
+                let nb = string(nbs[i]);
+                let nv = vecs[nb];
+                if nv != null {
+                    let d = vector.vec_list_dist(metric, qvec, nv);
+                    if d < cur_d {
+                        cur = nb;
+                        cur_d = d;
+                        improved = true;
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return cur;
+}
+
+// Beam search on layer lc starting from entry keys; returns up to ef closest
+// map("key", key, "dist", dist) sorted ascending.
+fn hnsw_search_layer(h, qvec, entry_keys, ef: int, lc: int) {
+    let graph = h["levels"][lc];
+    let vecs = h["vecs"];
+    let metric = string(h["metric"]);
+    let visited = map();
+    let cand = [];
+    let best = [];
+    let i = 0;
+    while i < len(entry_keys) {
+        let ek = string(entry_keys[i]);
+        if graph.has(ek) and not visited.has(ek) {
+            visited.set(ek, true);
+            let ev = vecs[ek];
+            if ev != null {
+                let d = vector.vec_list_dist(metric, qvec, ev);
+                cand.push(map("key", ek, "dist", d));
+                best.push(map("key", ek, "dist", d));
+                best = v_sort_by_dist(best);
+            }
+        }
+        i = i + 1;
+    }
+    if len(best) > ef {
+        let cut = [];
+        let ci = 0;
+        while ci < ef { cut.push(best[ci]); ci = ci + 1; }
+        best = cut;
+    }
+    while len(cand) > 0 {
+        // pop closest candidate
+        let mi = 0;
+        let mj = 1;
+        while mj < len(cand) {
+            if float(cand[mj]["dist"]) < float(cand[mi]["dist"]) { mi = mj; }
+            mj = mj + 1;
+        }
+        let cur = cand[mi];
+        let rest = [];
+        let ri = 0;
+        while ri < len(cand) {
+            if ri != mi { rest.push(cand[ri]); }
+            ri = ri + 1;
+        }
+        cand = rest;
+        if len(best) >= ef and float(cur["dist"]) > float(best[len(best) - 1]["dist"]) {
+            break;
+        }
+        let cur_key = string(cur["key"]);
+        if not graph.has(cur_key) { continue; }
+        let nbs = graph[cur_key];
+        let ni = 0;
+        while ni < len(nbs) {
+            let nb = string(nbs[ni]);
+            ni = ni + 1;
+            if visited.has(nb) { continue; }
+            visited.set(nb, true);
+            let nv = vecs[nb];
+            if nv == null { continue; }
+            let d = vector.vec_list_dist(metric, qvec, nv);
+            if len(best) < ef or d < float(best[len(best) - 1]["dist"]) {
+                cand.push(map("key", nb, "dist", d));
+                best.push(map("key", nb, "dist", d));
+                best = v_sort_by_dist(best);
+                if len(best) > ef {
+                    let cut2 = [];
+                    let ci2 = 0;
+                    while ci2 < ef { cut2.push(best[ci2]); ci2 = ci2 + 1; }
+                    best = cut2;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// Prune a node's adjacency list to `m` closest neighbors. `keep_key` (the
+// newly linked node, or "") is retained even when distance-only pruning would
+// drop it, so a freshly inserted node always keeps at least one in-edge and
+// stays reachable from the entry point.
+fn hnsw_prune(graph, vecs, metric: string, node_key: string, m: int, keep_key: string) {
+    let nbs = graph[node_key];
+    if len(nbs) <= m { return; }
+    let nv = vecs[node_key];
+    let scored = [];
+    let i = 0;
+    while i < len(nbs) {
+        let k = string(nbs[i]);
+        let kv = vecs[k];
+        if kv != null {
+            scored.push(map("key", k, "dist", vector.vec_list_dist(metric, nv, kv)));
+        }
+        i = i + 1;
+    }
+    scored = v_sort_by_dist(scored);
+    let out = [];
+    let j = 0;
+    while j < len(scored) and j < m {
+        out.push(scored[j]["key"]);
+        j = j + 1;
+    }
+    if keep_key != "" and m >= 1 {
+        let has_keep = false;
+        let oi = 0;
+        while oi < len(out) {
+            if string(out[oi]) == keep_key { has_keep = true; }
+            oi = oi + 1;
+        }
+        if not has_keep { out[m - 1] = keep_key; }
+    }
+    graph[node_key] = out;
+}
+
+public fn hnsw_add(h, slot: int, vec_text: string) {
+    let key = string(slot);
+    let q = vector.vec_parse(vec_text).unwrap();
+    let vecs = h["vecs"];
+    let metric = string(h["metric"]);
+    let m = int(h["m"]);
+    let efc = int(h["efc"]);
+    if efc < m { efc = m; }
+    let l = hnsw_level(h);
+    let levels = h["levels"];
+    while len(levels) <= l {
+        levels.push(map());
+    }
+    let entry = int(h["entry"]);
+    vecs.set(key, q);
+    // the node exists at every layer 0..l (entry point invariant)
+    let linit = 0;
+    while linit <= l {
+        levels[linit].set(key, []);
+        linit = linit + 1;
+    }
+    if entry == -1 {
+        h.set("entry", slot);
+        h.set("max_level", l);
+        return true;
+    }
+    let cur = string(entry);
+    let max_level = int(h["max_level"]);
+    // greedy descent above the new node's level
+    let lc = max_level;
+    while lc > l {
+        cur = hnsw_greedy(h, q, cur, lc);
+        lc = lc - 1;
+    }
+    let start_lc = l;
+    if max_level < start_lc { start_lc = max_level; }
+    lc = start_lc;
+    while lc >= 0 {
+        let graph = levels[lc];
+        if not graph.has(cur) { cur = string(entry); }
+        let cands = hnsw_search_layer(h, q, [cur], efc, lc);
+        let neigh = [];
+        let i = 0;
+        while i < len(cands) and i < m {
+            neigh.push(cands[i]["key"]);
+            i = i + 1;
+        }
+        graph.set(key, neigh);
+        let ni = 0;
+        while ni < len(neigh) {
+            let nb = string(neigh[ni]);
+            let nlist = graph[nb];
+            if nlist == null { nlist = []; }
+            nlist.push(key);
+            graph[nb] = nlist;
+            hnsw_prune(graph, vecs, metric, nb, m, key);
+            ni = ni + 1;
+        }
+        if len(neigh) > 0 { cur = string(neigh[0]); }
+        lc = lc - 1;
+    }
+    if l > max_level {
+        h.set("max_level", l);
+        h.set("entry", slot);
+    }
+    return true;
+}
+
+public fn hnsw_remove(h, slot: int) {
+    let key = string(slot);
+    let vecs = h["vecs"];
+    if not vecs.has(key) { return true; }
+    vecs.remove(key);
+    let levels = h["levels"];
+    let li = 0;
+    while li < len(levels) {
+        let graph = levels[li];
+        if graph.has(key) { graph.remove(key); }
+        let nks = graph.keys();
+        let ki = 0;
+        while ki < len(nks) {
+            let nk = string(nks[ki]);
+            let nbs = graph[nk];
+            let out = [];
+            let i = 0;
+            while i < len(nbs) {
+                if string(nbs[i]) != key { out.push(nbs[i]); }
+                i = i + 1;
+            }
+            graph.set(nk, out);
+            ki = ki + 1;
+        }
+        li = li + 1;
+    }
+    if int(h["entry"]) == slot {
+        let g0 = levels[0];
+        let ks = g0.keys();
+        if len(ks) == 0 {
+            h.set("entry", -1);
+            h.set("max_level", -1);
+        } else {
+            let nk0 = string(ks[0]);
+            let ml = len(levels) - 1;
+            while ml >= 0 and not levels[ml].has(nk0) { ml = ml - 1; }
+            h.set("entry", int(nk0));
+            h.set("max_level", ml);
+        }
+    }
+    return true;
+}
+
+// Returns list of map("slot", slot, "dist", dist) sorted ascending (k nearest).
+public fn hnsw_search(h, qvec_text: string, k: int, ef: int) {
+    let out = [];
+    let entry = int(h["entry"]);
+    if entry == -1 { return out; }
+    let qp = vector.vec_parse(qvec_text);
+    if qp.is_err() { return out; }
+    let q = qp.unwrap();
+    let vecs = h["vecs"];
+    let cur = string(entry);
+    if vecs[cur] == null { return out; }
+    let max_level = int(h["max_level"]);
+    let lc = max_level;
+    while lc > 0 {
+        cur = hnsw_greedy(h, q, cur, lc);
+        lc = lc - 1;
+    }
+    let ef0 = ef;
+    if ef0 < k { ef0 = k; }
+    if ef0 < 1 { ef0 = 1; }
+    let best = hnsw_search_layer(h, q, [cur], ef0, 0);
+    let i = 0;
+    while i < len(best) and i < k {
+        out.push(map("slot", int(string(best[i]["key"])), "dist", best[i]["dist"]));
+        i = i + 1;
+    }
+    return out;
+}

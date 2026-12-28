@@ -1,0 +1,364 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "list_repl_s6",
+  "scenario": "list_repl",
+  "group": "list_repl",
+  "topology": "repl",
+  "model": "list",
+  "iso": "LINEARIZABLE",
+  "seed": 6,
+  "spec": {
+    "name": "list_repl",
+    "seed": 6,
+    "procs": 3,
+    "ops_per": 5,
+    "max_delay": 3,
+    "failover_step": 13,
+    "promote_delay": 5
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "linearizable"
+  },
+  "check": {
+    "kind": "list",
+    "ok": true,
+    "checked": 15,
+    "nodes": 22,
+    "timeout": false,
+    "linearization": [
+      3,
+      1,
+      2,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      11,
+      10,
+      14,
+      12,
+      15,
+      13
+    ]
+  },
+  "stats": {
+    "steps": 36,
+    "appends_ok": 7,
+    "appends_fail": 0,
+    "reads": 8,
+    "ok_ops": 15,
+    "fail_ops": 0,
+    "failover_step": 13,
+    "promote_delay": 5,
+    "failed_over": true,
+    "promoted": true,
+    "promo_ok": true,
+    "promo_err": "",
+    "new_epoch": 2,
+    "rto_ms": 34,
+    "fenced_after_promote": true,
+    "split_brain_writes": 0,
+    "refused": 0,
+    "other_errs": 0,
+    "last_err": "",
+    "shipped": 4,
+    "buffered": 0,
+    "rpo_lost": 0,
+    "rpo_order_ok": true,
+    "expected_items": 7,
+    "actual_items": 7,
+    "op_counts": {
+      "append": 7,
+      "read": 8
+    }
+  },
+  "history_sha256": "a2d8be3bcb79f172ff41807dd1d9965f846a1be6386dcd30f457369af527a41d",
+  "history": {
+    "kind": "list",
+    "iso": "LINEARIZABLE",
+    "seed": 6,
+    "initial": 0,
+    "events": [
+      {
+        "type": "invoke",
+        "op": 1,
+        "proc": 1,
+        "f": "append",
+        "value": 20,
+        "seq": 1
+      },
+      {
+        "type": "invoke",
+        "op": 2,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 2
+      },
+      {
+        "type": "invoke",
+        "op": 3,
+        "proc": 0,
+        "f": "append",
+        "value": 46,
+        "seq": 3
+      },
+      {
+        "type": "ok",
+        "op": 3,
+        "proc": 0,
+        "f": "append",
+        "result": true,
+        "seq": 4
+      },
+      {
+        "type": "ok",
+        "op": 1,
+        "proc": 1,
+        "f": "append",
+        "result": true,
+        "seq": 5
+      },
+      {
+        "type": "ok",
+        "op": 2,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          46,
+          20
+        ],
+        "seq": 6
+      },
+      {
+        "type": "invoke",
+        "op": 4,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 7
+      },
+      {
+        "type": "ok",
+        "op": 4,
+        "proc": 1,
+        "f": "read",
+        "result": [
+          46,
+          20
+        ],
+        "seq": 8
+      },
+      {
+        "type": "invoke",
+        "op": 5,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 9
+      },
+      {
+        "type": "invoke",
+        "op": 6,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 10
+      },
+      {
+        "type": "ok",
+        "op": 6,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          46,
+          20
+        ],
+        "seq": 11
+      },
+      {
+        "type": "ok",
+        "op": 5,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          46,
+          20
+        ],
+        "seq": 12
+      },
+      {
+        "type": "invoke",
+        "op": 7,
+        "proc": 2,
+        "f": "append",
+        "value": 98,
+        "seq": 13
+      },
+      {
+        "type": "invoke",
+        "op": 8,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 14
+      },
+      {
+        "type": "invoke",
+        "op": 9,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 15
+      },
+      {
+        "type": "ok",
+        "op": 7,
+        "proc": 2,
+        "f": "append",
+        "result": true,
+        "seq": 16
+      },
+      {
+        "type": "ok",
+        "op": 9,
+        "proc": 1,
+        "f": "read",
+        "result": [
+          46,
+          20,
+          98
+        ],
+        "seq": 17
+      },
+      {
+        "type": "ok",
+        "op": 8,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          46,
+          20,
+          98
+        ],
+        "seq": 18
+      },
+      {
+        "type": "invoke",
+        "op": 10,
+        "proc": 0,
+        "f": "append",
+        "value": 137,
+        "seq": 19
+      },
+      {
+        "type": "invoke",
+        "op": 11,
+        "proc": 2,
+        "f": "append",
+        "value": 150,
+        "seq": 20
+      },
+      {
+        "type": "ok",
+        "op": 11,
+        "proc": 2,
+        "f": "append",
+        "result": true,
+        "seq": 21
+      },
+      {
+        "type": "invoke",
+        "op": 12,
+        "proc": 1,
+        "f": "append",
+        "value": 163,
+        "seq": 22
+      },
+      {
+        "type": "ok",
+        "op": 10,
+        "proc": 0,
+        "f": "append",
+        "result": true,
+        "seq": 23
+      },
+      {
+        "type": "invoke",
+        "op": 13,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 24
+      },
+      {
+        "type": "invoke",
+        "op": 14,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 25
+      },
+      {
+        "type": "ok",
+        "op": 14,
+        "proc": 2,
+        "f": "read",
+        "result": [
+          46,
+          20,
+          98,
+          150,
+          137
+        ],
+        "seq": 26
+      },
+      {
+        "type": "ok",
+        "op": 12,
+        "proc": 1,
+        "f": "append",
+        "result": true,
+        "seq": 27
+      },
+      {
+        "type": "invoke",
+        "op": 15,
+        "proc": 1,
+        "f": "append",
+        "value": 202,
+        "seq": 28
+      },
+      {
+        "type": "ok",
+        "op": 15,
+        "proc": 1,
+        "f": "append",
+        "result": true,
+        "seq": 29
+      },
+      {
+        "type": "ok",
+        "op": 13,
+        "proc": 0,
+        "f": "read",
+        "result": [
+          46,
+          20,
+          98,
+          150,
+          137,
+          163,
+          202
+        ],
+        "seq": 30
+      }
+    ],
+    "txs": [],
+    "seq": 30,
+    "next_op": 16
+  }
+}

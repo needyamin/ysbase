@@ -1,0 +1,2784 @@
+{
+  "generated_utc": "2026-12-26T20:02:55Z",
+  "compat_version": "resp3-compat-v1.0",
+  "declared_commands": 128,
+  "covered_passing": 128,
+  "failed": [],
+  "not_covered": [],
+  "coverage_pct": 100.0,
+  "zero_silent_wrong_responses": true,
+  "unsupported_probe": [
+    {
+      "cmd": "FOOBAR",
+      "ok": true,
+      "detail": "unknown command 'FOOBAR', with args beginning with: "
+    },
+    {
+      "cmd": "SCRIPT",
+      "ok": true,
+      "detail": "unknown command 'SCRIPT', with args beginning with: "
+    },
+    {
+      "cmd": "CLUSTER",
+      "ok": true,
+      "detail": "unknown command 'CLUSTER', with args beginning with: "
+    },
+    {
+      "cmd": "SENTINEL",
+      "ok": true,
+      "detail": "unknown command 'SENTINEL', with args beginning with: "
+    },
+    {
+      "cmd": "OBJECT",
+      "ok": true,
+      "detail": "unknown command 'OBJECT', with args beginning with: "
+    },
+    {
+      "cmd": "SORT",
+      "ok": true,
+      "detail": "unknown command 'SORT', with args beginning with: "
+    },
+    {
+      "cmd": "BGSAVE",
+      "ok": true,
+      "detail": "unknown command 'BGSAVE', with args beginning with: "
+    },
+    {
+      "cmd": "REPLICAOF",
+      "ok": true,
+      "detail": "unknown command 'REPLICAOF', with args beginning with: "
+    },
+    {
+      "cmd": "MEMORY",
+      "ok": true,
+      "detail": "unknown command 'MEMORY', with args beginning with: "
+    },
+    {
+      "cmd": "XGROUP",
+      "ok": true,
+      "detail": "unknown command 'XGROUP', with args beginning with: "
+    }
+  ],
+  "clients": {
+    "redis-py": {
+      "version": "redis-py 8.2.1",
+      "transport": "RESP2 + RESP3 (protocol=3)",
+      "differential_checks": 559,
+      "differential_mismatches": 0,
+      "structural_checks": 50,
+      "structural_passed": 50,
+      "unsupported_probe_passed": 10,
+      "unsupported_probe_total": 10,
+      "commands": {
+        "ACL": "pass",
+        "APPEND": "pass",
+        "AUTH": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "BOGUSCMD": "pass",
+        "CLIENT": "pass",
+        "COMMAND": "pass",
+        "CONFIG": "pass",
+        "DBSIZE": "pass",
+        "DECR": "pass",
+        "DECRBY": "pass",
+        "DEL": "pass",
+        "DISCARD": "pass",
+        "ECHO": "pass",
+        "EVAL": "pass",
+        "EXEC": "pass",
+        "EXISTS": "pass",
+        "EXPIRE": "pass",
+        "EXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "FLUSHALL": "pass",
+        "FLUSHDB": "pass",
+        "GEOADD": "pass",
+        "GEODIST": "pass",
+        "GEOPOS": "pass",
+        "GEOSEARCH": "pass",
+        "GET": "pass",
+        "GETBIT": "pass",
+        "GETDEL": "pass",
+        "GETEX": "pass",
+        "GETSET": "pass",
+        "HDEL": "pass",
+        "HELLO": "pass",
+        "HEXISTS": "pass",
+        "HGET": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HKEYS": "pass",
+        "HLEN": "pass",
+        "HMGET": "pass",
+        "HMSET": "pass",
+        "HSCAN": "pass",
+        "HSET": "pass",
+        "HSETNX": "pass",
+        "HVALS": "pass",
+        "INCR": "pass",
+        "INCRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "INFO": "pass",
+        "KEYS": "pass",
+        "LINDEX": "pass",
+        "LLEN": "pass",
+        "LPOP": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LREM": "pass",
+        "LSET": "pass",
+        "LTRIM": "pass",
+        "MGET": "pass",
+        "MSET": "pass",
+        "MSETNX": "pass",
+        "MULTI": "pass",
+        "PERSIST": "pass",
+        "PEXPIRE": "pass",
+        "PEXPIREAT": "pass",
+        "PEXPIRETIME": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "PING": "pass",
+        "PSETEX": "pass",
+        "PSUBSCRIBE": "pass",
+        "PTTL": "pass",
+        "PUBLISH": "pass",
+        "PUBSUB": "pass",
+        "PUNSUBSCRIBE": "pass",
+        "QUIT": "pass",
+        "RESET": "pass",
+        "RPOP": "pass",
+        "RPUSH": "pass",
+        "SADD": "pass",
+        "SCAN": "pass",
+        "SCARD": "pass",
+        "SDIFF": "pass",
+        "SELECT": "pass",
+        "SET": "pass",
+        "SETBIT": "pass",
+        "SETEX": "pass",
+        "SETNX": "pass",
+        "SHUTDOWN": "pass",
+        "SINTER": "pass",
+        "SISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SMISMEMBER": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SREM": "pass",
+        "SSCAN": "pass",
+        "STRLEN": "pass",
+        "SUBSCRIBE": "pass",
+        "SUNION": "pass",
+        "TIME": "pass",
+        "TTL": "pass",
+        "TYPE": "pass",
+        "UNLINK": "pass",
+        "UNSUBSCRIBE": "pass",
+        "UNWATCH": "pass",
+        "WAIT": "pass",
+        "WATCH": "pass",
+        "XADD": "pass",
+        "XLEN": "pass",
+        "XRANGE": "pass",
+        "XREAD": "pass",
+        "ZADD": "pass",
+        "ZCARD": "pass",
+        "ZCOUNT": "pass",
+        "ZINCRBY": "pass",
+        "ZMSCORE": "pass",
+        "ZRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZRANK": "pass",
+        "ZREM": "pass",
+        "ZREVRANGE": "pass",
+        "ZREVRANK": "pass",
+        "ZSCAN": "pass",
+        "ZSCORE": "pass"
+      },
+      "passed": 61,
+      "failed": 0,
+      "details": {
+        "mismatches": [],
+        "structural": [],
+        "probe": [
+          {
+            "cmd": "FOOBAR",
+            "ok": true,
+            "detail": "unknown command 'FOOBAR', with args beginning with: "
+          },
+          {
+            "cmd": "SCRIPT",
+            "ok": true,
+            "detail": "unknown command 'SCRIPT', with args beginning with: "
+          },
+          {
+            "cmd": "CLUSTER",
+            "ok": true,
+            "detail": "unknown command 'CLUSTER', with args beginning with: "
+          },
+          {
+            "cmd": "SENTINEL",
+            "ok": true,
+            "detail": "unknown command 'SENTINEL', with args beginning with: "
+          },
+          {
+            "cmd": "OBJECT",
+            "ok": true,
+            "detail": "unknown command 'OBJECT', with args beginning with: "
+          },
+          {
+            "cmd": "SORT",
+            "ok": true,
+            "detail": "unknown command 'SORT', with args beginning with: "
+          },
+          {
+            "cmd": "BGSAVE",
+            "ok": true,
+            "detail": "unknown command 'BGSAVE', with args beginning with: "
+          },
+          {
+            "cmd": "REPLICAOF",
+            "ok": true,
+            "detail": "unknown command 'REPLICAOF', with args beginning with: "
+          },
+          {
+            "cmd": "MEMORY",
+            "ok": true,
+            "detail": "unknown command 'MEMORY', with args beginning with: "
+          },
+          {
+            "cmd": "XGROUP",
+            "ok": true,
+            "detail": "unknown command 'XGROUP', with args beginning with: "
+          }
+        ]
+      }
+    },
+    "redis-cli": {
+      "version": "redis-cli 7.4.12",
+      "transport": "RESP2 + RESP3 (-3)",
+      "commands": {
+        "PING": "pass",
+        "ECHO": "pass",
+        "SELECT": "pass",
+        "CLIENT": "pass",
+        "CONFIG": "pass",
+        "INFO": "pass",
+        "ACL": "pass",
+        "COMMAND": "pass",
+        "TIME": "pass",
+        "WAIT": "pass",
+        "SET": "pass",
+        "GET": "pass",
+        "SETEX": "pass",
+        "PSETEX": "pass",
+        "SETNX": "pass",
+        "GETSET": "pass",
+        "GETDEL": "pass",
+        "APPEND": "pass",
+        "STRLEN": "pass",
+        "INCR": "pass",
+        "DECR": "pass",
+        "INCRBY": "pass",
+        "DECRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "MSET": "pass",
+        "MGET": "pass",
+        "MSETNX": "pass",
+        "GETEX": "pass",
+        "EXISTS": "pass",
+        "TYPE": "pass",
+        "EXPIRE": "pass",
+        "TTL": "pass",
+        "PEXPIRE": "pass",
+        "PERSIST": "pass",
+        "PTTL": "pass",
+        "EXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "PEXPIREAT": "pass",
+        "PEXPIRETIME": "pass",
+        "KEYS": "pass",
+        "RANDOMKEY": "pass",
+        "DEL": "pass",
+        "UNLINK": "pass",
+        "HSET": "pass",
+        "HGET": "pass",
+        "HMSET": "pass",
+        "HMGET": "pass",
+        "HDEL": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HLEN": "pass",
+        "HEXISTS": "pass",
+        "HSETNX": "pass",
+        "HKEYS": "pass",
+        "HVALS": "pass",
+        "HSCAN": "pass",
+        "RPUSH": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LLEN": "pass",
+        "LINDEX": "pass",
+        "LSET": "pass",
+        "LPOP": "pass",
+        "RPOP": "pass",
+        "LTRIM": "pass",
+        "LREM": "pass",
+        "SADD": "pass",
+        "SCARD": "pass",
+        "SISMEMBER": "pass",
+        "SMISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SREM": "pass",
+        "SUNION": "pass",
+        "SINTER": "pass",
+        "SDIFF": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SSCAN": "pass",
+        "ZADD": "pass",
+        "ZSCORE": "pass",
+        "ZCARD": "pass",
+        "ZRANGE": "pass",
+        "ZREVRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZINCRBY": "pass",
+        "ZCOUNT": "pass",
+        "ZRANK": "pass",
+        "ZREVRANK": "pass",
+        "ZMSCORE": "pass",
+        "ZREM": "pass",
+        "XADD": "pass",
+        "XLEN": "pass",
+        "XRANGE": "pass",
+        "XREAD": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "GEOADD": "pass",
+        "GEOSEARCH": "pass",
+        "GEODIST": "pass",
+        "GEOPOS": "pass",
+        "SETBIT": "pass",
+        "GETBIT": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "MULTI": "pass",
+        "EXEC": "pass",
+        "DISCARD": "pass",
+        "WATCH": "pass",
+        "UNWATCH": "pass",
+        "EVAL": "pass",
+        "PUBLISH": "pass",
+        "SUBSCRIBE": "pass",
+        "PSUBSCRIBE": "pass",
+        "PUBSUB": "pass",
+        "HELLO": "pass",
+        "FLUSHDB": "pass",
+        "DBSIZE": "pass",
+        "FLUSHALL": "pass",
+        "RESET": "pass"
+      },
+      "passed": 129,
+      "failed": 0
+    },
+    "go-redis": {
+      "version": "go-redis v9.7.3 (golang:1.23-alpine)",
+      "transport": "RESP3 default",
+      "commands": {
+        "PING": "pass",
+        "ECHO": "pass",
+        "SELECT": "pass",
+        "CLIENT": "pass",
+        "CONFIG": "pass",
+        "INFO": "pass",
+        "COMMAND": "pass",
+        "ACL": "pass",
+        "TIME": "pass",
+        "WAIT": "pass",
+        "RESET": "pass",
+        "HELLO": "pass",
+        "SET": "pass",
+        "GET": "pass",
+        "SETEX": "pass",
+        "PSETEX": "pass",
+        "SETNX": "pass",
+        "GETSET": "pass",
+        "GETDEL": "pass",
+        "GETEX": "pass",
+        "APPEND": "pass",
+        "STRLEN": "pass",
+        "INCR": "pass",
+        "DECR": "pass",
+        "INCRBY": "pass",
+        "DECRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "MSET": "pass",
+        "MGET": "pass",
+        "MSETNX": "pass",
+        "EXISTS": "pass",
+        "TYPE": "pass",
+        "EXPIRE": "pass",
+        "TTL": "pass",
+        "PEXPIRE": "pass",
+        "PTTL": "pass",
+        "EXPIREAT": "pass",
+        "PEXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "PEXPIRETIME": "pass",
+        "PERSIST": "pass",
+        "RANDOMKEY": "pass",
+        "KEYS": "pass",
+        "SCAN": "pass",
+        "DEL": "pass",
+        "UNLINK": "pass",
+        "HSET": "pass",
+        "HGET": "pass",
+        "HMSET": "pass",
+        "HMGET": "pass",
+        "HDEL": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HLEN": "pass",
+        "HEXISTS": "pass",
+        "HSETNX": "pass",
+        "HKEYS": "pass",
+        "HVALS": "pass",
+        "HSCAN": "pass",
+        "RPUSH": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LLEN": "pass",
+        "LINDEX": "pass",
+        "LSET": "pass",
+        "LPOP": "pass",
+        "RPOP": "pass",
+        "LTRIM": "pass",
+        "LREM": "pass",
+        "SADD": "pass",
+        "SCARD": "pass",
+        "SISMEMBER": "pass",
+        "SMISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SREM": "pass",
+        "SUNION": "pass",
+        "SINTER": "pass",
+        "SDIFF": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SSCAN": "pass",
+        "ZADD": "pass",
+        "ZSCORE": "pass",
+        "ZCARD": "pass",
+        "ZRANGE": "pass",
+        "ZREVRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZINCRBY": "pass",
+        "ZCOUNT": "pass",
+        "ZRANK": "pass",
+        "ZREVRANK": "pass",
+        "ZMSCORE": "pass",
+        "ZREM": "pass",
+        "ZSCAN": "pass",
+        "XADD": "pass",
+        "XRANGE": "pass",
+        "XREAD": "pass",
+        "XLEN": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "GEOADD": "pass",
+        "GEOPOS": "pass",
+        "GEODIST": "pass",
+        "GEOSEARCH": "pass",
+        "SETBIT": "pass",
+        "GETBIT": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "MULTI": "pass",
+        "EXEC": "pass",
+        "DISCARD": "pass",
+        "WATCH": "pass",
+        "UNWATCH": "pass",
+        "SUBSCRIBE": "pass",
+        "PUBLISH": "pass",
+        "PSUBSCRIBE": "pass",
+        "PUBSUB": "pass",
+        "EVAL": "pass",
+        "FLUSHDB": "pass",
+        "FLUSHALL": "pass",
+        "DBSIZE": "pass",
+        "QUIT": "pass"
+      },
+      "passed": 126,
+      "failed": 0
+    },
+    "ioredis": {
+      "version": "ioredis 6.2.0 (Node v22.23.4)",
+      "transport": "RESP3 default",
+      "commands": {
+        "PING": "pass",
+        "ECHO": "pass",
+        "SELECT": "pass",
+        "CLIENT": "pass",
+        "CONFIG": "pass",
+        "INFO": "pass",
+        "COMMAND": "pass",
+        "ACL": "pass",
+        "TIME": "pass",
+        "WAIT": "pass",
+        "SET": "pass",
+        "GET": "pass",
+        "SETEX": "pass",
+        "PSETEX": "pass",
+        "SETNX": "pass",
+        "GETSET": "pass",
+        "GETDEL": "pass",
+        "GETEX": "pass",
+        "APPEND": "pass",
+        "STRLEN": "pass",
+        "INCR": "pass",
+        "DECR": "pass",
+        "INCRBY": "pass",
+        "DECRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "MSET": "pass",
+        "MGET": "pass",
+        "MSETNX": "pass",
+        "EXISTS": "pass",
+        "TYPE": "pass",
+        "EXPIRE": "pass",
+        "TTL": "pass",
+        "PEXPIRE": "pass",
+        "PTTL": "pass",
+        "EXPIREAT": "pass",
+        "PEXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "PEXPIRETIME": "pass",
+        "PERSIST": "pass",
+        "RANDOMKEY": "pass",
+        "KEYS": "pass",
+        "SCAN": "pass",
+        "DEL": "pass",
+        "UNLINK": "pass",
+        "HSET": "pass",
+        "HGET": "pass",
+        "HMSET": "pass",
+        "HMGET": "pass",
+        "HDEL": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HLEN": "pass",
+        "HEXISTS": "pass",
+        "HSETNX": "pass",
+        "HKEYS": "pass",
+        "HVALS": "pass",
+        "HSCAN": "pass",
+        "RPUSH": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LLEN": "pass",
+        "LINDEX": "pass",
+        "LSET": "pass",
+        "LPOP": "pass",
+        "RPOP": "pass",
+        "LTRIM": "pass",
+        "LREM": "pass",
+        "SADD": "pass",
+        "SCARD": "pass",
+        "SISMEMBER": "pass",
+        "SMISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SREM": "pass",
+        "SUNION": "pass",
+        "SINTER": "pass",
+        "SDIFF": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SSCAN": "pass",
+        "ZADD": "pass",
+        "ZSCORE": "pass",
+        "ZCARD": "pass",
+        "ZRANGE": "pass",
+        "ZREVRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZINCRBY": "pass",
+        "ZCOUNT": "pass",
+        "ZRANK": "pass",
+        "ZREVRANK": "pass",
+        "ZMSCORE": "pass",
+        "ZREM": "pass",
+        "ZSCAN": "pass",
+        "XADD": "pass",
+        "XRANGE": "pass",
+        "XREAD": "pass",
+        "XLEN": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "GEOADD": "pass",
+        "GEOPOS": "pass",
+        "GEODIST": "pass",
+        "GEOSEARCH": "pass",
+        "SETBIT": "pass",
+        "GETBIT": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "MULTI": "pass",
+        "EXEC": "pass",
+        "DISCARD": "pass",
+        "WATCH": "pass",
+        "UNWATCH": "pass",
+        "SUBSCRIBE": "pass",
+        "PUBLISH": "pass",
+        "PSUBSCRIBE": "pass",
+        "PUBSUB": "pass",
+        "EVAL": "pass",
+        "FLUSHDB": "pass",
+        "FLUSHALL": "pass",
+        "DBSIZE": "pass",
+        "RESET": "pass",
+        "QUIT": "pass"
+      },
+      "passed": 125,
+      "failed": 0
+    },
+    "jedis": {
+      "version": "Jedis 5.1.2 (eclipse-temurin:21-jdk-alpine)",
+      "transport": "RESP2",
+      "commands": {
+        "PING": "pass",
+        "ECHO": "pass",
+        "SELECT": "pass",
+        "CLIENT": "pass",
+        "CONFIG": "pass",
+        "INFO": "pass",
+        "COMMAND": "pass",
+        "ACL": "pass",
+        "TIME": "pass",
+        "RESET": "pass",
+        "SET": "pass",
+        "GET": "pass",
+        "SETEX": "pass",
+        "PSETEX": "pass",
+        "SETNX": "pass",
+        "GETSET": "pass",
+        "GETDEL": "pass",
+        "APPEND": "pass",
+        "STRLEN": "pass",
+        "INCR": "pass",
+        "DECR": "pass",
+        "INCRBY": "pass",
+        "DECRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "MSET": "pass",
+        "MGET": "pass",
+        "MSETNX": "pass",
+        "EXISTS": "pass",
+        "TYPE": "pass",
+        "EXPIRE": "pass",
+        "TTL": "pass",
+        "PEXPIRE": "pass",
+        "PTTL": "pass",
+        "EXPIREAT": "pass",
+        "PEXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "PEXPIRETIME": "pass",
+        "PERSIST": "pass",
+        "RANDOMKEY": "pass",
+        "KEYS": "pass",
+        "SCAN": "pass",
+        "DEL": "pass",
+        "UNLINK": "pass",
+        "HSET": "pass",
+        "HGET": "pass",
+        "HMSET": "pass",
+        "HMGET": "pass",
+        "HDEL": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HLEN": "pass",
+        "HEXISTS": "pass",
+        "HSETNX": "pass",
+        "HKEYS": "pass",
+        "HVALS": "pass",
+        "HSCAN": "pass",
+        "RPUSH": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LLEN": "pass",
+        "LINDEX": "pass",
+        "LSET": "pass",
+        "LPOP": "pass",
+        "RPOP": "pass",
+        "LTRIM": "pass",
+        "LREM": "pass",
+        "SADD": "pass",
+        "SCARD": "pass",
+        "SISMEMBER": "pass",
+        "SMISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SREM": "pass",
+        "SUNION": "pass",
+        "SINTER": "pass",
+        "SDIFF": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SSCAN": "pass",
+        "ZADD": "pass",
+        "ZSCORE": "pass",
+        "ZCARD": "pass",
+        "ZRANGE": "pass",
+        "ZREVRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZINCRBY": "pass",
+        "ZCOUNT": "pass",
+        "ZRANK": "pass",
+        "ZREVRANK": "pass",
+        "ZMSCORE": "pass",
+        "ZREM": "pass",
+        "ZSCAN": "pass",
+        "XADD": "pass",
+        "XRANGE": "pass",
+        "XLEN": "pass",
+        "XREAD": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "GEOADD": "pass",
+        "GEOPOS": "pass",
+        "GEODIST": "pass",
+        "SETBIT": "pass",
+        "GETBIT": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "MULTI": "pass",
+        "EXEC": "pass",
+        "DISCARD": "pass",
+        "WATCH": "pass",
+        "UNWATCH": "pass",
+        "EVAL": "pass",
+        "SUBSCRIBE": "pass",
+        "PUBLISH": "pass",
+        "FLUSHDB": "pass",
+        "FLUSHALL": "pass",
+        "DBSIZE": "pass"
+      },
+      "passed": 118,
+      "failed": 0
+    },
+    "lettuce": {
+      "version": "Lettuce 6.3.2 (eclipse-temurin:21-jdk-alpine)",
+      "transport": "RESP2 + RESP3 connection",
+      "commands": {
+        "PING": "pass",
+        "ECHO": "pass",
+        "SELECT": "pass",
+        "CLIENT": "pass",
+        "CONFIG": "pass",
+        "INFO": "pass",
+        "TIME": "pass",
+        "SET": "pass",
+        "GET": "pass",
+        "SETEX": "pass",
+        "PSETEX": "pass",
+        "SETNX": "pass",
+        "GETSET": "pass",
+        "GETDEL": "pass",
+        "APPEND": "pass",
+        "STRLEN": "pass",
+        "INCR": "pass",
+        "DECR": "pass",
+        "INCRBY": "pass",
+        "DECRBY": "pass",
+        "INCRBYFLOAT": "pass",
+        "MSET": "pass",
+        "MGET": "pass",
+        "MSETNX": "pass",
+        "EXISTS": "pass",
+        "TYPE": "pass",
+        "EXPIRE": "pass",
+        "TTL": "pass",
+        "PEXPIRE": "pass",
+        "PTTL": "pass",
+        "EXPIREAT": "pass",
+        "PEXPIREAT": "pass",
+        "EXPIRETIME": "pass",
+        "PEXPIRETIME": "pass",
+        "PERSIST": "pass",
+        "RANDOMKEY": "pass",
+        "KEYS": "pass",
+        "DEL": "pass",
+        "UNLINK": "pass",
+        "HSET": "pass",
+        "HGET": "pass",
+        "HMGET": "pass",
+        "HDEL": "pass",
+        "HGETALL": "pass",
+        "HINCRBY": "pass",
+        "HINCRBYFLOAT": "pass",
+        "HLEN": "pass",
+        "HEXISTS": "pass",
+        "HSETNX": "pass",
+        "HKEYS": "pass",
+        "HVALS": "pass",
+        "HSCAN": "pass",
+        "RPUSH": "pass",
+        "LPUSH": "pass",
+        "LRANGE": "pass",
+        "LLEN": "pass",
+        "LINDEX": "pass",
+        "LSET": "pass",
+        "LPOP": "pass",
+        "RPOP": "pass",
+        "LTRIM": "pass",
+        "LREM": "pass",
+        "SADD": "pass",
+        "SCARD": "pass",
+        "SISMEMBER": "pass",
+        "SMISMEMBER": "pass",
+        "SMEMBERS": "pass",
+        "SREM": "pass",
+        "SUNION": "pass",
+        "SINTER": "pass",
+        "SDIFF": "pass",
+        "SPOP": "pass",
+        "SRANDMEMBER": "pass",
+        "SSCAN": "pass",
+        "ZADD": "pass",
+        "ZSCORE": "pass",
+        "ZCARD": "pass",
+        "ZRANGE": "pass",
+        "ZREVRANGE": "pass",
+        "ZRANGEBYSCORE": "pass",
+        "ZINCRBY": "pass",
+        "ZCOUNT": "pass",
+        "ZRANK": "pass",
+        "ZREVRANK": "pass",
+        "ZMSCORE": "pass",
+        "ZREM": "pass",
+        "XADD": "pass",
+        "XRANGE": "pass",
+        "XLEN": "pass",
+        "XREAD": "pass",
+        "PFADD": "pass",
+        "PFCOUNT": "pass",
+        "PFMERGE": "pass",
+        "GEOADD": "pass",
+        "GEOPOS": "pass",
+        "GEODIST": "pass",
+        "SETBIT": "pass",
+        "GETBIT": "pass",
+        "BITCOUNT": "pass",
+        "BITOP": "pass",
+        "MULTI": "pass",
+        "EXEC": "pass",
+        "DISCARD": "pass",
+        "WATCH": "pass",
+        "UNWATCH": "pass",
+        "EVAL": "pass",
+        "SUBSCRIBE": "pass",
+        "PUBLISH": "pass",
+        "FLUSHDB": "pass",
+        "FLUSHALL": "pass",
+        "DBSIZE": "pass",
+        "HELLO": "pass"
+      },
+      "passed": 115,
+      "failed": 0
+    }
+  },
+  "command_coverage": {
+    "GET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "SET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "SETEX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "INCR": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "DECR": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "INCRBYFLOAT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "MGET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "MSET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "SETNX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "core"
+    },
+    "PSETEX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "GETSET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "GETDEL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "GETEX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "APPEND": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "STRLEN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "INCRBY": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "DECRBY": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "MSETNX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "string",
+      "requirement": "ext"
+    },
+    "DEL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "EXISTS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "TYPE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "SCAN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "EXPIRE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "TTL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "PERSIST": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "core"
+    },
+    "UNLINK": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "PTTL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "PEXPIRE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "EXPIREAT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "PEXPIREAT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "EXPIRETIME": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "PEXPIRETIME": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "KEYS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "RANDOMKEY": {
+      "status": "PASS",
+      "covering": [
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": null,
+      "category": "keyspace",
+      "requirement": "ext"
+    },
+    "HSET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "core"
+    },
+    "HGET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "core"
+    },
+    "HDEL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "core"
+    },
+    "HGETALL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "core"
+    },
+    "HINCRBY": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "core"
+    },
+    "HMSET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HINCRBYFLOAT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HLEN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HEXISTS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HKEYS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HVALS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HMGET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HSETNX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "HSCAN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hash",
+      "requirement": "ext"
+    },
+    "LPUSH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "RPUSH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "LPOP": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "RPOP": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "LRANGE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "LLEN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "core"
+    },
+    "LINDEX": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "ext"
+    },
+    "LSET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "ext"
+    },
+    "LTRIM": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "ext"
+    },
+    "LREM": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "list",
+      "requirement": "ext"
+    },
+    "SADD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "core"
+    },
+    "SREM": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "core"
+    },
+    "SMEMBERS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "core"
+    },
+    "SISMEMBER": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "core"
+    },
+    "SCARD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "core"
+    },
+    "SMISMEMBER": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SPOP": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SRANDMEMBER": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SUNION": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SINTER": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SDIFF": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "SSCAN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "set",
+      "requirement": "ext"
+    },
+    "ZADD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZRANGE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZRANGEBYSCORE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZINCRBY": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZSCORE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZCARD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "core"
+    },
+    "ZREVRANGE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZREM": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZCOUNT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZRANK": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZREVRANK": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZMSCORE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "ZSCAN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "zset",
+      "requirement": "ext"
+    },
+    "XADD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "stream",
+      "requirement": "core"
+    },
+    "XRANGE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "stream",
+      "requirement": "core"
+    },
+    "XREAD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "stream",
+      "requirement": "core"
+    },
+    "XLEN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "stream",
+      "requirement": "ext"
+    },
+    "SUBSCRIBE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "core"
+    },
+    "PUBLISH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "core"
+    },
+    "PSUBSCRIBE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "core"
+    },
+    "UNSUBSCRIBE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "ext"
+    },
+    "PUNSUBSCRIBE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "ext"
+    },
+    "PUBSUB": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "pubsub",
+      "requirement": "ext"
+    },
+    "MULTI": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "transaction",
+      "requirement": "core"
+    },
+    "EXEC": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "transaction",
+      "requirement": "core"
+    },
+    "DISCARD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "transaction",
+      "requirement": "core"
+    },
+    "WATCH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "transaction",
+      "requirement": "core"
+    },
+    "UNWATCH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "transaction",
+      "requirement": "ext"
+    },
+    "PFADD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hyperloglog",
+      "requirement": "ext"
+    },
+    "PFCOUNT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hyperloglog",
+      "requirement": "ext"
+    },
+    "PFMERGE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "hyperloglog",
+      "requirement": "ext"
+    },
+    "GEOADD": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "geo",
+      "requirement": "ext"
+    },
+    "GEOSEARCH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "geo",
+      "requirement": "ext"
+    },
+    "GEOPOS": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "geo",
+      "requirement": "ext"
+    },
+    "GEODIST": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "geo",
+      "requirement": "ext"
+    },
+    "SETBIT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "bitmap",
+      "requirement": "ext"
+    },
+    "GETBIT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "bitmap",
+      "requirement": "ext"
+    },
+    "BITCOUNT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "bitmap",
+      "requirement": "ext"
+    },
+    "BITOP": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "bitmap",
+      "requirement": "ext"
+    },
+    "EVAL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "scripting",
+      "requirement": "ext"
+    },
+    "PING": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "ECHO": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "QUIT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "RESET": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "HELLO": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "AUTH": {
+      "status": "PASS",
+      "covering": [
+        "redis-py"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "SELECT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "CLIENT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "COMMAND": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "CONFIG": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "INFO": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "DBSIZE": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "FLUSHDB": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "FLUSHALL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "TIME": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis",
+        "lettuce"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "WAIT": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "ACL": {
+      "status": "PASS",
+      "covering": [
+        "redis-py",
+        "redis-cli",
+        "go-redis",
+        "ioredis",
+        "jedis"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    },
+    "SHUTDOWN": {
+      "status": "PASS",
+      "covering": [
+        "redis-py"
+      ],
+      "failing": [],
+      "differential": true,
+      "category": "connection",
+      "requirement": "ext"
+    }
+  },
+  "gate_M3_G1": {
+    "threshold_pct": 95.0,
+    "coverage_pct": 100.0,
+    "zero_silent_wrong_responses": true,
+    "unsupported_deterministic_named_errors": true,
+    "verdict": "PASS"
+  }
+}

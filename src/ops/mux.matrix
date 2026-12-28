@@ -1,0 +1,307 @@
+// src/ops/mux.matrix
+// M2-T1 connection multiplexer: N poller-based worker event loops.
+//
+// Model
+//   - The accept loop of a server creates a connection, performs admission and
+//     protocol setup, then calls adopt(conn, tenant, turn_fn, close_fn).
+//   - adopt() picks the least-loaded worker that still has queue capacity and
+//     enqueues the connection on that worker's bounded channel (backpressure:
+//     when every worker queue is full the connection is shed and adopt returns
+//     false; the caller rejects it).
+//   - Each worker task owns one poller_* instance. Adopted sockets are parked
+//     with read interest ("r"); poller_wait() returns ready fds and the worker
+//     invokes every ready connection's turn closure once per cycle:
+//       "idle"   -> no complete request buffered; socket stays parked
+//       "busy"   -> more buffered requests remain; connection is kept on the
+//                   worker's pending list and serviced again next cycle
+//       "closed" -> worker removes the fd from the poller and runs close_fn
+//                   (session/rbac/admission cleanup + socket close)
+//   - Fairness: ready connections are grouped by tenant and served in rotating
+//     tenant order (the starting tenant changes every cycle), so a busy tenant
+//     cannot monopolise a worker; each turn processes a bounded message
+//     quantum (PG_TURN_QUANTUM / RESP_TURN_QUANTUM) so one pipelined client
+//     cannot hold the worker indefinitely.
+//   - Stage 2 (YamOS) swaps the poller_* calls in this module for YamRing;
+//     servers depend only on adopt()/stats()/stop().
+
+import "platform/mod" as platform;
+
+public class ConnectionMux {
+    private let _n_workers: int;
+    private let _queue_cap: int;
+    private let _workers;
+    private let _tasks;
+    private let _running;
+    private let _rr_next;
+    private let _stat_adopted;
+    private let _stat_shed;
+    private let _stat_turns;
+    private let _stat_poll_wakes;
+    private let _stat_closed;
+
+    fn new(n_workers: int, queue_cap: int) {
+        if n_workers < 1 { n_workers = 1; }
+        if n_workers > 64 { n_workers = 64; }
+        if queue_cap < 1 { queue_cap = 1; }
+        self._n_workers = n_workers;
+        self._queue_cap = queue_cap;
+        self._workers = [];
+        self._tasks = [];
+        self._running = atomic_int(0);
+        self._rr_next = atomic_int(0);
+        self._stat_adopted = atomic_int(0);
+        self._stat_shed = atomic_int(0);
+        self._stat_turns = atomic_int(0);
+        self._stat_poll_wakes = atomic_int(0);
+        self._stat_closed = atomic_int(0);
+    }
+
+    public fn workers(self) -> int { return self._n_workers; }
+    public fn queue_cap(self) -> int { return self._queue_cap; }
+    public fn running(self) -> bool { return self._running.load() == 1; }
+
+    public fn start(self) {
+        if self._running.load() == 1 { return ok(true); }
+        self._running.store(1);
+        let i = 0;
+        while i < self._n_workers {
+            let w = map("idx", i, "q", channel(self._queue_cap), "conns", atomic_int(0), "qdepth", atomic_int(0));
+            self._workers.push(w);
+            let task = spawn fn() {
+                self._worker_loop(w);
+                return 0;
+            };
+            self._tasks.push(task);
+            i = i + 1;
+        }
+        return ok(true);
+    }
+
+    // Adopts an established connection into the multiplexer. Returns false when
+    // the mux is not running or every worker queue is full (shed).
+    public fn adopt(self, conn: int, tenant: string, turn_fn, close_fn) -> bool {
+        if self._running.load() != 1 { return false; }
+        let tn = tenant;
+        if tn == "" { tn = "__default__"; }
+        let n = len(self._workers);
+        if n == 0 { return false; }
+        let hint = self._rr_next.fetch_add(1);
+        if hint < 0 { hint = -hint; }
+        let best = -1;
+        let best_c = 2147483647;
+        let i = 0;
+        while i < n {
+            let idx = (hint + i) % n;
+            let w = self._workers[idx];
+            if w["qdepth"].load() < self._queue_cap {
+                let c = w["conns"].load();
+                if c < best_c {
+                    best = idx;
+                    best_c = c;
+                }
+            }
+            i = i + 1;
+        }
+        if best < 0 {
+            let _r = self._stat_shed.fetch_add(1);
+            return false;
+        }
+        let w = self._workers[best];
+        let item = map("conn", conn, "tenant", tn, "turn", turn_fn, "close", close_fn);
+        // Count the connection before handing it to the worker so a fast worker
+        // can never decrement below zero (close before the increment landed).
+        let _inc = w["conns"].fetch_add(1);
+        let _qd = w["qdepth"].fetch_add(1);
+        let sent = w["q"].try_send(item);
+        if not sent {
+            let _qd2 = w["qdepth"].fetch_sub(1);
+            let _c2 = w["conns"].fetch_sub(1);
+            let _r2 = self._stat_shed.fetch_add(1);
+            return false;
+        }
+        return true;
+    }
+
+    // Worker event loop: drain inbound queue -> poll -> serve ready connections
+    // grouped by tenant (round-robin, rotating start tenant each cycle).
+    fn _worker_loop(self, w) {
+        let pid_r = platform.poller_open();
+        if pid_r.is_err() { return false; }
+        let pid = pid_r.unwrap();
+        let q = w["q"];
+        let conns = w["conns"];
+        let reg = map();
+        let pending = [];
+        let rot = 0;
+        while self._running.load() == 1 {
+            // 1. admit newly adopted connections into this worker's poller
+            while true {
+                let ito = q.try_recv();
+                if not ito.is_some() { break; }
+                let it = ito.unwrap();
+                let _qd = w["qdepth"].fetch_sub(1);
+                let ar = platform.poller_add(pid, it["conn"], "r");
+                if ar.is_err() {
+                    let _c = conns.fetch_sub(1);
+                    it["close"]();
+                    let _cl = self._stat_closed.fetch_add(1);
+                    continue;
+                }
+                reg.set(it["conn"], it);
+                let _ad = self._stat_adopted.fetch_add(1);
+            }
+            // 2. poll for readiness (no wait when buffered work is pending)
+            let wait_ms = 20;
+            if len(pending) > 0 { wait_ms = 0; }
+            let evs_r = platform.poller_wait(pid, wait_ms, 128);
+            if evs_r.is_err() { continue; }
+            let evs = evs_r.unwrap();
+            if len(evs) > 0 { let _pw = self._stat_poll_wakes.fetch_add(1); }
+            // 3. ready set = carried buffered work + readable fds (dedup by fd)
+            let ready = pending;
+            pending = [];
+            let seen = map();
+            let ri = 0;
+            while ri < len(ready) {
+                let it = ready[ri];
+                let fd = it["conn"];
+                if reg.has(fd) { seen.set(fd, true); }
+                ri = ri + 1;
+            }
+            let ei = 0;
+            while ei < len(evs) {
+                let ev = evs[ei];
+                let fd = ev["id"];
+                if reg.has(fd) {
+                    let it = reg[fd];
+                    if ev["err"] == true or ev["hup"] == true {
+                        let _d = platform.poller_del(pid, fd);
+                        reg.remove(fd);
+                        let _c = conns.fetch_sub(1);
+                        it["close"]();
+                        let _cl = self._stat_closed.fetch_add(1);
+                    } else if ev["readable"] == true and not seen.has(fd) {
+                        seen.set(fd, true);
+                        ready.push(it);
+                    }
+                }
+                ei = ei + 1;
+            }
+            // 4. group ready connections by tenant
+            let tq = map();
+            let tlist = [];
+            let gi = 0;
+            while gi < len(ready) {
+                let it = ready[gi];
+                let fd = it["conn"];
+                if reg.has(fd) {
+                    let tn = it["tenant"];
+                    if not tq.has(tn) {
+                        tq.set(tn, []);
+                        tlist.push(tn);
+                    }
+                    let ql = tq[tn];
+                    ql.push(it);
+                }
+                gi = gi + 1;
+            }
+            // 5. serve every ready connection once per cycle in tenant-rotated
+            //    order (fairness: the starting tenant rotates every cycle and
+            //    each turn is bounded by the connection's own message quantum,
+            //    so a busy tenant cannot monopolise the worker); connections
+            //    that still have buffered work return "busy" and are carried on
+            //    the pending list for the next cycle with a zero poll timeout.
+            let n_t = len(tlist);
+            if n_t > 0 {
+                let round = 0;
+                while round < n_t {
+                    let ti = (rot + round) % n_t;
+                    let tn = tlist[ti];
+                    let ql = tq[tn];
+                    let ci = 0;
+                    while ci < len(ql) {
+                        let it = ql[ci];
+                        let fd = it["conn"];
+                        if reg.has(fd) {
+                            let rr = it["turn"]();
+                            let _st = self._stat_turns.fetch_add(1);
+                            if rr == "closed" {
+                                let _d = platform.poller_del(pid, fd);
+                                reg.remove(fd);
+                                let _c = conns.fetch_sub(1);
+                                it["close"]();
+                                let _cl = self._stat_closed.fetch_add(1);
+                            } else if rr == "busy" {
+                                pending.push(it);
+                            }
+                        }
+                        ci = ci + 1;
+                    }
+                    round = round + 1;
+                }
+                rot = rot + 1;
+            }
+        }
+        // Shutdown: close every connection still registered on this worker, then
+        // drain connections that were adopted but not yet moved into the poller.
+        for fd in reg.keys() {
+            let it = reg[fd];
+            let _d = platform.poller_del(pid, fd);
+            let _c = conns.fetch_sub(1);
+            it["close"]();
+            let _cl = self._stat_closed.fetch_add(1);
+        }
+        while true {
+            let ito = q.try_recv();
+            if not ito.is_some() { break; }
+            let it = ito.unwrap();
+            let _qd = w["qdepth"].fetch_sub(1);
+            let _c = conns.fetch_sub(1);
+            it["close"]();
+            let _cl = self._stat_closed.fetch_add(1);
+        }
+        let _pc = platform.poller_close(pid);
+        return true;
+    }
+
+    public fn stats(self) {
+        let loads = [];
+        let qds = [];
+        let i = 0;
+        while i < len(self._workers) {
+            loads.push(self._workers[i]["conns"].load());
+            qds.push(self._workers[i]["qdepth"].load());
+            i = i + 1;
+        }
+        return map(
+            "workers", self._n_workers,
+            "queue_cap", self._queue_cap,
+            "running", self._running.load(),
+            "adopted", self._stat_adopted.load(),
+            "shed", self._stat_shed.load(),
+            "turns", self._stat_turns.load(),
+            "poll_wakes", self._stat_poll_wakes.load(),
+            "closed", self._stat_closed.load(),
+            "worker_conns", loads,
+            "worker_queue", qds
+        );
+    }
+
+    // Stops the worker loops, closes parked connections and joins worker tasks.
+    public fn stop(self) {
+        if self._running.load() != 1 { return ok(true); }
+        self._running.store(0);
+        let i = 0;
+        while i < len(self._tasks) {
+            let _j = self._tasks[i].join();
+            i = i + 1;
+        }
+        self._tasks.clear();
+        self._workers.clear();
+        return ok(true);
+    }
+}
+
+public fn connection_mux_new(n_workers: int, queue_cap: int) {
+    return ConnectionMux(n_workers, queue_cap);
+}

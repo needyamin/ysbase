@@ -1,0 +1,393 @@
+// tests/test_soak_stability.matrix
+// M5-T4: soak-ladder primitives and the declared soak workload.
+//
+// Groups:
+//   1. Latency histogram accuracy (exact <= 1 ms, log-linear above, reset)
+//   2. Open-loop pacing with bounded lag (shed accounting)
+//   3. Automated gate evaluation: positive case + exact threshold boundaries
+//   4. Gate negative controls (every gate trips on its own fault)
+//   5. Ladder status (PENDING / FAIL / OK, short or non-contiguous rungs)
+//   6. Mini soak of SoakEnv under the simulation backend: durable STRICT
+//      puts/gets, SQL FORCE-RLS SELECT, checkpoint + compact, fresh reopen
+//      verify of every written key
+
+import "platform/mod" as platform;
+import "platform/sim" as sim;
+import "ops/soak" as soak;
+
+fn test_histogram() {
+    let h = soak.SoakHist();
+    assert_eq(h.count(), 0);
+    assert_eq(h.percentile_us(0.99), 0);
+
+    let i = 1;
+    while i <= 10000 {
+        h.record(i);
+        i = i + 1;
+    }
+    assert_eq(h.count(), 10000);
+    assert_eq(h.max_us(), 10000);
+    assert_eq(h.sum_us(), 50005000);
+    let p50 = h.percentile_us(0.50);
+    let p99 = h.percentile_us(0.99);
+    let p999 = h.percentile_us(0.999);
+    assert(p50 >= 5000 and p50 <= 5100);
+    assert(p99 >= 9900 and p99 <= 10100);
+    assert(p999 >= 9990 and p999 <= 10120);
+
+    // exact 1 us buckets below 1 ms
+    let s = soak.SoakHist();
+    s.record(5);
+    s.record(5);
+    assert_eq(s.percentile_us(0.50), 6);
+    assert_eq(s.percentile_us(1.0), 6);
+
+    // log-linear buckets above 1 ms: width <= 1.6%
+    let big = soak.SoakHist();
+    big.record(5000000);
+    let bp = big.percentile_us(0.99);
+    assert(bp >= 5000000 and bp <= 5100000);
+
+    h.reset();
+    assert_eq(h.count(), 0);
+    assert_eq(h.max_us(), 0);
+    assert_eq(h.sum_us(), 0);
+    assert_eq(h.percentile_us(0.99), 0);
+}
+
+fn test_pacing() {
+    let a = soak.soak_pace_advance(1000, 100, 1000);
+    assert_eq(int(a["slot_ns"]), 1000);
+    assert_eq(int(a["next_slot_ns"]), 1100);
+    assert_eq(int(a["shed"]), 0);
+
+    // exactly one interval behind: still on schedule
+    let b = soak.soak_pace_advance(1000, 100, 1100);
+    assert_eq(int(b["slot_ns"]), 1000);
+    assert_eq(int(b["next_slot_ns"]), 1100);
+    assert_eq(int(b["shed"]), 0);
+
+    // just past the next slot: one slot shed, next slot after now
+    let c = soak.soak_pace_advance(1000, 100, 1101);
+    assert_eq(int(c["shed"]), 1);
+    assert_eq(int(c["next_slot_ns"]), 1200);
+    assert(int(c["next_slot_ns"]) > 1101);
+
+    // 3.5 intervals behind: three slots shed
+    let d = soak.soak_pace_advance(1000, 100, 1350);
+    assert_eq(int(d["shed"]), 3);
+    assert_eq(int(d["next_slot_ns"]), 1400);
+    assert(int(d["next_slot_ns"]) > 1350);
+
+    // degenerate interval never sheds
+    let e = soak.soak_pace_advance(1000, 0, 5000);
+    assert_eq(int(e["shed"]), 0);
+}
+
+fn t4_evidence(n_s: int, n_w: int, n_c: int, rss0: int, rss1: int, fd0: int, fd1: int, th0: int, th1: int, p99_0: int, p99_1: int, rate0: float, rate1: float, gc_stw_us: int, disk0: int, disk1: int, errs: int, crc: int, lost: int, panics: int, verify_ok: bool) {
+    let samples = [];
+    let i = 0;
+    while i < n_s {
+        let rss = rss0;
+        let fd = fd0;
+        let th = th0;
+        if i * 2 >= n_s {
+            rss = rss1;
+            fd = fd1;
+            th = th1;
+        }
+        samples.push(map("t_ms", i * 2000, "rss_kib", rss, "fds", fd, "threads", th, "disk_bytes", 4096));
+        i = i + 1;
+    }
+    let windows = [];
+    i = 0;
+    while i < n_w {
+        let p99 = p99_0;
+        let rate = rate0;
+        if i * 2 >= n_w {
+            p99 = p99_1;
+            rate = rate1;
+        }
+        let stw = 0;
+        if i == 1 { stw = gc_stw_us; }
+        windows.push(map(
+            "t_ms", i * 2000, "ops", 1000, "shed", 1000, "errors", 0, "ops_per_s", rate,
+            "p50_us", 100, "p99_us", p99, "p999_us", p99 * 2, "max_us", p99 * 3,
+            "svc_p50_us", 50, "svc_p99_us", 60, "svc_p999_us", 70, "svc_max_us", 80,
+            "gc_minor", 1, "gc_full", 0, "gc_max_stw_us", stw, "gc_last_stw_us", stw, "gc_live_cells", 10
+        ));
+        i = i + 1;
+    }
+    let ckpts = [];
+    i = 0;
+    while i < n_c {
+        let db = disk0;
+        if i * 2 >= n_c { db = disk1; }
+        ckpts.push(map("t_ms", i * 5000, "ok", true, "disk_bytes", db, "flushed_rows", 10, "new_segs", 1, "compacted_segs", 1));
+        i = i + 1;
+    }
+    let deciles = [];
+    i = 0;
+    while i < 10 {
+        let p99 = p99_0;
+        let rate = rate0;
+        if i >= 5 {
+            p99 = p99_1;
+            rate = rate1;
+        }
+        deciles.push(map(
+            "d", i, "ops", 4000, "shed", 4000, "errors", 0, "duration_ms", 12000, "ops_per_s", rate,
+            "p50_us", 100, "p99_us", p99, "p999_us", p99 * 2, "max_us", p99 * 3
+        ));
+        i = i + 1;
+    }
+    return map(
+        "samples", samples, "windows", windows, "ckpts", ckpts, "deciles", deciles,
+        "errors", errs, "crc_errors", crc, "lost_strict", lost, "panics", panics, "verify_ok", verify_ok
+    );
+}
+
+fn t4_patch(ev, key: string, val) {
+    let m = map();
+    for k in ev.keys() {
+        m.set(k, ev[k]);
+    }
+    m.set(key, val);
+    return m;
+}
+
+fn t4_good() {
+    return t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true);
+}
+
+fn test_gates_positive_and_thresholds() {
+    let g = soak.soak_eval_gates(t4_good());
+    assert(bool(g["all_pass"]));
+    assert(g["verdict"] == "PASS");
+    assert_eq(len(g["failed_gates"]), 0);
+    let gs = g["gates"];
+    assert(bool(gs["errors"]["pass"]));
+    assert(bool(gs["rss_drift"]["pass"]));
+    assert(bool(gs["gc_pause"]["pass"]));
+    assert(bool(gs["fd_threads"]["pass"]));
+    assert(bool(gs["disk_growth"]["pass"]));
+    assert(bool(gs["tail_latency"]["pass"]));
+    assert(bool(gs["throughput"]["pass"]));
+    assert_eq(int(g["derived"]["served_ops"]), 40000);
+    assert_eq(int(g["derived"]["shed_slots"]), 40000);
+
+    // RSS drift exactly at 1.0% passes, one KiB more fails
+    let r_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 101000, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(bool(r_ok["gates"]["rss_drift"]["pass"]));
+    let r_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 101001, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(r_bad["gates"]["rss_drift"]["pass"]));
+    assert(r_bad["verdict"] == "FAIL");
+
+    // GC max STW pause exactly at 50 ms passes, 50.001 ms fails
+    let gc_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 50000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(bool(gc_ok["gates"]["gc_pause"]["pass"]));
+    let gc_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 50001, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(gc_bad["gates"]["gc_pause"]["pass"]));
+
+    // fd delta 2 passes, 3 fails; thread delta 2 passes, 3 fails
+    let fd_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 152, 4, 6, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(bool(fd_ok["gates"]["fd_threads"]["pass"]));
+    let fd_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 153, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(fd_bad["gates"]["fd_threads"]["pass"]));
+    let th_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 7, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(th_bad["gates"]["fd_threads"]["pass"]));
+
+    // p99 regression exactly 10% passes, 10.05% fails
+    let p_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2200, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(bool(p_ok["gates"]["tail_latency"]["pass"]));
+    let p_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2201, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(p_bad["gates"]["tail_latency"]["pass"]));
+
+    // served-throughput regression exactly 10% passes, 10.13% fails
+    let t_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 693.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(bool(t_ok["gates"]["throughput"]["pass"]));
+    let t_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 692.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(t_bad["gates"]["throughput"]["pass"]));
+
+    // disk drift exactly 1.0% passes, one byte more fails
+    let d_ok = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1000000, 1010000, 0, 0, 0, 0, true));
+    assert(bool(d_ok["gates"]["disk_growth"]["pass"]));
+    let d_bad = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1000000, 1010001, 0, 0, 0, 0, true));
+    assert(not bool(d_bad["gates"]["disk_growth"]["pass"]));
+}
+
+fn test_gates_negative_controls() {
+    // each durability counter trips the errors gate on its own
+    let e1 = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 1, 0, 0, 0, true));
+    assert(not bool(e1["all_pass"]));
+    assert(e1["verdict"] == "FAIL");
+    assert_eq(len(e1["failed_gates"]), 1);
+    assert(e1["failed_gates"][0] == "errors");
+
+    let e2 = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 1, 0, 0, true));
+    assert(not bool(e2["gates"]["errors"]["pass"]));
+    let e3 = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 1, 0, true));
+    assert(not bool(e3["gates"]["errors"]["pass"]));
+    let e4 = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 1, true));
+    assert(not bool(e4["gates"]["errors"]["pass"]));
+    let e5 = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, false));
+    assert(not bool(e5["gates"]["errors"]["pass"]));
+
+    // RSS leak 3% trips only rss_drift
+    let r = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 103000, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(r["gates"]["rss_drift"]["pass"]));
+    assert(bool(r["gates"]["tail_latency"]["pass"]));
+    assert_eq(len(r["failed_gates"]), 1);
+    assert(r["failed_gates"][0] == "rss_drift");
+
+    // fd leak +4 trips fd_threads
+    let f = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 154, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(f["gates"]["fd_threads"]["pass"]));
+    assert_eq(len(f["failed_gates"]), 1);
+
+    // GC pause over budget
+    let gc = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 80000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(gc["gates"]["gc_pause"]["pass"]));
+    assert_eq(len(gc["failed_gates"]), 1);
+    assert(gc["failed_gates"][0] == "gc_pause");
+
+    // p99 regression 15%
+    let p = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2300, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(p["gates"]["tail_latency"]["pass"]));
+    assert_eq(len(p["failed_gates"]), 1);
+    assert(p["failed_gates"][0] == "tail_latency");
+
+    // throughput drop 20%
+    let t = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 616.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(t["gates"]["throughput"]["pass"]));
+    assert_eq(len(t["failed_gates"]), 1);
+    assert(t["failed_gates"][0] == "throughput");
+
+    // disk growth 3%
+    let d = soak.soak_eval_gates(t4_evidence(60, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1080000, 0, 0, 0, 0, true));
+    assert(not bool(d["gates"]["disk_growth"]["pass"]));
+    assert_eq(len(d["failed_gates"]), 1);
+    assert(d["failed_gates"][0] == "disk_growth");
+
+    // too few checkpoint records: disk gate cannot be established -> FAIL
+    let few = soak.soak_eval_gates(t4_evidence(60, 40, 5, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(few["gates"]["disk_growth"]["pass"]));
+    assert_eq(len(few["failed_gates"]), 1);
+
+    // missing samples/windows cannot establish RSS/fd/latency gates
+    let no_s = soak.soak_eval_gates(t4_evidence(0, 40, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(no_s["gates"]["rss_drift"]["pass"]));
+    assert(not bool(no_s["gates"]["fd_threads"]["pass"]));
+    let no_w = soak.soak_eval_gates(t4_evidence(60, 0, 20, 100000, 100500, 150, 151, 4, 5, 2000, 2050, 770.0, 760.0, 3000, 1048576, 1050000, 0, 0, 0, 0, true));
+    assert(not bool(no_w["gates"]["gc_pause"]["pass"]));
+
+    // missing deciles cannot establish latency / throughput gates
+    let ev_nd = t4_good();
+    ev_nd.set("deciles", []);
+    let no_d = soak.soak_eval_gates(ev_nd);
+    assert(not bool(no_d["gates"]["tail_latency"]["pass"]));
+    assert(not bool(no_d["gates"]["throughput"]["pass"]));
+    assert(bool(no_d["gates"]["gc_pause"]["pass"]));
+
+    // custom thresholds override the defaults
+    let custom = t4_patch(t4_good(), "thresholds", map("rss_drift_pct", 0.1));
+    let cg = soak.soak_eval_gates(custom);
+    assert(not bool(cg["gates"]["rss_drift"]["pass"]));
+    assert_eq(len(cg["failed_gates"]), 1);
+}
+
+fn test_ladder() {
+    let l0 = soak.soak_ladder_status(map());
+    assert(l0["verdict"] == "PENDING");
+    assert(not bool(l0["ok"]));
+    assert_eq(len(l0["pending"]), 4);
+    assert_eq(len(l0["failed"]), 0);
+
+    let r24 = map("duration_s", 86400, "contiguous", true, "rung_pass", true);
+    let r72 = map("duration_s", 259200, "contiguous", true, "rung_pass", true);
+    let r7 = map("duration_s", 604800, "contiguous", true, "rung_pass", true);
+    let r30 = map("duration_s", 2592000, "contiguous", true, "rung_pass", true);
+
+    let l1 = soak.soak_ladder_status(map("24h", r24));
+    assert(l1["verdict"] == "PENDING");
+    assert_eq(len(l1["passed"]), 1);
+    assert(l1["passed"][0] == "24h");
+    assert_eq(len(l1["pending"]), 3);
+
+    let all = map("24h", r24, "72h", r72, "7d", r7, "30d", r30);
+    let l2 = soak.soak_ladder_status(all);
+    assert(l2["verdict"] == "OK");
+    assert(bool(l2["ok"]));
+    assert_eq(len(l2["passed"]), 4);
+    assert_eq(len(l2["pending"]), 0);
+
+    // completed rung whose gates failed -> FAIL
+    let r30_bad = map("duration_s", 2592000, "contiguous", true, "rung_pass", false);
+    let l3 = soak.soak_ladder_status(map("24h", r24, "72h", r72, "7d", r7, "30d", r30_bad));
+    assert(l3["verdict"] == "FAIL");
+    assert(not bool(l3["ok"]));
+    assert_eq(len(l3["failed"]), 1);
+    assert(l3["failed"][0] == "30d");
+
+    // interrupted / short rung -> PENDING, not FAIL
+    let r24_short = map("duration_s", 100, "contiguous", true, "rung_pass", true);
+    let l4 = soak.soak_ladder_status(map("24h", r24_short));
+    assert(l4["verdict"] == "PENDING");
+    assert_eq(len(l4["pending"]), 4);
+
+    // non-contiguous run never counts as passed
+    let r24_gap = map("duration_s", 86400, "contiguous", false, "rung_pass", true);
+    let l5 = soak.soak_ladder_status(map("24h", r24_gap));
+    assert(l5["verdict"] == "FAIL");
+    assert(l5["failed"][0] == "24h");
+}
+
+fn test_soak_env_mini() {
+    sim.sim_reset(11, 1000000);
+    let dir = "bench_tmp/m5_t4_sim";
+    let env = soak.SoakEnv(dir, 64, 5, 65536);
+    let ckpt_n = 0;
+    let disk_seen = 0;
+    let k = 0;
+    while k < 400 {
+        if k % 8 == 0 { sim.sim_advance_ms(2); }
+        let now_ms = platform.mono_ms();
+        if env.should_checkpoint(now_ms) {
+            let cr = env.maintain(now_ms);
+            assert(bool(cr["ok"]));
+            ckpt_n = ckpt_n + 1;
+            if ckpt_n >= 2 {
+                disk_seen = soak.soak_dir_bytes(dir);
+                assert(disk_seen > 0);
+            }
+        }
+        let ok = soak.soak_mix_op(env, k, 64, now_ms);
+        assert(ok);
+        k = k + 1;
+    }
+    assert(ckpt_n >= 2);
+    assert(disk_seen > 0);
+    assert_eq(env.errors_total(), 0);
+    assert(env.puts() > 0);
+    assert(env.gets() > 0);
+    assert(env.sql_checks() >= 3);
+    let vr = env.verify_reopen();
+    assert(bool(vr["reopen_ok"]));
+    assert(bool(vr["final_ckpt_ok"]));
+    assert(bool(vr["verify_ok"]));
+    assert_eq(int(vr["lost_strict"]), 0);
+    assert(int(vr["expected_rows"]) > 0);
+    assert_eq(int(vr["matched_rows"]), int(vr["expected_rows"]));
+    sim.sim_shutdown();
+}
+
+fn main() -> int {
+    test_histogram();
+    test_pacing();
+    test_gates_positive_and_thresholds();
+    test_gates_negative_controls();
+    test_ladder();
+    test_soak_env_mini();
+    println("M5_T4_TESTS_OK");
+    return 0;
+}

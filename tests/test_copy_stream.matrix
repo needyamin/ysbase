@@ -1,0 +1,194 @@
+// tests/test_copy_stream.matrix
+// M2-T3: streaming COPY OUT over raw pgwire v3:
+//   - COPY IN 40,000 rows in chunked CopyData (each chunk ~1000 lines)
+//   - COPY OUT streams all 40,000 rows (more rows than the 4 MiB work_mem
+//     materialisation limit allows for a buffered SELECT result), in CopyData
+//     chunks, with CommandComplete "COPY 40000"
+//   - column selection/order: COPY cs (v, id) TO STDOUT
+//   - unknown column: SQLSTATE 42703
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "wire/protocol" as proto;
+import "wire/server" as pgwire;
+
+fn put_cstr(buf, off: int, s: string) -> int {
+    let b = bytes(s);
+    if len(b) > 0 { buf.copy_from(b, 0, off, len(b)); }
+    buf.set(off + len(b), 0);
+    return off + len(b) + 1;
+}
+
+fn send_startup(conn: int, user: string, dbname: string) {
+    let payload = platform.alloc_iobuf(256);
+    payload.write_u32_be(0, 196608);
+    let off = 4;
+    off = put_cstr(payload, off, "user");
+    off = put_cstr(payload, off, user);
+    off = put_cstr(payload, off, "database");
+    off = put_cstr(payload, off, dbname);
+    payload.set(off, 0);
+    off = off + 1;
+    payload.write_u32_be(0, off);
+    return proto.wr_write_all(conn, payload, 0, off);
+}
+
+fn send_query(conn: int, sql: string) {
+    let b = bytes(sql);
+    let p = platform.alloc_iobuf(len(b) + 1);
+    if len(b) > 0 { p.copy_from(b, 0, 0, len(b)); }
+    p.set(len(b), 0);
+    return proto.wr_send_msg(conn, 81, p, len(b) + 1);
+}
+
+fn send_copy_data(conn: int, text: string) {
+    let b = bytes(text);
+    let p = platform.alloc_iobuf(len(b));
+    if len(b) > 0 { p.copy_from(b, 0, 0, len(b)); }
+    return proto.wr_send_msg(conn, 100, p, len(b));
+}
+
+fn send_copy_done(conn: int) {
+    return proto.wr_send_empty_tag(conn, 99);
+}
+
+fn err_code_of(buf, blen: int) -> string {
+    let i = 0;
+    while i < blen {
+        let ft = buf.get(i);
+        if ft == 0 { break; }
+        let s = i + 1;
+        let e = s;
+        while e < blen and buf.get(e) != 0 { e = e + 1; }
+        if ft == 67 {
+            let code = "";
+            try { code = buf.slice(s, e - s).to_bytes().utf8(); } catch ex { let _e = ex; code = "?";  }
+            return code;
+        }
+        i = e + 1;
+    }
+    return "";
+}
+
+fn cstr_at(buf, blen: int) -> string {
+    let e = 0;
+    while e < blen and buf.get(e) != 0 { e = e + 1; }
+    let s = "";
+    try { s = buf.slice(0, e).to_bytes().utf8(); } catch ex { let _e = ex; s = "?";  }
+    return s;
+}
+
+fn read_until_ready(conn: int) {
+    let tags = [];
+    let errs = [];
+    let rows = 0;
+    let copy_data = [];
+    let cmd_tags = [];
+    while true {
+        let mr = proto.wr_read_msg(conn);
+        assert(mr.is_ok());
+        let m = mr.unwrap();
+        let tag = m["tag"];
+        tags.push(tag);
+        if tag == 69 {
+            errs.push(err_code_of(m["buf"], m["len"]));
+        } else if tag == 68 {
+            rows = rows + 1;
+        } else if tag == 100 {
+            let s = "";
+            try { s = m["buf"].slice(0, m["len"]).to_bytes().utf8(); } catch ex { let _e = ex; s = "?";  }
+            copy_data.push(s);
+        } else if tag == 67 {
+            cmd_tags.push(cstr_at(m["buf"], m["len"]));
+        }
+        if tag == 90 { break; }
+    }
+    return map("tags", tags, "errs", errs, "rows", rows, "copy_data", copy_data, "cmd_tags", cmd_tags);
+}
+
+fn read_one(conn: int) {
+    let mr = proto.wr_read_msg(conn);
+    assert(mr.is_ok());
+    return mr.unwrap();
+}
+
+fn main() -> int {
+    let srv = pgwire.pg_server_new();
+    let addr = srv.listen("127.0.0.1:0").unwrap();
+    let srv_task = spawn fn() {
+        let _r = srv.serve_forever();
+        return 0;
+    };
+
+    let conn = platform.tcp_connect(addr).unwrap();
+    let _nd = platform.tcp_set_nodelay(conn, true);
+    assert(send_startup(conn, "ysbase", "ysbase").is_ok());
+    let hs = read_until_ready(conn);
+    assert_eq(len(hs["errs"]), 0);
+
+    assert(send_query(conn, "CREATE TABLE cs (id INT8 PRIMARY KEY, v TEXT) MODE CACHE").is_ok());
+    let cr = read_until_ready(conn);
+    assert_eq(len(cr["errs"]), 0);
+
+    // 1. COPY IN 40,000 rows in 40 chunks of 1000 lines.
+    assert(send_query(conn, "COPY cs (id, v) FROM STDIN").is_ok());
+    let g = read_one(conn);
+    assert_eq(g["tag"], 71);
+    let total_rows = 40000;
+    let chunk_rows = 1000;
+    let base = 0;
+    while base < total_rows {
+        let chunk = "";
+        let i = 0;
+        while i < chunk_rows {
+            let idv = base + i + 1;
+            chunk = chunk + string(idv) + "\tval_" + string(idv) + "\n";
+            i = i + 1;
+        }
+        assert(send_copy_data(conn, chunk).is_ok());
+        base = base + chunk_rows;
+    }
+    assert(send_copy_done(conn).is_ok());
+    let rin = read_until_ready(conn);
+    assert_eq(len(rin["errs"]), 0);
+    assert_eq(rin["cmd_tags"][0], "COPY 40000");
+
+    // 2. COPY OUT streams all 40,000 rows (table exceeds the 4 MiB work_mem
+    //    materialisation limit of ~32,832 rows for a buffered SELECT).
+    assert(send_query(conn, "COPY cs TO STDOUT").is_ok());
+    let o1 = read_one(conn);
+    assert_eq(o1["tag"], 72);
+    let co = read_until_ready(conn);
+    assert_eq(len(co["errs"]), 0);
+    assert(len(co["copy_data"]) >= 1);
+    assert(len(co["copy_data"]) <= 200); // batched into ~32 KiB frames, not one message per row
+    let all = co["copy_data"].join("");
+    let parts = all.split("\n");
+    assert_eq(len(parts), total_rows + 1); // 40,000 lines + trailing empty segment
+    assert_eq(parts[0], "1\tval_1");
+    assert_eq(parts[total_rows - 1], "40000\tval_40000");
+    assert_eq(co["cmd_tags"][0], "COPY 40000");
+
+    // 3. Column selection and order: (v, id)
+    assert(send_query(conn, "COPY cs (v, id) TO STDOUT").is_ok());
+    let o2 = read_one(conn);
+    assert_eq(o2["tag"], 72);
+    let co2 = read_until_ready(conn);
+    assert_eq(len(co2["errs"]), 0);
+    let all2 = co2["copy_data"].join("");
+    assert(all2.starts_with("val_1\t1\n"));
+    assert(all2.contains("val_40000\t40000\n"));
+    assert_eq(co2["cmd_tags"][0], "COPY 40000");
+
+    // 4. Unknown column fails cleanly with 42703
+    assert(send_query(conn, "COPY cs (nope) TO STDOUT").is_ok());
+    let o3 = read_until_ready(conn);
+    assert_eq(len(o3["errs"]), 1);
+    assert_eq(o3["errs"][0], sqlerr.ERR_UNDEF_COL);
+
+    let _c = platform.tcp_close(conn);
+    srv.stop();
+    let _st = srv_task.join();
+    println("COPY_STREAM_OK");
+    return 0;
+}

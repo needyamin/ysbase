@@ -6,6 +6,7 @@
 import "platform/mod" as platform;
 import "storage/manifest" as mf;
 import "storage/verify" as verifier;
+import "storage/format" as fmt;
 
 fn fo_copy_file(src: string, dst: string) {
     let rr = platform.read_bytes(src);
@@ -25,6 +26,9 @@ public fn promote_standby(data_dir: string, new_epoch: int, witness, new_leader_
     let ml = mf.manifest_load(data_dir);
     if ml.is_err() { return ml; }
     let cur = ml.unwrap()["active"];
+    if int(cur["data_format"]) < fmt.FMT_DATA_CURRENT {
+        return err("format_upgrade_required:data_format=" + string(int(cur["data_format"])) + "; run 'ysbased upgrade --data-dir " + data_dir + "' before promotion");
+    }
     let cur_ep = int(cur["fencing_epoch"]);
 
     // 3. Coordinate epoch with witness if attached
@@ -39,7 +43,8 @@ public fn promote_standby(data_dir: string, new_epoch: int, witness, new_leader_
     }
 
     // 4. Durably write MANIFEST at new fencing_epoch
-    let next_state = mf.manifest_make_state(
+    let next_state = mf.mf_next_state(
+        cur,
         int(cur["generation"]) + 1,
         int(cur["checkpoint_lsn"]),
         target_ep,
@@ -91,8 +96,12 @@ public fn rebuild_as_standby(old_primary_dir: string, new_primary_dir: string, n
     let ml = mf.manifest_load(old_primary_dir);
     if ml.is_err() { return ml; }
     let cur = ml.unwrap()["active"];
+    if int(cur["data_format"]) < fmt.FMT_DATA_CURRENT {
+        return err("format_upgrade_required:data_format=" + string(int(cur["data_format"])) + "; rebuilt standby dir is format 1, upgrade the source primary first");
+    }
     if int(cur["fencing_epoch"]) < new_epoch {
-        let st = mf.manifest_make_state(
+        let st = mf.mf_next_state(
+            cur,
             int(cur["generation"]) + 1,
             int(cur["checkpoint_lsn"]),
             new_epoch,

@@ -1,0 +1,47 @@
+// tools/reliability/chaos_driver.matrix
+// AOT runner for M5-T3 deterministic chaos scenarios (src/sim/chaos.matrix).
+// Reads a JSON-lines script where each line is {"id":N,"spec":{...}} and
+// prints one JSON result line per command.
+
+import "platform/mod" as platform;
+import "sim/chaos" as chaos;
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: chaos_driver <script.jsonl>");
+        return 2;
+    }
+    let rr = platform.read_bytes(argv[0]);
+    if rr.is_err() {
+        println(json_stringify(map("ok", false, "error", "read_failed: " + string(rr.unwrap_err()))));
+        return 1;
+    }
+    let txt = rr.unwrap().utf8();
+    let lines = txt.split("\n");
+    let li = 0;
+    while li < len(lines) {
+        let line = string(lines[li]).trim();
+        li = li + 1;
+        if line == "" {
+            continue;
+        }
+        let cmd = null;
+        try {
+            cmd = json_parse(line);
+        } catch (e) {
+            println(json_stringify(map("ok", false, "error", "bad_json: " + string(e))));
+            return 1;
+        }
+        let res = chaos.chaos_run(cmd["spec"]);
+        let out = map();
+        for k in res.keys() {
+            out.set(k, res[k]);
+        }
+        if cmd.has("id") {
+            out.set("id", cmd["id"]);
+        }
+        println(json_stringify(out));
+    }
+    return 0;
+}

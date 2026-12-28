@@ -1,0 +1,62 @@
+{
+  "schema": "ysbase.m6_internal_security_assessment/1",
+  "generated_at_utc": "2026-12-28T16:26:52Z",
+  "kind": "automated_internal_assessment",
+  "non_claim": "NOT an independent third-party penetration test; external pen-test engagement remains pending.",
+  "checks": [
+    {
+      "id": "SEC-RX-TLS",
+      "severity": "high",
+      "title": "Non-loopback backup receiver requires --tls-cert",
+      "ok": true,
+      "evidence": "exit=2"
+    },
+    {
+      "id": "SEC-MET-BIND",
+      "severity": "high",
+      "title": "Non-loopback metrics bind fails closed without explicit opt-in",
+      "ok": true,
+      "evidence": "exit=2 out=ysbased serve: metrics error: refusing to bind non-loopback metrics endpoint '0.0.0.0:19190' without"
+    },
+    {
+      "id": "SEC-MET-SCRAPE",
+      "severity": "medium",
+      "title": "Ops metrics endpoint is scrape-only (GET 200, POST/DELETE 405)",
+      "ok": true,
+      "evidence": "GET=200 POST=405 DELETE=405"
+    },
+    {
+      "id": "SEC-PG-FRAMECAP",
+      "severity": "high",
+      "title": "pgwire rejects oversized >1 MiB startup frame without crashing",
+      "ok": true,
+      "evidence": "health=200 server_alive=True"
+    },
+    {
+      "id": "SEC-PG-UTF8",
+      "severity": "high",
+      "title": "pgwire handles invalid UTF-8 startup packet without crashing",
+      "ok": true,
+      "evidence": "health=200 server_alive=True"
+    },
+    {
+      "id": "SEC-RX-HARDEN",
+      "severity": "high",
+      "title": "Append-only receiver enforces 401/201/409/403/400 and preserves binary bytes",
+      "ok": true,
+      "evidence": "unauth=401 ok=201 ov=409 get=403 del=403 trav=400 bin_exact=True"
+    },
+    {
+      "id": "SEC-TLS-ROTATE",
+      "severity": "high",
+      "title": "Live TLS 1.3 zero-downtime PKCS#12 certificate rotation without restart",
+      "ok": true,
+      "evidence": "rot_a=True rot_b=True tls13=True"
+    }
+  ],
+  "passed": 7,
+  "failed": 0,
+  "critical_high_open": 0,
+  "verdict": "PASS",
+  "ok": true
+}

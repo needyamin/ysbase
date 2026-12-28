@@ -131,12 +131,23 @@ fn main() -> int {
 
     // 9. Deterministic 0A000 rejections for out-of-scope v1.0 syntax
     assert_sqlstate(parser.parse_sql("CREATE EXTENSION pgvector"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("CREATE FUNCTION f() RETURNS int"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("CREATE PROCEDURE p()"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("CREATE TRIGGER tr BEFORE INSERT"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM items"), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(parser.parse_sql("SELECT to_tsvector('hello')"), sqlerr.ERR_UNSUPPORTED);
+    // M4-T2: CREATE FUNCTION/PROCEDURE/TRIGGER are now parsed (covered by tests/test_sql_procedures_triggers.matrix);
+    // malformed bodies/triggers still fail deterministically with 42601.
+    assert_sqlstate(parser.parse_sql("CREATE FUNCTION f() RETURNS int"), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(parser.parse_sql("CREATE PROCEDURE p()"), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(parser.parse_sql("CREATE TRIGGER tr BEFORE INSERT"), sqlerr.ERR_SYNTAX);
+    assert(parser.parse_sql("CREATE FUNCTION f() RETURNS int LANGUAGE spid3r AS $$ return 1; $$").is_ok());
+    assert(parser.parse_sql("CREATE PROCEDURE p() LANGUAGE spid3r AS $$ raise notice 'x'; $$").is_ok());
+    assert(parser.parse_sql("CREATE TRIGGER tr BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION f()").is_ok());
+    // M4-T1: WITH RECURSIVE and window functions are now parsed (covered by tests/test_sql_core_pg.matrix)
+    assert(parser.parse_sql("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r").is_ok());
+    assert(parser.parse_sql("SELECT ROW_NUMBER() OVER (ORDER BY id) FROM items").is_ok());
+    // M4-T3: full-text search is supported (tests/test_sql_json_fts_types.matrix); unsupported types still 0A000
+    assert(parser.parse_sql("SELECT to_tsvector('hello')").is_ok());
+    // M4-T7: native vector / point / box types are supported (tests/test_sql_extensions.matrix)
+    assert(parser.parse_sql("SELECT 'x'::vector").is_ok());
+    assert(parser.parse_sql("SELECT 'x'::point").is_ok());
+    assert_sqlstate(parser.parse_sql("SELECT 'x'::geometry"), sqlerr.ERR_UNSUPPORTED);
 
     // 10. Cancel flag / work_mem budget enforcement
     let b_cancel = budget_mod.query_budget_new(30000, 5000, 4194304, sess.cancel_flag());

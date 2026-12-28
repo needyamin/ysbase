@@ -1,0 +1,125 @@
+// src/resp/acl.matrix
+// Authentication and simple ACL users for the RESP3 server (M3).
+//   - `default` user: nopass unless a requirepass was configured; full access.
+//   - optional read-only user (`--resp-ro-user name:pass`): authenticated with
+//     AUTH <user> <pass>; may only run read-only and connection commands.
+//   - unknown/disabled users and wrong passwords fail with WRONGPASS.
+// Command-level denials return NOPERM naming the command (Redis 7 format).
+
+import "platform/mod" as platform;
+
+public fn resp_ro_command_set() {
+    let s = set();
+    let names = [
+        "GET", "MGET", "EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME",
+        "STRLEN", "GETBIT", "BITCOUNT", "GETRANGE",
+        "HGET", "HGETALL", "HMGET", "HLEN", "HEXISTS", "HKEYS", "HVALS", "HSCAN",
+        "LLEN", "LRANGE", "LINDEX",
+        "SMEMBERS", "SISMEMBER", "SMISMEMBER", "SCARD", "SUNION", "SINTER", "SDIFF", "SSCAN", "SRANDMEMBER",
+        "ZRANGE", "ZRANGEBYSCORE", "ZREVRANGE", "ZSCORE", "ZCARD", "ZCOUNT", "ZRANK", "ZREVRANK", "ZMSCORE", "ZSCAN",
+        "XLEN", "XRANGE", "XREAD",
+        "PFCOUNT", "GEOSEARCH", "GEOPOS", "GEODIST",
+        "SCAN", "KEYS", "RANDOMKEY", "DBSIZE",
+        "PING", "ECHO", "HELLO", "AUTH", "QUIT", "RESET", "SELECT",
+        "CLIENT", "COMMAND", "INFO", "CONFIG", "ACL",
+        "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
+        "SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PUBSUB",
+        "TIME", "WAIT"
+    ];
+    let i = 0;
+    while i < len(names) {
+        s.add(names[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+public class RespAcl {
+    private let _users;       // map name -> map("pass", string, "nopass", bool, "ro", bool, "on", bool)
+    private let _ro_set;
+
+    fn new(requirepass: string, ro_user: string, ro_pass: string) {
+        self._users = map();
+        let def_nopass = requirepass == "";
+        self._users.set("default", map(
+            "pass", requirepass,
+            "nopass", def_nopass,
+            "ro", false,
+            "on", true
+        ));
+        if ro_user != "" and ro_pass != "" and ro_user != "default" {
+            self._users.set(ro_user, map(
+                "pass", ro_pass,
+                "nopass", false,
+                "ro", true,
+                "on", true
+            ));
+        }
+        self._ro_set = resp_ro_command_set();
+    }
+
+    public fn default_needs_auth(self) -> bool {
+        let d = self._users["default"];
+        return not d["nopass"];
+    }
+
+    public fn default_user(self) -> string { return "default"; }
+
+    // Returns true when credentials match an enabled user.
+    public fn authenticate(self, user: string, pass: string) -> bool {
+        if not self._users.has(user) { return false; }
+        let u = self._users[user];
+        if not u["on"] { return false; }
+        if u["nopass"] { return true; }
+        return platform.constant_time_eq(bytes(u["pass"]), bytes(pass));
+    }
+
+    public fn allowed(self, user: string, name: string) -> bool {
+        if not self._users.has(user) { return false; }
+        let u = self._users[user];
+        if not u["ro"] { return true; }
+        return self._ro_set.contains(name);
+    }
+
+    public fn user_exists(self, name: string) -> bool {
+        return self._users.has(name);
+    }
+
+    public fn users_list(self) {
+        return self._users.keys();
+    }
+
+    // `user <name> on|off [nopass] [>pass] [~*] [+@all|-@all] [+@read|+@write...]`
+    public fn describe(self, name: string) -> string {
+        if not self._users.has(name) { return ""; }
+        let u = self._users[name];
+        let flags = "on";
+        if u["nopass"] { flags = flags + " nopass"; }
+        let cmds = "+@all";
+        if u["ro"] { cmds = "-@all +@read +@connection +@transaction +@pubsub"; }
+        return "user " + name + " " + flags + " ~* &* " + cmds;
+    }
+
+    public fn describe_map(self, name: string) {
+        if not self._users.has(name) { return null; }
+        let u = self._users[name];
+        let flags = [];
+        if u["on"] { flags.push("on"); } else { flags.push("off"); }
+        if u["nopass"] { flags.push("nopass"); }
+        if u["ro"] { flags.push("readonly"); }
+        let cmds = "+@all";
+        if u["ro"] { cmds = "-@all +@read"; }
+        return map(
+            "flags", flags,
+            "passwords", [],
+            "commands", cmds,
+            "keys", "~*",
+            "channels", "&*",
+            "selectors", []
+        );
+    }
+}
+
+public fn resp_acl_new(requirepass: string, ro_user: string, ro_pass: string) {
+    return RespAcl(requirepass, ro_user, ro_pass);
+}

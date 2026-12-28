@@ -34,7 +34,9 @@ public class SqlWal {
             "records", total_records,
             "truncated_tail", truncated_tail,
             "replayed", replayed_sqls,
-            "closed", false
+            "closed", false,
+            "synced_lsn", next_lsn - 1,
+            "sync_inflight", false
         ));
     }
 
@@ -89,18 +91,65 @@ public class SqlWal {
             self._mu.unlock();
             return wr;
         }
-        if sync_fsync {
-            let sr = platform.file_fdatasync(fd);
-            if sr.is_err() {
-                self._mu.unlock();
-                return sr;
-            }
-        }
         st.set("next_lsn", lsn + 1);
         st.set("file_off", off + rec_len);
         st.set("records", st["records"] + 1);
+        if not sync_fsync {
+            self._mu.unlock();
+            return ok(lsn);
+        }
         self._mu.unlock();
+        // M2 group commit: coalesce concurrent durability waits behind one fdatasync.
+        let sr = self._sync_to(lsn);
+        if sr.is_err() { return sr; }
         return ok(lsn);
+    }
+
+    // Ensure every record written so far is durable (group-commit aware).
+    public fn sync(self) {
+        let st = self._mu.lock();
+        let target = st["next_lsn"] - 1;
+        self._mu.unlock();
+        if target < 0 { return ok(true); }
+        return self._sync_to(target);
+    }
+
+    fn _sync_to(self, my_lsn: int) {
+        while true {
+            let st = self._mu.lock();
+            if st["closed"] {
+                self._mu.unlock();
+                return err("sql_wal: log is closed");
+            }
+            if st["synced_lsn"] >= my_lsn {
+                self._mu.unlock();
+                return ok(my_lsn);
+            }
+            let leader = false;
+            let target = my_lsn;
+            let fd = st["fd"];
+            if not st["sync_inflight"] {
+                st.set("sync_inflight", true);
+                target = st["next_lsn"] - 1;
+                if target < my_lsn { target = my_lsn; }
+                leader = true;
+            }
+            self._mu.unlock();
+            if leader {
+                let sr = platform.file_fdatasync(fd);
+                let st2 = self._mu.lock();
+                if sr.is_ok() {
+                    if target > st2["synced_lsn"] { st2.set("synced_lsn", target); }
+                }
+                st2.set("sync_inflight", false);
+                self._mu.unlock();
+                if sr.is_err() { return sr; }
+            } else {
+                // Another caller is syncing a batch that may cover our LSN.
+                sleep_ms(1);
+            }
+        }
+        return ok(my_lsn);
     }
 
     public fn close(self) {
@@ -149,7 +198,11 @@ public fn sql_wal_open(data_dir: string) {
 
     while pos + SQL_WAL_HDR <= sz {
         let hr = platform.file_pread(fd, pos, hdr, 0, SQL_WAL_HDR);
-        if hr.is_err() or hr.unwrap() != SQL_WAL_HDR {
+        if hr.is_err() {
+            let _c = platform.file_close(fd);
+            return hr;
+        }
+        if hr.unwrap() != SQL_WAL_HDR {
             truncated = true;
             break;
         }
@@ -167,7 +220,11 @@ public fn sql_wal_open(data_dir: string) {
         }
         let rec = platform.alloc_iobuf(rec_len);
         let rr = platform.file_pread(fd, pos, rec, 0, rec_len);
-        if rr.is_err() or rr.unwrap() != rec_len {
+        if rr.is_err() {
+            let _c = platform.file_close(fd);
+            return rr;
+        }
+        if rr.unwrap() != rec_len {
             truncated = true;
             break;
         }

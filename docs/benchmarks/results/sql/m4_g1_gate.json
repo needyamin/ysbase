@@ -1,0 +1,122 @@
+{
+  "schema": "ysbase.m4_g1_gate/1",
+  "gate": "M4-G1",
+  "generated_at_utc": "2026-12-28T08:27:50Z",
+  "criteria": [
+    "Declared SQL:2023-subset conformance corpus >= 98% pass with 0 known wrong-result P0/P1 defects",
+    "8/8 ORM matrix PASS",
+    "dump/restore round-trip checksum-equal"
+  ],
+  "overall": "PASS",
+  "checks": [
+    {
+      "name": "conformance_corpus",
+      "pass": true,
+      "detail": "cases=459 pass=457 known_diff=2 fail=0 strict_rate=99.56% known_P0_P1=0 threshold=98%"
+    },
+    {
+      "name": "orm_matrix",
+      "pass": true,
+      "detail": "8/8 ORM/tool entries PASS (report total=8 passed=8 failed=0)"
+    },
+    {
+      "name": "dump_restore_roundtrip",
+      "pass": true,
+      "detail": "ok=True checksums_equal=True dump_text_equal=True psql_restore_equal=True trigger_restored=True"
+    }
+  ],
+  "details": {
+    "corpus": {
+      "cases": 459,
+      "pass": 457,
+      "known_diff": 2,
+      "fail": 0,
+      "strict_pass_rate": 0.995643,
+      "declared_pass_rate": 1.0,
+      "stale_known_diffs": 0,
+      "orphan_known_diffs": 0,
+      "known_diffs": [
+        {
+          "id": "expr_cast_float_to_int",
+          "severity": "P3",
+          "summary": "CAST(approximate numeric AS integer) truncates toward zero; PostgreSQL rounds to nearest"
+        },
+        {
+          "id": "err_unknown_function",
+          "severity": "P3",
+          "summary": "Unknown / unsupported functions return 0A000 (unsupported) instead of PostgreSQL 42883 (undefined_function)"
+        }
+      ],
+      "known_wrong_result_P0_P1": 0
+    },
+    "orm_matrix": {
+      "passed": 8,
+      "total": 8,
+      "entries": [
+        {
+          "orm": "sqlalchemy",
+          "status": "PASS",
+          "version": "SQLAlchemy 2.1.10"
+        },
+        {
+          "orm": "django",
+          "status": "PASS",
+          "version": "Django 6.1.4"
+        },
+        {
+          "orm": "prisma",
+          "status": "PASS",
+          "version": "Prisma Client 6.19.0"
+        },
+        {
+          "orm": "typeorm",
+          "status": "PASS",
+          "version": "TypeORM 1.1.4"
+        },
+        {
+          "orm": "sequelize",
+          "status": "PASS",
+          "version": "Sequelize 6.37.8"
+        },
+        {
+          "orm": "gorm",
+          "status": "PASS",
+          "version": "GORM v1.25.12 / driver/postgres v1.5.11"
+        },
+        {
+          "orm": "hibernate",
+          "status": "PASS",
+          "version": "Hibernate ORM 6.6.4.Final / pgjdbc 42.7.5"
+        },
+        {
+          "orm": "dapper",
+          "status": "PASS",
+          "version": "Dapper 2.1.35 / Npgsql 8.0.6"
+        }
+      ]
+    },
+    "dump_restore": {
+      "ok": true,
+      "dump_a": "DUMP_OK tables=5 rows=13 ddl_tables=7 ddl_indexes=1 ddl_views=1 ddl_functions=2 ddl_triggers=1",
+      "restore_b": "RESTORE_OK statements=21",
+      "dump1_sha256": "db49767d35195fbddda2cae513ffb3f598c16cbdc16012ef5fb1d24846e0cbe7",
+      "tables": {
+        "audit": true,
+        "cust": true,
+        "docs": true,
+        "orders": true,
+        "sales": true
+      },
+      "all_checksums_equal": true,
+      "dump_text_equal_after_restore": true,
+      "psql_restore_checksums_equal": true,
+      "trigger_restored": true
+    }
+  },
+  "artifacts": {
+    "corpus_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/sql_corpus/latest.json",
+    "known_diffs": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/tests/sql_corpus/known_diffs.json",
+    "orm_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m4/m4_g1_orm_matrix.json",
+    "ecosystem_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m4/m4_g1_ecosystem.json"
+  }
+}

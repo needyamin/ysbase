@@ -1,0 +1,4 @@
+b06ddc3d34c2fdea81b66c2d85e9872d1a6b00909763946fd1dcc76b098acb22  build/ysbased.exe
+89068b0d19fa80e5dd41b12a1881e2da3f207dce9d147aed17eb790aab472a6b  build/ysbase-console.exe
+cb5aa60fe14b2ee96d95a6bd91ebde6b100a574c120d8125920bbd08b8e79960  build/ysbase-console-desktop.exe
+9a620563829d69d75ab85c2eecb1d5eb950f256fbc3a528e995301af287d35d1  build/ysbased.elf

@@ -1,0 +1,1803 @@
+{
+  "engines": {
+    "ysbase": "sql_batch_runner (src/exec/executor.matrix)",
+    "postgres": "postgres:16-alpine (PG 16.16)"
+  },
+  "scenarios": {
+    "views_check_option": {
+      "steps": 26,
+      "matched": 26,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "create emp",
+          "matched": true,
+          "ys_sql": "CREATE TABLE emp (id INT8 PRIMARY KEY, name TEXT, dept TEXT) MODE CACHE",
+          "pg_sql": "CREATE TABLE emp (id INT8 PRIMARY KEY, name TEXT, dept TEXT)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 2,
+          "label": "seed emp",
+          "matched": true,
+          "ys_sql": "INSERT INTO emp VALUES (1, 'a', 'eng'), (2, 'b', 'eng'), (3, 'c', 'sales')",
+          "pg_sql": "INSERT INTO emp VALUES (1, 'a', 'eng'), (2, 'b', 'eng'), (3, 'c', 'sales')",
+          "ys": {
+            "tag": "INSERT 0 3"
+          },
+          "pg": {
+            "tag": "INSERT 0 3"
+          }
+        },
+        {
+          "step": 3,
+          "label": "create view with check option",
+          "matched": true,
+          "ys_sql": "CREATE VIEW eng AS SELECT id, name, dept FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "pg_sql": "CREATE VIEW eng AS SELECT id, name, dept FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 4,
+          "label": "select view",
+          "matched": true,
+          "ys_sql": "SELECT id, name, dept FROM eng ORDER BY id",
+          "pg_sql": "SELECT id, name, dept FROM eng ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "a",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "a",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "insert visible row",
+          "matched": true,
+          "ys_sql": "INSERT INTO eng (id, name, dept) VALUES (4, 'd', 'eng')",
+          "pg_sql": "INSERT INTO eng (id, name, dept) VALUES (4, 'd', 'eng')",
+          "ys": {
+            "tag": "INSERT 0 1"
+          },
+          "pg": {
+            "tag": "INSERT 0 1"
+          }
+        },
+        {
+          "step": 6,
+          "label": "insert invisible row",
+          "matched": true,
+          "ys_sql": "INSERT INTO eng (id, name, dept) VALUES (5, 'e', 'sales')",
+          "pg_sql": "INSERT INTO eng (id, name, dept) VALUES (5, 'e', 'sales')",
+          "ys_code": "44000",
+          "pg_code": "44000",
+          "ys_msg": "new row violates check option for view \"eng\"",
+          "pg_msg": "ERROR:  44000: new row violates check option for view \"eng\"\nDETAIL:  Failing row contains (5, e, sales).\nLOCATION:  ExecWithCheckOptions, execMain.c:2235"
+        },
+        {
+          "step": 7,
+          "label": "insert null predicate",
+          "matched": true,
+          "ys_sql": "INSERT INTO eng (id, name) VALUES (6, 'f')",
+          "pg_sql": "INSERT INTO eng (id, name) VALUES (6, 'f')",
+          "ys_code": "44000",
+          "pg_code": "44000",
+          "ys_msg": "new row violates check option for view \"eng\"",
+          "pg_msg": "ERROR:  44000: new row violates check option for view \"eng\"\nDETAIL:  Failing row contains (6, f, null).\nLOCATION:  ExecWithCheckOptions, execMain.c:2235"
+        },
+        {
+          "step": 8,
+          "label": "update out of view",
+          "matched": true,
+          "ys_sql": "UPDATE eng SET dept = 'sales' WHERE id = 1",
+          "pg_sql": "UPDATE eng SET dept = 'sales' WHERE id = 1",
+          "ys_code": "44000",
+          "pg_code": "44000",
+          "ys_msg": "new row violates check option for view \"eng\"",
+          "pg_msg": "ERROR:  44000: new row violates check option for view \"eng\"\nDETAIL:  Failing row contains (1, a, sales).\nLOCATION:  ExecWithCheckOptions, execMain.c:2235"
+        },
+        {
+          "step": 9,
+          "label": "update in view",
+          "matched": true,
+          "ys_sql": "UPDATE eng SET name = 'aa' WHERE id = 1",
+          "pg_sql": "UPDATE eng SET name = 'aa' WHERE id = 1",
+          "ys": {
+            "tag": "UPDATE 1"
+          },
+          "pg": {
+            "tag": "UPDATE 1"
+          }
+        },
+        {
+          "step": 10,
+          "label": "update invisible row",
+          "matched": true,
+          "ys_sql": "UPDATE eng SET name = 'x' WHERE id = 3",
+          "pg_sql": "UPDATE eng SET name = 'x' WHERE id = 3",
+          "ys": {
+            "tag": "UPDATE 0"
+          },
+          "pg": {
+            "tag": "UPDATE 0"
+          }
+        },
+        {
+          "step": 11,
+          "label": "delete invisible row",
+          "matched": true,
+          "ys_sql": "DELETE FROM eng WHERE id = 3",
+          "pg_sql": "DELETE FROM eng WHERE id = 3",
+          "ys": {
+            "tag": "DELETE 0"
+          },
+          "pg": {
+            "tag": "DELETE 0"
+          }
+        },
+        {
+          "step": 12,
+          "label": "delete visible row",
+          "matched": true,
+          "ys_sql": "DELETE FROM eng WHERE id = 4",
+          "pg_sql": "DELETE FROM eng WHERE id = 4",
+          "ys": {
+            "tag": "DELETE 1"
+          },
+          "pg": {
+            "tag": "DELETE 1"
+          }
+        },
+        {
+          "step": 13,
+          "label": "select base",
+          "matched": true,
+          "ys_sql": "SELECT id, name, dept FROM emp ORDER BY id",
+          "pg_sql": "SELECT id, name, dept FROM emp ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                3,
+                "c",
+                "sales"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                3,
+                "c",
+                "sales"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "create reordered view",
+          "matched": true,
+          "ys_sql": "CREATE VIEW reord AS SELECT name, id, dept FROM emp WHERE dept = 'eng' WITH LOCAL CHECK OPTION",
+          "pg_sql": "CREATE VIEW reord AS SELECT name, id, dept FROM emp WHERE dept = 'eng' WITH LOCAL CHECK OPTION",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 15,
+          "label": "insert positional reordered",
+          "matched": true,
+          "ys_sql": "INSERT INTO reord VALUES ('zed', 30, 'eng')",
+          "pg_sql": "INSERT INTO reord VALUES ('zed', 30, 'eng')",
+          "ys": {
+            "tag": "INSERT 0 1"
+          },
+          "pg": {
+            "tag": "INSERT 0 1"
+          }
+        },
+        {
+          "step": 16,
+          "label": "select base 2",
+          "matched": true,
+          "ys_sql": "SELECT id, name, dept FROM emp ORDER BY id",
+          "pg_sql": "SELECT id, name, dept FROM emp ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                3,
+                "c",
+                "sales"
+              ],
+              [
+                30,
+                "zed",
+                "eng"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                3,
+                "c",
+                "sales"
+              ],
+              [
+                30,
+                "zed",
+                "eng"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "create view no check",
+          "matched": true,
+          "ys_sql": "CREATE VIEW allv AS SELECT id, name, dept FROM emp",
+          "pg_sql": "CREATE VIEW allv AS SELECT id, name, dept FROM emp",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 18,
+          "label": "insert outside predicate",
+          "matched": true,
+          "ys_sql": "INSERT INTO allv (id, name, dept) VALUES (10, 'x', 'sales')",
+          "pg_sql": "INSERT INTO allv (id, name, dept) VALUES (10, 'x', 'sales')",
+          "ys": {
+            "tag": "INSERT 0 1"
+          },
+          "pg": {
+            "tag": "INSERT 0 1"
+          }
+        },
+        {
+          "step": 19,
+          "label": "create narrow view",
+          "matched": true,
+          "ys_sql": "CREATE VIEW eng2 AS SELECT id, name FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "pg_sql": "CREATE VIEW eng2 AS SELECT id, name FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 20,
+          "label": "insert unknown column",
+          "matched": true,
+          "ys_sql": "INSERT INTO eng2 (id, name, dept) VALUES (11, 'y', 'eng')",
+          "pg_sql": "INSERT INTO eng2 (id, name, dept) VALUES (11, 'y', 'eng')",
+          "ys_code": "42703",
+          "pg_code": "42703",
+          "ys_msg": "column \"dept\" of relation \"eng2\" does not exist",
+          "pg_msg": "ERROR:  42703: column \"dept\" of relation \"eng2\" does not exist\nLINE 1: INSERT INTO eng2 (id, name, dept) VALUES (11, 'y', 'eng')\n                                    ^\nLOCATION:  checkInsertTargets, parse_target.c:1066"
+        },
+        {
+          "step": 21,
+          "label": "update unknown column",
+          "matched": true,
+          "ys_sql": "UPDATE eng2 SET dept = 'sales' WHERE id = 1",
+          "pg_sql": "UPDATE eng2 SET dept = 'sales' WHERE id = 1",
+          "ys_code": "42703",
+          "pg_code": "42703",
+          "ys_msg": "column \"dept\" of relation \"eng2\" does not exist",
+          "pg_msg": "ERROR:  42703: column \"dept\" of relation \"eng2\" does not exist\nLINE 1: UPDATE eng2 SET dept = 'sales' WHERE id = 1\n                        ^\nLOCATION:  transformUpdateTargetList, analyze.c:2533"
+        },
+        {
+          "step": 22,
+          "label": "create join view",
+          "matched": true,
+          "ys_sql": "CREATE VIEW bad AS SELECT a.id, b.name FROM emp a JOIN emp b ON a.id = b.id",
+          "pg_sql": "CREATE VIEW bad AS SELECT a.id, b.name FROM emp a JOIN emp b ON a.id = b.id",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 23,
+          "label": "insert join view",
+          "matched": true,
+          "ys_sql": "INSERT INTO bad (id, name) VALUES (99, 'x')",
+          "pg_sql": "INSERT INTO bad (id, name) VALUES (99, 'x')",
+          "ys_code": "55000",
+          "pg_code": "55000",
+          "ys_msg": "view \"bad\" is not automatically updatable (define an INSTEAD OF trigger)",
+          "pg_msg": "ERROR:  55000: cannot insert into view \"bad\"\nDETAIL:  Views that do not select from a single table or view are not automatically updatable.\nHINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.\nLOCATION:  rewriteTargetView, rewriteHandler.c:3191"
+        },
+        {
+          "step": 24,
+          "label": "replace view",
+          "matched": true,
+          "ys_sql": "CREATE OR REPLACE VIEW eng AS SELECT id, name, dept FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "pg_sql": "CREATE OR REPLACE VIEW eng AS SELECT id, name, dept FROM emp WHERE dept = 'eng' WITH CHECK OPTION",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 25,
+          "label": "drop join view",
+          "matched": true,
+          "ys_sql": "DROP VIEW bad",
+          "pg_sql": "DROP VIEW bad",
+          "ys": {
+            "tag": "DROP VIEW"
+          },
+          "pg": {
+            "tag": "DROP VIEW"
+          }
+        },
+        {
+          "step": 26,
+          "label": "select view final",
+          "matched": true,
+          "ys_sql": "SELECT id, name, dept FROM eng ORDER BY id",
+          "pg_sql": "SELECT id, name, dept FROM eng ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                30,
+                "zed",
+                "eng"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "aa",
+                "eng"
+              ],
+              [
+                2,
+                "b",
+                "eng"
+              ],
+              [
+                30,
+                "zed",
+                "eng"
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    "triggers_dml": {
+      "steps": 62,
+      "matched": 62,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "create acc",
+          "matched": true,
+          "ys_sql": "CREATE TABLE acc (id INT8 PRIMARY KEY, name TEXT, bal INT8) MODE CACHE",
+          "pg_sql": "CREATE TABLE acc (id INT8 PRIMARY KEY, name TEXT, bal INT8)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 2,
+          "label": "create audit",
+          "matched": true,
+          "ys_sql": "CREATE TABLE audit (op TEXT, acc_id INT8, detail TEXT) MODE CACHE",
+          "pg_sql": "CREATE TABLE audit (op TEXT, acc_id INT8, detail TEXT)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 3,
+          "label": "fn trg_norm",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_norm() RETURNS INT LANGUAGE spid3r AS $$ set new.name = upper(new.name); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_norm() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := upper(NEW.name); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 4,
+          "label": "trg acc_norm",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_norm BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "pg_sql": "CREATE TRIGGER acc_norm BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 5,
+          "label": "fn trg_suffix",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_suffix() RETURNS INT LANGUAGE spid3r AS $$ set new.name = new.name || '!'; return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_suffix() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := NEW.name || '!'; RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 6,
+          "label": "trg acc_suffix",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_suffix BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_suffix()",
+          "pg_sql": "CREATE TRIGGER acc_suffix BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_suffix()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 7,
+          "label": "fn trg_no_neg",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_no_neg() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { return null; } return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_no_neg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.bal < 0 THEN RETURN NULL; END IF; RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 8,
+          "label": "trg acc_no_neg",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_no_neg BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_no_neg()",
+          "pg_sql": "CREATE TRIGGER acc_no_neg BEFORE INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_no_neg()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 9,
+          "label": "fn trg_audit_ins",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_audit_ins() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('INS', new.id, new.name); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_audit_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('INS', NEW.id, NEW.name); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 10,
+          "label": "trg acc_audit_ins",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_audit_ins AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_ins()",
+          "pg_sql": "CREATE TRIGGER acc_audit_ins AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_ins()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 11,
+          "label": "fn trg_big",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_big() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('BIG', new.id, 'high'); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_big() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('BIG', NEW.id, 'high'); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 12,
+          "label": "trg acc_big",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_big AFTER INSERT ON acc FOR EACH ROW WHEN (new.bal > 1000) EXECUTE FUNCTION trg_big()",
+          "pg_sql": "CREATE TRIGGER acc_big AFTER INSERT ON acc FOR EACH ROW WHEN (new.bal > 1000) EXECUTE FUNCTION trg_big()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 13,
+          "label": "fn trg_stmt",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_stmt() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('STMT', 0, 'ins'); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_stmt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('STMT', 0, 'ins'); RETURN NULL; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 14,
+          "label": "trg acc_stmt",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_stmt AFTER INSERT ON acc FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt()",
+          "pg_sql": "CREATE TRIGGER acc_stmt AFTER INSERT ON acc FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 15,
+          "label": "insert multi",
+          "matched": true,
+          "ys_sql": "INSERT INTO acc VALUES (1, 'alice', 100), (2, 'bob', -5), (3, 'carol', 2000)",
+          "pg_sql": "INSERT INTO acc VALUES (1, 'alice', 100), (2, 'bob', -5), (3, 'carol', 2000)",
+          "ys": {
+            "tag": "INSERT 0 2"
+          },
+          "pg": {
+            "tag": "INSERT 0 2"
+          }
+        },
+        {
+          "step": 16,
+          "label": "select acc",
+          "matched": true,
+          "ys_sql": "SELECT id, name, bal FROM acc ORDER BY id",
+          "pg_sql": "SELECT id, name, bal FROM acc ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "ALICE!",
+                100
+              ],
+              [
+                3,
+                "CAROL!",
+                2000
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "ALICE!",
+                100
+              ],
+              [
+                3,
+                "CAROL!",
+                2000
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "select audit",
+          "matched": true,
+          "ys_sql": "SELECT op, acc_id, detail FROM audit ORDER BY op, acc_id, detail",
+          "pg_sql": "SELECT op, acc_id, detail FROM audit ORDER BY op, acc_id, detail",
+          "ys": {
+            "rows": [
+              [
+                "BIG",
+                3,
+                "high"
+              ],
+              [
+                "INS",
+                1,
+                "ALICE!"
+              ],
+              [
+                "INS",
+                3,
+                "CAROL!"
+              ],
+              [
+                "STMT",
+                0,
+                "ins"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "BIG",
+                3,
+                "high"
+              ],
+              [
+                "INS",
+                1,
+                "ALICE!"
+              ],
+              [
+                "INS",
+                3,
+                "CAROL!"
+              ],
+              [
+                "STMT",
+                0,
+                "ins"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "insert vetoed",
+          "matched": true,
+          "ys_sql": "INSERT INTO acc VALUES (2, 'bob', -5)",
+          "pg_sql": "INSERT INTO acc VALUES (2, 'bob', -5)",
+          "ys": {
+            "tag": "INSERT 0 0"
+          },
+          "pg": {
+            "tag": "INSERT 0 0"
+          }
+        },
+        {
+          "step": 19,
+          "label": "fn trg_upd_guard",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_upd_guard() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { raise exception 'balance cannot be negative'; } set new.name = upper(new.name); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_upd_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.bal < 0 THEN RAISE EXCEPTION 'balance cannot be negative'; END IF; NEW.name := upper(NEW.name); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 20,
+          "label": "trg acc_upd_guard",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_upd_guard BEFORE UPDATE ON acc FOR EACH ROW EXECUTE FUNCTION trg_upd_guard()",
+          "pg_sql": "CREATE TRIGGER acc_upd_guard BEFORE UPDATE ON acc FOR EACH ROW EXECUTE FUNCTION trg_upd_guard()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 21,
+          "label": "fn trg_audit_upd",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_audit_upd() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('UPD', new.id, old.name || '->' || new.name); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_audit_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('UPD', NEW.id, OLD.name || '->' || NEW.name); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 22,
+          "label": "trg acc_audit_upd",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_audit_upd AFTER UPDATE ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_upd()",
+          "pg_sql": "CREATE TRIGGER acc_audit_upd AFTER UPDATE ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_upd()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 23,
+          "label": "fn trg_stmt_upd",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_stmt_upd() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('USTMT', 0, 'upd'); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_stmt_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('USTMT', 0, 'upd'); RETURN NULL; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 24,
+          "label": "trg acc_stmt_upd",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_stmt_upd AFTER UPDATE ON acc FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt_upd()",
+          "pg_sql": "CREATE TRIGGER acc_stmt_upd AFTER UPDATE ON acc FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt_upd()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 25,
+          "label": "update negative",
+          "matched": true,
+          "ys_sql": "UPDATE acc SET bal = -1 WHERE id = 1",
+          "pg_sql": "UPDATE acc SET bal = -1 WHERE id = 1",
+          "ys_code": "P0001",
+          "pg_code": "P0001",
+          "ys_msg": "balance cannot be negative",
+          "pg_msg": "ERROR:  P0001: balance cannot be negative\nCONTEXT:  PL/pgSQL function trg_upd_guard() line 1 at RAISE\nLOCATION:  exec_stmt_raise, pl_exec.c:3913"
+        },
+        {
+          "step": 26,
+          "label": "select acc after bad update",
+          "matched": true,
+          "ys_sql": "SELECT name, bal FROM acc WHERE id = 1",
+          "pg_sql": "SELECT name, bal FROM acc WHERE id = 1",
+          "ys": {
+            "rows": [
+              [
+                "ALICE!",
+                100
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "ALICE!",
+                100
+              ]
+            ]
+          }
+        },
+        {
+          "step": 27,
+          "label": "update ok",
+          "matched": true,
+          "ys_sql": "UPDATE acc SET name = 'alicia', bal = 120 WHERE id = 1",
+          "pg_sql": "UPDATE acc SET name = 'alicia', bal = 120 WHERE id = 1",
+          "ys": {
+            "tag": "UPDATE 1"
+          },
+          "pg": {
+            "tag": "UPDATE 1"
+          }
+        },
+        {
+          "step": 28,
+          "label": "select acc after update",
+          "matched": true,
+          "ys_sql": "SELECT name, bal FROM acc WHERE id = 1",
+          "pg_sql": "SELECT name, bal FROM acc WHERE id = 1",
+          "ys": {
+            "rows": [
+              [
+                "ALICIA",
+                120
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "ALICIA",
+                120
+              ]
+            ]
+          }
+        },
+        {
+          "step": 29,
+          "label": "select audit upd",
+          "matched": true,
+          "ys_sql": "SELECT op, acc_id, detail FROM audit WHERE op = 'UPD' AND acc_id = 1 ORDER BY detail",
+          "pg_sql": "SELECT op, acc_id, detail FROM audit WHERE op = 'UPD' AND acc_id = 1 ORDER BY detail",
+          "ys": {
+            "rows": [
+              [
+                "UPD",
+                1,
+                "ALICE!->ALICIA"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "UPD",
+                1,
+                "ALICE!->ALICIA"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 30,
+          "label": "update zero rows",
+          "matched": true,
+          "ys_sql": "UPDATE acc SET bal = bal WHERE id = 999",
+          "pg_sql": "UPDATE acc SET bal = bal WHERE id = 999",
+          "ys": {
+            "tag": "UPDATE 0"
+          },
+          "pg": {
+            "tag": "UPDATE 0"
+          }
+        },
+        {
+          "step": 31,
+          "label": "count ustmt",
+          "matched": true,
+          "ys_sql": "SELECT COUNT(*) FROM audit WHERE op = 'USTMT'",
+          "pg_sql": "SELECT COUNT(*) FROM audit WHERE op = 'USTMT'",
+          "ys": {
+            "rows": [
+              [
+                2
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                2
+              ]
+            ]
+          }
+        },
+        {
+          "step": 32,
+          "label": "fn trg_no_del_vip",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_no_del_vip() RETURNS INT LANGUAGE spid3r AS $$ if old.id = 1 { return null; } return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_no_del_vip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.id = 1 THEN RETURN NULL; END IF; RETURN OLD; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 33,
+          "label": "trg acc_del_guard",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_del_guard BEFORE DELETE ON acc FOR EACH ROW EXECUTE FUNCTION trg_no_del_vip()",
+          "pg_sql": "CREATE TRIGGER acc_del_guard BEFORE DELETE ON acc FOR EACH ROW EXECUTE FUNCTION trg_no_del_vip()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 34,
+          "label": "fn trg_audit_del",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_audit_del() RETURNS INT LANGUAGE spid3r AS $$ insert into audit (op, acc_id, detail) values ('DEL', old.id, old.name); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_audit_del() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO audit(op, acc_id, detail) VALUES ('DEL', OLD.id, OLD.name); RETURN OLD; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 35,
+          "label": "trg acc_audit_del",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_audit_del AFTER DELETE ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_del()",
+          "pg_sql": "CREATE TRIGGER acc_audit_del AFTER DELETE ON acc FOR EACH ROW EXECUTE FUNCTION trg_audit_del()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 36,
+          "label": "delete vetoed",
+          "matched": true,
+          "ys_sql": "DELETE FROM acc WHERE id = 1",
+          "pg_sql": "DELETE FROM acc WHERE id = 1",
+          "ys": {
+            "tag": "DELETE 0"
+          },
+          "pg": {
+            "tag": "DELETE 0"
+          }
+        },
+        {
+          "step": 37,
+          "label": "delete row 3",
+          "matched": true,
+          "ys_sql": "DELETE FROM acc WHERE id = 3",
+          "pg_sql": "DELETE FROM acc WHERE id = 3",
+          "ys": {
+            "tag": "DELETE 1"
+          },
+          "pg": {
+            "tag": "DELETE 1"
+          }
+        },
+        {
+          "step": 38,
+          "label": "select audit del",
+          "matched": true,
+          "ys_sql": "SELECT op, acc_id, detail FROM audit WHERE op = 'DEL' ORDER BY acc_id",
+          "pg_sql": "SELECT op, acc_id, detail FROM audit WHERE op = 'DEL' ORDER BY acc_id",
+          "ys": {
+            "rows": [
+              [
+                "DEL",
+                3,
+                "CAROL!"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "DEL",
+                3,
+                "CAROL!"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 39,
+          "label": "create view acc_view",
+          "matched": true,
+          "ys_sql": "CREATE VIEW acc_view AS SELECT id, name, bal FROM acc",
+          "pg_sql": "CREATE VIEW acc_view AS SELECT id, name, bal FROM acc",
+          "ys": {
+            "tag": "CREATE VIEW"
+          },
+          "pg": {
+            "tag": "CREATE VIEW"
+          }
+        },
+        {
+          "step": 40,
+          "label": "fn trg_view_ins",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_view_ins() RETURNS INT LANGUAGE spid3r AS $$ insert into acc (id, name, bal) values (new.id, new.name, new.bal); return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_view_ins() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO acc(id, name, bal) VALUES (NEW.id, NEW.name, NEW.bal); RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 41,
+          "label": "trg acc_view_ins",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_view_ins INSTEAD OF INSERT ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_ins()",
+          "pg_sql": "CREATE TRIGGER acc_view_ins INSTEAD OF INSERT ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_ins()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 42,
+          "label": "insert view",
+          "matched": true,
+          "ys_sql": "INSERT INTO acc_view (id, name, bal) VALUES (20, 'zoe', 7)",
+          "pg_sql": "INSERT INTO acc_view (id, name, bal) VALUES (20, 'zoe', 7)",
+          "ys": {
+            "tag": "INSERT 0 1"
+          },
+          "pg": {
+            "tag": "INSERT 0 1"
+          }
+        },
+        {
+          "step": 43,
+          "label": "select acc 20",
+          "matched": true,
+          "ys_sql": "SELECT name, bal FROM acc WHERE id = 20",
+          "pg_sql": "SELECT name, bal FROM acc WHERE id = 20",
+          "ys": {
+            "rows": [
+              [
+                "ZOE!",
+                7
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "ZOE!",
+                7
+              ]
+            ]
+          }
+        },
+        {
+          "step": 44,
+          "label": "fn trg_view_upd",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_view_upd() RETURNS INT LANGUAGE spid3r AS $$ update acc set name = new.name, bal = new.bal where id = old.id; return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_view_upd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE acc SET name = NEW.name, bal = NEW.bal WHERE id = OLD.id; RETURN NEW; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 45,
+          "label": "trg acc_view_upd",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_view_upd INSTEAD OF UPDATE ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_upd()",
+          "pg_sql": "CREATE TRIGGER acc_view_upd INSTEAD OF UPDATE ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_upd()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 46,
+          "label": "update view",
+          "matched": true,
+          "ys_sql": "UPDATE acc_view SET name = 'zara', bal = 9 WHERE id = 20",
+          "pg_sql": "UPDATE acc_view SET name = 'zara', bal = 9 WHERE id = 20",
+          "ys": {
+            "tag": "UPDATE 1"
+          },
+          "pg": {
+            "tag": "UPDATE 1"
+          }
+        },
+        {
+          "step": 47,
+          "label": "select acc 20 after update",
+          "matched": true,
+          "ys_sql": "SELECT name, bal FROM acc WHERE id = 20",
+          "pg_sql": "SELECT name, bal FROM acc WHERE id = 20",
+          "ys": {
+            "rows": [
+              [
+                "ZARA",
+                9
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "ZARA",
+                9
+              ]
+            ]
+          }
+        },
+        {
+          "step": 48,
+          "label": "fn trg_view_del",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION trg_view_del() RETURNS INT LANGUAGE spid3r AS $$ delete from acc where id = old.id; return 1; $$",
+          "pg_sql": "CREATE FUNCTION trg_view_del() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM acc WHERE id = OLD.id; RETURN OLD; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 49,
+          "label": "trg acc_view_del",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_view_del INSTEAD OF DELETE ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_del()",
+          "pg_sql": "CREATE TRIGGER acc_view_del INSTEAD OF DELETE ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_view_del()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 50,
+          "label": "delete view",
+          "matched": true,
+          "ys_sql": "DELETE FROM acc_view WHERE id = 20",
+          "pg_sql": "DELETE FROM acc_view WHERE id = 20",
+          "ys": {
+            "tag": "DELETE 1"
+          },
+          "pg": {
+            "tag": "DELETE 1"
+          }
+        },
+        {
+          "step": 51,
+          "label": "count acc 20",
+          "matched": true,
+          "ys_sql": "SELECT COUNT(*) FROM acc WHERE id = 20",
+          "pg_sql": "SELECT COUNT(*) FROM acc WHERE id = 20",
+          "ys": {
+            "rows": [
+              [
+                0
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "step": 52,
+          "label": "bad before row on view",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER bad1 BEFORE INSERT ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "pg_sql": "CREATE TRIGGER bad1 BEFORE INSERT ON acc_view FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "ys_code": "42809",
+          "pg_code": "42809",
+          "ys_msg": "\"acc_view\" is a view",
+          "pg_msg": "ERROR:  42809: \"acc_view\" is a view\nDETAIL:  Views cannot have row-level BEFORE or AFTER triggers.\nLOCATION:  CreateTriggerFiringOn, trigger.c:278"
+        },
+        {
+          "step": 53,
+          "label": "bad instead of on table",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER bad2 INSTEAD OF INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "pg_sql": "CREATE TRIGGER bad2 INSTEAD OF INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "ys_code": "42809",
+          "pg_code": "42809",
+          "ys_msg": "\"acc\" is a table",
+          "pg_msg": "ERROR:  42809: \"acc\" is a table\nDETAIL:  Tables cannot have INSTEAD OF triggers.\nLOCATION:  CreateTriggerFiringOn, trigger.c:230"
+        },
+        {
+          "step": 54,
+          "label": "bad instead of statement",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER bad3 INSTEAD OF INSERT ON acc_view FOR EACH STATEMENT EXECUTE FUNCTION trg_norm()",
+          "pg_sql": "CREATE TRIGGER bad3 INSTEAD OF INSERT ON acc_view FOR EACH STATEMENT EXECUTE FUNCTION trg_norm()",
+          "ys_code": "0A000",
+          "pg_code": "0A000",
+          "ys_msg": "INSTEAD OF triggers must be FOR EACH ROW",
+          "pg_msg": "ERROR:  0A000: INSTEAD OF triggers must be FOR EACH ROW\nLOCATION:  CreateTriggerFiringOn, trigger.c:393"
+        },
+        {
+          "step": 55,
+          "label": "bad missing function",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER bad4 AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION nope()",
+          "pg_sql": "CREATE TRIGGER bad4 AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION nope()",
+          "ys_code": "42883",
+          "pg_code": "42883",
+          "ys_msg": "function nope() does not exist",
+          "pg_msg": "ERROR:  42883: function nope() does not exist\nLOCATION:  LookupFuncName, parse_func.c:2224"
+        },
+        {
+          "step": 56,
+          "label": "bad duplicate trigger",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_norm AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "pg_sql": "CREATE TRIGGER acc_norm AFTER INSERT ON acc FOR EACH ROW EXECUTE FUNCTION trg_norm()",
+          "ys_code": "42710",
+          "pg_code": "42710",
+          "ys_msg": "trigger 'acc_norm' for relation 'acc' already exists",
+          "pg_msg": "ERROR:  42710: trigger \"acc_norm\" for relation \"acc\" already exists\nLOCATION:  CreateTriggerFiringOn, trigger.c:768"
+        },
+        {
+          "step": 57,
+          "label": "statement trigger on view allowed",
+          "matched": true,
+          "ys_sql": "CREATE TRIGGER acc_view_stmt AFTER INSERT ON acc_view FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt()",
+          "pg_sql": "CREATE TRIGGER acc_view_stmt AFTER INSERT ON acc_view FOR EACH STATEMENT EXECUTE FUNCTION trg_stmt()",
+          "ys": {
+            "tag": "CREATE TRIGGER"
+          },
+          "pg": {
+            "tag": "CREATE TRIGGER"
+          }
+        },
+        {
+          "step": 58,
+          "label": "drop trigger",
+          "matched": true,
+          "ys_sql": "DROP TRIGGER acc_norm ON acc",
+          "pg_sql": "DROP TRIGGER acc_norm ON acc",
+          "ys": {
+            "tag": "DROP TRIGGER"
+          },
+          "pg": {
+            "tag": "DROP TRIGGER"
+          }
+        },
+        {
+          "step": 59,
+          "label": "insert after drop",
+          "matched": true,
+          "ys_sql": "INSERT INTO acc VALUES (30, 'test', 1)",
+          "pg_sql": "INSERT INTO acc VALUES (30, 'test', 1)",
+          "ys": {
+            "tag": "INSERT 0 1"
+          },
+          "pg": {
+            "tag": "INSERT 0 1"
+          }
+        },
+        {
+          "step": 60,
+          "label": "select acc 30",
+          "matched": true,
+          "ys_sql": "SELECT name FROM acc WHERE id = 30",
+          "pg_sql": "SELECT name FROM acc WHERE id = 30",
+          "ys": {
+            "rows": [
+              [
+                "test!"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "test!"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 61,
+          "label": "drop trigger wrong table",
+          "matched": true,
+          "ys_sql": "DROP TRIGGER acc_suffix ON audit",
+          "pg_sql": "DROP TRIGGER acc_suffix ON audit",
+          "ys_code": "42704",
+          "pg_code": "42704",
+          "ys_msg": "trigger 'acc_suffix' for table 'audit' does not exist",
+          "pg_msg": "ERROR:  42704: trigger \"acc_suffix\" for table \"audit\" does not exist\nLOCATION:  get_trigger_oid, trigger.c:1416"
+        },
+        {
+          "step": 62,
+          "label": "drop trigger missing",
+          "matched": true,
+          "ys_sql": "DROP TRIGGER nope ON acc",
+          "pg_sql": "DROP TRIGGER nope ON acc",
+          "ys_code": "42704",
+          "pg_code": "42704",
+          "ys_msg": "trigger 'nope' does not exist",
+          "pg_msg": "ERROR:  42704: trigger \"nope\" for table \"acc\" does not exist\nLOCATION:  get_trigger_oid, trigger.c:1416"
+        }
+      ]
+    },
+    "procedures_functions": {
+      "steps": 24,
+      "matched": 24,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "create items",
+          "matched": true,
+          "ys_sql": "CREATE TABLE items (id INT8 PRIMARY KEY, name TEXT, qty INT8) MODE CACHE",
+          "pg_sql": "CREATE TABLE items (id INT8 PRIMARY KEY, name TEXT, qty INT8)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 2,
+          "label": "fn f_add",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b; $$",
+          "pg_sql": "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE sql AS 'SELECT a + b'",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 3,
+          "label": "select f_add",
+          "matched": true,
+          "ys_sql": "SELECT f_add(2, 3), f_add(10, 20)",
+          "pg_sql": "SELECT f_add(2, 3), f_add(10, 20)",
+          "ys": {
+            "rows": [
+              [
+                5,
+                30
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                5,
+                30
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "fn f_sum",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION f_sum(n INT) RETURNS INT LANGUAGE spid3r AS $$ let s = 0; let i = 1; while i <= n { set s = s + i; set i = i + 1; } return s; $$",
+          "pg_sql": "CREATE FUNCTION f_sum(n INT) RETURNS INT LANGUAGE plpgsql AS $$ DECLARE s INT := 0; i INT := 1; BEGIN WHILE i <= n LOOP s := s + i; i := i + 1; END LOOP; RETURN s; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 5,
+          "label": "select f_sum",
+          "matched": true,
+          "ys_sql": "SELECT f_sum(100), f_sum(0)",
+          "pg_sql": "SELECT f_sum(100), f_sum(0)",
+          "ys": {
+            "rows": [
+              [
+                5050,
+                0
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                5050,
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "fn f_sign",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION f_sign(n INT) RETURNS TEXT LANGUAGE spid3r AS $$ if n < 0 { return 'neg'; } else { if n = 0 { return 'zero'; } else { return 'pos'; } } return 'none'; $$",
+          "pg_sql": "CREATE FUNCTION f_sign(n INT) RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN IF n < 0 THEN RETURN 'neg'; ELSIF n = 0 THEN RETURN 'zero'; ELSE RETURN 'pos'; END IF; END; $$",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 7,
+          "label": "select f_sign",
+          "matched": true,
+          "ys_sql": "SELECT f_sign(-5), f_sign(0), f_sign(7)",
+          "pg_sql": "SELECT f_sign(-5), f_sign(0), f_sign(7)",
+          "ys": {
+            "rows": [
+              [
+                "neg",
+                "zero",
+                "pos"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "neg",
+                "zero",
+                "pos"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "proc p_add_item",
+          "matched": true,
+          "ys_sql": "CREATE PROCEDURE p_add_item(k INT, nm TEXT, q INT) LANGUAGE spid3r AS $$ insert into items (id, name, qty) values (k, nm, q); $$",
+          "pg_sql": "CREATE PROCEDURE p_add_item(k INT, nm TEXT, q INT) LANGUAGE plpgsql AS $$ BEGIN INSERT INTO items(id, name, qty) VALUES (k, nm, q); END; $$",
+          "ys": {
+            "tag": "CREATE PROCEDURE"
+          },
+          "pg": {
+            "tag": "CREATE PROCEDURE"
+          }
+        },
+        {
+          "step": 9,
+          "label": "call p_add_item",
+          "matched": true,
+          "ys_sql": "CALL p_add_item(1, 'pen', 5)",
+          "pg_sql": "CALL p_add_item(1, 'pen', 5)",
+          "ys": {
+            "tag": "CALL"
+          },
+          "pg": {
+            "tag": "CALL"
+          }
+        },
+        {
+          "step": 10,
+          "label": "select items",
+          "matched": true,
+          "ys_sql": "SELECT id, name, qty FROM items ORDER BY id",
+          "pg_sql": "SELECT id, name, qty FROM items ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "pen",
+                5
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "pen",
+                5
+              ]
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "label": "proc p_checked",
+          "matched": true,
+          "ys_sql": "CREATE PROCEDURE p_checked(k INT) LANGUAGE spid3r AS $$ if k < 0 { raise exception 'negative id not allowed'; } raise notice 'inserting'; insert into items (id, name, qty) values (k, 'ok', 0); $$",
+          "pg_sql": "CREATE PROCEDURE p_checked(k INT) LANGUAGE plpgsql AS $$ BEGIN IF k < 0 THEN RAISE EXCEPTION 'negative id not allowed'; END IF; RAISE NOTICE 'inserting'; INSERT INTO items(id, name, qty) VALUES (k, 'ok', 0); END; $$",
+          "ys": {
+            "tag": "CREATE PROCEDURE"
+          },
+          "pg": {
+            "tag": "CREATE PROCEDURE"
+          }
+        },
+        {
+          "step": 12,
+          "label": "call p_checked bad",
+          "matched": true,
+          "ys_sql": "CALL p_checked(-1)",
+          "pg_sql": "CALL p_checked(-1)",
+          "ys_code": "P0001",
+          "pg_code": "P0001",
+          "ys_msg": "negative id not allowed",
+          "pg_msg": "ERROR:  P0001: negative id not allowed\nCONTEXT:  PL/pgSQL function p_checked(integer) line 1 at RAISE\nLOCATION:  exec_stmt_raise, pl_exec.c:3913"
+        },
+        {
+          "step": 13,
+          "label": "call p_checked ok",
+          "matched": true,
+          "ys_sql": "CALL p_checked(50)",
+          "pg_sql": "CALL p_checked(50)",
+          "ys": {
+            "tag": "CALL"
+          },
+          "pg": {
+            "tag": "CALL"
+          }
+        },
+        {
+          "step": 14,
+          "label": "select items 2",
+          "matched": true,
+          "ys_sql": "SELECT id, name, qty FROM items ORDER BY id",
+          "pg_sql": "SELECT id, name, qty FROM items ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                1,
+                "pen",
+                5
+              ],
+              [
+                50,
+                "ok",
+                0
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                1,
+                "pen",
+                5
+              ],
+              [
+                50,
+                "ok",
+                0
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "call function",
+          "matched": true,
+          "ys_sql": "CALL f_add(1, 2)",
+          "pg_sql": "CALL f_add(1, 2)",
+          "ys_code": "42809",
+          "pg_code": "42809",
+          "ys_msg": "'f_add' is not a procedure; use SELECT to call a function",
+          "pg_msg": "ERROR:  42809: f_add(integer, integer) is not a procedure\nLINE 1: CALL f_add(1, 2)\n             ^\nHINT:  To call a function, use SELECT.\nLOCATION:  ParseFuncOrColumn, parse_func.c:285"
+        },
+        {
+          "step": 16,
+          "label": "select procedure",
+          "matched": true,
+          "ys_sql": "SELECT p_add_item(1, 'x', 2)",
+          "pg_sql": "SELECT p_add_item(1, 'x', 2)",
+          "ys_code": "42809",
+          "pg_code": "42809",
+          "ys_msg": "'p_add_item' is a procedure; use CALL to invoke it",
+          "pg_msg": "ERROR:  42809: p_add_item(integer, unknown, integer) is a procedure\nLINE 1: SELECT p_add_item(1, 'x', 2)\n               ^\nHINT:  To call a procedure, use CALL.\nLOCATION:  ParseFuncOrColumn, parse_func.c:295"
+        },
+        {
+          "step": 17,
+          "label": "call missing",
+          "matched": true,
+          "ys_sql": "CALL p_nope()",
+          "pg_sql": "CALL p_nope()",
+          "ys_code": "42883",
+          "pg_code": "42883",
+          "ys_msg": "procedure 'p_nope' does not exist",
+          "pg_msg": "ERROR:  42883: procedure p_nope() does not exist\nLINE 1: CALL p_nope()\n             ^\nHINT:  No procedure matches the given name and argument types. You might need to add explicit type casts.\nLOCATION:  ParseFuncOrColumn, parse_func.c:620"
+        },
+        {
+          "step": 18,
+          "label": "drop procedure as function",
+          "matched": true,
+          "ys_sql": "DROP FUNCTION p_add_item",
+          "pg_sql": "DROP FUNCTION p_add_item",
+          "ys_code": "42883",
+          "pg_code": "42883",
+          "ys_msg": "function 'p_add_item' does not exist",
+          "pg_msg": "ERROR:  42883: could not find a function named \"p_add_item\"\nLOCATION:  LookupFuncWithArgs, parse_func.c:2492"
+        },
+        {
+          "step": 19,
+          "label": "drop function missing",
+          "matched": true,
+          "ys_sql": "DROP FUNCTION nope",
+          "pg_sql": "DROP FUNCTION nope",
+          "ys_code": "42883",
+          "pg_code": "42883",
+          "ys_msg": "function 'nope' does not exist",
+          "pg_msg": "ERROR:  42883: could not find a function named \"nope\"\nLOCATION:  LookupFuncWithArgs, parse_func.c:2492"
+        },
+        {
+          "step": 20,
+          "label": "drop function if exists missing",
+          "matched": true,
+          "ys_sql": "DROP FUNCTION IF EXISTS nope",
+          "pg_sql": "DROP FUNCTION IF EXISTS nope",
+          "ys": {
+            "tag": "DROP FUNCTION"
+          },
+          "pg": {
+            "tag": "DROP FUNCTION"
+          }
+        },
+        {
+          "step": 21,
+          "label": "fn duplicate",
+          "matched": true,
+          "ys_sql": "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b; $$",
+          "pg_sql": "CREATE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE sql AS 'SELECT a + b'",
+          "ys_code": "42723",
+          "pg_code": "42723",
+          "ys_msg": "function 'f_add' already exists",
+          "pg_msg": "ERROR:  42723: function \"f_add\" already exists with same argument types\nLOCATION:  ProcedureCreate, pg_proc.c:375"
+        },
+        {
+          "step": 22,
+          "label": "fn replace",
+          "matched": true,
+          "ys_sql": "CREATE OR REPLACE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b + 1; $$",
+          "pg_sql": "CREATE OR REPLACE FUNCTION f_add(a INT, b INT) RETURNS INT LANGUAGE sql AS 'SELECT a + b + 1'",
+          "ys": {
+            "tag": "CREATE FUNCTION"
+          },
+          "pg": {
+            "tag": "CREATE FUNCTION"
+          }
+        },
+        {
+          "step": 23,
+          "label": "select f_add replaced",
+          "matched": true,
+          "ys_sql": "SELECT f_add(2, 3)",
+          "pg_sql": "SELECT f_add(2, 3)",
+          "ys": {
+            "rows": [
+              [
+                6
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                6
+              ]
+            ]
+          }
+        },
+        {
+          "step": 24,
+          "label": "drop function",
+          "matched": true,
+          "ys_sql": "DROP FUNCTION f_add(a INT, b INT)",
+          "pg_sql": "DROP FUNCTION f_add(a INT, b INT)",
+          "ys": {
+            "tag": "DROP FUNCTION"
+          },
+          "pg": {
+            "tag": "DROP FUNCTION"
+          }
+        }
+      ]
+    }
+  },
+  "totals": {
+    "steps": 112,
+    "matched": 112,
+    "diverged": 0
+  },
+  "all_matched": true
+}

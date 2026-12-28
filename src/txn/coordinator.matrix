@@ -1,6 +1,13 @@
 // src/txn/coordinator.matrix
 // Deterministic 2-phase local commit coordinator for cross-shard transactions.
 // Always acquires shard locks in strictly ascending shard_id order (deadlock-free).
+//
+// Locking note: Spid3r releases mutex guards when the acquiring function or
+// block scope ends (spid3r bugs.html OBS-003), so a helper that calls
+// mutex.lock() and returns does NOT keep the lock held. Locks are therefore
+// acquired in each frame of the recursive _commit_locked/_rollback_locked
+// chain and released after the recursive call returns, which holds every
+// shard mutex simultaneously for the whole prepare/commit body.
 
 import "txn/mvcc" as mvcc;
 
@@ -56,22 +63,28 @@ public class TwoPhaseCoordinator {
         return self._aborts.load();
     }
 
-    public fn lock_shards_canonical(self, engine, sids: list<int>) {
-        let i = 0;
-        while i < len(sids) {
-            let sh = engine.shard(sids[i]);
-            sh.lock_shard();
-            i = i + 1;
+    // Locks shard mutex `idx`, recurses to lock the rest, then unlocks.
+    // Each lock is owned by its own frame and held across the recursive call.
+    fn _commit_locked(self, engine, tx, fail_on_shard: int, muts, idx: int) {
+        if idx >= len(muts) {
+            return self.commit_body(engine, tx, fail_on_shard);
         }
+        let m = muts[idx];
+        let _g = m.lock();
+        let r = self._commit_locked(engine, tx, fail_on_shard, muts, idx + 1);
+        m.unlock();
+        return r;
     }
 
-    public fn unlock_shards_reverse(self, engine, sids: list<int>) {
-        let i = len(sids) - 1;
-        while i >= 0 {
-            let sh = engine.shard(sids[i]);
-            sh.unlock_shard();
-            i = i - 1;
+    fn _rollback_locked(self, engine, tx, muts, idx: int) {
+        if idx >= len(muts) {
+            self.rollback_body(engine, tx);
+            return;
         }
+        let m = muts[idx];
+        let _g = m.lock();
+        self._rollback_locked(engine, tx, muts, idx + 1);
+        m.unlock();
     }
 
     // Commits a multi-shard transaction atomically. Set fail_on_shard = -1 for
@@ -84,7 +97,18 @@ public class TwoPhaseCoordinator {
             return ok(engine.mvcc().current_commit_seq());
         }
         let sids = co_collect_sorted_shards(ops);
-        self.lock_shards_canonical(engine, sids);
+        let muts = [];
+        let i = 0;
+        while i < len(sids) {
+            muts.push(engine.shard_mutex(sids[i]));
+            i = i + 1;
+        }
+        return self._commit_locked(engine, tx, fail_on_shard, muts, 0);
+    }
+
+    // Prepare/commit body; caller holds every touched shard mutex.
+    public fn commit_body(self, engine, tx, fail_on_shard: int) {
+        let ops = tx.write_ops();
 
         // Phase 1: Prepare & validate every staged write op across locked shards.
         let fail_reason = "";
@@ -115,7 +139,6 @@ public class TwoPhaseCoordinator {
             }
             tx.set_state(mvcc.TX_ABORTED);
             engine.mvcc().finish_tx(tx.tx_id());
-            self.unlock_shards_reverse(engine, sids);
             let _a = self._aborts.fetch_add(1);
             return err(fail_reason);
         }
@@ -132,7 +155,6 @@ public class TwoPhaseCoordinator {
         }
         tx.set_state(mvcc.TX_COMMITTED);
         engine.mvcc().finish_tx(tx.tx_id());
-        self.unlock_shards_reverse(engine, sids);
         let _c = self._commits.fetch_add(1);
         return ok(cseq);
     }
@@ -145,7 +167,18 @@ public class TwoPhaseCoordinator {
             return;
         }
         let sids = co_collect_sorted_shards(ops);
-        self.lock_shards_canonical(engine, sids);
+        let muts = [];
+        let i = 0;
+        while i < len(sids) {
+            muts.push(engine.shard_mutex(sids[i]));
+            i = i + 1;
+        }
+        self._rollback_locked(engine, tx, muts, 0);
+    }
+
+    // Rollback body; caller holds every touched shard mutex.
+    public fn rollback_body(self, engine, tx) {
+        let ops = tx.write_ops();
         let r = len(ops) - 1;
         while r >= 0 {
             let op_rec = ops[r];
@@ -155,7 +188,6 @@ public class TwoPhaseCoordinator {
         }
         tx.set_state(mvcc.TX_ABORTED);
         engine.mvcc().finish_tx(tx.tx_id());
-        self.unlock_shards_reverse(engine, sids);
         let _a = self._aborts.fetch_add(1);
     }
 }

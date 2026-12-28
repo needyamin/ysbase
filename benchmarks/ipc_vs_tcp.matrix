@@ -1,0 +1,115 @@
+// benchmarks/ipc_vs_tcp.matrix
+// M8-T2 local IPC benchmark:
+//   2 MiB HugePage-layout SHM ring (YSHM + CRC32C) vs Stage-1 loopback TCP round-trip.
+
+import "platform/mod" as platform;
+import "platform/shm_ring" as shm;
+
+fn m8_sort(xs: list<int>) {
+    let n = len(xs);
+    let i = 0;
+    while i < n {
+        let mi = i;
+        let j = i + 1;
+        while j < n {
+            if xs[j] < xs[mi] { mi = j; }
+            j = j + 1;
+        }
+        if mi != i {
+            let t = xs[i];
+            xs[i] = xs[mi];
+            xs[mi] = t;
+        }
+        i = i + 1;
+    }
+}
+
+fn bench_shm_ring(ops: int) {
+    let ring = shm.shm_ring_new(shm.SHM_HUGE_2M);
+    let payload = bytes("SELECT id, val FROM users WHERE id = 42;");
+    let lats: list<int> = [];
+    let t_all = platform.mono_us();
+    let i = 0;
+    while i < ops {
+        let t0 = platform.mono_us();
+        let _s = ring.send(payload).unwrap();
+        let r = ring.recv().unwrap();
+        if len(r) != len(payload) { assert(false, "shm len mismatch"); }
+        lats.push(platform.mono_us() - t0);
+        i = i + 1;
+    }
+    let total_us = platform.mono_us() - t_all;
+    m8_sort(lats);
+    let n = len(lats);
+    return map(
+        "transport", "shm_ring_2m_crc32c",
+        "ops", ops,
+        "ops_per_s", (float(ops) * 1000000.0) / float(total_us),
+        "p50_us", lats[int(n * 50 / 100)],
+        "p95_us", lats[int(n * 95 / 100)],
+        "p99_us", lats[int(n * 99 / 100)]
+    );
+}
+
+fn bench_tcp_loopback(ops: int) {
+    let lst = platform.tcp_listen("127.0.0.1:0").unwrap();
+    let addr = platform.tcp_local_addr(lst).unwrap();
+    let srv = spawn fn() {
+        let sc = platform.tcp_accept(lst).unwrap();
+        let buf = platform.alloc_iobuf(256);
+        let k = 0;
+        while k < ops {
+            let n = platform.tcp_read_into(sc, buf, 0, 256).unwrap();
+            if n <= 0 { break; }
+            let _w = platform.tcp_write_from(sc, buf, 0, n).unwrap();
+            k = k + 1;
+        }
+        let _c1 = platform.tcp_close(sc);
+        return 0;
+    };
+    let cli = platform.tcp_connect(addr).unwrap();
+    let _nd = platform.tcp_set_nodelay(cli, true);
+    let payload = bytes("SELECT id, val FROM users WHERE id = 42;");
+    let pn = len(payload);
+    let wbuf = platform.alloc_iobuf(pn);
+    wbuf.copy_from(payload, 0, 0, pn);
+    let rbuf = platform.alloc_iobuf(256);
+    let lats: list<int> = [];
+    let t_all = platform.mono_us();
+    let i = 0;
+    while i < ops {
+        let t0 = platform.mono_us();
+        let _w = platform.tcp_write_from(cli, wbuf, 0, pn).unwrap();
+        let _r = platform.tcp_read_into(cli, rbuf, 0, pn).unwrap();
+        lats.push(platform.mono_us() - t0);
+        i = i + 1;
+    }
+    let total_us = platform.mono_us() - t_all;
+    let _c2 = platform.tcp_close(cli);
+    let _j = srv.join();
+    let _cl = platform.tcp_close(lst);
+    m8_sort(lats);
+    let n = len(lats);
+    return map(
+        "transport", "tcp_loopback_nodelay",
+        "ops", ops,
+        "ops_per_s", (float(ops) * 1000000.0) / float(total_us),
+        "p50_us", lats[int(n * 50 / 100)],
+        "p95_us", lats[int(n * 95 / 100)],
+        "p99_us", lats[int(n * 99 / 100)]
+    );
+}
+
+fn main() -> int {
+    let r_shm = bench_shm_ring(10000);
+    let r_tcp = bench_tcp_loopback(2000);
+    let speedup = float(r_shm["ops_per_s"]) / float(r_tcp["ops_per_s"]);
+    println(json_write(map(
+        "schema", "ysbase.m8_ipc_vs_tcp/1",
+        "label", "Stage-1 host: 2 MiB SHM ring (YSHM+CRC32C) vs TCP loopback nodelay",
+        "shm_ring", r_shm,
+        "tcp_loopback", r_tcp,
+        "throughput_speedup_x", speedup
+    )));
+    return 0;
+}

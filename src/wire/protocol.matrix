@@ -166,7 +166,13 @@ public fn wr_send_error(conn: int, sqlstate: string, msg: string) {
     return wr_send_msg(conn, 69, p, off); // 'E'
 }
 
-public fn wr_send_row_desc(conn: int, cols) {
+// ---- payload builders shared by the direct (conn) and buffered (WrStream) paths ----
+
+public fn wr_build_row_desc(cols) {
+    return wr_build_row_desc_fmts(cols, []);
+}
+
+public fn wr_build_row_desc_fmts(cols, fmts) {
     let total = 2;
     let i = 0;
     while i < len(cols) {
@@ -187,13 +193,22 @@ public fn wr_send_row_desc(conn: int, cols) {
         p.write_u32_be(off, cols[i]["oid"]); off = off + 4; // type oid
         p.write_u16_be(off, 65535); off = off + 2; // typlen = -1
         p.write_i32_be(off, -1); off = off + 4; // typmod
-        p.write_u16_be(off, 0); off = off + 2; // format = text (0)
+        let fc = 0;
+        if wr_col_is_binary(fmts, i) { fc = 1; }
+        p.write_u16_be(off, fc); off = off + 2; // format code
         i = i + 1;
     }
-    return wr_send_msg(conn, 84, p, off); // 'T'
+    return map("buf", p, "len", off);
 }
 
-public fn wr_send_data_row(conn: int, cols, row) {
+fn wr_col_is_binary(fmts, i: int) -> bool {
+    if fmts == null { return false; }
+    if len(fmts) == 1 { return int(fmts[0]) == 1; }
+    if i < len(fmts) { return int(fmts[i]) == 1; }
+    return false;
+}
+
+public fn wr_build_data_row(cols, row, fmts) {
     let total = 2;
     let encoded = [];
     let i = 0;
@@ -203,8 +218,12 @@ public fn wr_send_data_row(conn: int, cols, row) {
             encoded.push(null);
             total = total + 4;
         } else {
-            let txt = sqltypes.format_wire_text(v, cols[i]["oid"]);
-            let tb = bytes(txt);
+            let tb = bytes("");
+            if wr_col_is_binary(fmts, i) {
+                tb = sqltypes.format_wire_binary(v, cols[i]["oid"]);
+            } else {
+                tb = bytes(sqltypes.format_wire_text(v, cols[i]["oid"]));
+            }
             encoded.push(tb);
             total = total + 4 + len(tb);
         }
@@ -232,22 +251,48 @@ public fn wr_send_data_row(conn: int, cols, row) {
         }
         i = i + 1;
     }
-    return wr_send_msg(conn, 68, p, off); // 'D'
+    return ok(map("buf", p, "len", off));
 }
 
-public fn wr_send_param_desc(conn: int, n_params: int) {
+public fn wr_build_error(sqlstate: string, msg: string) {
+    let cb = bytes(sqlstate);
+    let mb = bytes(msg);
+    let sev = bytes("ERROR");
+    let plen = 1 + len(sev) + 1 + 1 + len(sev) + 1 + 1 + len(cb) + 1 + 1 + len(mb) + 1 + 1;
+    let p = platform.alloc_iobuf(plen);
+    let off = 0;
+    p.set(off, 83); off = off + 1; // 'S' severity
+    p.copy_from(sev, 0, off, len(sev)); off = off + len(sev);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 86); off = off + 1; // 'V' non-localized severity
+    p.copy_from(sev, 0, off, len(sev)); off = off + len(sev);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 67); off = off + 1; // 'C' SQLSTATE
+    p.copy_from(cb, 0, off, len(cb)); off = off + len(cb);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 77); off = off + 1; // 'M' message
+    p.copy_from(mb, 0, off, len(mb)); off = off + len(mb);
+    p.set(off, 0); off = off + 1;
+    p.set(off, 0); off = off + 1; // terminator
+    return map("buf", p, "len", off);
+}
+
+public fn wr_build_param_desc(oids) {
+    let n_params = len(oids);
     let plen = 2 + n_params * 4;
     let p = platform.alloc_iobuf(plen);
     p.write_u16_be(0, n_params);
     let i = 0;
     while i < n_params {
-        p.write_u32_be(2 + i * 4, 0); // unspecified OID
+        let po = int(oids[i]);
+        if po == 0 { po = 25; }
+        p.write_u32_be(2 + i * 4, po);
         i = i + 1;
     }
-    return wr_send_msg(conn, 116, p, plen); // 't'
+    return map("buf", p, "len", plen);
 }
 
-public fn wr_send_copy_in_response(conn: int, ncols: int) {
+public fn wr_build_copy_response(ncols: int) {
     let plen = 1 + 2 + ncols * 2;
     let p = platform.alloc_iobuf(plen);
     p.set(0, 0); // text format
@@ -257,20 +302,36 @@ public fn wr_send_copy_in_response(conn: int, ncols: int) {
         p.write_u16_be(3 + i * 2, 0);
         i = i + 1;
     }
-    return wr_send_msg(conn, 71, p, plen); // 'G'
+    return map("buf", p, "len", plen);
+}
+
+// ---- direct (unbuffered) encoders: kept for startup/auth/legacy call sites ----
+
+public fn wr_send_row_desc(conn: int, cols) {
+    let b = wr_build_row_desc(cols);
+    return wr_send_msg(conn, 84, b["buf"], b["len"]); // 'T'
+}
+
+public fn wr_send_data_row(conn: int, cols, row) {
+    let b = wr_build_data_row(cols, row, []);
+    if b.is_err() { return b; }
+    let bm = b.unwrap();
+    return wr_send_msg(conn, 68, bm["buf"], bm["len"]); // 'D'
+}
+
+public fn wr_send_param_desc(conn: int, oids) {
+    let b = wr_build_param_desc(oids);
+    return wr_send_msg(conn, 116, b["buf"], b["len"]); // 't'
+}
+
+public fn wr_send_copy_in_response(conn: int, ncols: int) {
+    let b = wr_build_copy_response(ncols);
+    return wr_send_msg(conn, 71, b["buf"], b["len"]); // 'G'
 }
 
 public fn wr_send_copy_out_response(conn: int, ncols: int) {
-    let plen = 1 + 2 + ncols * 2;
-    let p = platform.alloc_iobuf(plen);
-    p.set(0, 0);
-    p.write_u16_be(1, ncols);
-    let i = 0;
-    while i < ncols {
-        p.write_u16_be(3 + i * 2, 0);
-        i = i + 1;
-    }
-    return wr_send_msg(conn, 72, p, plen); // 'H'
+    let b = wr_build_copy_response(ncols);
+    return wr_send_msg(conn, 72, b["buf"], b["len"]); // 'H'
 }
 
 public fn wr_send_copy_data(conn: int, line_bytes) {
@@ -321,4 +382,433 @@ public fn wr_read_cstr(buf, off: int, total_len: int) {
         }
     }
     return map("str", s, "next", end_p + 1, "valid", valid);
+}
+
+// ---------------------------------------------------------------------------
+// WrStream (M2): per-connection buffered pgwire I/O.
+//   - read_msg(): refills a 16 KiB read buffer with one recv and serves every
+//     complete message already buffered; flushes pending output before blocking.
+//   - send_*(): append encoded messages to a 16 KiB write buffer; flushed on
+//     Sync/Flush, buffer-full, or before a blocking read.
+//   A Bind+Execute+Sync round trip becomes 1 recv + 1 send instead of ~10 syscalls.
+// ---------------------------------------------------------------------------
+public let WR_STREAM_IO_CAP = 16384;
+
+public class WrStream {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rpos: int;
+    private let _rlen: int;
+    private let _wbuf;
+    private let _wlen: int;
+    private let _cap: int;
+    // M2-T2: reusable message-body buffer. read_msg copies each message body into
+    // this buffer (grown only when a larger frame arrives) instead of allocating a
+    // fresh IoBuf per message. The returned body is valid until the next read_msg,
+    // which matches how the server processes one message at a time.
+    private let _mbuf;
+    private let _mbuf_cap: int;
+    private let _empty_buf;
+    // M2-T1 TLS support: the native-tls stack (SChannel / OpenSSL) may consume
+    // several TLS records from the socket and return only the first record's
+    // plaintext, keeping the rest buffered internally while the raw socket is no
+    // longer readable. A short read therefore does not prove the connection has
+    // no more bytes: every TLS turn probes (1 ms timeout) before parking the fd.
+    private let _is_tls: bool;
+    private let _tls_maybe: bool;
+    private let _restore_timeout: int;
+
+    fn new(conn: int) {
+        self._conn = conn;
+        self._cap = WR_STREAM_IO_CAP;
+        self._rbuf = platform.alloc_iobuf(self._cap);
+        self._wbuf = platform.alloc_iobuf(self._cap);
+        self._rpos = 0;
+        self._rlen = 0;
+        self._wlen = 0;
+        self._mbuf_cap = 256;
+        self._mbuf = platform.alloc_iobuf(self._mbuf_cap);
+        self._empty_buf = platform.alloc_iobuf(0);
+        self._is_tls = false;
+        self._tls_maybe = false;
+        self._restore_timeout = 30000;
+    }
+
+    public fn conn(self) -> int { return self._conn; }
+    public fn set_tls_mode(self, is_tls: bool, restore_timeout_ms: int) {
+        self._is_tls = is_tls;
+        self._restore_timeout = restore_timeout_ms;
+    }
+
+    fn _sock_read(self, buf, off: int, n: int) {
+        let rr = platform.tcp_read_into(self._conn, buf, off, n);
+        if rr.is_ok() {
+            let got = rr.unwrap();
+            if self._is_tls { self._tls_maybe = (got == n and n > 0); }
+            else { self._tls_maybe = false; }
+        }
+        return rr;
+    }
+
+    // Pulls plaintext left in the TLS stack into the read buffer using a 1 ms
+    // socket timeout. Returns 1 (bytes appended), 0 (none), -1 (EOF).
+    fn _probe_extra(self) -> int {
+        if not self._is_tls { return 0; }
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._cap {
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+        }
+        let space = self._cap - self._rlen;
+        if space <= 0 { return 0; }
+        let _t1 = platform.tcp_set_timeout(self._conn, 1);
+        let rr = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, space);
+        let _t2 = platform.tcp_set_timeout(self._conn, self._restore_timeout);
+        if rr.is_err() { self._tls_maybe = false; return 0; }
+        let n = rr.unwrap();
+        if n <= 0 { self._tls_maybe = false; return -1; }
+        self._rlen = self._rlen + n;
+        self._tls_maybe = (n == space);
+        return 1;
+    }
+    public fn pending_out(self) -> int { return self._wlen; }
+
+    public fn flush(self) {
+        if self._wlen <= 0 { return ok(0); }
+        let r = wr_write_all(self._conn, self._wbuf, 0, self._wlen);
+        if r.is_err() { return r; }
+        self._wlen = 0;
+        return ok(true);
+    }
+
+    public fn send_msg(self, tag_code: int, payload_buf, payload_len: int) {
+        let total = 5 + payload_len;
+        if total > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+            let tmp = platform.alloc_iobuf(total);
+            tmp.set(0, tag_code);
+            tmp.write_u32_be(1, 4 + payload_len);
+            if payload_len > 0 { tmp.copy_from(payload_buf, 0, 5, payload_len); }
+            return wr_write_all(self._conn, tmp, 0, total);
+        }
+        if self._wlen + total > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let off = self._wlen;
+        self._wbuf.set(off, tag_code);
+        self._wbuf.write_u32_be(off + 1, 4 + payload_len);
+        if payload_len > 0 { self._wbuf.copy_from(payload_buf, 0, off + 5, payload_len); }
+        self._wlen = off + total;
+        return ok(total);
+    }
+
+    public fn send_empty_tag(self, tag_code: int) {
+        if self._wlen + 5 > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let off = self._wlen;
+        self._wbuf.set(off, tag_code);
+        self._wbuf.write_u32_be(off + 1, 4);
+        self._wlen = off + 5;
+        return ok(5);
+    }
+
+    public fn send_single_byte(self, byte_val: int) {
+        if self._wlen + 1 > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        self._wbuf.set(self._wlen, byte_val);
+        self._wlen = self._wlen + 1;
+        return ok(1);
+    }
+
+    public fn send_ready(self, tx_status: string) {
+        if self._wlen + 6 > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let off = self._wlen;
+        let code = 73; // 'I'
+        if tx_status == "T" { code = 84; }
+        else if tx_status == "E" { code = 69; }
+        self._wbuf.set(off, 90); // 'Z'
+        self._wbuf.write_u32_be(off + 1, 5);
+        self._wbuf.set(off + 5, code);
+        self._wlen = off + 6;
+        return ok(6);
+    }
+
+    public fn send_cmd_complete(self, tag: string) {
+        let tb = bytes(tag);
+        let n = len(tb);
+        let total = 5 + n + 1;
+        if total > self._cap {
+            let p = platform.alloc_iobuf(n + 1);
+            if n > 0 { p.copy_from(tb, 0, 0, n); }
+            p.set(n, 0);
+            return self.send_msg(67, p, n + 1);
+        }
+        if self._wlen + total > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let off = self._wlen;
+        self._wbuf.set(off, 67); // 'C'
+        self._wbuf.write_u32_be(off + 1, 4 + n + 1);
+        if n > 0 { self._wbuf.copy_from(tb, 0, off + 5, n); }
+        self._wbuf.set(off + 5 + n, 0);
+        self._wlen = off + total;
+        return ok(total);
+    }
+
+    public fn send_row_desc(self, cols, fmts) {
+        let b = wr_build_row_desc_fmts(cols, fmts);
+        return self.send_msg(84, b["buf"], b["len"]);
+    }
+
+    public fn send_data_row(self, cols, row, fmts) {
+        // Fast path: encode a small row straight into the write buffer.
+        let n = len(row);
+        let total = 7;
+        let texts = [];
+        let i = 0;
+        while i < n {
+            let v = row[i];
+            if v == null {
+                texts.push(null);
+                total = total + 4;
+            } else {
+                let tb = bytes("");
+                if wr_col_is_binary(fmts, i) {
+                    tb = sqltypes.format_wire_binary(v, cols[i]["oid"]);
+                } else {
+                    tb = bytes(sqltypes.format_wire_text(v, cols[i]["oid"]));
+                }
+                texts.push(tb);
+                total = total + 4 + len(tb);
+            }
+            i = i + 1;
+        }
+        if total > PGWIRE_MAX_FRAME {
+            return err(sqlerr.sql_err(sqlerr.ERR_PROTOCOL, "row exceeds 1 MiB pgwire frame limit"));
+        }
+        if total > self._cap {
+            let b = wr_build_data_row(cols, row, fmts);
+            if b.is_err() { return b; }
+            let bm = b.unwrap();
+            return self.send_msg(68, bm["buf"], bm["len"]);
+        }
+        if self._wlen + total > self._cap {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        let off = self._wlen;
+        self._wbuf.set(off, 68); // 'D'
+        self._wbuf.write_u32_be(off + 1, total - 1);
+        self._wbuf.write_u16_be(off + 5, n);
+        let p = off + 7;
+        i = 0;
+        while i < n {
+            let eb = texts[i];
+            if eb == null {
+                self._wbuf.write_i32_be(p, -1);
+                p = p + 4;
+            } else {
+                self._wbuf.write_u32_be(p, len(eb));
+                p = p + 4;
+                if len(eb) > 0 {
+                    self._wbuf.copy_from(eb, 0, p, len(eb));
+                    p = p + len(eb);
+                }
+            }
+            i = i + 1;
+        }
+        self._wlen = p;
+        return ok(total);
+    }
+
+    public fn send_param_desc(self, oids) {
+        let b = wr_build_param_desc(oids);
+        return self.send_msg(116, b["buf"], b["len"]);
+    }
+
+    public fn send_error(self, sqlstate: string, msg: string) {
+        let b = wr_build_error(sqlstate, msg);
+        return self.send_msg(69, b["buf"], b["len"]);
+    }
+
+    public fn send_copy_in_response(self, ncols: int) {
+        let b = wr_build_copy_response(ncols);
+        return self.send_msg(71, b["buf"], b["len"]);
+    }
+
+    public fn send_copy_out_response(self, ncols: int) {
+        let b = wr_build_copy_response(ncols);
+        return self.send_msg(72, b["buf"], b["len"]);
+    }
+
+    public fn send_copy_data(self, line_bytes) {
+        let n = len(line_bytes);
+        let p = platform.alloc_iobuf(n);
+        if n > 0 { p.copy_from(line_bytes, 0, 0, n); }
+        return self.send_msg(100, p, n);
+    }
+
+    public fn read_msg(self) {
+        // Flush any pending output before blocking for more input.
+        if self._rlen - self._rpos < 5 and self._wlen > 0 {
+            let fr = self.flush();
+            if fr.is_err() { return fr; }
+        }
+        if self._rlen - self._rpos < 5 {
+            let rem = self._rlen - self._rpos;
+            if rem > 0 {
+                if self._rpos > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            }
+            self._rpos = 0;
+            self._rlen = rem;
+            while self._rlen < 5 {
+                let rr = self._sock_read(self._rbuf, self._rlen, self._cap - self._rlen);
+                if rr.is_err() { return rr; }
+                let n = rr.unwrap();
+                if n <= 0 { return err("EOF"); }
+                self._rlen = self._rlen + n;
+            }
+        }
+        let tag = self._rbuf.get(self._rpos);
+        let msg_len = self._rbuf.read_u32_be(self._rpos + 1);
+        if msg_len < 4 or msg_len > PGWIRE_MAX_FRAME {
+            return err(sqlerr.sql_err(sqlerr.ERR_PROTOCOL, "invalid pgwire frame length: " + string(msg_len) + " (cap=" + string(PGWIRE_MAX_FRAME) + ")"));
+        }
+        let body_len = msg_len - 4;
+        let body_start = self._rpos + 5;
+        if body_len == 0 {
+            self._rpos = body_start;
+            return ok([tag, 0, self._empty_buf]);
+        }
+        if body_len > self._mbuf_cap {
+            self._mbuf = platform.alloc_iobuf(body_len);
+            self._mbuf_cap = body_len;
+        }
+        let avail = self._rlen - body_start;
+        if body_len <= avail {
+            self._mbuf.copy_from(self._rbuf, body_start, 0, body_len);
+            self._rpos = body_start + body_len;
+            return ok([tag, body_len, self._mbuf]);
+        }
+        // Message spans beyond the buffer: assemble it into the reusable message buffer.
+        if avail > 0 { self._mbuf.copy_from(self._rbuf, body_start, 0, avail); }
+        self._rpos = self._rlen;
+        let got = avail;
+        while got < body_len {
+            let rr = self._sock_read(self._mbuf, got, body_len - got);
+            if rr.is_err() { return rr; }
+            let n = rr.unwrap();
+            if n <= 0 { return err("EOF"); }
+            got = got + n;
+        }
+        return ok([tag, body_len, self._mbuf]);
+    }
+
+    // ---- M2-T1 multiplexer support: non-blocking read turn helpers ----
+
+    // Appends whatever bytes are currently readable on the socket without
+    // blocking. Returns bytes read (0 = nothing readable right now, -1 = EOF or
+    // IO error). Compacts consumed bytes first so the 16 KiB buffer is reused.
+    public fn fill_once(self) -> int {
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._cap {
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+        }
+        let space = self._cap - self._rlen;
+        if space <= 0 { return 0; }
+        let pr = platform.tcp_poll([self._conn], 0);
+        if pr.is_err() { return -1; }
+        let rl = pr.unwrap()["readable"];
+        if len(rl) == 0 { return 0; }
+        let rr = self._sock_read(self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    // True when at least one complete pgwire frame is buffered (no socket read).
+    public fn has_complete_msg(self) -> bool {
+        let rem = self._rlen - self._rpos;
+        if rem < 5 { return false; }
+        let msg_len = self._rbuf.read_u32_be(self._rpos + 1);
+        if msg_len < 4 or msg_len > PGWIRE_MAX_FRAME { return true; }
+        return rem >= 1 + msg_len;
+    }
+
+    // Called by a multiplexer turn right before parking the connection.
+    // Returns 1 when a complete frame is already buffered or the TLS stack
+    // still holds decrypted plaintext (probed with a 1 ms timeout), 0 when the
+    // socket is truly idle, -1 on EOF/IO error.
+    public fn probe_more(self) -> int {
+        if self.has_complete_msg() { return 1; }
+        let pr = self._probe_extra();
+        if pr < 0 { return -1; }
+        if pr > 0 { return 1; }
+        return 0;
+    }
+
+    // Non-blocking message read for the multiplexer: returns ok(null) when no
+    // complete frame is buffered yet (after one non-blocking fill attempt).
+    // Frames larger than the read buffer fall back to the blocking assembly
+    // path in read_msg once their header is buffered (bounded by socket timeout).
+    public fn try_read_msg(self) {
+        while true {
+            let rem = self._rlen - self._rpos;
+            if rem < 5 {
+                let n = self.fill_once();
+                if n < 0 { return err("EOF"); }
+                if self._rlen - self._rpos < 5 {
+                    let pr = self._probe_extra();
+                    if pr < 0 { return err("EOF"); }
+                    if pr > 0 { continue; }
+                    return ok(null);
+                }
+            }
+            let msg_len = self._rbuf.read_u32_be(self._rpos + 1);
+            if msg_len < 4 or msg_len > PGWIRE_MAX_FRAME {
+                return self.read_msg();
+            }
+            let total = 1 + msg_len;
+            if total > self._cap {
+                let r = self.read_msg();
+                if r.is_err() { return r; }
+                // Large frame assembled by read_msg: drain any TLS-buffered
+                // bytes of the next frame into the read buffer before parking.
+                let pr0 = self._probe_extra();
+                if pr0 < 0 { self._tls_maybe = false; }
+                return r;
+            }
+            if self._rlen - self._rpos < total {
+                let n2 = self.fill_once();
+                if n2 < 0 { return err("EOF"); }
+                if self._rlen - self._rpos < total {
+                    let pr = self._probe_extra();
+                    if pr < 0 { return err("EOF"); }
+                    if pr > 0 { continue; }
+                    return ok(null);
+                }
+            }
+            return self.read_msg();
+        }
+        return ok(null);
+    }
+}
+
+public fn wr_stream_new(conn: int) {
+    return WrStream(conn);
 }

@@ -177,7 +177,12 @@ public fn build_console_app(cfg) {
     });
     app.get("/api/health", fn(req) {
         let _r = req;
-        return web.json_response(200, map("ok", true, "service", "ysbase-console", "db_addr", db_addr));
+        return web.json_response(200, map(
+            "ok", true,
+            "service", "ysbase-console",
+            "db_addr", db_addr,
+            "db_reachable", pgc.check_db_reachable(db_addr)
+        ));
     });
 
     // Authentication routes.

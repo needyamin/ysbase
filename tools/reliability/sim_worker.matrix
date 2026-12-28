@@ -1,0 +1,60 @@
+// tools/reliability/sim_worker.matrix
+// Simulation runner for M5-T1 evidence. Reads a JSON-lines script where each
+// line is either:
+//   {"id":N,"mode":"run","spec":{...}}
+//   {"id":N,"mode":"replay","spec":{...},"trace_digest":D,"snapshot_digest":S}
+// and prints one JSON result line per command.
+
+import "platform/mod" as platform;
+import "sim/harness" as harness;
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: sim_worker <script.jsonl>");
+        return 2;
+    }
+    let rr = platform.read_bytes(argv[0]);
+    if rr.is_err() {
+        println(json_stringify(map("ok", false, "error", "read_failed: " + string(rr.unwrap_err()))));
+        return 1;
+    }
+    let txt = rr.unwrap().utf8();
+    let lines = txt.split("\n");
+    let li = 0;
+    while li < len(lines) {
+        let line = string(lines[li]).trim();
+        li = li + 1;
+        if line == "" {
+            continue;
+        }
+        let cmd = null;
+        try {
+            cmd = json_parse(line);
+        } catch (e) {
+            println(json_stringify(map("ok", false, "error", "bad_json: " + string(e))));
+            return 1;
+        }
+        let mode = "run";
+        if cmd.has("mode") {
+            mode = string(cmd["mode"]);
+        }
+        let spec = cmd["spec"];
+        let res = null;
+        if mode == "replay" {
+            res = harness.sim_replay_check(spec, int(cmd["trace_digest"]), int(cmd["snapshot_digest"]));
+        } else {
+            res = harness.sim_run(spec);
+        }
+        let out = map();
+        for k in res.keys() {
+            out.set(k, res[k]);
+        }
+        if cmd.has("id") {
+            out.set("id", cmd["id"]);
+        }
+        out.set("mode", mode);
+        println(json_stringify(out));
+    }
+    return 0;
+}

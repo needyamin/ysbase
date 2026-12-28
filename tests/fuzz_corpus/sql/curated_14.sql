@@ -1,0 +1,1 @@
+SELECT count(DISTINCT b) FILTER (WHERE a > 0) FROM fz_t

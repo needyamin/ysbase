@@ -1,0 +1,887 @@
+// src/resp/rdb.matrix
+// RDB / AOF import tooling for YSBASE's Redis-class service (M3-T3).
+//   `ysbased resp-import --aof FILE [--aof F2] [--rdb FILE] --out OUT.aof [--report FILE]`
+// - AOF files: RESP multibulk command streams (Redis 7 incr AOF / legacy AOF);
+//   an AOF file starting with "REDIS" is treated as an RDB base file.
+// - RDB files: versions 9-11 (Redis 5-7). Decodes string, list, set, zset (old
+//   + binary double), hash, intset, listpack hash/zset/set and quicklist2 lists,
+//   plus expire opcodes and LZF-compressed strings. Streams and module values
+//   are reported as skipped (streams import via AOF XADD records).
+// - Output: a canonical YSBASE AOF (CRC32C records of effect commands) that
+//   `ysbased serve --resp-persist strict|turbo --resp-aof OUT.aof` replays.
+// - Verification: reopens the written AOF, replays it into a fresh store and
+//   compares per-key type/value/expiry digests against the imported store.
+
+import "platform/mod" as platform;
+import "resp/protocol" as rp;
+import "resp/store" as store;
+import "resp/aof" as aof_mod;
+import "resp/server" as srv_mod;
+import "resp/client" as client_mod;
+import "resp/commands" as cmds;
+
+// ------------------------------------------------------------------ LZF decode
+
+public fn rdb_lzf_decompress(inp, out_len: int) {
+    let out = bytes(out_len, 0);
+    let i = 0;
+    let o = 0;
+    let n = len(inp);
+    while i < n {
+        let ctrl = inp.get(i);
+        i = i + 1;
+        if ctrl < 32 {
+            let run = ctrl + 1;
+            let k = 0;
+            while k < run and i < n and o < out_len {
+                out.set(o, inp.get(i));
+                i = i + 1;
+                o = o + 1;
+                k = k + 1;
+            }
+        } else {
+            let ln = ctrl >> 5;
+            let ref_off = (ctrl & 31) << 8;
+            if ln == 7 {
+                ln = ln + inp.get(i);
+                i = i + 1;
+            }
+            let ref = o - ref_off - inp.get(i) - 1;
+            i = i + 1;
+            ln = ln + 2;
+            let k = 0;
+            while k < ln and o < out_len {
+                let v = 0;
+                if ref + k >= 0 and ref + k < out_len { v = out.get(ref + k); }
+                out.set(o, v);
+                o = o + 1;
+                k = k + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ RDB readers
+
+fn rdb_len(d, p: int) {
+    // returns [value, newpos, special] — special = -1 normal, 0/1/2 int enc, 3 LZF
+    let b = d.get(p);
+    let t = (b >> 6) & 3;
+    if t == 0 { return [b & 63, p + 1, -1]; }
+    if t == 1 { return [((b & 63) << 8) | d.get(p + 1), p + 2, -1]; }
+    if t == 2 {
+        let v = d.get(p + 1) * 16777216 + d.get(p + 2) * 65536 + d.get(p + 3) * 256 + d.get(p + 4);
+        return [v, p + 5, -1];
+    }
+    return [b & 63, p + 1, b & 63];
+}
+
+fn rdb_string(d, p: int) {
+    let r = rdb_len(d, p);
+    let kind = r[2];
+    if kind == -1 {
+        let n = r[0];
+        return [d.slice(r[1], r[1] + n), r[1] + n];
+    }
+    if kind == 0 {
+        let v = d.get(r[1]);
+        if v >= 128 { v = v - 256; }
+        return [bytes(string(v)), r[1] + 1];
+    }
+    if kind == 1 {
+        let p0 = r[1];
+        let v = d.get(p0) + d.get(p0 + 1) * 256;
+        if v >= 32768 { v = v - 65536; }
+        return [bytes(string(v)), p0 + 2];
+    }
+    if kind == 2 {
+        let p0 = r[1];
+        let v = d.get(p0) + d.get(p0 + 1) * 256 + d.get(p0 + 2) * 65536 + d.get(p0 + 3) * 16777216;
+        if v >= 2147483648 { v = v - 4294967296; }
+        return [bytes(string(v)), p0 + 4];
+    }
+    // LZF: compressed length, uncompressed length, payload
+    let cl = rdb_len(d, r[1]);
+    let ul = rdb_len(d, cl[1]);
+    let comp = d.slice(ul[1], ul[1] + cl[0]);
+    let out = rdb_lzf_decompress(comp, ul[0]);
+    return [out, ul[1] + cl[0]];
+}
+
+fn rdb_listpack_elems(lp) {
+    let out = [];
+    let n = len(lp);
+    let p = 6;
+    while p < n {
+        let b = lp.get(p);
+        if b == 255 { break; }
+        let elen = 0;
+        if (b & 128) == 0 {
+            out.push(bytes(string(b)));
+            elen = 1;
+        } else if (b & 192) == 128 {
+            let slen = b & 63;
+            out.push(lp.slice(p + 1, p + 1 + slen));
+            elen = 1 + slen;
+        } else if (b & 224) == 192 {
+            let v = ((b & 31) << 8) | lp.get(p + 1);
+            if v >= 4096 { v = v - 8192; }
+            out.push(bytes(string(v)));
+            elen = 2;
+        } else if (b & 240) == 224 {
+            let slen = ((b & 15) << 8) | lp.get(p + 1);
+            out.push(lp.slice(p + 2, p + 2 + slen));
+            elen = 2 + slen;
+        } else if b == 240 {
+            let slen = lp.get(p + 1) + lp.get(p + 2) * 256 + lp.get(p + 3) * 65536 + lp.get(p + 4) * 16777216;
+            out.push(lp.slice(p + 5, p + 5 + slen));
+            elen = 5 + slen;
+        } else if b == 241 {
+            let v = lp.get(p + 1) + lp.get(p + 2) * 256;
+            if v >= 32768 { v = v - 65536; }
+            out.push(bytes(string(v)));
+            elen = 3;
+        } else if b == 242 {
+            let v = lp.get(p + 1) + lp.get(p + 2) * 256 + lp.get(p + 3) * 65536;
+            if v >= 8388608 { v = v - 16777216; }
+            out.push(bytes(string(v)));
+            elen = 4;
+        } else if b == 243 {
+            let v = lp.get(p + 1) + lp.get(p + 2) * 256 + lp.get(p + 3) * 65536 + lp.get(p + 4) * 16777216;
+            if v >= 2147483648 { v = v - 4294967296; }
+            out.push(bytes(string(v)));
+            elen = 5;
+        } else if b == 244 {
+            let lo = lp.get(p + 1) + lp.get(p + 2) * 256 + lp.get(p + 3) * 65536 + lp.get(p + 4) * 16777216;
+            let hi = lp.get(p + 5) + lp.get(p + 6) * 256 + lp.get(p + 7) * 65536 + lp.get(p + 8) * 16777216;
+            if hi >= 2147483648 { hi = hi - 4294967296; }
+            let v = hi * 4294967296 + lo;
+            out.push(bytes(string(v)));
+            elen = 9;
+        } else {
+            break;
+        }
+        // Every listpack entry is followed by its backlen (1..5 bytes).
+        let bl = 1;
+        if elen >= 128 { bl = 2; }
+        if elen >= 16384 { bl = 3; }
+        if elen >= 2097152 { bl = 4; }
+        if elen >= 268435456 { bl = 5; }
+        p = p + elen + bl;
+    }
+    return out;
+}
+
+fn rdb_apply_expiry(st, key, exp_ms: int, now: int) {
+    if exp_ms <= 0 { return; }
+    let e = st.lookup(key, now);
+    if e != null {
+        e.set("exp", exp_ms);
+        st.register(key, e);
+    }
+}
+
+fn rdb_store_string(st, key, val, exp_ms: int, now: int) {
+    let e = 0;
+    if exp_ms > 0 { e = exp_ms; }
+    st.put_string(key, val, e);
+}
+
+fn rdb_concat(parts) {
+    let total = 8;
+    let i = 0;
+    while i < len(parts) { total = total + len(parts[i]); i = i + 1; }
+    let buf = platform.alloc_iobuf(total);
+    let off = 0;
+    i = 0;
+    while i < len(parts) {
+        let p = parts[i];
+        if len(p) > 0 { buf.copy_from(p, 0, off, len(p)); off = off + len(p); }
+        i = i + 1;
+    }
+    return buf.slice(0, off).to_bytes();
+}
+
+// Loads an RDB image into `st`. Returns map("keys", n, "skipped", n, "reasons", list).
+public fn rdb_load_into(st, data, now: int) {
+    let keys = 0;
+    let skipped = 0;
+    let reasons = [];
+    if len(data) < 9 {
+        reasons.push("RDB shorter than 9-byte header");
+        return map("keys", 0, "skipped", 0, "reasons", reasons);
+    }
+    let magic = "";
+    try { magic = data.slice(0, 5).utf8(); } catch _e { magic = ""; }
+    if magic != "REDIS" {
+        reasons.push("missing REDIS magic");
+        return map("keys", 0, "skipped", 0, "reasons", reasons);
+    }
+    let p = 9;
+    let n = len(data);
+    let exp_ms = -1;
+    let stopped = false;
+    while p < n and not stopped {
+        let op = data.get(p);
+        p = p + 1;
+        if op == 255 { break; }
+        if op == 254 { let r = rdb_len(data, p); p = r[1]; continue; }
+        if op == 253 {
+            let v = data.get(p) + data.get(p + 1) * 256 + data.get(p + 2) * 65536 + data.get(p + 3) * 16777216;
+            exp_ms = v * 1000;
+            p = p + 4;
+            continue;
+        }
+        if op == 252 {
+            let v = 0;
+            try { v = data.read_i64_le(p); } catch _e { v = 0; }
+            exp_ms = v;
+            p = p + 8;
+            continue;
+        }
+        if op == 251 {
+            let r1 = rdb_len(data, p);
+            let r2 = rdb_len(data, r1[1]);
+            p = r2[1];
+            continue;
+        }
+        if op == 250 {
+            let k = rdb_string(data, p);
+            let v = rdb_string(data, k[1]);
+            p = v[1];
+            continue;
+        }
+        if op == 249 { let r = rdb_len(data, p); p = r[1]; continue; }
+        if op == 248 { p = p + 1; continue; }
+        if op == 247 or op == 246 or op == 245 {
+            skipped = skipped + 1;
+            reasons.push("unsupported RDB opcode " + string(op) + " (function/module payload); stopped");
+            stopped = true;
+            break;
+        }
+        // value type
+        let kr = rdb_string(data, p);
+        let key = kr[0];
+        p = kr[1];
+        if op == 0 {
+            let vr = rdb_string(data, p);
+            p = vr[1];
+            rdb_store_string(st, key, vr[0], exp_ms, now);
+            keys = keys + 1;
+        } else if op == 1 {
+            let lr = rdb_len(data, p);
+            let cnt = lr[0];
+            p = lr[1];
+            let l = [];
+            let i = 0;
+            while i < cnt {
+                let er = rdb_string(data, p);
+                l.push(er[0]);
+                p = er[1];
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_LIST, l);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 2 {
+            let lr = rdb_len(data, p);
+            let cnt = lr[0];
+            p = lr[1];
+            let s = map();
+            let i = 0;
+            while i < cnt {
+                let er = rdb_string(data, p);
+                s.set(er[0].to_hex(), er[0]);
+                p = er[1];
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_SET, s);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 3 or op == 5 {
+            let lr = rdb_len(data, p);
+            let cnt = lr[0];
+            p = lr[1];
+            let zm = map();
+            let i = 0;
+            while i < cnt {
+                let mr = rdb_string(data, p);
+                let member = mr[0];
+                p = mr[1];
+                let score = 0.0;
+                if op == 5 {
+                    try { score = data.read_f64_le(p); } catch _e { score = 0.0; }
+                    p = p + 8;
+                } else {
+                    let slen = data.get(p);
+                    p = p + 1;
+                    let sv = 0.0;
+                    if slen == 253 { sv = 0.0; }
+                    else if slen == 254 { sv = 1.0e308 * 10.0; }
+                    else if slen == 255 { sv = -1.0e308 * 10.0; }
+                    else {
+                        let ss = "";
+                        try { ss = data.slice(p, p + slen).utf8(); } catch _e { ss = "0"; }
+                        let pf = rp.rp_parse_float_str(ss);
+                        if pf["ok"] { sv = pf["val"]; }
+                    }
+                    score = sv;
+                    if slen < 253 { p = p + slen; }
+                }
+                let mhex = member.to_hex();
+                zm.set(mhex, map("h", mhex, "m", member, "s", score));
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_ZSET, zm);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 4 {
+            let lr = rdb_len(data, p);
+            let cnt = lr[0];
+            p = lr[1];
+            let h = map();
+            let i = 0;
+            while i < cnt {
+                let fr = rdb_string(data, p);
+                let vr = rdb_string(data, fr[1]);
+                h.set(fr[0].to_hex(), vr[0]);
+                p = vr[1];
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_HASH, h);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 11 {
+            let br = rdb_string(data, p);
+            let blob = br[0];
+            p = br[1];
+            let enc = blob.get(0) + blob.get(1) * 256 + blob.get(2) * 65536 + blob.get(3) * 16777216;
+            let cnt = blob.get(4) + blob.get(5) * 256 + blob.get(6) * 65536 + blob.get(7) * 16777216;
+            let s = map();
+            let i = 0;
+            while i < cnt {
+                let off = 8 + i * enc;
+                let v = 0;
+                if enc == 2 {
+                    v = blob.get(off) + blob.get(off + 1) * 256;
+                    if v >= 32768 { v = v - 65536; }
+                } else if enc == 4 {
+                    v = blob.get(off) + blob.get(off + 1) * 256 + blob.get(off + 2) * 65536 + blob.get(off + 3) * 16777216;
+                    if v >= 2147483648 { v = v - 4294967296; }
+                } else {
+                    let lo = blob.get(off) + blob.get(off + 1) * 256 + blob.get(off + 2) * 65536 + blob.get(off + 3) * 16777216;
+                    let hi = blob.get(off + 4) + blob.get(off + 5) * 256 + blob.get(off + 6) * 65536 + blob.get(off + 7) * 16777216;
+                    if hi >= 2147483648 { hi = hi - 4294967296; }
+                    v = hi * 4294967296 + lo;
+                }
+                let mb = bytes(string(v));
+                s.set(mb.to_hex(), mb);
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_SET, s);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 16 {
+            // RDB v11/v12: listpack hash = one listpack string (field,value pairs)
+            let br = rdb_string(data, p);
+            p = br[1];
+            let elems = rdb_listpack_elems(br[0]);
+            let h = map();
+            let i = 0;
+            while i + 1 < len(elems) {
+                h.set(elems[i].to_hex(), elems[i + 1]);
+                i = i + 2;
+            }
+            st.put_new(key, store.RT_HASH, h);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 17 {
+            let br = rdb_string(data, p);
+            p = br[1];
+            let elems = rdb_listpack_elems(br[0]);
+            let zm = map();
+            let i = 0;
+            while i + 1 < len(elems) {
+                let member = elems[i];
+                let pf = rp.rp_parse_float_bytes(elems[i + 1]);
+                let score = 0.0;
+                if pf["ok"] { score = pf["val"]; }
+                let mhex = member.to_hex();
+                zm.set(mhex, map("h", mhex, "m", member, "s", score));
+                i = i + 2;
+            }
+            st.put_new(key, store.RT_ZSET, zm);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 18 {
+            let lr = rdb_len(data, p);
+            let cnt = lr[0];
+            p = lr[1];
+            let l = [];
+            let i = 0;
+            while i < cnt {
+                let cr = rdb_len(data, p);
+                let container = cr[0];
+                p = cr[1];
+                let nr = rdb_string(data, p);
+                p = nr[1];
+                if container == 1 {
+                    l.push(nr[0]);
+                } else {
+                    let elems = rdb_listpack_elems(nr[0]);
+                    let k = 0;
+                    while k < len(elems) {
+                        l.push(elems[k]);
+                        k = k + 1;
+                    }
+                }
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_LIST, l);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else if op == 20 {
+            let br = rdb_string(data, p);
+            p = br[1];
+            let elems = rdb_listpack_elems(br[0]);
+            let s = map();
+            let i = 0;
+            while i < len(elems) {
+                s.set(elems[i].to_hex(), elems[i]);
+                i = i + 1;
+            }
+            st.put_new(key, store.RT_SET, s);
+            rdb_apply_expiry(st, key, exp_ms, now);
+            keys = keys + 1;
+        } else {
+            skipped = skipped + 1;
+            let kname = "";
+            try { kname = key.utf8(); } catch _e { kname = "<binary>"; }
+            reasons.push("unsupported RDB value type " + string(op) + " for key '" + kname + "'; stopped");
+            stopped = true;
+        }
+        exp_ms = -1;
+    }
+    return map("keys", keys, "skipped", skipped, "reasons", reasons);
+}
+
+// ------------------------------------------------------------------ AOF parser
+
+// Parses a plain RESP multibulk command stream (Redis AOF) into a list of
+// arg lists. Stops cleanly at the first truncated command.
+public fn rdb_parse_resp_stream(data) {
+    let out = [];
+    let n = len(data);
+    let p = 0;
+    while p < n {
+        if data.get(p) != 42 { break; }
+        p = p + 1;
+        let count = 0;
+        let digits = 0;
+        while p < n and data.get(p) != 13 {
+            let ch = data.get(p);
+            if ch < 48 or ch > 57 { return out; }
+            count = count * 10 + (ch - 48);
+            digits = digits + 1;
+            p = p + 1;
+        }
+        if digits == 0 or p + 1 >= n { break; }
+        p = p + 2;
+        let args = [];
+        let ok_all = true;
+        let i = 0;
+        while i < count {
+            if p >= n or data.get(p) != 36 { ok_all = false; break; }
+            p = p + 1;
+            let blen = 0;
+            let bd = 0;
+            while p < n and data.get(p) != 13 {
+                let ch = data.get(p);
+                if ch < 48 or ch > 57 { ok_all = false; break; }
+                blen = blen * 10 + (ch - 48);
+                bd = bd + 1;
+                p = p + 1;
+            }
+            if not ok_all or bd == 0 or p + 1 >= n { ok_all = false; break; }
+            p = p + 2;
+            if p + blen + 2 > n { ok_all = false; break; }
+            args.push(data.slice(p, p + blen));
+            p = p + blen + 2;
+            i = i + 1;
+        }
+        if not ok_all { break; }
+        if count > 0 { out.push(args); }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ digest
+
+public fn rdb_canonical_key(st, hex: string, now: int) {
+    let e = st.get_hex(hex, now);
+    if e == null { return bytes(""); }
+    let out = [bytes(e["k"]), bytes("|"), bytes(e["t"]), bytes("|"), bytes(string(e["exp"])), bytes("|")];
+    let t = e["t"];
+    if t == store.RT_STRING {
+        out.push(e["v"]);
+    } else if t == store.RT_LIST {
+        let l = e["v"];
+        let i = 0;
+        while i < len(l) { out.push(bytes(string(len(l[i])))); out.push(bytes(":")); out.push(l[i]); out.push(bytes(",")); i = i + 1; }
+    } else if t == store.RT_SET {
+        let s = e["v"];
+        let hs = s.keys().sorted();
+        let i = 0;
+        while i < len(hs) { out.push(s[hs[i]]); out.push(bytes(",")); i = i + 1; }
+    } else if t == store.RT_HASH {
+        let h = e["v"];
+        let hs = h.keys().sorted();
+        let i = 0;
+        while i < len(hs) { out.push(bytes(hs[i])); out.push(bytes("=")); out.push(h[hs[i]]); out.push(bytes(",")); i = i + 1; }
+    } else if t == store.RT_ZSET {
+        let zm = e["v"];
+        let items = store.rp_zset_sorted(zm);
+        let i = 0;
+        while i < len(items) {
+            out.push(items[i]["m"]);
+            out.push(bytes("="));
+            out.push(bytes(rp.rp_format_double(items[i]["s"])));
+            out.push(bytes(","));
+            i = i + 1;
+        }
+    } else if t == store.RT_STREAM {
+        let el = e["v"]["entries"];
+        let i = 0;
+        while i < len(el) {
+            out.push(bytes(string(el[i]["ms"])));
+            out.push(bytes("-"));
+            out.push(bytes(string(el[i]["seq"])));
+            out.push(bytes(":"));
+            let fl = el[i]["fields"];
+            let k = 0;
+            while k < len(fl) { out.push(fl[k][0]); out.push(bytes("=")); out.push(fl[k][1]); out.push(bytes(";")); k = k + 1; }
+            out.push(bytes(","));
+            i = i + 1;
+        }
+    }
+    return rdb_concat(out);
+}
+
+public fn rdb_store_digest(st, now: int) -> string {
+    let hexes = st.live_hex_keys(now).sorted();
+    let buf = platform.alloc_iobuf(65536);
+    let off = 0;
+    let cap = 65536;
+    let crc = 0;
+    let i = 0;
+    while i < len(hexes) {
+        let kb = rdb_canonical_key(st, hexes[i], now);
+        let n = len(kb);
+        if off + n + 2 > cap {
+            crc = crc ^ platform.crc32c(buf, 0, off);
+            off = 0;
+        }
+        if n > cap {
+            crc = crc ^ platform.crc32c(kb, 0, n);
+        } else {
+            buf.copy_from(kb, 0, off, n);
+            off = off + n;
+            buf.set(off, 10);
+            off = off + 1;
+        }
+        i = i + 1;
+    }
+    if off > 0 { crc = crc ^ platform.crc32c(buf, 0, off); }
+    return bytes(string(crc & 4294967295)).to_hex();
+}
+
+// Returns "" when both stores are canonically identical, else a description of
+// the first differing key (used by the verification report).
+public fn rdb_first_diff(st1, st2, now: int) -> string {
+    let h1 = st1.live_hex_keys(now).sorted();
+    let h2 = st2.live_hex_keys(now).sorted();
+    let s1 = "";
+    let s2 = "";
+    let i = 0;
+    while i < len(h1) {
+        s1 = s1 + h1[i] + ",";
+        i = i + 1;
+    }
+    i = 0;
+    while i < len(h2) {
+        s2 = s2 + h2[i] + ",";
+        i = i + 1;
+    }
+    if s1 != s2 {
+        return "key set differs (source=" + string(len(h1)) + " replayed=" + string(len(h2)) + ")";
+    }
+    i = 0;
+    while i < len(h1) {
+        let a = rdb_canonical_key(st1, h1[i], now);
+        let b = rdb_canonical_key(st2, h1[i], now);
+        if a != b {
+            return "key " + h1[i] + " differs (source_len=" + string(len(a)) + " replayed_len=" + string(len(b)) + ")";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// ------------------------------------------------------------------ export AOF
+
+fn rdb_emit_key_commands(st, hex: string, now: int) {
+    let e = st.get_hex(hex, now);
+    if e == null { return []; }
+    let cmds_out = [];
+    let t = e["t"];
+    let key = e["k"];
+    if t == store.RT_STRING {
+        cmds_out.push([bytes("SET"), key, e["v"]]);
+    } else if t == store.RT_LIST {
+        let l = e["v"];
+        if len(l) > 0 {
+            let c = [bytes("RPUSH"), key];
+            let i = 0;
+            while i < len(l) { c.push(l[i]); i = i + 1; }
+            cmds_out.push(c);
+        }
+    } else if t == store.RT_SET {
+        let s = e["v"];
+        let hs = s.keys().sorted();
+        if len(hs) > 0 {
+            let c = [bytes("SADD"), key];
+            let i = 0;
+            while i < len(hs) { c.push(s[hs[i]]); i = i + 1; }
+            cmds_out.push(c);
+        }
+    } else if t == store.RT_HASH {
+        let h = e["v"];
+        let hs = h.keys().sorted();
+        if len(hs) > 0 {
+            let c = [bytes("HSET"), key];
+            let i = 0;
+            while i < len(hs) {
+                c.push(bytes("").from_hex(hs[i]));
+                c.push(h[hs[i]]);
+                i = i + 1;
+            }
+            cmds_out.push(c);
+        }
+    } else if t == store.RT_ZSET {
+        let zm = e["v"];
+        let items = store.rp_zset_sorted(zm);
+        if len(items) > 0 {
+            let c = [bytes("ZADD"), key];
+            let i = 0;
+            while i < len(items) {
+                c.push(bytes(rp.rp_format_double(items[i]["s"])));
+                c.push(items[i]["m"]);
+                i = i + 1;
+            }
+            cmds_out.push(c);
+        }
+    } else if t == store.RT_STREAM {
+        let el = e["v"]["entries"];
+        let i = 0;
+        while i < len(el) {
+            let c = [bytes("XADD"), key, bytes(string(el[i]["ms"]) + "-" + string(el[i]["seq"]))];
+            let fl = el[i]["fields"];
+            let k = 0;
+            while k < len(fl) { c.push(fl[k][0]); c.push(fl[k][1]); k = k + 1; }
+            cmds_out.push(c);
+            i = i + 1;
+        }
+    }
+    let exp = e["exp"];
+    if exp > 0 {
+        cmds_out.push([bytes("PEXPIREAT"), key, bytes(string(exp))]);
+    }
+    return cmds_out;
+}
+
+// ------------------------------------------------------------------ entry point
+
+public fn resp_import_run(aof_paths, rdb_path: string, out_path: string, report_path: string) {
+    let srv = srv_mod.resp_server_new();
+    let st = srv.store();
+    let now = platform.unix_time_ms();
+    let rc = rp.resp_conn_new(-1);
+    let fake = client_mod.resp_client_new(rc, 0, "default", true, "import");
+    let commands_ok = 0;
+    let skipped = 0;
+    let reasons = [];
+    let rdb_keys = 0;
+
+    // 1a. RDB base snapshots first (explicit --rdb plus AOF files that are RDB
+    //     preambles), then 1b. incremental AOF command streams on top.
+    let rdb_files = [];
+    if rdb_path != "" { rdb_files.push(rdb_path); }
+    let plain_aofs = [];
+    let ai = 0;
+    while ai < len(aof_paths) {
+        let rd = platform.read_bytes(aof_paths[ai]);
+        if rd.is_err() {
+            return err("cannot read " + aof_paths[ai] + ": " + string(rd.unwrap_err()));
+        }
+        let data = rd.unwrap();
+        let is_rdb = false;
+        if len(data) >= 5 {
+            try { is_rdb = data.slice(0, 5).utf8() == "REDIS"; } catch _e { is_rdb = false; }
+        }
+        if is_rdb {
+            rdb_files.push(aof_paths[ai]);
+        } else {
+            plain_aofs.push(aof_paths[ai]);
+        }
+        ai = ai + 1;
+    }
+    let ri = 0;
+    while ri < len(rdb_files) {
+        let rd = platform.read_bytes(rdb_files[ri]);
+        if rd.is_err() {
+            return err("cannot read " + rdb_files[ri] + ": " + string(rd.unwrap_err()));
+        }
+        let res = rdb_load_into(st, rd.unwrap(), now);
+        rdb_keys = rdb_keys + res["keys"];
+        skipped = skipped + res["skipped"];
+        let rr = res["reasons"];
+        let rj = 0;
+        while rj < len(rr) { reasons.push("RDB " + rdb_files[ri] + ": " + rr[rj]); rj = rj + 1; }
+        ri = ri + 1;
+    }
+    let afi = 0;
+    while afi < len(plain_aofs) {
+        let rd = platform.read_bytes(plain_aofs[afi]);
+        if rd.is_err() {
+            return err("cannot read " + plain_aofs[afi] + ": " + string(rd.unwrap_err()));
+        }
+        let cmds_list = rdb_parse_resp_stream(rd.unwrap());
+        let ci = 0;
+        while ci < len(cmds_list) {
+            let cargs = cmds_list[ci];
+            let cname = "";
+            try { cname = cargs[0].utf8().upper(); } catch _e { cname = ""; }
+            if cname == "SELECT" {
+                ci = ci + 1;
+                continue;
+            }
+            rc.begin_reply();
+            let _props = cmds.resp_exec_inner(srv, fake, cargs, cname, false);
+            if rc.reply_is_error() {
+                skipped = skipped + 1;
+                if len(reasons) < 40 { reasons.push("AOF " + plain_aofs[afi] + ": skipped command '" + cname + "'"); }
+            } else {
+                commands_ok = commands_ok + 1;
+            }
+            ci = ci + 1;
+        }
+        afi = afi + 1;
+    }
+
+    // 2. Export the imported store to a canonical YSBASE AOF.
+    if platform.file_exists(out_path) {
+        let _d = platform.file_delete(out_path);
+    }
+    let open_w = aof_mod.resp_aof_open_raw(out_path);
+    if open_w.is_err() { return open_w; }
+    let out_info = open_w.unwrap();
+    let out_aof = out_info["aof"];
+    let hexes = st.live_hex_keys(now).sorted();
+    let ki = 0;
+    while ki < len(hexes) {
+        let kcmds = rdb_emit_key_commands(st, hexes[ki], now);
+        if len(kcmds) > 0 {
+            let total = 0;
+            let cj = 0;
+            while cj < len(kcmds) { total = total + rp.enc_multibulk_len(kcmds[cj]); cj = cj + 1; }
+            let buf = platform.alloc_iobuf(total + 64);
+            let off = 0;
+            cj = 0;
+            while cj < len(kcmds) {
+                off = rp.enc_multibulk(buf, off, kcmds[cj]);
+                cj = cj + 1;
+            }
+            let payload = buf.slice(0, off).to_bytes();
+            let ar = out_aof.append(payload, false);
+            if ar.is_err() { return ar; }
+        }
+        ki = ki + 1;
+    }
+    let _sy = out_aof.sync();
+    let _cl = out_aof.close();
+
+    // 3. Verification: reopen the written AOF, replay, compare digests.
+    let reopen = aof_mod.resp_aof_open_raw(out_path);
+    if reopen.is_err() { return reopen; }
+    let rinfo = reopen.unwrap();
+    let st2 = store.resp_store_new();
+    let payloads = rinfo["payloads"];
+    let replayed_cmds = 0;
+    let pi = 0;
+    while pi < len(payloads) {
+        let pl = aof_mod.resp_parse_multibulk_payload(payloads[pi]);
+        let pj = 0;
+        while pj < len(pl) {
+            let _ok = cmds.resp_apply_effect(st2, pl[pj]);
+            replayed_cmds = replayed_cmds + 1;
+            pj = pj + 1;
+        }
+        pi = pi + 1;
+    }
+    let _rcl = rinfo["aof"].close();
+    let digest_src = rdb_store_digest(st, now);
+    let digest_dst = rdb_store_digest(st2, now);
+    let keys_src = st.dbsize(now);
+    let keys_dst = st2.dbsize(now);
+    let verified = digest_src == digest_dst and keys_src == keys_dst;
+    if not verified {
+        let fd = rdb_first_diff(st, st2, now);
+        if fd != "" { reasons.push("verify: " + fd); }
+    }
+    let out_size = 0;
+    let szr = platform.file_size(out_path);
+    if szr.is_ok() { out_size = szr.unwrap(); }
+    let rep = map(
+        "keys", keys_src,
+        "keys_replayed", keys_dst,
+        "rdb_keys", rdb_keys,
+        "commands", commands_ok,
+        "replayed_commands", replayed_cmds,
+        "skipped", skipped,
+        "out_bytes", out_size,
+        "out_records", rinfo["records"],
+        "digest_source", digest_src,
+        "digest_replayed", digest_dst,
+        "verified", verified,
+        "reasons", reasons
+    );
+    if report_path != "" {
+        let reasons_json = [];
+        let rj = 0;
+        while rj < len(reasons) {
+            let rs = reasons[rj].replace("\\", "\\\\").replace("\"", "\\\"");
+            reasons_json.push("\"" + rs + "\"");
+            rj = rj + 1;
+        }
+        let js = "{\n"
+            + "  \"keys\": " + string(keys_src) + ",\n"
+            + "  \"keys_replayed\": " + string(keys_dst) + ",\n"
+            + "  \"rdb_keys\": " + string(rdb_keys) + ",\n"
+            + "  \"aof_commands_applied\": " + string(commands_ok) + ",\n"
+            + "  \"replayed_commands\": " + string(replayed_cmds) + ",\n"
+            + "  \"skipped\": " + string(skipped) + ",\n"
+            + "  \"out_bytes\": " + string(out_size) + ",\n"
+            + "  \"out_records\": " + string(rinfo["records"]) + ",\n"
+            + "  \"digest_source\": \"" + digest_src + "\",\n"
+            + "  \"digest_replayed\": \"" + digest_dst + "\",\n"
+            + "  \"verified\": " + string(verified) + ",\n"
+            + "  \"reasons\": [" + reasons_json.join(", ") + "]\n"
+            + "}\n";
+        let _w = platform.write_atomic(report_path, js);
+    }
+    if not verified {
+        return err("verification failed: digest mismatch between imported store and replayed AOF");
+    }
+    return ok(rep);
+}

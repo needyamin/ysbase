@@ -1,0 +1,100 @@
+{
+  "task": "m4-t6",
+  "kind": "orm_tool_matrix",
+  "server": "ysbased serve (TLS + loopback plaintext)",
+  "scenario": [
+    "schema creation (ORM DDL generation where the tool provides it; explicit DDL for micro-ORM Dapper)",
+    "INSERT 3 rows",
+    "SELECT WHERE active=true ORDER BY id",
+    "aggregate SUM(qty)",
+    "primary-key lookup",
+    "UPDATE row 1",
+    "transaction INSERT then ROLLBACK (row absent)",
+    "DELETE row 2"
+  ],
+  "total": 8,
+  "passed": 8,
+  "failed": 0,
+  "orms": [
+    {
+      "orm": "sqlalchemy",
+      "status": "PASS",
+      "version": "SQLAlchemy 2.1.10",
+      "stack": "Python / psycopg 3",
+      "transport": "loopback-plaintext",
+      "schema_creation": "create_all",
+      "duration_s": 0.9,
+      "detail": "ORM_SQLALCHEMY_OK steps=7 schema=create_all"
+    },
+    {
+      "orm": "django",
+      "status": "PASS",
+      "version": "Django 6.1.4",
+      "stack": "Python / psycopg 3",
+      "transport": "loopback-plaintext",
+      "schema_creation": "schema_editor",
+      "duration_s": 0.8,
+      "detail": "ORM_DJANGO_OK steps=7 schema=schema_editor"
+    },
+    {
+      "orm": "prisma",
+      "status": "PASS",
+      "version": "Prisma Client 6.19.0",
+      "stack": "Node.js",
+      "transport": "loopback-plaintext",
+      "schema_creation": "db push",
+      "duration_s": 2.2,
+      "detail": "ORM_PRISMA_OK steps=7 schema=db-push\n[schema=db-push]"
+    },
+    {
+      "orm": "typeorm",
+      "status": "PASS",
+      "version": "TypeORM 1.1.4",
+      "stack": "Node.js / pg",
+      "transport": "loopback-plaintext",
+      "schema_creation": "synchronize",
+      "duration_s": 0.3,
+      "detail": "ORM_TYPEORM_OK steps=7 schema=synchronize"
+    },
+    {
+      "orm": "sequelize",
+      "status": "PASS",
+      "version": "Sequelize 6.37.8",
+      "stack": "Node.js / pg",
+      "transport": "loopback-plaintext",
+      "schema_creation": "sync",
+      "duration_s": 0.4,
+      "detail": "ORM_SEQUELIZE_OK steps=7 schema=sync"
+    },
+    {
+      "orm": "gorm",
+      "status": "PASS",
+      "version": "GORM v1.25.12 / driver/postgres v1.5.11",
+      "stack": "Go / pgx",
+      "transport": "TLS",
+      "schema_creation": "AutoMigrate",
+      "duration_s": 10.0,
+      "detail": "ORM_GORM_OK steps=7 schema=AutoMigrate"
+    },
+    {
+      "orm": "hibernate",
+      "status": "PASS",
+      "version": "Hibernate ORM 6.6.4.Final / pgjdbc 42.7.5",
+      "stack": "Java 21 / pgjdbc",
+      "transport": "TLS",
+      "schema_creation": "hbm2ddl create",
+      "duration_s": 8.8,
+      "detail": "ORM_HIBERNATE_OK tInitiator$ConnectionProviderJdbcConnectionAccess@5635c5] for (non-JTA) DDL execution was not in auto-commit mode; the Connection 'local transaction' will be committed and the Connection will be set into auto-commit mode.\nDec 27, 2026 2:21:28 PM org.hibernate.resource.transaction.backend.jdbc.internal.DdlTransactionIsolatorNonJtaImpl getIsolatedConnection\nINFO: HHH10001501: Connection obtained from JdbcConnectionAccess [org.hibernate.engine.jdbc.env.internal.JdbcEnvironmentInitiator$ConnectionProviderJdbcConnectionAccess@10ed1b28] for (non-JTA) DDL execution was not in auto-commit mode; the Connection 'local transaction' will be committed and the Connection will be set into auto-commit mode."
+    },
+    {
+      "orm": "dapper",
+      "status": "PASS",
+      "version": "Dapper 2.1.35 / Npgsql 8.0.6",
+      "stack": ".NET 9 / Npgsql",
+      "transport": "TLS",
+      "schema_creation": "explicit DDL",
+      "duration_s": 2.4,
+      "detail": "ORM_DAPPER_OK steps=7 schema=explicit-ddl"
+    }
+  ]
+}

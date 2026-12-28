@@ -1,0 +1,531 @@
+// src/sql/ranges.matrix
+// Range types (int4range / int8range discrete, numrange continuous):
+// canonical text form, containment/overlap/position operators, union,
+// intersection, difference and range functions.
+
+import "sql/error" as sqlerr;
+
+fn rg_is_num(v) -> bool {
+    let t = type_of(v);
+    return t == "int" or t == "float";
+}
+
+fn rg_to_num(s: string) {
+    let t = s.trim();
+    if t == "" { return null; }
+    let start = 0;
+    if t.slice(0, 1) == "-" { start = 1; }
+    let b = bytes(t);
+    let k = start;
+    let all_digits = start < len(b);
+    let has_dot = false;
+    while k < len(b) {
+        let c = b[k];
+        if c == 46 { has_dot = true; }
+        else if c < 48 or c > 57 { all_digits = false; break; }
+        k = k + 1;
+    }
+    if all_digits and not has_dot {
+        try { return int(t); } catch (ex) { let _e = ex; return t; }
+    }
+    if all_digits and has_dot {
+        try { return float(t); } catch (ex2) { let _e2 = ex2; return t; }
+    }
+    return t;
+}
+
+fn rg_fmt(v) -> string {
+    if v == null { return ""; }
+    if type_of(v) == "int" { return string(v); }
+    if type_of(v) == "float" { return string(v); }
+    return string(v);
+}
+
+fn rg_cmp(a, b) -> int {
+    if rg_is_num(a) and rg_is_num(b) {
+        let fa = float(a);
+        let fb = float(b);
+        if fa < fb { return -1; }
+        if fa > fb { return 1; }
+        return 0;
+    }
+    let sa = string(a);
+    let sb = string(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+// Strict shape check: no whitespace, numeric bounds, exactly one comma.
+// Canonical JSON arrays always contain ", " so they never match here.
+public fn range_is_literal(v) -> bool {
+    if type_of(v) != "string" { return false; }
+    let s = string(v);
+    if s == "empty" { return true; }
+    if len(s) < 3 { return false; }
+    let first = s.slice(0, 1);
+    let last = s.slice(len(s) - 1, len(s));
+    let ok_first = (first == "[" or first == "(");
+    let ok_last = (last == "]" or last == ")");
+    if not (ok_first and ok_last) { return false; }
+    let inner = s.slice(1, len(s) - 1);
+    let parts = inner.split(",");
+    if len(parts) != 2 { return false; }
+    let i = 0;
+    while i < len(parts) {
+        let p = parts[i];
+        if p != "" {
+            if p != p.trim() { return false; }
+            let start = 0;
+            if p.slice(0, 1) == "-" { start = 1; }
+            if start >= len(p) { return false; }
+            let b = bytes(p);
+            let dots = 0;
+            let k = start;
+            while k < len(b) {
+                let c = b[k];
+                if c == 46 {
+                    dots = dots + 1;
+                    if dots > 1 { return false; }
+                } else if c < 48 or c > 57 {
+                    return false;
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+public fn range_parse(v) {
+    let s = string(v).trim();
+    if s.lower() == "empty" {
+        return ok(map("empty", true, "lo", null, "hi", null, "lo_inc", false, "hi_inc", false));
+    }
+    if len(s) < 3 {
+        return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + s + "\""));
+    }
+    let first = s.slice(0, 1);
+    let last = s.slice(len(s) - 1, len(s));
+    if (first != "[" and first != "(") or (last != "]" and last != ")") {
+        return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + s + "\""));
+    }
+    let inner = s.slice(1, len(s) - 1);
+    let parts = inner.split(",");
+    if len(parts) != 2 {
+        return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + s + "\""));
+    }
+    let lo = rg_to_num(parts[0]);
+    let hi = rg_to_num(parts[1]);
+    if lo != null and hi != null and rg_cmp(lo, hi) > 0 {
+        return err(sqlerr.sql_err("22000", "range lower bound must be less than or equal to range upper bound"));
+    }
+    return ok(map(
+        "empty", false, "lo", lo, "hi", hi,
+        "lo_inc", first == "[", "hi_inc", last == "]"
+    ));
+}
+
+fn rg_serialize(m) -> string {
+    if m["empty"] == true { return "empty"; }
+    let lo = m["lo"];
+    let hi = m["hi"];
+    let lb = "(";
+    if m["lo_inc"] == true { lb = "["; }
+    let rb = ")";
+    if m["hi_inc"] == true { rb = "]"; }
+    return lb + rg_fmt(lo) + "," + rg_fmt(hi) + rb;
+}
+
+public fn range_canon(v, discrete: bool) {
+    let pr = range_parse(v);
+    if pr.is_err() { return pr; }
+    let m = pr.unwrap();
+    if m["empty"] == true { return ok("empty"); }
+    let lo = m["lo"];
+    let hi = m["hi"];
+    let lo_inc = m["lo_inc"];
+    let hi_inc = m["hi_inc"];
+    if discrete {
+        if lo == null {
+            lo_inc = false;
+        } else {
+            if not lo_inc {
+                if type_of(lo) == "int" { lo = int(lo) + 1; }
+                else if type_of(lo) == "float" { lo = int(lo) + 1; }
+                else {
+                    return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + string(v) + "\""));
+                }
+            }
+            lo_inc = true;
+        }
+        if hi == null {
+            hi_inc = false;
+        } else {
+            if hi_inc {
+                let hn = null;
+                if type_of(hi) == "int" { hn = int(hi) + 1; }
+                else if type_of(hi) == "float" { hn = int(hi) + 1; }
+                else {
+                    return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + string(v) + "\""));
+                }
+                hi = hn;
+            }
+            hi_inc = false;
+        }
+    }
+    if lo != null and hi != null {
+        let c = rg_cmp(lo, hi);
+        if c > 0 {
+            return err(sqlerr.sql_err("22000", "range lower bound must be less than or equal to range upper bound"));
+        }
+        if c == 0 {
+            if not (lo_inc and hi_inc) { return ok("empty"); }
+        }
+    }
+    return ok(rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc)));
+}
+
+fn rg_contains_elem(m, elem) -> bool {
+    if m["empty"] == true { return false; }
+    let lo = m["lo"];
+    let hi = m["hi"];
+    if lo != null {
+        let c = rg_cmp(elem, lo);
+        if c < 0 { return false; }
+        if c == 0 and m["lo_inc"] != true { return false; }
+    }
+    if hi != null {
+        let c2 = rg_cmp(elem, hi);
+        if c2 > 0 { return false; }
+        if c2 == 0 and m["hi_inc"] != true { return false; }
+    }
+    return true;
+}
+
+fn rg_contains_range(a, b) -> bool {
+    if b["empty"] == true { return true; }
+    if a["empty"] == true { return false; }
+    // lower: a.lo <= b.lo (with inclusivity)
+    if a["lo"] != null {
+        if b["lo"] == null { return false; }
+        let c = rg_cmp(a["lo"], b["lo"]);
+        if c > 0 { return false; }
+        if c == 0 and a["lo_inc"] != true and b["lo_inc"] == true { return false; }
+    }
+    // upper: a.hi >= b.hi
+    if a["hi"] != null {
+        if b["hi"] == null { return false; }
+        let c2 = rg_cmp(a["hi"], b["hi"]);
+        if c2 < 0 { return false; }
+        if c2 == 0 and a["hi_inc"] != true and b["hi_inc"] == true { return false; }
+    }
+    return true;
+}
+
+fn rg_strictly_left(a, b) -> bool {
+    if a["empty"] == true or b["empty"] == true { return false; }
+    if a["hi"] == null or b["lo"] == null { return false; }
+    let c = rg_cmp(a["hi"], b["lo"]);
+    if c < 0 { return true; }
+    if c > 0 { return false; }
+    return not (a["hi_inc"] == true and b["lo_inc"] == true);
+}
+
+fn rg_adjacent(a, b) -> bool {
+    if a["empty"] == true or b["empty"] == true { return false; }
+    if a["hi"] == null or b["lo"] == null { return false; }
+    if rg_cmp(a["hi"], b["lo"]) != 0 { return false; }
+    return not (a["hi_inc"] == true and b["lo_inc"] == true);
+}
+
+fn rg_overlap(a, b) -> bool {
+    if a["empty"] == true or b["empty"] == true { return false; }
+    if rg_strictly_left(a, b) { return false; }
+    if rg_strictly_left(b, a) { return false; }
+    return true;
+}
+
+fn rg_lo_le(a, b) -> bool {
+    // a.lo <= b.lo with inclusivity nuance
+    if a["lo"] == null { return true; }
+    if b["lo"] == null { return false; }
+    let c = rg_cmp(a["lo"], b["lo"]);
+    if c < 0 { return true; }
+    if c > 0 { return false; }
+    if a["lo_inc"] == true and b["lo_inc"] != true { return true; }
+    return b["lo_inc"] == true;
+}
+
+fn rg_hi_le(a, b) -> bool {
+    if b["hi"] == null { return true; }
+    if a["hi"] == null { return false; }
+    let c = rg_cmp(a["hi"], b["hi"]);
+    if c < 0 { return true; }
+    if c > 0 { return false; }
+    if b["hi_inc"] == true and a["hi_inc"] != true { return true; }
+    return a["hi_inc"] == true;
+}
+
+fn rg_not_extend_right(a, b) -> bool {
+    // a &< b : a does not extend to the right of b
+    if a["empty"] == true or b["empty"] == true { return true; }
+    if b["hi"] == null { return true; }
+    if a["hi"] == null { return false; }
+    let c = rg_cmp(a["hi"], b["hi"]);
+    if c < 0 { return true; }
+    if c > 0 { return false; }
+    if a["hi_inc"] == true and b["hi_inc"] != true { return false; }
+    return true;
+}
+
+fn rg_not_extend_left(a, b) -> bool {
+    // a &> b : a does not extend to the left of b
+    if a["empty"] == true or b["empty"] == true { return true; }
+    if b["lo"] == null { return true; }
+    if a["lo"] == null { return false; }
+    let c = rg_cmp(a["lo"], b["lo"]);
+    if c > 0 { return true; }
+    if c < 0 { return false; }
+    if a["lo_inc"] == true and b["lo_inc"] != true { return false; }
+    return true;
+}
+
+fn rg_union(a, b) {
+    if a["empty"] == true { return ok(b); }
+    if b["empty"] == true { return ok(a); }
+    if not rg_overlap(a, b) and not rg_adjacent(a, b) {
+        return err(sqlerr.sql_err("22000", "result of range union would not be contiguous"));
+    }
+    let lo = a["lo"];
+    let lo_inc = a["lo_inc"];
+    if rg_lo_le(b, a) {
+        lo = b["lo"];
+        lo_inc = b["lo_inc"];
+        if a["lo"] != null and b["lo"] != null and rg_cmp(a["lo"], b["lo"]) == 0 {
+            if a["lo_inc"] == true or b["lo_inc"] == true { lo_inc = true; } else { lo_inc = false; }
+        }
+    }
+    let hi = a["hi"];
+    let hi_inc = a["hi_inc"];
+    if rg_hi_le(a, b) {
+        hi = b["hi"];
+        hi_inc = b["hi_inc"];
+        if a["hi"] != null and b["hi"] != null and rg_cmp(a["hi"], b["hi"]) == 0 {
+            if a["hi_inc"] == true or b["hi_inc"] == true { hi_inc = true; } else { hi_inc = false; }
+        }
+    }
+    return ok(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc));
+}
+
+fn rg_intersect(a, b) -> string {
+    if a["empty"] == true or b["empty"] == true { return "empty"; }
+    if not rg_overlap(a, b) { return "empty"; }
+    let lo = a["lo"];
+    let lo_inc = a["lo_inc"];
+    if rg_lo_le(a, b) {
+        lo = b["lo"];
+        lo_inc = b["lo_inc"];
+        if a["lo"] != null and b["lo"] != null and rg_cmp(a["lo"], b["lo"]) == 0 {
+            if a["lo_inc"] == true and b["lo_inc"] == true { lo_inc = true; } else { lo_inc = false; }
+        }
+    }
+    let hi = a["hi"];
+    let hi_inc = a["hi_inc"];
+    if rg_hi_le(b, a) {
+        hi = b["hi"];
+        hi_inc = b["hi_inc"];
+        if a["hi"] != null and b["hi"] != null and rg_cmp(a["hi"], b["hi"]) == 0 {
+            if a["hi_inc"] == true and b["hi_inc"] == true { hi_inc = true; } else { hi_inc = false; }
+        }
+    }
+    if lo != null and hi != null {
+        let c = rg_cmp(lo, hi);
+        if c > 0 { return "empty"; }
+        if c == 0 and not (lo_inc and hi_inc) { return "empty"; }
+    }
+    return rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc));
+}
+
+fn rg_difference(a, b) {
+    if a["empty"] == true { return ok("empty"); }
+    if b["empty"] == true { return ok(rg_serialize(a)); }
+    if not rg_overlap(a, b) { return ok(rg_serialize(a)); }
+    // b covers a?
+    if rg_contains_range(b, a) { return ok("empty"); }
+    // b covers left end?
+    let left_cover = false;
+    if b["lo"] == null { left_cover = true; }
+    else if a["lo"] == null { left_cover = false; }
+    else {
+        let c = rg_cmp(b["lo"], a["lo"]);
+        if c < 0 { left_cover = true; }
+        else if c == 0 and (b["lo_inc"] == true or a["lo_inc"] != true) { left_cover = true; }
+    }
+    let right_cover = false;
+    if b["hi"] == null { right_cover = true; }
+    else if a["hi"] == null { right_cover = false; }
+    else {
+        let c2 = rg_cmp(b["hi"], a["hi"]);
+        if c2 > 0 { right_cover = true; }
+        else if c2 == 0 and (b["hi_inc"] == true or a["hi_inc"] != true) { right_cover = true; }
+    }
+    if left_cover and right_cover { return ok("empty"); }
+    if left_cover {
+        return ok(rg_serialize(map("empty", false, "lo", b["hi"], "hi", a["hi"], "lo_inc", b["hi_inc"] != true, "hi_inc", a["hi_inc"])));
+    }
+    if right_cover {
+        return ok(rg_serialize(map("empty", false, "lo", a["lo"], "hi", b["lo"], "lo_inc", a["lo_inc"], "hi_inc", b["lo_inc"] != true)));
+    }
+    return err(sqlerr.sql_err("22000", "result of range difference would not be contiguous"));
+}
+
+// Dispatch a range operator. Returns map("handled", bool, "value", v) or err.
+public fn eval_binop(op: string, lv, rv) {
+    if not range_is_literal(lv) and not range_is_literal(rv) {
+        return ok(map("handled", false, "value", null));
+    }
+    if op == "@>" {
+        let pa = range_parse(lv);
+        if pa.is_err() { return pa; }
+        let a = pa.unwrap();
+        if range_is_literal(rv) {
+            let pb = range_parse(rv);
+            if pb.is_err() { return pb; }
+            return ok(map("handled", true, "value", rg_contains_range(a, pb.unwrap())));
+        }
+        let elem = rv;
+        if type_of(rv) == "string" { elem = rg_to_num(string(rv)); }
+        if elem == null { return ok(map("handled", true, "value", false)); }
+        return ok(map("handled", true, "value", rg_contains_elem(a, elem)));
+    }
+    if op == "<@" {
+        let pb2 = range_parse(rv);
+        if pb2.is_err() { return pb2; }
+        let b = pb2.unwrap();
+        if range_is_literal(lv) {
+            let pa2 = range_parse(lv);
+            if pa2.is_err() { return pa2; }
+            return ok(map("handled", true, "value", rg_contains_range(b, pa2.unwrap())));
+        }
+        let elem2 = lv;
+        if type_of(lv) == "string" { elem2 = rg_to_num(string(lv)); }
+        if elem2 == null { return ok(map("handled", true, "value", false)); }
+        return ok(map("handled", true, "value", rg_contains_elem(b, elem2)));
+    }
+    let pa3 = range_parse(lv);
+    if pa3.is_err() { return pa3; }
+    let pb3 = range_parse(rv);
+    if pb3.is_err() { return pb3; }
+    let a3 = pa3.unwrap();
+    let b3 = pb3.unwrap();
+    if op == "&&" { return ok(map("handled", true, "value", rg_overlap(a3, b3))); }
+    if op == "<<" { return ok(map("handled", true, "value", rg_strictly_left(a3, b3))); }
+    if op == ">>" { return ok(map("handled", true, "value", rg_strictly_left(b3, a3))); }
+    if op == "&<" { return ok(map("handled", true, "value", rg_not_extend_right(a3, b3))); }
+    if op == "&>" { return ok(map("handled", true, "value", rg_not_extend_left(a3, b3))); }
+    if op == "-|-" { return ok(map("handled", true, "value", rg_adjacent(a3, b3))); }
+    if op == "+" {
+        let ur = rg_union(a3, b3);
+        if ur.is_err() { return ur; }
+        return ok(map("handled", true, "value", rg_serialize(ur.unwrap())));
+    }
+    if op == "*" { return ok(map("handled", true, "value", rg_intersect(a3, b3))); }
+    if op == "-" {
+        let dr = rg_difference(a3, b3);
+        if dr.is_err() { return dr; }
+        return ok(map("handled", true, "value", dr.unwrap()));
+    }
+    return ok(map("handled", false, "value", null));
+}
+
+fn rg_build(lo, hi, bounds: string, discrete: bool) {
+    let b = bounds;
+    if len(b) != 2 {
+        return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "range bound flags \"" + bounds + "\" not recognized"));
+    }
+    let lo_inc = b.slice(0, 1) == "[";
+    let hi_inc = b.slice(1, 2) == "]";
+    let lo_v = lo;
+    let hi_v = hi;
+    if lo != null and type_of(lo) == "string" { lo_v = rg_to_num(string(lo)); }
+    if hi != null and type_of(hi) == "string" { hi_v = rg_to_num(string(hi)); }
+    if discrete {
+        if lo_v != null and type_of(lo_v) == "float" { lo_v = int(lo_v); }
+        if hi_v != null and type_of(hi_v) == "float" { hi_v = int(hi_v); }
+    }
+    let lb = "[";
+    if not lo_inc { lb = "("; }
+    let rb = "]";
+    if not hi_inc { rb = ")"; }
+    let raw = lb + rg_fmt(lo_v) + "," + rg_fmt(hi_v) + rb;
+    return range_canon(raw, discrete);
+}
+
+public fn eval_func(name: string, vals) {
+    if name == "int4range" or name == "int8range" or name == "numrange" {
+        if len(vals) < 2 {
+            return err(sqlerr.sql_err("42883", "function " + name + " requires at least 2 arguments"));
+        }
+        let bounds = "[)";
+        if len(vals) >= 3 and vals[2] != null { bounds = string(vals[2]); }
+        let discrete = (name != "numrange");
+        let br = rg_build(vals[0], vals[1], bounds, discrete);
+        if br.is_err() { return br; }
+        return ok(map("handled", true, "value", br.unwrap()));
+    }
+    if name == "lower" or name == "upper" or name == "isempty" or name == "lower_inc" or name == "upper_inc" or name == "lower_inf" or name == "upper_inf" or name == "range_merge" {
+        if len(vals) == 0 { return ok(map("handled", false, "value", null)); }
+        let all_range = true;
+        let i = 0;
+        while i < len(vals) {
+            if vals[i] == null or not range_is_literal(vals[i]) { all_range = false; }
+            i = i + 1;
+        }
+        if not all_range { return ok(map("handled", false, "value", null)); }
+        if name == "range_merge" and len(vals) == 2 {
+            let pa = range_parse(vals[0]);
+            let pb = range_parse(vals[1]);
+            if pa.is_err() { return pa; }
+            if pb.is_err() { return pb; }
+            let a = pa.unwrap();
+            let b = pb.unwrap();
+            if a["empty"] == true { return ok(map("handled", true, "value", rg_serialize(b))); }
+            if b["empty"] == true { return ok(map("handled", true, "value", rg_serialize(a))); }
+            let lo = a["lo"];
+            let lo_inc = a["lo_inc"];
+            if rg_lo_le(b, a) {
+                lo = b["lo"];
+                lo_inc = b["lo_inc"];
+                if a["lo"] != null and b["lo"] != null and rg_cmp(a["lo"], b["lo"]) == 0 {
+                    lo_inc = (a["lo_inc"] == true or b["lo_inc"] == true);
+                }
+            }
+            let hi = a["hi"];
+            let hi_inc = a["hi_inc"];
+            if rg_hi_le(a, b) {
+                hi = b["hi"];
+                hi_inc = b["hi_inc"];
+                if a["hi"] != null and b["hi"] != null and rg_cmp(a["hi"], b["hi"]) == 0 {
+                    hi_inc = (a["hi_inc"] == true or b["hi_inc"] == true);
+                }
+            }
+            return ok(map("handled", true, "value", rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc))));
+        }
+        let pr = range_parse(vals[0]);
+        if pr.is_err() { return pr; }
+        let m = pr.unwrap();
+        if name == "lower" { return ok(map("handled", true, "value", m["lo"])); }
+        if name == "upper" { return ok(map("handled", true, "value", m["hi"])); }
+        if name == "isempty" { return ok(map("handled", true, "value", m["empty"] == true)); }
+        if m["empty"] == true {
+            return ok(map("handled", true, "value", false));
+        }
+        if name == "lower_inc" { return ok(map("handled", true, "value", m["lo_inc"] == true)); }
+        if name == "upper_inc" { return ok(map("handled", true, "value", m["hi_inc"] == true)); }
+        if name == "lower_inf" { return ok(map("handled", true, "value", m["lo"] == null)); }
+        if name == "upper_inf" { return ok(map("handled", true, "value", m["hi"] == null)); }
+    }
+    return ok(map("handled", false, "value", null));
+}

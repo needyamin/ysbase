@@ -1,0 +1,1 @@
+EXPLAIN SELECT * FROM events WHERE ts >= 10 AND ts < 50;

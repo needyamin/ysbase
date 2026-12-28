@@ -2,19 +2,54 @@
 // Dual-slot CRC32C manifest (<data_dir>/MANIFEST, exact 8,192 bytes = 2 x 4,096 B).
 // Writes alternate between slot 0 (even generation) and slot 1 (odd generation)
 // so a crash or bit-flip in the newest slot always preserves the previous valid slot.
+//
+// On-disk format versions (M5-T6 upgrade contract, docs/operations/UPGRADE_CONTRACT.md):
+//   v1 (release v0.1.0 baseline): magic, version=1, state fields, active_seg_ids[<=500], CRC.
+//   v2 (data format 2): identical header/field offsets as v1, active_seg_ids[<=480],
+//       followed by a fixed 96-byte extension block at offset 3,896 ("YSFX"):
+//         +0  u32 ext_magic 0x58465359 ("YSFX")
+//         +4  u32 ext_version (1)
+//         +8  u32 data_format (2)
+//         +12 u32 min_reader_format
+//         +16 u64 required_features  (unknown required bit -> fail closed)
+//         +24 u64 optional_features  (unknown optional bit -> ignored)
+//         +32 u32 upgraded_from      (0 = fresh, 1 = upgraded from data format 1)
+//         +36 u32 flags (0)
+//         +40 i64 upgraded_at_ms
+//         +48 16 bytes upgrade_id (ASCII hex, NUL padded)
+//         +64 32 bytes created_by (ASCII release string, NUL padded)
+//       [3992..4092) reserved: zero on write, ignored on read (additive optional area).
+//       [4092..4096) CRC32C over [0..4092) — identical coverage to v1.
+// Readers accept manifest versions 1..2; versions > 2 and unknown required
+// feature bits fail closed with a format_* error.
 
 import "platform/mod" as platform;
 
 public let MANIFEST_MAGIC = 1498631494; // 0x59534D46 ("YSMF")
-public let MANIFEST_VERSION = 1;
+public let MANIFEST_VERSION = 2; // version written for new/current states
+public let MANIFEST_VERSION_V1 = 1;
+public let MANIFEST_VERSION_V2 = 2;
+public let MANIFEST_VERSION_MAX = 2; // highest version this reader understands
 public let MANIFEST_SLOT_SIZE = 4096;
 public let MANIFEST_FILE_SIZE = 8192;
-public let MANIFEST_MAX_SEGS = 500;
+public let MANIFEST_MAX_SEGS = 500; // v1 layout capacity
+public let MANIFEST_V2_MAX_SEGS = 480; // v2 layout capacity (leaves room for the extension)
+public let MANIFEST_EXT_OFF = 3896;
+public let MANIFEST_EXT_MAGIC = 1480946521; // 0x58465359 ("YSFX")
+public let MANIFEST_EXT_VERSION = 1;
+public let MANIFEST_EXT_VERSION_MAX = 1;
+public let MANIFEST_RESERVED_OFF = 3992;
+public let MANIFEST_DATA_FORMAT_V1 = 1;
+public let MANIFEST_DATA_FORMAT_V2 = 2;
+public let MANIFEST_DATA_FORMAT_MAX = 2;
+public let MANIFEST_KNOWN_REQUIRED_FEATURES = 0;
+public let MANIFEST_CREATED_BY = "0.1.0-phase8+fmt2";
 
 public fn manifest_path(data_dir: string) -> string {
     return data_dir + "/MANIFEST";
 }
 
+// Current (data format 2) state. Used by every writer for new generations.
 public fn manifest_make_state(generation: int, checkpoint_lsn: int, fencing_epoch: int, commit_seq: int, wal_seq: int, next_seg_id: int, active_segs) {
     return map(
         "generation", generation,
@@ -23,11 +58,102 @@ public fn manifest_make_state(generation: int, checkpoint_lsn: int, fencing_epoc
         "commit_seq", commit_seq,
         "wal_seq", wal_seq,
         "next_seg_id", next_seg_id,
-        "active_seg_ids", active_segs
+        "active_seg_ids", active_segs,
+        "manifest_version", MANIFEST_VERSION_V2,
+        "data_format", MANIFEST_DATA_FORMAT_V2,
+        "min_reader_format", MANIFEST_DATA_FORMAT_V2,
+        "required_features", 0,
+        "optional_features", 0,
+        "upgraded_from", 0,
+        "upgraded_at_ms", 0,
+        "upgrade_id", "",
+        "created_by", MANIFEST_CREATED_BY
     );
 }
 
-fn mf_encode_slot(buf, state) {
+// Legacy v1 state (prior release layout; used by upgrade sources, fixtures and tests).
+public fn manifest_make_state_v1(generation: int, checkpoint_lsn: int, fencing_epoch: int, commit_seq: int, wal_seq: int, next_seg_id: int, active_segs) {
+    return map(
+        "generation", generation,
+        "checkpoint_lsn", checkpoint_lsn,
+        "fencing_epoch", fencing_epoch,
+        "commit_seq", commit_seq,
+        "wal_seq", wal_seq,
+        "next_seg_id", next_seg_id,
+        "active_seg_ids", active_segs,
+        "manifest_version", MANIFEST_VERSION_V1,
+        "data_format", MANIFEST_DATA_FORMAT_V1,
+        "min_reader_format", MANIFEST_DATA_FORMAT_V1,
+        "required_features", 0,
+        "optional_features", 0,
+        "upgraded_from", 0,
+        "upgraded_at_ms", 0,
+        "upgrade_id", "",
+        "created_by", ""
+    );
+}
+
+// Next generation of an existing state: carries every format field forward
+// (manifest_version, data_format, features, upgrade provenance, created_by).
+public fn mf_next_state(prev, generation: int, checkpoint_lsn: int, fencing_epoch: int, commit_seq: int, wal_seq: int, next_seg_id: int, active_segs) {
+    let mv = MANIFEST_VERSION_V1;
+    if prev.has("manifest_version") { mv = int(prev["manifest_version"]); }
+    let df = MANIFEST_DATA_FORMAT_V1;
+    if prev.has("data_format") { df = int(prev["data_format"]); }
+    let mr = df;
+    if prev.has("min_reader_format") { mr = int(prev["min_reader_format"]); }
+    let rf = 0;
+    if prev.has("required_features") { rf = int(prev["required_features"]); }
+    let of = 0;
+    if prev.has("optional_features") { of = int(prev["optional_features"]); }
+    let uf = 0;
+    if prev.has("upgraded_from") { uf = int(prev["upgraded_from"]); }
+    let uat = 0;
+    if prev.has("upgraded_at_ms") { uat = int(prev["upgraded_at_ms"]); }
+    let uid = "";
+    if prev.has("upgrade_id") { uid = string(prev["upgrade_id"]); }
+    let cb = "";
+    if prev.has("created_by") { cb = string(prev["created_by"]); }
+    return map(
+        "generation", generation,
+        "checkpoint_lsn", checkpoint_lsn,
+        "fencing_epoch", fencing_epoch,
+        "commit_seq", commit_seq,
+        "wal_seq", wal_seq,
+        "next_seg_id", next_seg_id,
+        "active_seg_ids", active_segs,
+        "manifest_version", mv,
+        "data_format", df,
+        "min_reader_format", mr,
+        "required_features", rf,
+        "optional_features", of,
+        "upgraded_from", uf,
+        "upgraded_at_ms", uat,
+        "upgrade_id", uid,
+        "created_by", cb
+    );
+}
+
+fn mf_put_ascii(buf, off: int, maxlen: int, s: string) {
+    let b = bytes(s);
+    let n = len(b);
+    if n > maxlen { n = maxlen; }
+    if n > 0 { buf.copy_from(b, 0, off, n); }
+}
+
+fn mf_get_ascii(buf, off: int, maxlen: int) -> string {
+    let out = "";
+    let i = 0;
+    while i < maxlen {
+        let c = buf.get(off + i);
+        if c == 0 { break; }
+        out = out + chr(c);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn mf_encode_slot_v1(buf, state) {
     let segs = state["active_seg_ids"];
     let sc = len(segs);
     if sc > MANIFEST_MAX_SEGS {
@@ -35,7 +161,7 @@ fn mf_encode_slot(buf, state) {
     }
     buf.fill(0, 0, MANIFEST_SLOT_SIZE);
     buf.write_u32_le(0, MANIFEST_MAGIC);
-    buf.write_u32_le(4, MANIFEST_VERSION);
+    buf.write_u32_le(4, MANIFEST_VERSION_V1);
     buf.write_i64_le(8, state["generation"]);
     buf.write_i64_le(16, state["checkpoint_lsn"]);
     buf.write_i64_le(24, state["fencing_epoch"]);
@@ -53,20 +179,73 @@ fn mf_encode_slot(buf, state) {
     return ok(true);
 }
 
-fn mf_decode_slot(buf) {
-    let magic = buf.read_u32_le(0);
-    if magic != MANIFEST_MAGIC {
-        return err("manifest_bad_magic");
+fn mf_encode_slot_v2(buf, state) {
+    let segs = state["active_seg_ids"];
+    let sc = len(segs);
+    if sc > MANIFEST_V2_MAX_SEGS {
+        return err("manifest_too_many_segments");
     }
-    let ver = buf.read_u32_le(4);
-    if ver != MANIFEST_VERSION {
-        return err("manifest_bad_version");
+    let df = MANIFEST_DATA_FORMAT_V2;
+    if state.has("data_format") { df = int(state["data_format"]); }
+    let mr = MANIFEST_DATA_FORMAT_V2;
+    if state.has("min_reader_format") { mr = int(state["min_reader_format"]); }
+    let rf = 0;
+    if state.has("required_features") { rf = int(state["required_features"]); }
+    let of = 0;
+    if state.has("optional_features") { of = int(state["optional_features"]); }
+    let uf = 0;
+    if state.has("upgraded_from") { uf = int(state["upgraded_from"]); }
+    let uat = 0;
+    if state.has("upgraded_at_ms") { uat = int(state["upgraded_at_ms"]); }
+    let uid = "";
+    if state.has("upgrade_id") { uid = string(state["upgrade_id"]); }
+    let cb = MANIFEST_CREATED_BY;
+    if state.has("created_by") { cb = string(state["created_by"]); }
+    buf.fill(0, 0, MANIFEST_SLOT_SIZE);
+    buf.write_u32_le(0, MANIFEST_MAGIC);
+    buf.write_u32_le(4, MANIFEST_VERSION_V2);
+    buf.write_i64_le(8, state["generation"]);
+    buf.write_i64_le(16, state["checkpoint_lsn"]);
+    buf.write_i64_le(24, state["fencing_epoch"]);
+    buf.write_i64_le(32, state["commit_seq"]);
+    buf.write_i64_le(40, state["wal_seq"]);
+    buf.write_u32_le(48, sc);
+    buf.write_u32_le(52, state["next_seg_id"]);
+    let i = 0;
+    while i < sc {
+        buf.write_i64_le(56 + i * 8, segs[i]);
+        i = i + 1;
     }
-    let stored = buf.read_u32_le(MANIFEST_SLOT_SIZE - 4);
-    let calc = platform.crc32c(buf, 0, MANIFEST_SLOT_SIZE - 4);
-    if stored != calc {
-        return err("manifest_crc_mismatch");
+    let x = MANIFEST_EXT_OFF;
+    buf.write_u32_le(x, MANIFEST_EXT_MAGIC);
+    buf.write_u32_le(x + 4, MANIFEST_EXT_VERSION);
+    buf.write_u32_le(x + 8, df);
+    buf.write_u32_le(x + 12, mr);
+    buf.write_u64_le(x + 16, rf);
+    buf.write_u64_le(x + 24, of);
+    buf.write_u32_le(x + 32, uf);
+    buf.write_u32_le(x + 36, 0);
+    buf.write_i64_le(x + 40, uat);
+    mf_put_ascii(buf, x + 48, 16, uid);
+    mf_put_ascii(buf, x + 64, 32, cb);
+    let crc = platform.crc32c(buf, 0, MANIFEST_SLOT_SIZE - 4);
+    buf.write_u32_le(MANIFEST_SLOT_SIZE - 4, crc);
+    return ok(true);
+}
+
+fn mf_encode_slot(buf, state) {
+    let mv = MANIFEST_VERSION_V2;
+    if state.has("manifest_version") { mv = int(state["manifest_version"]); }
+    if mv == MANIFEST_VERSION_V1 {
+        return mf_encode_slot_v1(buf, state);
     }
+    if mv > MANIFEST_VERSION_MAX or mv < MANIFEST_VERSION_V1 {
+        return err("manifest_unsupported_version:" + string(mv));
+    }
+    return mf_encode_slot_v2(buf, state);
+}
+
+fn mf_decode_slot_v1(buf) {
     let sc = buf.read_u32_le(48);
     if sc < 0 or sc > MANIFEST_MAX_SEGS {
         return err("manifest_bad_seg_count");
@@ -84,8 +263,102 @@ fn mf_decode_slot(buf) {
         "commit_seq", buf.read_i64_le(32),
         "wal_seq", buf.read_i64_le(40),
         "next_seg_id", buf.read_u32_le(52),
-        "active_seg_ids", segs
+        "active_seg_ids", segs,
+        "manifest_version", MANIFEST_VERSION_V1,
+        "data_format", MANIFEST_DATA_FORMAT_V1,
+        "min_reader_format", MANIFEST_DATA_FORMAT_V1,
+        "required_features", 0,
+        "optional_features", 0,
+        "upgraded_from", 0,
+        "upgraded_at_ms", 0,
+        "upgrade_id", "",
+        "created_by", ""
     ));
+}
+
+fn mf_decode_slot_v2(buf) {
+    let sc = buf.read_u32_le(48);
+    if sc < 0 or sc > MANIFEST_V2_MAX_SEGS {
+        return err("manifest_bad_seg_count");
+    }
+    let x = MANIFEST_EXT_OFF;
+    if buf.read_u32_le(x) != MANIFEST_EXT_MAGIC {
+        return err("manifest_bad_ext_magic");
+    }
+    let xv = buf.read_u32_le(x + 4);
+    if xv > MANIFEST_EXT_VERSION_MAX {
+        return err("format_newer_than_supported:manifest_ext_version=" + string(xv));
+    }
+    if xv < 1 {
+        return err("format_too_old:manifest_ext_version=" + string(xv));
+    }
+    let df = buf.read_u32_le(x + 8);
+    if df > MANIFEST_DATA_FORMAT_MAX {
+        return err("format_newer_than_supported:data_format=" + string(df));
+    }
+    if df < MANIFEST_DATA_FORMAT_V1 {
+        return err("format_too_old:data_format=" + string(df));
+    }
+    let mr = buf.read_u32_le(x + 12);
+    if mr > MANIFEST_DATA_FORMAT_MAX {
+        return err("format_newer_than_supported:min_reader_format=" + string(mr));
+    }
+    let rf = buf.read_u64_le(x + 16);
+    let of = buf.read_u64_le(x + 24);
+    let known_req = rf & MANIFEST_KNOWN_REQUIRED_FEATURES;
+    if (rf - known_req) != 0 {
+        return err("format_unsupported_feature:required=" + string(rf));
+    }
+    let segs: list<int> = [];
+    let i = 0;
+    while i < sc {
+        segs.push(buf.read_i64_le(56 + i * 8));
+        i = i + 1;
+    }
+    return ok(map(
+        "generation", buf.read_i64_le(8),
+        "checkpoint_lsn", buf.read_i64_le(16),
+        "fencing_epoch", buf.read_i64_le(24),
+        "commit_seq", buf.read_i64_le(32),
+        "wal_seq", buf.read_i64_le(40),
+        "next_seg_id", buf.read_u32_le(52),
+        "active_seg_ids", segs,
+        "manifest_version", MANIFEST_VERSION_V2,
+        "data_format", df,
+        "min_reader_format", mr,
+        "required_features", rf,
+        "optional_features", of,
+        "upgraded_from", buf.read_u32_le(x + 32),
+        "upgraded_at_ms", buf.read_i64_le(x + 40),
+        "upgrade_id", mf_get_ascii(buf, x + 48, 16),
+        "created_by", mf_get_ascii(buf, x + 64, 32)
+    ));
+}
+
+// Decode one 4,096-byte slot. Order: magic -> CRC -> version -> layout, so random
+// corruption reports manifest_crc_mismatch while a well-formed slot from a newer
+// release reports format_newer_than_supported.
+public fn mf_decode_slot(buf) {
+    let magic = buf.read_u32_le(0);
+    if magic != MANIFEST_MAGIC {
+        return err("manifest_bad_magic");
+    }
+    let stored = buf.read_u32_le(MANIFEST_SLOT_SIZE - 4);
+    let calc = platform.crc32c(buf, 0, MANIFEST_SLOT_SIZE - 4);
+    if stored != calc {
+        return err("manifest_crc_mismatch");
+    }
+    let ver = buf.read_u32_le(4);
+    if ver > MANIFEST_VERSION_MAX {
+        return err("format_newer_than_supported:manifest_version=" + string(ver));
+    }
+    if ver < MANIFEST_VERSION_V1 {
+        return err("format_too_old:manifest_version=" + string(ver));
+    }
+    if ver == MANIFEST_VERSION_V1 {
+        return mf_decode_slot_v1(buf);
+    }
+    return mf_decode_slot_v2(buf);
 }
 
 public fn manifest_write(data_dir: string, state) {
@@ -95,21 +368,55 @@ public fn manifest_write(data_dir: string, state) {
     if enc.is_err() {
         return enc;
     }
-    let mode = "r+";
+    let slot_idx = state["generation"] & 1;
+    let off = slot_idx * MANIFEST_SLOT_SIZE;
     let is_new = not platform.file_exists(mpath);
     if is_new {
-        mode = "w+";
+        // First manifest creation is atomic (temp file + rename) so a crash
+        // mid-initialization never leaves a half-written MANIFEST that would
+        // make the data directory unopenable (found by M5-T1 deterministic sim).
+        let tmp = mpath + ".tmp";
+        let fr = platform.file_open(tmp, "w+");
+        if fr.is_err() {
+            return fr;
+        }
+        let fd = fr.unwrap();
+        let tr = platform.file_truncate(fd, MANIFEST_FILE_SIZE);
+        if tr.is_err() {
+            let _c = platform.file_close(fd);
+            return tr;
+        }
+        let wr = platform.file_pwrite(fd, off, slot_buf, 0, MANIFEST_SLOT_SIZE);
+        if wr.is_err() or wr.unwrap() != MANIFEST_SLOT_SIZE {
+            let _c = platform.file_close(fd);
+            return err("manifest_write_failed");
+        }
+        let fl = platform.file_flush(fd);
+        if fl.is_err() {
+            let _c = platform.file_close(fd);
+            return fl;
+        }
+        let fs = platform.file_fdatasync(fd);
+        if fs.is_err() {
+            let _c = platform.file_close(fd);
+            return fs;
+        }
+        let _c = platform.file_close(fd);
+        let rn = platform.rename(tmp, mpath);
+        if rn.is_err() {
+            return rn;
+        }
+        let df = platform.dir_fsync(data_dir);
+        if df.is_err() {
+            return df;
+        }
+        return ok(slot_idx);
     }
-    let fr = platform.file_open(mpath, mode);
+    let fr = platform.file_open(mpath, "r+");
     if fr.is_err() {
         return fr;
     }
     let fd = fr.unwrap();
-    if is_new {
-        let _tr = platform.file_truncate(fd, MANIFEST_FILE_SIZE);
-    }
-    let slot_idx = state["generation"] & 1;
-    let off = slot_idx * MANIFEST_SLOT_SIZE;
     let wr = platform.file_pwrite(fd, off, slot_buf, 0, MANIFEST_SLOT_SIZE);
     if wr.is_err() or wr.unwrap() != MANIFEST_SLOT_SIZE {
         let _c = platform.file_close(fd);
@@ -126,7 +433,10 @@ public fn manifest_write(data_dir: string, state) {
         return fs;
     }
     let _c = platform.file_close(fd);
-    let _df = platform.dir_fsync(data_dir);
+    let df = platform.dir_fsync(data_dir);
+    if df.is_err() {
+        return df;
+    }
     return ok(slot_idx);
 }
 
@@ -152,6 +462,10 @@ public fn manifest_load(data_dir: string) {
     let s1 = null;
     let s0_gen = -1;
     let s1_gen = -1;
+    let s0_ver = 0;
+    let s1_ver = 0;
+    let s0_err = "";
+    let s1_err = "";
 
     if r0.is_ok() and r0.unwrap() == MANIFEST_SLOT_SIZE {
         let d0 = mf_decode_slot(s0_buf);
@@ -159,7 +473,12 @@ public fn manifest_load(data_dir: string) {
             s0_ok = true;
             s0 = d0.unwrap();
             s0_gen = s0["generation"];
+            s0_ver = int(s0["manifest_version"]);
+        } else {
+            s0_err = string(d0.unwrap_err());
         }
+    } else {
+        s0_err = "manifest_slot_read_failed";
     }
     if r1.is_ok() and r1.unwrap() == MANIFEST_SLOT_SIZE {
         let d1 = mf_decode_slot(s1_buf);
@@ -167,10 +486,24 @@ public fn manifest_load(data_dir: string) {
             s1_ok = true;
             s1 = d1.unwrap();
             s1_gen = s1["generation"];
+            s1_ver = int(s1["manifest_version"]);
+        } else {
+            s1_err = string(d1.unwrap_err());
         }
+    } else {
+        s1_err = "manifest_slot_read_failed";
     }
 
     if (not s0_ok) and (not s1_ok) {
+        // A well-formed slot from a newer release (or with an unknown required
+        // feature) must surface its precise format_* error, not a generic
+        // manifest_corrupt: fail closed with the reason.
+        if s0_err.starts_with("format_") {
+            return err(s0_err);
+        }
+        if s1_err.starts_with("format_") {
+            return err(s1_err);
+        }
         return err("manifest_corrupt");
     }
     let active = s0;
@@ -185,6 +518,10 @@ public fn manifest_load(data_dir: string) {
         "slot1_ok", s1_ok,
         "slot0_gen", s0_gen,
         "slot1_gen", s1_gen,
+        "slot0_version", s0_ver,
+        "slot1_version", s1_ver,
+        "slot0_err", s0_err,
+        "slot1_err", s1_err,
         "active_slot", active_slot
     ));
 }

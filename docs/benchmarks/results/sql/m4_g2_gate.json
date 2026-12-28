@@ -1,0 +1,93 @@
+{
+  "schema": "ysbase.m4_g2_gate/1",
+  "gate": "M4-G2",
+  "generated_at_utc": "2026-12-28T08:55:01Z",
+  "criteria": [
+    "Window, recursive CTE, trigger and procedure workloads match PostgreSQL 16 results on the differential corpus",
+    "Every intentional divergence is documented"
+  ],
+  "overall": "PASS",
+  "checks": [
+    {
+      "name": "differential_corpus",
+      "pass": true,
+      "detail": "scenarios=4/4 missing=[] steps=198 matched=198 diverged=0 all_matched=True min_steps=150"
+    },
+    {
+      "name": "divergences_documented",
+      "pass": true,
+      "detail": "entries=6 areas=['error_reporting', 'function_overloading', 'procedural_dialect', 'recursive_type_checking', 'resource_budgets', 'unsupported_analytics'] missing_areas=[] problems=0"
+    }
+  ],
+  "details": {
+    "differential": {
+      "scenarios": {
+        "window_workloads": {
+          "steps": 29,
+          "matched": 29,
+          "diverged": 0,
+          "pass": true
+        },
+        "recursive_cte_workloads": {
+          "steps": 28,
+          "matched": 28,
+          "diverged": 0,
+          "pass": true
+        },
+        "trigger_workloads": {
+          "steps": 87,
+          "matched": 87,
+          "diverged": 0,
+          "pass": true
+        },
+        "procedure_workloads": {
+          "steps": 54,
+          "matched": 54,
+          "diverged": 0,
+          "pass": true
+        }
+      },
+      "totals": {
+        "steps": 198,
+        "matched": 198,
+        "diverged": 0
+      },
+      "all_matched": true,
+      "engines": {
+        "ysbase": "sql_batch_runner (src/exec/executor.matrix)",
+        "postgres": "postgres:16-alpine (PG 16.16)"
+      }
+    },
+    "divergences": {
+      "entries": 6,
+      "areas": [
+        "error_reporting",
+        "function_overloading",
+        "procedural_dialect",
+        "recursive_type_checking",
+        "resource_budgets",
+        "unsupported_analytics"
+      ],
+      "required_areas": [
+        "procedural_dialect",
+        "resource_budgets",
+        "unsupported_analytics",
+        "error_reporting"
+      ],
+      "missing_areas": [],
+      "problems": [],
+      "ids": [
+        "M4G2-DIV-01",
+        "M4G2-DIV-02",
+        "M4G2-DIV-03",
+        "M4G2-DIV-04",
+        "M4G2-DIV-05",
+        "M4G2-DIV-06"
+      ]
+    }
+  },
+  "artifacts": {
+    "diff_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m4/m4_g2_pg16_diff.json",
+    "divergences": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/tests/m4_g2_known_divergences.json"
+  }
+}

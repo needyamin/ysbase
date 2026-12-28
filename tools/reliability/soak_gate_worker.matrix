@@ -1,0 +1,43 @@
+// tools/reliability/soak_gate_worker.matrix
+// AOT gate evaluator for M5-T4 (single source of truth for the gate math in
+// src/ops/soak.matrix, exercised by tests/test_soak_stability.matrix).
+//
+//   soak_gate_worker rung <evidence.json>    prints the gate result JSON
+//   soak_gate_worker ladder <rungs.json>     prints the ladder status JSON
+//                                        (rungs: stage -> {duration_s,
+//                                         contiguous, rung_pass})
+
+import "platform/mod" as platform;
+import "ops/soak" as soak;
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 2 {
+        println("usage: soak_gate_worker rung|ladder <json_file>");
+        return 2;
+    }
+    let rr = platform.read_bytes(argv[1]);
+    if rr.is_err() {
+        println(json_stringify(map("ok", false, "error", "read_failed: " + string(rr.unwrap_err()))));
+        return 1;
+    }
+    let doc = null;
+    try {
+        doc = json_parse(rr.unwrap().utf8());
+    } catch (e) {
+        println(json_stringify(map("ok", false, "error", "bad_json: " + string(e))));
+        return 1;
+    }
+    if argv[0] == "rung" {
+        let res = soak.soak_eval_gates(doc);
+        println(json_stringify(res));
+        return 0;
+    }
+    if argv[0] == "ladder" {
+        let res = soak.soak_ladder_status(doc);
+        println(json_stringify(res));
+        return 0;
+    }
+    println("unknown mode " + string(argv[0]));
+    return 2;
+}

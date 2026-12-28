@@ -1,0 +1,150 @@
+# area: joins
+# baseline: pg16
+# description: INNER/LEFT/RIGHT/FULL/CROSS joins, USING, self/non-equi joins, NULL keys, LATERAL
+
+statement ok
+CREATE TABLE l (id INT, lv TEXT)
+
+statement ok
+INSERT INTO l VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)
+
+statement ok
+CREATE TABLE r (id INT, rv TEXT)
+
+statement ok
+INSERT INTO r VALUES (2, 'x'), (3, 'y'), (5, 'z')
+
+# case: join_inner
+query ITT
+SELECT l.id, l.lv, r.rv FROM l JOIN r ON l.id = r.id ORDER BY l.id
+----
+2	b	x
+3	c	y
+
+# case: join_using
+query ITT
+SELECT id, lv, rv FROM l JOIN r USING (id) ORDER BY id
+----
+2	b	x
+3	c	y
+
+# case: join_left
+query IT
+SELECT l.id, r.rv FROM l LEFT JOIN r ON l.id = r.id ORDER BY l.id
+----
+1	NULL
+2	x
+3	y
+4	NULL
+
+# case: join_right
+query IT
+SELECT r.id, l.lv FROM l RIGHT JOIN r ON l.id = r.id ORDER BY r.id
+----
+2	b
+3	c
+5	NULL
+
+# case: join_full_outer
+query II
+SELECT l.id, r.id FROM l FULL OUTER JOIN r ON l.id = r.id ORDER BY l.id NULLS LAST, r.id NULLS LAST
+----
+1	NULL
+2	2
+3	3
+4	NULL
+NULL	5
+
+# case: join_cross_count
+query I
+SELECT COUNT(*) FROM l CROSS JOIN r
+----
+12
+
+# case: join_comma
+query II
+SELECT l.id, r.id FROM l, r WHERE l.id = r.id ORDER BY l.id
+----
+2	2
+3	3
+
+# case: join_self
+query II
+SELECT a.id, b.id FROM l a JOIN l b ON a.id = b.id - 1 ORDER BY a.id
+----
+1	2
+2	3
+3	4
+
+# case: join_non_equi
+query II
+SELECT l.id, r.id FROM l JOIN r ON l.id < r.id ORDER BY l.id, r.id
+----
+1	2
+1	3
+1	5
+2	3
+2	5
+3	5
+4	5
+
+# case: join_null_keys
+statement ok
+CREATE TABLE nk (k INT)
+
+statement ok
+INSERT INTO nk VALUES (1), (NULL)
+
+# case: join_null_never_matches
+query I
+SELECT COUNT(*) FROM nk a JOIN nk b ON a.k = b.k
+----
+1
+
+# case: join_left_null_key
+query II
+SELECT a.k, b.k FROM nk a LEFT JOIN nk b ON a.k = b.k ORDER BY a.k NULLS LAST
+----
+1	1
+NULL	NULL
+
+# case: join_three_way
+statement ok
+CREATE TABLE s3 (id INT, sv TEXT)
+
+statement ok
+INSERT INTO s3 VALUES (2, 's2'), (3, 's3')
+
+# case: join_three_tables
+query ITT
+SELECT l.id, r.rv, s3.sv FROM l JOIN r ON l.id = r.id JOIN s3 ON l.id = s3.id ORDER BY l.id
+----
+2	x	s2
+3	y	s3
+
+# case: join_aggregate
+query TI
+SELECT r.rv, COUNT(*) FROM l JOIN r ON l.id = r.id GROUP BY r.rv ORDER BY r.rv
+----
+x	1
+y	1
+
+statement ok
+CREATE TABLE w (dept TEXT, emp TEXT)
+
+statement ok
+INSERT INTO w VALUES ('a', 'e1'), ('a', 'e2'), ('b', 'e3')
+
+# case: join_lateral_comma
+query TT
+SELECT d.dept, x.emp FROM (SELECT DISTINCT dept FROM w) d, LATERAL (SELECT emp FROM w w2 WHERE w2.dept = d.dept ORDER BY emp LIMIT 1) x ORDER BY d.dept
+----
+a	e1
+b	e3
+
+# case: join_lateral_join
+query TI
+SELECT d.dept, x.cnt FROM (SELECT DISTINCT dept FROM w) d JOIN LATERAL (SELECT COUNT(*) AS cnt FROM w w2 WHERE w2.dept = d.dept) x ON true ORDER BY d.dept
+----
+a	2
+b	1

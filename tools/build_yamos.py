@@ -66,14 +66,14 @@ TEST_TARGETS = [
     ("tests/test_storage_verify.matrix", "p1_ver.elf"),
     ("tests/test_sql_engine.matrix", "p2_sql.elf"),
     ("tests/test_pgwire_db_driver.matrix", "p3_wire.elf"),
-    ("tests/test_phase5_crypto_audit.matrix", "p5_crypt.elf"),
-    ("tests/test_phase5_security_rls.matrix", "p5_rls.elf"),
-    ("tests/test_phase6_backup_pitr.matrix", "p6_bak.elf"),
-    ("tests/test_phase6_ha_failover.matrix", "p6_ha.elf"),
-    ("tests/test_phase7_partition_ops.matrix", "p7_ops.elf"),
-    ("tests/test_phase7_fuzz.matrix", "p7_fuzz.elf"),
-    ("tests/test_phase8_yamos_contracts.matrix", "p8_yamos.elf"),
-    ("benchmarks/bench_phase3_fastpath.matrix", "bench_fp.elf"),
+    ("tests/test_crypto_audit.matrix", "p5_crypt.elf"),
+    ("tests/test_security_rls.matrix", "p5_rls.elf"),
+    ("tests/test_backup_pitr.matrix", "p6_bak.elf"),
+    ("tests/test_ha_failover.matrix", "p6_ha.elf"),
+    ("tests/test_partition_ops.matrix", "p7_ops.elf"),
+    ("tests/test_protocol_fuzz.matrix", "p7_fuzz.elf"),
+    ("tests/test_yamos_contracts.matrix", "p8_yamos.elf"),
+    ("benchmarks/fastpath.matrix", "bench_fp.elf"),
 ]
 
 
@@ -165,7 +165,7 @@ def run_sec_b_tamper_test(env: dict[str, str]) -> None:
             [
                 str(SPID3R_BIN),
                 "build",
-                str(YSBASE_ROOT / "tests" / "test_phase8_yamos_contracts.matrix"),
+                str(YSBASE_ROOT / "tests" / "test_yamos_contracts.matrix"),
                 "--target",
                 "x86_64-unknown-yamos",
                 "--sysroot",

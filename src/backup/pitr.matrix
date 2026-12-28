@@ -6,14 +6,12 @@
 // and returns exact restored row count & SHA-256 table checksum.
 
 import "platform/mod" as platform;
-import "storage/manifest" as mf;
-import "storage/segment" as seg;
-import "storage/wal" as wal;
 import "storage/verify" as verifier;
 import "storage/engine" as engine_mod;
 import "txn/shard" as shard;
 import "crypto/page_enc" as pe;
 import "backup/backup" as bk;
+import "storage/format" as fmt;
 
 fn pi_resolve_chain(backup_dir: string, backup_id: string) {
     let chain = [];
@@ -27,6 +25,10 @@ fn pi_resolve_chain(backup_dir: string, backup_id: string) {
         let mr = platform.read_bytes(mpath);
         if mr.is_err() { return mr; }
         let man = json_parse(mr.unwrap().utf8());
+        let bv = fmt.fmt_backup_manifest_version(man);
+        if bv.is_err() {
+            return err("backup " + cur + ": " + string(bv.unwrap_err()));
+        }
         chain.push(man);
         cur = string(man["base_id"]);
         guard = guard + 1;
@@ -104,6 +106,15 @@ public fn restore_pitr(backup_dir: string, backup_id: string, archive_dir: strin
     let vr = verifier.verify_data_dir(target_dir);
     if not vr["ok"] {
         return err("restored base failed CRC32C verification: " + vr["errors"].join("; "));
+    }
+
+    // 2b. M5-T6 upgrade contract: a backup taken from a prior-release (data
+    // format 1) data dir restores as format 1; upgrade it in place before the
+    // engine opens it read-write. The backup itself is the rollback source, so
+    // no extra snapshot is written (rollback_dir = "").
+    let up = fmt.fmt_upgrade_data_dir(target_dir, "", map("provenance", "restore:" + backup_id));
+    if up.is_err() {
+        return err("restored base dir upgrade failed: " + string(up.unwrap_err()));
     }
 
     // 3. Open restored engine and replay archived encrypted WAL batches up to target_lsn / target_ts_ms

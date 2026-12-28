@@ -89,7 +89,9 @@ public fn build_receiver_app(archive_dir: string, auth_token: string) {
             return web.json_response(409, map("error", "append-only receiver: overwrite forbidden for '" + name + "'"));
         }
         let payload = bytes("");
-        if req.has("body") and req["body"] != null {
+        if req.has("body_bytes") and req["body_bytes"] != null and type_of(req["body_bytes"]) == "bytes" {
+            payload = req["body_bytes"];
+        } else if req.has("body") and req["body"] != null {
             if type_of(req["body"]) == "bytes" {
                 payload = req["body"];
             } else {

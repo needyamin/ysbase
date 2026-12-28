@@ -1,0 +1,309 @@
+// benchmarks/pgwire_read_client.matrix
+// Native pgwire v3 benchmark client for M2 tier B1. The SAME client binary is
+// used against YSBASE and PostgreSQL 16 so the comparison is client-symmetric.
+//
+// Usage:
+//   pgwire_read_client.exe <host:port> <user> <database> <simple|prepared> <conns> <ops_per_conn>
+//
+// Workload: SELECT val FROM bench_kv WHERE id = <0..999> (row exists, 1-row result).
+//   simple   : one Query('Q') per op
+//   prepared : Parse+Describe once per connection, then Bind+Execute+Sync per op
+// Output: M2_RESULT conns=<C> mode=<mode> ops=<total> elapsed_ms=<ms> ops_per_s=<rate> errors=<n>
+
+import "platform/mod" as platform;
+
+fn pc_put_cstr(buf, off: int, s: string) -> int {
+    let b = bytes(s);
+    let n = len(b);
+    if n > 0 { buf.copy_from(b, 0, off, n); }
+    buf.set(off + n, 0);
+    return off + n + 1;
+}
+
+fn pc_write_all(conn: int, buf, n: int) -> bool {
+    let sent = 0;
+    while sent < n {
+        let r = platform.tcp_write_from(conn, buf, sent, n - sent);
+        if r.is_err() { return false; }
+        let c = r.unwrap();
+        if c <= 0 { return false; }
+        sent = sent + c;
+    }
+    return true;
+}
+
+public class PgBenchClient {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rcap: int;
+    private let _rpos: int;
+    private let _rlen: int;
+    private let _out;
+
+    fn new(addr: string) {
+        self._conn = platform.tcp_connect(addr).unwrap();
+        let _nd = platform.tcp_set_nodelay(self._conn, true);
+        self._rcap = 65536;
+        self._rbuf = platform.alloc_iobuf(self._rcap);
+        self._rpos = 0;
+        self._rlen = 0;
+        self._out = platform.alloc_iobuf(8192);
+    }
+
+    public fn close(self) {
+        let _c = platform.tcp_close(self._conn);
+        return ok(true);
+    }
+
+    fn read_until_z(self) -> bool {
+        while true {
+            if self._rlen - self._rpos < 5 {
+                let rem = self._rlen - self._rpos;
+                if rem > 0 and self._rpos > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+                self._rpos = 0;
+                self._rlen = rem;
+                while self._rlen < 5 {
+                    let r = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, self._rcap - self._rlen);
+                    if r.is_err() { return false; }
+                    let n = r.unwrap();
+                    if n <= 0 { return false; }
+                    self._rlen = self._rlen + n;
+                }
+            }
+            let tag = self._rbuf.get(self._rpos);
+            let mlen = self._rbuf.read_u32_be(self._rpos + 1);
+            let total = 1 + mlen;
+            if self._rpos + total > self._rlen {
+                let rem = self._rlen - self._rpos;
+                if self._rpos > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+                self._rpos = 0;
+                self._rlen = rem;
+                while self._rlen < total {
+                    let r = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, self._rcap - self._rlen);
+                    if r.is_err() { return false; }
+                    let n = r.unwrap();
+                    if n <= 0 { return false; }
+                    self._rlen = self._rlen + n;
+                }
+            }
+            let mstart = self._rpos;
+            self._rpos = self._rpos + total;
+            if tag == 69 {
+                // ErrorResponse: surface the 'M' message field for diagnostics
+                let poff = mstart + 5;
+                let pend = mstart + total;
+                let j = poff;
+                let msg = "";
+                while j < pend {
+                    let ft = self._rbuf.get(j);
+                    if ft == 77 {
+                        let s0 = j + 1;
+                        let e0 = s0;
+                        while e0 < pend and self._rbuf.get(e0) != 0 { e0 = e0 + 1; }
+                        if e0 > s0 {
+                            try { msg = self._rbuf.slice(s0, e0 - s0).to_bytes().utf8(); } catch _e { msg = "?"; }
+                        }
+                        j = pend;
+                    } else {
+                        j = j + 1;
+                    }
+                }
+                println("M2_ERR " + msg);
+                return false;
+            }
+            if tag == 90 { return true; }  // ReadyForQuery
+        }
+        return false;
+    }
+
+    public fn startup(self, user: string, dbname: string) -> bool {
+        let b = self._out;
+        let off = 8;
+        off = pc_put_cstr(b, off, "user");
+        off = pc_put_cstr(b, off, user);
+        off = pc_put_cstr(b, off, "database");
+        off = pc_put_cstr(b, off, dbname);
+        b.set(off, 0); off = off + 1;
+        b.write_u32_be(0, off);
+        b.write_u32_be(4, 196608);
+        if not pc_write_all(self._conn, b, off) { return false; }
+        return self.read_until_z();
+    }
+
+    public fn prepare(self, name: string, sql: string) -> bool {
+        let b = self._out;
+        let off = 0;
+        // Parse: 'P' [len] name\0 sql\0 n_oids=0 n_params=1 oid=0
+        let plen = len(bytes(name)) + 1 + len(bytes(sql)) + 1 + 2 + 4;
+        b.set(off, 80); b.write_u32_be(off + 1, 4 + plen); off = off + 5;
+        off = pc_put_cstr(b, off, name);
+        off = pc_put_cstr(b, off, sql);
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u32_be(off, 0); off = off + 4;
+        // Describe statement: 'D' [len] 'S' name\0
+        let dlen = 1 + len(bytes(name)) + 1;
+        b.set(off, 68); b.write_u32_be(off + 1, 4 + dlen); off = off + 5;
+        b.set(off, 83); off = off + 1;
+        off = pc_put_cstr(b, off, name);
+        // Sync
+        b.set(off, 83); b.write_u32_be(off + 1, 4); off = off + 5;
+        if not pc_write_all(self._conn, b, off) { return false; }
+        return self.read_until_z();
+    }
+
+    public fn exec_prepared(self, name: string, val: int) -> bool {
+        let b = self._out;
+        let off = 0;
+        let vb = bytes(string(val));
+        let nb = bytes(name);
+        // Bind: 'B' [len] portal\0 stmt\0 nfmt=0 nparams=1 [len][val] result_fmt=0
+        let blen = 1 + len(nb) + 1 + 2 + 2 + 4 + len(vb) + 2;
+        b.set(off, 66); b.write_u32_be(off + 1, 4 + blen); off = off + 5;
+        b.set(off, 0); off = off + 1;
+        b.copy_from(nb, 0, off, len(nb)); off = off + len(nb);
+        b.set(off, 0); off = off + 1;
+        b.write_u16_be(off, 0); off = off + 2;
+        b.write_u16_be(off, 1); off = off + 2;
+        b.write_u32_be(off, len(vb)); off = off + 4;
+        b.copy_from(vb, 0, off, len(vb)); off = off + len(vb);
+        b.write_u16_be(off, 0); off = off + 2;
+        // Execute: 'E' [len=9] portal\0 max_rows=0
+        b.set(off, 69); b.write_u32_be(off + 1, 9); off = off + 5;
+        b.set(off, 0); off = off + 1;
+        b.write_u32_be(off, 0); off = off + 4;
+        // Sync
+        b.set(off, 83); b.write_u32_be(off + 1, 4); off = off + 5;
+        if not pc_write_all(self._conn, b, off) { return false; }
+        return self.read_until_z();
+    }
+
+    public fn simple(self, sql: string) -> bool {
+        let b = self._out;
+        let sb = bytes(sql);
+        let plen = len(sb) + 1;
+        b.set(0, 81); b.write_u32_be(1, 4 + plen);
+        b.copy_from(sb, 0, 5, len(sb));
+        b.set(5 + len(sb), 0);
+        if not pc_write_all(self._conn, b, 5 + plen) { return false; }
+        return self.read_until_z();
+    }
+}
+
+fn pc_sort_ints(arr: list<int>) {
+    let n = len(arr);
+    let gap = n >> 1;
+    while gap > 0 {
+        let i = gap;
+        while i < n {
+            let cur = arr[i];
+            let j = i;
+            while j >= gap and arr[j - gap] > cur {
+                arr[j] = arr[j - gap];
+                j = j - gap;
+            }
+            arr[j] = cur;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+fn bench_worker(addr: string, user: string, dbname: string, mode: string, n_ops: int, idx: int, seed: int) -> float {
+    let c = PgBenchClient(addr);
+    if not c.startup(user, dbname) { return 0.0; }
+    if mode == "prepared" {
+        if not c.prepare("s", "SELECT val FROM bench_kv WHERE id = $1") { return 0.0; }
+    }
+    let errs = 0;
+    let lats: list<int> = [];
+    let t0 = platform.mono_ns();
+    let i = 0;
+    while i < n_ops {
+        let ok = false;
+        let a = platform.mono_ns();
+        if mode == "rw" {
+            // TPC-B-like transaction: 3 account/teller/branch updates + select + history insert
+            let aid = (idx * 7 + i) % 100 + 1;
+            let tid = (idx * 3 + i) % 10 + 1;
+            let bid = (idx * 5 + i) % 10 + 1;
+            let hid = seed + idx * 10000 + i;
+            let tx = "BEGIN; UPDATE accounts SET abalance = abalance + 1 WHERE aid = " + string(aid)
+                + "; SELECT abalance FROM accounts WHERE aid = " + string(aid)
+                + "; UPDATE tellers SET tbalance = tbalance + 1 WHERE tid = " + string(tid)
+                + "; UPDATE branches SET bbalance = bbalance + 1 WHERE bid = " + string(bid)
+                + "; INSERT INTO history (hid, aid, delta, ts) VALUES (" + string(hid) + ", " + string(aid)
+                + ", 1, '2026-12-26 00:00:00'); COMMIT;";
+            ok = c.simple(tx);
+        } else if mode == "prepared" {
+            ok = c.exec_prepared("s", (i + idx * 37) % 1000);
+        } else {
+            ok = c.simple("SELECT val FROM bench_kv WHERE id = " + string((i + idx * 37) % 1000) + ";");
+        }
+        let b = platform.mono_ns();
+        lats.push(b - a);
+        if not ok { errs = errs + 1; }
+        i = i + 1;
+    }
+    let t1 = platform.mono_ns();
+    let _cl = c.close();
+    if errs > 0 { return -1.0; }
+    pc_sort_ints(lats);
+    let n = len(lats);
+    let p50_us = 0.0;
+    let p99_us = 0.0;
+    if n > 0 {
+        let i50 = (n * 50) / 100;
+        let i99 = (n * 99) / 100;
+        if i50 >= n { i50 = n - 1; }
+        if i99 >= n { i99 = n - 1; }
+        p50_us = float(lats[i50]) / 1000.0;
+        p99_us = float(lats[i99]) / 1000.0;
+    }
+    println("M2_LAT conn=" + string(idx) + " n=" + string(n) + " p50_us=" + string(p50_us) + " p99_us=" + string(p99_us));
+    let dt = float(t1 - t0) / 1000000000.0;
+    if dt <= 0.0 { return 0.0; }
+    return float(n_ops) / dt;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 6 {
+        println("usage: <host:port> <user> <database> <simple|prepared> <conns> <ops_per_conn>");
+        return 2;
+    }
+    let addr = argv[0];
+    let user = argv[1];
+    let dbname = argv[2];
+    let mode = argv[3];
+    let conns = int(argv[4]);
+    let n_ops = int(argv[5]);
+    let seed = 0;
+    if len(argv) >= 7 { seed = int(argv[6]); }
+
+    let t0 = platform.mono_ns();
+    let tasks = [];
+    let i = 0;
+    while i < conns {
+        let idx = i;
+        let t = spawn fn() {
+            return bench_worker(addr, user, dbname, mode, n_ops, idx, seed);
+        };
+        tasks.push(t);
+        i = i + 1;
+    }
+    let total_rate = 0.0;
+    let errors = 0;
+    let ti = 0;
+    while ti < len(tasks) {
+        let r = float(tasks[ti].join());
+        if r < 0.0 { errors = errors + 1; } else { total_rate = total_rate + r; }
+        ti = ti + 1;
+    }
+    let t1 = platform.mono_ns();
+    let elapsed_ms = float(t1 - t0) / 1000000.0;
+    let total_ops = conns * n_ops;
+    println("M2_RESULT conns=" + string(conns) + " mode=" + mode + " ops=" + string(total_ops)
+        + " elapsed_ms=" + string(elapsed_ms) + " ops_per_s=" + string(total_rate)
+        + " errors=" + string(errors));
+    return 0;
+}

@@ -1,0 +1,12 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m8_platform.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.14
+
+--- stdout ---
+M8_GROUP_OK iouring_contract
+M8_GROUP_OK tpm2_and_confinement
+M8_GROUP_OK shm_ring_parity
+M8_PLATFORM_TESTS_OK
+
+--- stderr ---
+

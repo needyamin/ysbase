@@ -474,6 +474,10 @@ public fn host_tcp_set_timeout(conn: int, timeout_ms: int) {
     return tcp_set_timeout(conn, timeout_ms);
 }
 
+public fn host_tcp_poll(conns, timeout_ms: int) {
+    return tcp_poll(conns, timeout_ms);
+}
+
 public fn host_tcp_local_addr(handle: int) {
     return tcp_local_addr(handle);
 }

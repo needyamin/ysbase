@@ -1,0 +1,138 @@
+{
+  "schema": "ysbase.m5_t3_gate/1",
+  "gate": "M5-T3",
+  "generated_at_utc": "2026-12-28T16:22:53Z",
+  "criteria": [
+    "Chaos matrix with a declared expected outcome per fault, all rows passing",
+    "kill -9 at every commit/WAL/checkpoint/compact step boundary (real OS processes) with 0 lost acked rows",
+    "kill -9 mid-operation storm rounds across WAL/checkpoint/compact workloads with recovery verification",
+    "ENOSPC, EIO, short write, torn page, bit rot, read EIO, slow fsync, disk cap handled per expected outcome",
+    "Network partition: witness fencing (57P03), promotion epoch 2, RPO 0, zero split-brain writes, RTO <= 30 s",
+    "Asymmetric delay on data and ACK paths increases commit latency while preserving RPO 0",
+    "Clock skew: witness lease uses monotonic time; expiry and stale epoch refused",
+    "Memory pressure/OOM: memctrl policy, SQL work_mem 53200 with statement rollback and retry (in-process and pgwire)",
+    "AOT test suite tests/test_m5_t3.matrix passes"
+  ],
+  "overall": "PASS",
+  "checks": [
+    {
+      "name": "chaos_report",
+      "pass": true,
+      "detail": "overall=PASS groups=7/7 rows=66/66 disk=26/26 kill9_steps=14/14 kill9_storm=18/18 network=3/3 missing=0 failed_required=0 kill9_ok=True replay_ms_max=6 net_ok=True asym_ok=True oom_ok=True bitrot_ok=True manifest_ok=True failures=0"
+    },
+    {
+      "name": "aot_test_m5_t3",
+      "pass": true,
+      "detail": "rc=0 exe=test_m5_t3.exe output=M5_T3_TESTS_OK"
+    }
+  ],
+  "details": {
+    "chaos_report": {
+      "generated_at_utc": "2026-12-28T10:34:18Z",
+      "duration_s": 10.91,
+      "summary": {
+        "groups_ok": 7,
+        "groups_total": 7,
+        "rows_total": 66,
+        "rows_passed": 66,
+        "disk_fault_rows": 26,
+        "disk_fault_passed": 26,
+        "kill9_step_kills": 14,
+        "kill9_step_passed": 14,
+        "kill9_storm_kills": 18,
+        "kill9_storm_passed": 18,
+        "kill9_total_real_kills": 32,
+        "network_rows": 3,
+        "network_passed": 3,
+        "clock_skew_rows": 1,
+        "memory_rows": 3
+      },
+      "missing_rows": [],
+      "failed_required_rows": [],
+      "kill9_replay_ms_max": 6,
+      "network_partition": {
+        "connected": true,
+        "baseline_puts_ok": 5,
+        "baseline_equal": true,
+        "baseline_rows": 5,
+        "in_doubt_refused": true,
+        "in_doubt_wait_ms": 1503,
+        "in_doubt_wall_s": 1.51,
+        "fenced_refused": true,
+        "promo_ok": true,
+        "new_epoch": 2,
+        "rto_ms": 4,
+        "new_primary_ok": true,
+        "new_writes_ok": 2,
+        "new_rows_readable": 2,
+        "rpo_lost": 0,
+        "stale_refused": true,
+        "split_brain_writes": 0,
+        "verify_pri_ok": true,
+        "verify_syn_ok": true,
+        "verify_ok": true
+      },
+      "asymmetric_delay": [
+        {
+          "connected": true,
+          "baseline_ok": 3,
+          "delayed_ok": 3,
+          "baseline_max_ms": 24,
+          "delayed_min_ms": 143,
+          "delayed_max_ms": 147,
+          "added_min_ms": 119,
+          "rows": 6,
+          "checksum_equal": true
+        },
+        {
+          "connected": true,
+          "baseline_ok": 3,
+          "delayed_ok": 3,
+          "baseline_max_ms": 24,
+          "delayed_min_ms": 146,
+          "delayed_max_ms": 146,
+          "added_min_ms": 122,
+          "rows": 6,
+          "checksum_equal": true
+        }
+      ],
+      "memory_pressure": [
+        {
+          "scenario": "sql_mem",
+          "work_mem": 1024,
+          "ok": true,
+          "ddl_ok": true,
+          "insert_errs": 0,
+          "oom_code": "53200",
+          "oom_err": "SQLSTATE:53200:query exceeded work_mem limit (1024 bytes) at row 63",
+          "sum_before": 1000,
+          "sum_after_oom": 1000,
+          "rolled_back": true,
+          "retry_ok": true,
+          "sum_after_retry": 1100
+        },
+        {
+          "ddl_ok": true,
+          "insert_errs": 0,
+          "oom_code": "53200",
+          "sum_before": 1000,
+          "sum_after_oom": 1000,
+          "rolled_back": true,
+          "retry_ok": true,
+          "sum_after_retry": 1100,
+          "server_alive": true
+        }
+      ],
+      "failures": []
+    },
+    "aot_test_m5_t3": {
+      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_m5_t3.exe",
+      "rc": 0,
+      "output_tail": "M5_T3_TESTS_OK"
+    }
+  },
+  "artifacts": {
+    "chaos_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m5/m5_t3_chaos.json",
+    "aot_test": "tests/test_m5_t3.matrix"
+  }
+}

@@ -1,0 +1,18 @@
+$ C:\Users\needyamin\AppData\Local\Python\pythoncore-3.15-64\python.exe tools/run_m5_fuzz.py run --stage smoke --duration-s 2 --max-iters 60 --seed 1 --max-new 8 --evolved-dir C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\fuzz_m5\corpus --work-root C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\fuzz_m5\work --out C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\fuzz_m5\smoke.json
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=4.28
+
+--- stdout ---
+[fuzz smoke] started 6 workers duration_s=2 max_iters=60 seed=1
+[fuzz smoke] sql    ok=True iters=60 ops/s=769.23 faults=0 replay=40 diff=0 sigs=26 added=8 rss=17.6->17.6MiB (+0.00%)
+[fuzz smoke] wal    ok=True iters=60 ops/s=431.65 faults=0 replay=3 diff=0 sigs=11 added=8 rss=8.2->8.2MiB (+0.00%)
+[fuzz smoke] page   ok=True iters=60 ops/s=229.01 faults=0 replay=3 diff=0 sigs=7 added=5 rss=9.9->9.9MiB (+0.00%)
+[fuzz smoke] bloom  ok=True iters=60 ops/s=4285.71 faults=0 replay=3 diff=0 sigs=8 added=5 rss=0.0->0.0MiB (+0.00%)
+[fuzz smoke] pgwire ok=True iters=60 ops/s=1250.0 faults=0 replay=10 diff=0 sigs=8 added=6 rss=0.0->0.0MiB (+0.00%)
+[fuzz smoke] resp   ok=True iters=60 ops/s=1052.63 faults=0 replay=12 diff=0 sigs=16 added=8 rss=0.0->0.0MiB (+0.00%)
+[fuzz smoke] totals: iterations=360 faults=0 crashes=0 hangs=0 replay_diff=0 corpus_added=40 wall_s=0.5
+[fuzz smoke] evidence: C:\Users\needyamin\OneDrive\Desktop\YSBASE\docs\benchmarks\ci\2026-12-28-m8-final\fuzz_m5\smoke.json
+M5_T5_SMOKE_PASS
+
+--- stderr ---
+

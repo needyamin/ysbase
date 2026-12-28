@@ -1,0 +1,171 @@
+# area: subqueries
+# baseline: pg16
+# description: scalar/IN/EXISTS subqueries, derived tables, CTEs, WITH RECURSIVE, ANY/ALL
+
+statement ok
+CREATE TABLE t (id INT, v INT)
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE tn (x INT)
+
+statement ok
+INSERT INTO tn VALUES (NULL)
+
+# case: subq_scalar_max
+query I
+SELECT (SELECT MAX(v) FROM t)
+----
+30
+
+# case: subq_scalar_empty
+query I
+SELECT (SELECT v FROM t WHERE id = 99)
+----
+NULL
+
+# case: subq_in
+query I
+SELECT id FROM t WHERE id IN (SELECT id FROM t WHERE v >= 20) ORDER BY id
+----
+2
+3
+
+# case: subq_not_in
+query I
+SELECT id FROM t WHERE id NOT IN (SELECT id FROM t WHERE v >= 20) ORDER BY id
+----
+1
+
+# case: subq_not_in_null_blocks
+query I
+SELECT id FROM t WHERE id NOT IN (SELECT x FROM tn) ORDER BY id
+----
+
+# case: subq_in_null_no_match
+query I
+SELECT id FROM t WHERE id IN (SELECT x FROM tn) ORDER BY id
+----
+
+# case: subq_exists
+query I
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.v >= 20) ORDER BY id
+----
+1
+2
+3
+
+# case: subq_not_exists
+query I
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM t t2 WHERE t2.v > 100) ORDER BY id
+----
+1
+2
+3
+
+# case: subq_exists_false
+query I
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.v > 100) ORDER BY id
+----
+
+# case: subq_scalar_per_row
+query II
+SELECT id, (SELECT MAX(v) FROM t) FROM t ORDER BY id
+----
+1	30
+2	30
+3	30
+
+# case: subq_correlated_exists
+query I
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id + 1) ORDER BY id
+----
+1
+2
+
+# case: subq_derived
+query I
+SELECT s.id FROM (SELECT id FROM t WHERE v > 10) s ORDER BY s.id
+----
+2
+3
+
+# case: subq_derived_alias
+query I
+SELECT x FROM (SELECT v AS x FROM t) s ORDER BY x
+----
+10
+20
+30
+
+# case: subq_threshold_aggregate
+query I
+SELECT id FROM t WHERE v > (SELECT AVG(v) FROM t) ORDER BY id
+----
+3
+
+# case: subq_exists_always_true
+query BB
+SELECT EXISTS(SELECT 1), EXISTS(SELECT 1 WHERE false)
+----
+true	false
+
+# case: subq_any_all
+query BBB
+SELECT 2 = ANY(ARRAY[1, 2]), 4 = ANY(ARRAY[1, 2]), 5 > ALL(ARRAY[1, 2])
+----
+true	false	true
+
+# case: subq_cte_simple
+query II
+WITH a AS (SELECT id, v FROM t WHERE v >= 20) SELECT id, v FROM a ORDER BY id
+----
+2	20
+3	30
+
+# case: subq_cte_multi
+query II
+WITH a AS (SELECT id FROM t WHERE v < 30), b AS (SELECT id FROM t WHERE v > 10) SELECT a.id, b.id FROM a JOIN b ON a.id = b.id
+----
+2	2
+
+# case: subq_recursive_numbers
+query I
+WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 5) SELECT n FROM nums ORDER BY n
+----
+1
+2
+3
+4
+5
+
+# case: subq_recursive_factorial
+query I
+WITH RECURSIVE f(n, v) AS (SELECT 1, 1 UNION ALL SELECT n + 1, v * (n + 1) FROM f WHERE n < 5) SELECT v FROM f WHERE n = 5
+----
+120
+
+statement ok
+CREATE TABLE graph (src INT, dst INT)
+
+statement ok
+INSERT INTO graph VALUES (1, 2), (2, 3), (3, 1), (3, 4)
+
+# case: subq_recursive_reach_union_dedup
+query I
+WITH RECURSIVE reach(node) AS (SELECT 1 UNION SELECT g.dst FROM graph g JOIN reach r ON g.src = r.node) SELECT node FROM reach ORDER BY node
+----
+1
+2
+3
+4
+
+# case: subq_recursive_path_length
+query II
+WITH RECURSIVE walk(node, hops) AS (SELECT 1, 0 UNION ALL SELECT g.dst, w.hops + 1 FROM graph g JOIN walk w ON g.src = w.node WHERE w.hops < 2) SELECT node, hops FROM walk ORDER BY hops, node
+----
+1	0
+2	1
+3	2

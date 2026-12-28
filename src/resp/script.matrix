@@ -1,0 +1,217 @@
+// src/resp/script.matrix
+// Sandboxed deterministic scripting hooks for the RESP3 service (M3-T4).
+//   EVAL "<script>" numkeys key... arg...
+// A script is a bounded pipeline of declared deterministic commands separated by
+// ';' or newlines. There is no loop/branch construct, no arbitrary native code,
+// no time/random/blocking/pubsub/admin command: every script is a straight-line
+// sequence of at most 256 allowlisted commands over KEYS[n] / ARGV[n] tokens.
+// The last command's reply is returned (Redis EVAL convention for single-reply
+// scripts); every write's canonical effect is propagated to the AOF.
+
+public let SCRIPT_MAX_LEN = 65536;
+public let SCRIPT_MAX_STMTS = 256;
+
+public fn resp_script_allowed_set() {
+    let s = set();
+    let names = [
+        "GET", "MGET", "EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "STRLEN",
+        "SET", "SETNX", "SETEX", "PSETEX", "GETSET", "GETDEL", "APPEND",
+        "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT",
+        "DEL", "UNLINK", "PERSIST", "EXPIREAT", "PEXPIREAT",
+        "HSET", "HMSET", "HGET", "HDEL", "HGETALL", "HLEN", "HEXISTS", "HMGET", "HINCRBY", "HINCRBYFLOAT",
+        "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE", "LLEN", "LINDEX",
+        "SADD", "SREM", "SMEMBERS", "SISMEMBER", "SCARD",
+        "ZADD", "ZREM", "ZRANGE", "ZRANGEBYSCORE", "ZREVRANGE", "ZSCORE", "ZCARD", "ZINCRBY", "ZCOUNT", "ZRANK", "ZREVRANK",
+        "XADD", "XLEN", "XRANGE",
+        "PFADD", "PFCOUNT", "PFMERGE",
+        "SETBIT", "GETBIT", "BITCOUNT", "BITOP",
+        "GEOADD", "GEOSEARCH", "GEOPOS", "GEODIST"
+    ];
+    let i = 0;
+    while i < len(names) {
+        s.add(names[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+// Tokenises one script statement into raw string tokens (quote-aware).
+fn script_tokenize(stmt: string) {
+    let toks = [];
+    let n = len(stmt);
+    let i = 0;
+    while i < n {
+        while i < n and (stmt.slice(i, i + 1) == " " or stmt.slice(i, i + 1) == "\t" or stmt.slice(i, i + 1) == "\r") {
+            i = i + 1;
+        }
+        if i >= n { break; }
+        let out = [];
+        if stmt.slice(i, i + 1) == "\"" {
+            i = i + 1;
+            let closed = false;
+            while i < n {
+                let ch = stmt.slice(i, i + 1);
+                if ch == "\\" and i + 1 < n {
+                    let nx = stmt.slice(i + 1, i + 2);
+                    if nx == "n" { out.push(10); i = i + 2; }
+                    else if nx == "r" { out.push(13); i = i + 2; }
+                    else if nx == "t" { out.push(9); i = i + 2; }
+                    else if nx == "\"" { out.push(34); i = i + 2; }
+                    else if nx == "\\" { out.push(92); i = i + 2; }
+                    else { out.push(stmt.slice(i + 1, i + 2).to_bytes().get(0)); i = i + 2; }
+                } else if ch == "\"" {
+                    closed = true;
+                    i = i + 1;
+                    break;
+                } else {
+                    out.push(stmt.slice(i, i + 1).to_bytes().get(0));
+                    i = i + 1;
+                }
+            }
+            if not closed { return map("ok", false, "err", "unbalanced quotes in script", "toks", []); }
+            toks.push(bytes(out));
+        } else {
+            while i < n {
+                let ch = stmt.slice(i, i + 1);
+                if ch == " " or ch == "\t" or ch == "\r" { break; }
+                out.push(stmt.slice(i, i + 1).to_bytes().get(0));
+                i = i + 1;
+            }
+            toks.push(bytes(out));
+        }
+    }
+    return map("ok", true, "err", "", "toks", toks);
+}
+
+// Splits script text into statements on newline / ';' outside double quotes.
+fn script_split(stmt_text: string) {
+    let out = [];
+    let cur = [];
+    let in_q = false;
+    let i = 0;
+    let n = len(stmt_text);
+    while i < n {
+        let ch = stmt_text.slice(i, i + 1);
+        if in_q {
+            cur.push(ch);
+            if ch == "\\" and i + 1 < n {
+                cur.push(stmt_text.slice(i + 1, i + 2));
+                i = i + 2;
+                continue;
+            }
+            if ch == "\"" { in_q = false; }
+            i = i + 1;
+            continue;
+        }
+        if ch == "\"" {
+            in_q = true;
+            cur.push(ch);
+            i = i + 1;
+            continue;
+        }
+        if ch == ";" or ch == "\n" {
+            let piece = cur.join("").trim();
+            if piece != "" { out.push(piece); }
+            cur = [];
+            i = i + 1;
+            continue;
+        }
+        cur.push(ch);
+        i = i + 1;
+    }
+    let tail = cur.join("").trim();
+    if tail != "" { out.push(tail); }
+    return out;
+}
+
+// Parses a KEYS[n] / ARGV[n] token (1-based). Returns map("hit", bool, "idx", int).
+fn script_placeholder(tok: string, pfx: string) {
+    if not tok.starts_with(pfx + "[") or not tok.ends_with("]") { return map("hit", false, "idx", 0); }
+    let inner = tok.slice(len(pfx) + 1, len(tok) - 1);
+    let n = len(inner);
+    if n == 0 or n > 9 { return map("hit", false, "idx", 0); }
+    let b = bytes(inner);
+    let v = 0;
+    let bi = 0;
+    while bi < len(b) {
+        let ch = b.get(bi);
+        if ch < 48 or ch > 57 { return map("hit", false, "idx", 0); }
+        v = v * 10 + (ch - 48);
+        bi = bi + 1;
+    }
+    return map("hit", true, "idx", v);
+}
+
+// Returns map("ok": bool, "err": string, "stmts": list of map("name", "args"))
+public fn resp_script_parse(script_text: string, keys, argv) {
+    if len(script_text) > SCRIPT_MAX_LEN {
+        return map("ok", false, "err", "ERR Script exceeds maximum allowed size (" + string(SCRIPT_MAX_LEN) + " bytes)", "stmts", []);
+    }
+    let allowed = resp_script_allowed_set();
+    let raw_stmts = script_split(script_text);
+    if len(raw_stmts) > SCRIPT_MAX_STMTS {
+        return map("ok", false, "err", "ERR Script exceeds statement budget (" + string(SCRIPT_MAX_STMTS) + ")", "stmts", []);
+    }
+    let stmts = [];
+    let si = 0;
+    while si < len(raw_stmts) {
+        let tk = script_tokenize(raw_stmts[si]);
+        if not tk["ok"] {
+            return map("ok", false, "err", "ERR " + tk["err"], "stmts", []);
+        }
+        let toks = tk["toks"];
+        if len(toks) == 0 {
+            si = si + 1;
+            continue;
+        }
+        let args = [];
+        let ti = 0;
+        while ti < len(toks) {
+            let t = toks[ti];
+            let ts = "";
+            let is_str = true;
+            try {
+                ts = t.utf8();
+            } catch _e {
+                is_str = false;
+            }
+            if is_str and ti > 0 {
+                let kp = script_placeholder(ts, "KEYS");
+                if kp["hit"] {
+                    let ki = kp["idx"] - 1;
+                    if ki < 0 or ki >= len(keys) {
+                        return map("ok", false, "err", "ERR Script KEYS index out of range: " + ts, "stmts", []);
+                    }
+                    args.push(keys[ki]);
+                    ti = ti + 1;
+                    continue;
+                }
+                let ap = script_placeholder(ts, "ARGV");
+                if ap["hit"] {
+                    let ai = ap["idx"] - 1;
+                    if ai < 0 or ai >= len(argv) {
+                        return map("ok", false, "err", "ERR Script ARGV index out of range: " + ts, "stmts", []);
+                    }
+                    args.push(argv[ai]);
+                    ti = ti + 1;
+                    continue;
+                }
+            }
+            args.push(t);
+            ti = ti + 1;
+        }
+        let name = "";
+        try {
+            name = args[0].utf8().upper();
+        } catch _e {
+            return map("ok", false, "err", "ERR invalid command name in script", "stmts", []);
+        }
+        if not allowed.contains(name) {
+            return map("ok", false, "err", "ERR This Redis command is not allowed from script: " + name, "stmts", []);
+        }
+        args.set(0, bytes(name));
+        stmts.push(map("name", name, "args", args));
+        si = si + 1;
+    }
+    return map("ok", true, "err", "", "stmts", stmts);
+}

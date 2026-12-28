@@ -35,14 +35,21 @@ fn lx_is_keyword(up: string) -> bool {
         "REFERENCES", "CHECK", "DEFAULT", "MODE", "STRICT", "TURBO", "CACHE", "TTL",
         "JOIN", "INNER", "LEFT", "OUTER", "RIGHT", "CROSS", "GROUP", "BY", "HAVING",
         "ORDER", "ASC", "DESC", "LIMIT", "OFFSET", "DISTINCT", "UNION", "ALL", "WITH",
-        "RECURSIVE", "OVER", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "TRANSACTION",
+        "RECURSIVE", "OVER", "EXPLAIN", "BEGIN", "START", "TRUNCATE", "COMMIT", "ROLLBACK", "TRANSACTION",
         "ISOLATION", "LEVEL", "READ", "COMMITTED", "REPEATABLE", "LOCAL", "SHOW",
         "COPY", "STDIN", "STDOUT", "EXTENSION", "FUNCTION", "PROCEDURE", "TRIGGER",
         "CAST", "WITHOUT", "TIME", "ZONE", "PRECISION", "VARYING", "CHARACTER", "DOUBLE", "CURRENT_TIMESTAMP",
         "ROLE", "LOGIN", "NOLOGIN", "PASSWORD", "CONNECTION", "GRANT", "REVOKE", "SCHEMA",
         "USAGE", "PUBLIC", "ENABLE", "DISABLE", "FORCE", "NO", "ROW", "LEVEL", "SECURITY",
         "POLICY", "FOR", "USING", "PRIVILEGES", "FROM",
-        "PARTITION", "RANGE", "HASH", "OF", "MODULUS", "REMAINDER", "DETACH", "ATTACH"
+        "PARTITION", "RANGE", "HASH", "OF", "MODULUS", "REMAINDER", "DETACH", "ATTACH",
+        "FULL", "LATERAL", "ROLLUP", "CUBE", "GROUPING", "SETS", "MERGE", "MATCHED",
+        "GENERATED", "ALWAYS", "STORED", "VIRTUAL", "PRECEDING", "FOLLOWING", "UNBOUNDED",
+        "CURRENT", "NULLS", "FIRST", "LAST", "CONSTRAINT", "CASCADE", "RESTRICT", "TYPE",
+        "ROWS", "GROUPS", "EXCLUDE", "TIES", "OTHERS", "FILTER", "WITHIN",
+        "RETURNS", "LANGUAGE", "SPID3R", "CALL", "EXECUTE", "BEFORE", "AFTER", "INSTEAD",
+        "EACH", "STATEMENT", "WHILE", "LET", "RETURN", "RAISE", "NOTICE", "EXCEPTION", "OPTION",
+        "CASCADED", "ATOMIC", "DETERMINISTIC", "DATA", "ANY", "PUBLICATION"
     ];
     let i = 0;
     while i < len(kws) {
@@ -145,8 +152,34 @@ public fn tokenize(sql: string) {
             if not closed {
                 return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unterminated quoted identifier"));
             }
-            tokens.push(map("kind", "IDENT", "val", parts.join("")));
+            tokens.push(map("kind", "IDENT", "val", parts.join(""), "quoted", true));
             continue;
+        }
+        // Dollar-quoted string $tag$...$tag$ (tag may be empty: $$...$$)
+        if c == 36 {
+            let j = i + 1;
+            while j < n and lx_is_alnum(b.get(j)) {
+                j = j + 1;
+            }
+            if j < n and b.get(j) == 36 {
+                let tag = lx_slice_str(b, i, j + 1);
+                let content_start = j + 1;
+                let k = content_start;
+                let found = -1;
+                while k + len(tag) <= n {
+                    if lx_slice_str(b, k, k + len(tag)) == tag {
+                        found = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if found < 0 {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unterminated dollar-quoted string"));
+                }
+                tokens.push(map("kind", "STR", "val", lx_slice_str(b, content_start, found)));
+                i = found + len(tag);
+                continue;
+            }
         }
         // Parameter $1, $2, ...
         if c == 36 and i + 1 < n and lx_is_digit(b.get(i + 1)) {
@@ -197,6 +230,19 @@ public fn tokenize(sql: string) {
             }
             continue;
         }
+        // Three-char operators (M4-T3: JSON / array / range / FTS operators)
+        if i + 2 < n {
+            let c2 = b.get(i + 1);
+            let c3 = b.get(i + 2);
+            if c == 45 and c2 == 62 and c3 == 62 { tokens.push(map("kind", "OP", "val", "->>")); i = i + 3; continue; }
+            if c == 35 and c2 == 62 and c3 == 62 { tokens.push(map("kind", "OP", "val", "#>>")); i = i + 3; continue; }
+            if c == 45 and c2 == 124 and c3 == 45 { tokens.push(map("kind", "OP", "val", "-|-")); i = i + 3; continue; }
+            // M4-T7: vector / point distance operators
+            if c == 60 and c2 == 45 and c3 == 62 { tokens.push(map("kind", "OP", "val", "<->")); i = i + 3; continue; }
+            if c == 60 and c2 == 61 and c3 == 62 { tokens.push(map("kind", "OP", "val", "<=>")); i = i + 3; continue; }
+            if c == 60 and c2 == 35 and c3 == 62 { tokens.push(map("kind", "OP", "val", "<#>")); i = i + 3; continue; }
+            if c == 60 and c2 == 43 and c3 == 62 { tokens.push(map("kind", "OP", "val", "<+>")); i = i + 3; continue; }
+        }
         // Two-char operators
         if i + 1 < n {
             let c2 = b.get(i + 1);
@@ -206,15 +252,28 @@ public fn tokenize(sql: string) {
             if c == 62 and c2 == 61 { tokens.push(map("kind", "OP", "val", ">=")); i = i + 2; continue; }
             if c == 124 and c2 == 124 { tokens.push(map("kind", "OP", "val", "||")); i = i + 2; continue; }
             if c == 58 and c2 == 58 { tokens.push(map("kind", "OP", "val", "::")); i = i + 2; continue; }
+            if c == 45 and c2 == 62 { tokens.push(map("kind", "OP", "val", "->")); i = i + 2; continue; }
+            if c == 35 and c2 == 62 { tokens.push(map("kind", "OP", "val", "#>")); i = i + 2; continue; }
+            if c == 64 and c2 == 62 { tokens.push(map("kind", "OP", "val", "@>")); i = i + 2; continue; }
+            if c == 60 and c2 == 64 { tokens.push(map("kind", "OP", "val", "<@")); i = i + 2; continue; }
+            if c == 64 and c2 == 64 { tokens.push(map("kind", "OP", "val", "@@")); i = i + 2; continue; }
+            if c == 64 and c2 == 63 { tokens.push(map("kind", "OP", "val", "@?")); i = i + 2; continue; }
+            if c == 38 and c2 == 38 { tokens.push(map("kind", "OP", "val", "&&")); i = i + 2; continue; }
+            if c == 63 and c2 == 124 { tokens.push(map("kind", "OP", "val", "?|")); i = i + 2; continue; }
+            if c == 63 and c2 == 38 { tokens.push(map("kind", "OP", "val", "?&")); i = i + 2; continue; }
+            if c == 60 and c2 == 60 { tokens.push(map("kind", "OP", "val", "<<")); i = i + 2; continue; }
+            if c == 62 and c2 == 62 { tokens.push(map("kind", "OP", "val", ">>")); i = i + 2; continue; }
+            if c == 38 and c2 == 60 { tokens.push(map("kind", "OP", "val", "&<")); i = i + 2; continue; }
+            if c == 38 and c2 == 62 { tokens.push(map("kind", "OP", "val", "&>")); i = i + 2; continue; }
         }
         // Single-char operators
-        if c == 61 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 {
+        if c == 61 or c == 60 or c == 62 or c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 63 or c == 64 or c == 35 or c == 38 {
             tokens.push(map("kind", "OP", "val", chr(c)));
             i = i + 1;
             continue;
         }
         // Punctuation symbols
-        if c == 40 or c == 41 or c == 44 or c == 59 or c == 46 or c == 91 or c == 93 {
+        if c == 40 or c == 41 or c == 44 or c == 59 or c == 46 or c == 91 or c == 93 or c == 123 or c == 125 {
             tokens.push(map("kind", "SYM", "val", chr(c)));
             i = i + 1;
             continue;

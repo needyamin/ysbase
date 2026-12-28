@@ -1,0 +1,91 @@
+{
+  "schema": "ysbase.m4_g2_divergences/1",
+  "gate": "M4-G2",
+  "description": "Intentional and documented divergences between YSBASE and PostgreSQL 16 for the M4-G2 analytics/procedural differential corpus (window functions, WITH RECURSIVE, triggers, procedures). Every entry is deliberate and bounded; the matched corpus in docs/benchmarks/results/sql/m4_g2_pg16_diff.json contains only steps where results, tags and SQLSTATEs are identical.",
+  "required_areas": [
+    "procedural_dialect",
+    "resource_budgets",
+    "unsupported_analytics",
+    "error_reporting"
+  ],
+  "entries": [
+    {
+      "id": "M4G2-DIV-01",
+      "area": "procedural_dialect",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "Routine bodies use the sandboxed Spid3r procedural dialect instead of PL/pgSQL/SQL.",
+      "ysbase_behavior": "CREATE FUNCTION/PROCEDURE ... LANGUAGE spid3r AS $$ body $$ with LET/SET, IF/ELSE, WHILE, RETURN, RAISE NOTICE|EXCEPTION and embedded DML; trigger functions are declared RETURNS INT and return NULL to veto a row. LANGUAGE plpgsql is rejected with 0A000.",
+      "postgres_behavior": "PL/pgSQL (BEGIN ... END), SQL-language functions, trigger functions declared RETURNS trigger.",
+      "rationale": "ADR boundary: YSBASE ships one audited, resource-budgeted interpreter with no arbitrary code execution, file, network or OS access. The sandboxed dialect is the product surface, not a temporary gap.",
+      "probe": "CREATE FUNCTION f(x INT) RETURNS INT LANGUAGE plpgsql AS $$ return x; $$",
+      "probe_sqlstate_ysbase": "0A000",
+      "corpus_handling": "Differential steps provide per-engine bodies (LANGUAGE spid3r vs LANGUAGE plpgsql/sql); SQL-level DDL/DML results, command tags and SQLSTATEs must match and do (198/198)."
+    },
+    {
+      "id": "M4G2-DIV-02",
+      "area": "resource_budgets",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "Procedural bodies run under deterministic step/time/depth budgets; PostgreSQL runs unbounded.",
+      "ysbase_behavior": "10,000 statement steps -> 54001; 5,000 ms wall clock -> 57014; recursion depth 16 -> 54001. A runaway CALL/function terminates deterministically instead of running until cancellation.",
+      "postgres_behavior": "No step budget or statement deadline (only stack_depth limit 54001 and optional statement_timeout); a spin loop runs until cancelled.",
+      "rationale": "Deterministic bounded execution is required for predictable server behaviour and tests; budgets are documented and configurable at compile time.",
+      "probe": "CREATE PROCEDURE spin() LANGUAGE spid3r AS $$ let x = 0; while true { set x = x + 1; } $$; CALL spin()",
+      "probe_sqlstate_ysbase": "54001",
+      "corpus_handling": "Infinite recursion matches PostgreSQL SQLSTATE 54001 (both engines) and is part of the matched corpus; the step/time budgets are not compared against PostgreSQL because PostgreSQL has no equivalent."
+    },
+    {
+      "id": "M4G2-DIV-03",
+      "area": "unsupported_analytics",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "A bounded SQL:2023 analytics subset is supported; the rest is rejected deterministically with 0A000.",
+      "ysbase_behavior": "0A000 for NTILE, PERCENT_RANK, CUME_DIST; GROUPS frame mode; RANGE frames with numeric offsets; frame EXCLUDE; window functions over GROUP BY/aggregate queries; LANGUAGE plpgsql.",
+      "postgres_behavior": "PostgreSQL 16 supports all of the above.",
+      "rationale": "The declared SQL:2023-subset boundary (documented in docs/SQL_COMPATIBILITY_MATRIX.md) is explicit and fails loudly rather than silently returning wrong results.",
+      "probe": "SELECT NTILE(2) OVER (ORDER BY id) FROM t",
+      "probe_sqlstate_ysbase": "0A000",
+      "corpus_handling": "Only the supported window/recursive surface is in the matched corpus (window_workloads 29/29, recursive_cte_workloads 28/28); unsupported probes are listed in SQL_COMPATIBILITY_MATRIX.md."
+    },
+    {
+      "id": "M4G2-DIV-04",
+      "area": "function_overloading",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "User routines are keyed by name only; overloads by parameter type are not supported.",
+      "ysbase_behavior": "A second CREATE FUNCTION with the same name and different parameter types fails with 42723.",
+      "postgres_behavior": "Overloads are resolved by argument types.",
+      "rationale": "The sandboxed routine registry uses unqualified names (same policy as the rest of the SQL subset); overload resolution is out of scope for v1.x.",
+      "probe": "CREATE FUNCTION f(a INT) RETURNS INT ...; CREATE FUNCTION f(a TEXT) RETURNS INT ...",
+      "probe_sqlstate_ysbase": "42723",
+      "corpus_handling": "Corpus uses distinct routine names; duplicate-name parity (42723) is in the matched corpus."
+    },
+    {
+      "id": "M4G2-DIV-05",
+      "area": "error_reporting",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "Errors are compared by SQLSTATE; message text and RAISE NOTICE payloads are not compared.",
+      "ysbase_behavior": "Deterministic SQLSTATE codes match PostgreSQL; message wording is YSBASE-specific. RAISE NOTICE is captured internally and does not appear in the result stream.",
+      "postgres_behavior": "English message text; NOTICE messages are sent to the client on the notice channel.",
+      "rationale": "SQLSTATE is the machine-readable contract used by drivers and ORMs; message text is informational and locale-dependent.",
+      "probe": "CALL checked(-1)  -- P0001 on both engines",
+      "probe_sqlstate_ysbase": "P0001",
+      "corpus_handling": "Differential comparison uses SQLSTATE for failing steps and result rows/tags for succeeding steps; RAISE NOTICE steps compare the command tag and resulting rows."
+    },
+    {
+      "id": "M4G2-DIV-06",
+      "area": "recursive_type_checking",
+      "severity": "P3",
+      "status": "intentional",
+      "summary": "Recursive CTE arms are not required to have identical column types across anchor and recursive terms.",
+      "ysbase_behavior": "Anchor and recursive arm values are coerced by runtime value semantics; e.g. SELECT 1 UNION ALL SELECT bigint_col succeeds.",
+      "postgres_behavior": "PostgreSQL raises 42804 when the non-recursive and recursive terms have different column types (e.g. integer vs bigint).",
+      "rationale": "YSBASE uses dynamic value-shape typing for expressions (documented in SQL_COMPATIBILITY_MATRIX.md); adding strict recursive column unification would diverge from the rest of the type system.",
+      "probe": "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT 2::int8) SELECT n FROM t",
+      "probe_sqlstate_ysbase": "ok",
+      "corpus_handling": "Corpus anchors are explicitly typed (CAST(... AS INT8)) so every recursive query is valid PostgreSQL and comparable step by step."
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+# area: aggregates
+# baseline: pg16
+# description: aggregates, GROUP BY/HAVING, ROLLUP/CUBE/GROUPING SETS, GROUPING()
+
+statement ok
+CREATE TABLE t (grp TEXT, val INT)
+
+statement ok
+INSERT INTO t VALUES ('a', 1), ('a', 2), ('a', NULL), ('b', 5), ('b', 5)
+
+# case: agg_count_all
+query I
+SELECT COUNT(*) FROM t
+----
+5
+
+# case: agg_count_expr
+query I
+SELECT COUNT(val) FROM t
+----
+4
+
+# case: agg_sum_avg
+query IR
+SELECT SUM(val), AVG(val) FROM t
+----
+13	3.25
+
+# case: agg_min_max
+query II
+SELECT MIN(val), MAX(val) FROM t
+----
+1	5
+
+# case: agg_min_max_text
+query TT
+SELECT MIN(grp), MAX(grp) FROM t
+----
+a	b
+
+# case: agg_empty_table
+query IIIRRR
+SELECT COUNT(*), COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t WHERE grp = 'zzz'
+----
+0	0	NULL	NULL	NULL	NULL
+
+# case: agg_expression
+query II
+SELECT SUM(val * 2), SUM(val) + 1 FROM t
+----
+26	14
+
+# case: agg_group_by
+query TII
+SELECT grp, COUNT(*), SUM(val) FROM t GROUP BY grp ORDER BY grp
+----
+a	3	3
+b	2	10
+
+# case: agg_having_sum
+query TI
+SELECT grp, SUM(val) FROM t GROUP BY grp HAVING SUM(val) > 5 ORDER BY grp
+----
+b	10
+
+# case: agg_having_count
+query T
+SELECT grp FROM t GROUP BY grp HAVING COUNT(*) >= 3 ORDER BY grp
+----
+a
+
+# case: agg_having_without_group_match
+query T
+SELECT grp FROM t GROUP BY grp HAVING COUNT(*) > 10
+----
+
+# case: agg_no_group_having_true
+query I
+SELECT COUNT(*) FROM t HAVING COUNT(*) > 3
+----
+5
+
+# case: agg_no_group_having_false
+query I
+SELECT COUNT(*) FROM t HAVING COUNT(*) > 10
+----
+
+# case: agg_alias_order
+query TI
+SELECT grp, SUM(val) AS s FROM t GROUP BY grp ORDER BY s DESC
+----
+b	10
+a	3
+
+# case: agg_group_null_key
+statement ok
+CREATE TABLE t2 (grp TEXT, val INT)
+
+statement ok
+INSERT INTO t2 VALUES ('x', 1), (NULL, 2), (NULL, 3)
+
+# case: agg_group_by_null
+query TII
+SELECT grp, COUNT(*), SUM(val) FROM t2 GROUP BY grp ORDER BY grp NULLS LAST
+----
+x	1	1
+NULL	2	5
+
+# case: agg_rollup
+query TI
+SELECT grp, COUNT(*) FROM t GROUP BY ROLLUP(grp) ORDER BY grp NULLS LAST
+----
+a	3
+b	2
+NULL	5
+
+# case: agg_cube
+query TI
+SELECT grp, COUNT(*) FROM t GROUP BY CUBE(grp) ORDER BY grp NULLS LAST
+----
+a	3
+b	2
+NULL	5
+
+# case: agg_grouping_sets
+query TI
+SELECT grp, SUM(val) FROM t GROUP BY GROUPING SETS ((grp), ()) ORDER BY grp NULLS LAST
+----
+a	3
+b	10
+NULL	13
+
+statement ok
+CREATE TABLE sales (region TEXT, product TEXT, amount INT)
+
+statement ok
+INSERT INTO sales VALUES ('east', 'pen', 10), ('east', 'book', 20), ('west', 'pen', 5), ('west', 'book', 15)
+
+# case: agg_rollup_two_cols
+query TTIII
+SELECT region, product, SUM(amount), GROUPING(region), GROUPING(product) FROM sales GROUP BY ROLLUP(region, product) ORDER BY region NULLS LAST, product NULLS LAST
+----
+east	book	20	0	0
+east	pen	10	0	0
+east	NULL	30	0	1
+west	book	15	0	0
+west	pen	5	0	0
+west	NULL	20	0	1
+NULL	NULL	50	1	1

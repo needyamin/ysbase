@@ -1,0 +1,149 @@
+// src/repl/quorum.matrix
+// Automated failover via odd-sized witness quorum (e.g., 2 of 3 witnesses),
+// lag-aware read-replica routing, and SLO evaluation (M7-T4).
+
+import "platform/mod" as platform;
+import "repl/failover" as fo_mod;
+
+public class WitnessQuorum {
+    private let _ids;
+    private let _mu;
+
+    fn new(witness_ids, initial_leader: string, initial_epoch: int, lease_ttl_ms: int) {
+        self._ids = witness_ids;
+        let reachable = map();
+        let votes = map();
+        let i = 0;
+        while i < len(witness_ids) {
+            let wid = string(witness_ids[i]);
+            reachable.set(wid, true);
+            votes.set(wid, initial_epoch);
+            i = i + 1;
+        }
+        self._mu = mutex(map(
+            "leader", initial_leader,
+            "epoch", initial_epoch,
+            "lease_ttl_ms", lease_ttl_ms,
+            "leader_heartbeat_ms", platform.mono_ms(),
+            "reachable", reachable,
+            "votes", votes
+        ));
+    }
+
+    public fn quorum_size(self) -> int {
+        return int(len(self._ids) / 2) + 1;
+    }
+
+    public fn set_witness_reachable(self, wid: string, up: bool) {
+        let st = self._mu.lock();
+        st["reachable"].set(wid, up);
+        self._mu.unlock();
+    }
+
+    public fn leader_heartbeat(self, leader_id: string, epoch: int, now_ms: int) {
+        let st = self._mu.lock();
+        if epoch != int(st["epoch"]) or leader_id != string(st["leader"]) {
+            self._mu.unlock();
+            return err("57P03: FENCED — stale heartbeat rejected");
+        }
+        st.set("leader_heartbeat_ms", now_ms);
+        self._mu.unlock();
+        return ok(true);
+    }
+
+    public fn try_auto_failover(self, candidate_dir: string, candidate_id: string, now_ms: int) {
+        let t0 = platform.mono_ms();
+        let st = self._mu.lock();
+        let last_hb = int(st["leader_heartbeat_ms"]);
+        let ttl = int(st["lease_ttl_ms"]);
+        if now_ms - last_hb < ttl {
+            self._mu.unlock();
+            return ok(map("promoted", false, "reason", "leader_lease_active"));
+        }
+        let reach_count = 0;
+        let reach = st["reachable"];
+        let i = 0;
+        while i < len(self._ids) {
+            let wid = string(self._ids[i]);
+            if reach.has(wid) and bool(reach[wid]) {
+                reach_count = reach_count + 1;
+            }
+            i = i + 1;
+        }
+        let q = self.quorum_size();
+        if reach_count < q {
+            self._mu.unlock();
+            return err("57P03: quorum_lost (" + string(reach_count) + "/" + string(len(self._ids)) + " witnesses reachable; need " + string(q) + ")");
+        }
+        let next_ep = int(st["epoch"]) + 1;
+        self._mu.unlock();
+
+        // Execute verified manifest promotion before granting leadership
+        let pr = fo_mod.promote_standby(candidate_dir, next_ep, null, candidate_id);
+        if pr.is_err() { return pr; }
+
+        let st2 = self._mu.lock();
+        st2.set("leader", candidate_id);
+        st2.set("epoch", next_ep);
+        st2.set("leader_heartbeat_ms", now_ms);
+        let j = 0;
+        while j < len(self._ids) {
+            let wid2 = string(self._ids[j]);
+            if st2["reachable"].has(wid2) and bool(st2["reachable"][wid2]) {
+                st2["votes"].set(wid2, next_ep);
+            }
+            j = j + 1;
+        }
+        self._mu.unlock();
+        return ok(map(
+            "promoted", true,
+            "new_leader", candidate_id,
+            "new_epoch", next_ep,
+            "votes", reach_count,
+            "quorum", q,
+            "rto_ms", platform.mono_ms() - t0
+        ));
+    }
+
+    public fn current_epoch(self) -> int {
+        let st = self._mu.lock();
+        let e = int(st["epoch"]);
+        self._mu.unlock();
+        return e;
+    }
+
+    public fn current_leader(self) -> string {
+        let st = self._mu.lock();
+        let l = string(st["leader"]);
+        self._mu.unlock();
+        return l;
+    }
+}
+
+public fn witness_quorum_new(witness_ids, initial_leader: string, initial_epoch: int, lease_ttl_ms: int) {
+    return WitnessQuorum(witness_ids, initial_leader, initial_epoch, lease_ttl_ms);
+}
+
+// Lag-aware read-replica router: selects healthy replica with lowest lag <= max_lag_lsn / max_lag_ms.
+public fn route_read_replica(replicas, max_lag_lsn: int, max_lag_ms: int) {
+    let best = null;
+    let best_lag = 0;
+    let i = 0;
+    while i < len(replicas) {
+        let r = replicas[i];
+        let healthy = bool(r["healthy"]);
+        let lag_lsn = int(r["lag_lsn"]);
+        let lag_ms = int(r["lag_ms"]);
+        if healthy and lag_lsn <= max_lag_lsn and lag_ms <= max_lag_ms {
+            if best == null or lag_lsn < best_lag {
+                best = r;
+                best_lag = lag_lsn;
+            }
+        }
+        i = i + 1;
+    }
+    if best == null {
+        return err("no_replica_within_lag_slo");
+    }
+    return ok(best);
+}

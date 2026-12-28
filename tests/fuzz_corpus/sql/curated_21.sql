@@ -1,0 +1,1 @@
+SELECT json_build_object('a', 1), ARRAY[1, 2, 3], ROW(1, 'x')

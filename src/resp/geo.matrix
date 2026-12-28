@@ -1,0 +1,120 @@
+// src/resp/geo.matrix
+// Geospatial index helpers (GEOADD / GEOSEARCH / GEOPOS / GEODIST) for M3-T4.
+// Redis-compatible 52-bit geohash scores over the WGS84 latitude range
+// [-85.05112878, 85.05112878], stored as sorted-set scores, and haversine
+// distance on the Redis Earth radius (6,372,797.560856 m).
+
+public let GEO_LAT_MIN = -85.05112878;
+public let GEO_LAT_MAX = 85.05112878;
+public let GEO_LON_MIN = -180.0;
+public let GEO_LON_MAX = 180.0;
+public let GEO_SCALE = 67108864.0; // 2^26
+public let GEO_EARTH_M = 6372797.560856;
+public let GEO_PI = 3.141592653589793;
+
+fn geo_interleave(x: int, y: int) -> int {
+    let res = 0;
+    let i = 0;
+    while i < 26 {
+        res = res | (((x >> i) & 1) << (2 * i));
+        res = res | (((y >> i) & 1) << (2 * i + 1));
+        i = i + 1;
+    }
+    return res;
+}
+
+fn geo_deinterleave(score: int) {
+    let lat = 0;
+    let lon = 0;
+    let i = 0;
+    while i < 26 {
+        lat = lat | (((score >> (2 * i)) & 1) << i);
+        lon = lon | (((score >> (2 * i + 1)) & 1) << i);
+        i = i + 1;
+    }
+    return [lat, lon];
+}
+
+// Returns map("ok": bool, "score": int) — lat/lon out of range are rejected.
+public fn geo_encode(lon: float, lat: float) {
+    if lat < GEO_LAT_MIN or lat > GEO_LAT_MAX { return map("ok", false, "score", 0); }
+    if lon < GEO_LON_MIN or lon > GEO_LON_MAX { return map("ok", false, "score", 0); }
+    let lat_off = (lat - GEO_LAT_MIN) / (GEO_LAT_MAX - GEO_LAT_MIN);
+    let lon_off = (lon - GEO_LON_MIN) / (GEO_LON_MAX - GEO_LON_MIN);
+    let lat_i = int(floor(lat_off * GEO_SCALE));
+    let lon_i = int(floor(lon_off * GEO_SCALE));
+    if lat_i < 0 { lat_i = 0; }
+    if lat_i > 67108863 { lat_i = 67108863; }
+    if lon_i < 0 { lon_i = 0; }
+    if lon_i > 67108863 { lon_i = 67108863; }
+    return map("ok", true, "score", geo_interleave(lat_i, lon_i));
+}
+
+// Returns [lon, lat] of the cell center (Redis quantized decoding).
+public fn geo_decode(score: int) {
+    let v = geo_deinterleave(score);
+    let lat = GEO_LAT_MIN + (float(v[0]) + 0.5) / GEO_SCALE * (GEO_LAT_MAX - GEO_LAT_MIN);
+    let lon = GEO_LON_MIN + (float(v[1]) + 0.5) / GEO_SCALE * (GEO_LON_MAX - GEO_LON_MIN);
+    return [lon, lat];
+}
+
+public fn geo_distance_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float {
+    let lat1r = lat1 * GEO_PI / 180.0;
+    let lat2r = lat2 * GEO_PI / 180.0;
+    let dlat = (lat2 - lat1) * GEO_PI / 180.0;
+    let dlon = (lon2 - lon1) * GEO_PI / 180.0;
+    let s1 = sin(dlat / 2.0);
+    let s2 = sin(dlon / 2.0);
+    let a = s1 * s1 + cos(lat1r) * cos(lat2r) * s2 * s2;
+    if a > 1.0 { a = 1.0; }
+    if a < 0.0 { a = 0.0; }
+    let c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+    return GEO_EARTH_M * c;
+}
+
+// Returns meters per unit, or -1.0 for an unknown unit.
+public fn geo_unit_meters(unit: string) -> float {
+    let u = unit.lower();
+    if u == "m" { return 1.0; }
+    if u == "km" { return 1000.0; }
+    if u == "mi" { return 1609.34; }
+    if u == "ft" { return 0.3048; }
+    return -1.0;
+}
+
+// Collects candidate members from a zset with their decoded coordinates and
+// distance to the center. Returns list of map("m", member, "s", score,
+// "lon", lon, "lat", lat, "dist", meters).
+public fn geo_candidates(zm, center_lon: float, center_lat: float) {
+    let out = [];
+    for h in zm.keys() {
+        let it = zm[h];
+        let sc = int(it["s"]);
+        let pos = geo_decode(sc);
+        let d = geo_distance_m(center_lon, center_lat, pos[0], pos[1]);
+        out.push(map("m", it["m"], "s", it["s"], "lon", pos[0], "lat", pos[1], "dist", d));
+    }
+    return out;
+}
+
+// Redis geohash base32 string for a member position (11 chars).
+public fn geo_hash_string(lon: float, lat: float) -> string {
+    let enc = geo_encode(lon, lat);
+    if not enc["ok"] { return ""; }
+    let score = enc["score"];
+    let alphabet = "0123456789bcdefghjkmnpqrstuvwxyz";
+    let out = "";
+    let i = 0;
+    while i < 11 {
+        let shift = 52 - 5 * (i + 1);
+        let v = 0;
+        if shift >= 0 {
+            v = (score >> shift) & 31;
+        } else {
+            v = (score << (-shift)) & 31;
+        }
+        out = out + alphabet.slice(v, v + 1);
+        i = i + 1;
+    }
+    return out;
+}

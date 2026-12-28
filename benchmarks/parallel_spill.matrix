@@ -1,0 +1,143 @@
+// benchmarks/parallel_spill.matrix
+// M4-T4 micro-benchmark: vectorized batch scan, parallel scan/aggregate/join,
+// hash join vs nested-loop, and spill-to-disk under a small work_mem.
+// Usage: spid3r build benchmarks/parallel_spill.matrix --release -o build/parallel_spill.exe && ./build/parallel_spill.exe
+
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn exec_once(stmt, c, pl, sess) {
+    let b = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    return exec_mod.execute_stmt(stmt, [], c, pl, sess, b);
+}
+
+fn q(sql_text: string, c, pl, sess) {
+    let pr = parser.parse_sql(sql_text);
+    assert(pr.is_ok());
+    return exec_once(pr.unwrap(), c, pl, sess);
+}
+
+fn build_insert(table: string, n: int, modk: int) -> string {
+    let parts = ["INSERT INTO " + table + " VALUES "];
+    let i = 1;
+    while i <= n {
+        if i > 1 { parts.push(", "); }
+        parts.push("(" + string(i) + ", " + string(i % modk) + ", " + string(i) + ")");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn build_pair_insert(table: string, n: int, modk: int) -> string {
+    let parts = ["INSERT INTO " + table + " VALUES "];
+    let i = 1;
+    while i <= n {
+        if i > 1 { parts.push(", "); }
+        parts.push("(" + string(i) + ", " + string(i % modk) + ")");
+        i = i + 1;
+    }
+    return parts.join("");
+}
+
+fn bench(label: string, stmt, reps: int, c, pl, sess, rows: int) {
+    // warm-up
+    let w = exec_once(stmt, c, pl, sess);
+    assert(w.is_ok());
+    let best = 9223372036854775807;
+    let r = 0;
+    while r < reps {
+        let t0 = platform.mono_ms();
+        let res = exec_once(stmt, c, pl, sess);
+        let dt = platform.mono_ms() - t0;
+        assert(res.is_ok());
+        if dt < best { best = dt; }
+        r = r + 1;
+    }
+    if best <= 0 { best = 1; }
+    let rps = (rows * 1000) / best;
+    println("BENCH " + label + " best_ms=" + string(best) + " rows=" + string(rows) + " rows_per_s=" + string(rps));
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---- scan / filter table: 30,000 rows, 10 groups
+    assert(q("CREATE TABLE bt (id INT8 PRIMARY KEY, grp INT8, v INT8) MODE CACHE", c, pl, sess).is_ok());
+    let big_ins = build_insert("bt", 30000, 10);
+    assert(q(big_ins, c, pl, sess).is_ok());
+    let scan_stmt = parser.parse_sql("SELECT id, v FROM bt WHERE grp = 3 AND v > 1000").unwrap();
+    let agg_stmt = parser.parse_sql("SELECT grp, COUNT(*), SUM(v), MIN(v), MAX(v) FROM bt GROUP BY grp").unwrap();
+
+    assert(q("SET max_parallel_workers_per_gather = 0", c, pl, sess).is_ok());
+    let r0 = exec_once(scan_stmt, c, pl, sess).unwrap();
+    let cnt0 = len(r0["rows"]);
+    assert_eq(cnt0, 2900);
+    bench("scan_filter_serial", scan_stmt, 5, c, pl, sess, cnt0);
+    let a0 = exec_once(agg_stmt, c, pl, sess).unwrap();
+    assert_eq(len(a0["rows"]), 10);
+    bench("hash_agg_serial", agg_stmt, 5, c, pl, sess, 30000);
+
+    assert(q("SET max_parallel_workers_per_gather = 4", c, pl, sess).is_ok());
+    let r4 = exec_once(scan_stmt, c, pl, sess).unwrap();
+    assert_eq(len(r4["rows"]), cnt0);
+    bench("scan_filter_parallel4", scan_stmt, 5, c, pl, sess, cnt0);
+    let a4 = exec_once(agg_stmt, c, pl, sess).unwrap();
+    assert_eq(json_stringify(a4["rows"]), json_stringify(a0["rows"]));
+    bench("hash_agg_parallel4", agg_stmt, 5, c, pl, sess, 30000);
+
+    // ---- spill aggregate table: 30,000 rows, 500 groups
+    assert(q("CREATE TABLE ba (id INT8 PRIMARY KEY, grp INT8, v INT8) MODE CACHE", c, pl, sess).is_ok());
+    assert(q(build_insert("ba", 30000, 500), c, pl, sess).is_ok());
+    let agg500 = parser.parse_sql("SELECT grp, COUNT(*), SUM(v) FROM ba GROUP BY grp").unwrap();
+    assert(q("SET max_parallel_workers_per_gather = 0", c, pl, sess).is_ok());
+    assert(q("SET work_mem = 4194304", c, pl, sess).is_ok());
+    let m500 = exec_once(agg500, c, pl, sess).unwrap();
+    assert_eq(len(m500["rows"]), 500);
+    bench("hash_agg_500g_mem4M", agg500, 5, c, pl, sess, 30000);
+    assert(q("SET work_mem = 8192", c, pl, sess).is_ok());
+    let s500 = exec_once(agg500, c, pl, sess).unwrap();
+    assert_eq(s500["spilled"], true);
+    assert_eq(len(s500["rows"]), 500);
+    bench("hash_agg_500g_spill8K", agg500, 5, c, pl, sess, 30000);
+    assert(q("SET work_mem = 4194304", c, pl, sess).is_ok());
+
+    // ---- hash join tables: 3,000 x 3,000 rows, 300 keys -> 30,000 output rows
+    assert(q("CREATE TABLE j1 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", c, pl, sess).is_ok());
+    assert(q("CREATE TABLE j2 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", c, pl, sess).is_ok());
+    assert(q(build_pair_insert("j1", 3000, 300), c, pl, sess).is_ok());
+    assert(q(build_pair_insert("j2", 3000, 300), c, pl, sess).is_ok());
+    let hj_stmt = parser.parse_sql("SELECT COUNT(*) FROM j1 JOIN j2 ON j1.k = j2.k").unwrap();
+    let hj0 = exec_once(hj_stmt, c, pl, sess).unwrap();
+    assert_eq(hj0["rows"][0][0], 30000);
+    assert_eq(hj0["spilled"], false);
+    bench("hash_join_mem4M", hj_stmt, 5, c, pl, sess, 30000);
+    assert(q("SET max_parallel_workers_per_gather = 2", c, pl, sess).is_ok());
+    let hjp = exec_once(hj_stmt, c, pl, sess).unwrap();
+    assert_eq(hjp["rows"][0][0], 30000);
+    bench("hash_join_parallel2", hj_stmt, 5, c, pl, sess, 30000);
+    assert(q("SET max_parallel_workers_per_gather = 0", c, pl, sess).is_ok());
+    assert(q("SET work_mem = 8192", c, pl, sess).is_ok());
+    let hjs = exec_once(hj_stmt, c, pl, sess).unwrap();
+    assert_eq(hjs["spilled"], true);
+    assert_eq(hjs["rows"][0][0], 30000);
+    bench("hash_join_spill8K", hj_stmt, 5, c, pl, sess, 30000);
+    assert(q("SET work_mem = 4194304", c, pl, sess).is_ok());
+
+    // ---- nested-loop reference: 300 x 300 non-equi join (90,000 pairs)
+    assert(q("CREATE TABLE nl1 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", c, pl, sess).is_ok());
+    assert(q("CREATE TABLE nl2 (id INT8 PRIMARY KEY, k INT8) MODE CACHE", c, pl, sess).is_ok());
+    assert(q(build_pair_insert("nl1", 300, 300), c, pl, sess).is_ok());
+    assert(q(build_pair_insert("nl2", 300, 300), c, pl, sess).is_ok());
+    let nl_stmt = parser.parse_sql("SELECT COUNT(*) FROM nl1 a JOIN nl2 b ON a.k < b.k").unwrap();
+    let nl0 = exec_once(nl_stmt, c, pl, sess).unwrap();
+    assert_eq(nl0["rows"][0][0], 44850);
+    bench("nested_loop_300x300", nl_stmt, 5, c, pl, sess, 90000);
+
+    return 0;
+}

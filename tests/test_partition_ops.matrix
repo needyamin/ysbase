@@ -1,0 +1,181 @@
+// tests/test_partition_ops.matrix
+// Phase 7 differential test suite (p7-t1, p7-t2, p7-t3):
+//   - Declarative RANGE partitioning, routing, EXPLAIN pruning, 23514 reject, instant file-drop
+//   - Declarative HASH(tenant_id) partitioning, EXPLAIN pruning, FORCE RLS zero-leak
+//   - AdmissionController (conn cap 53300, queue depth 53300, tenant QPS 53300, tenant mem 53200)
+//   - SlowQueryLog (parameter stripping via fingerprint_sql)
+//   - WatermarkMonitor (70% WARN, 85% CRITICAL thresholds)
+
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "ops/admission" as adm_mod;
+import "ops/metrics" as metrics_mod;
+
+fn must_sql(sql: string, catalog, planner, session) {
+    let pr = parser.parse_sql(sql);
+    if pr.is_err() {
+        assert(false, "parse failed for: " + sql + " -> " + string(pr.unwrap_err()));
+    }
+    let b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+    let er = exec_mod.execute_stmt(pr.unwrap(), [], catalog, planner, session, b);
+    if er.is_err() {
+        assert(false, "exec failed for: " + sql + " -> " + string(er.unwrap_err()));
+    }
+    return er.unwrap();
+}
+
+fn err_sql(sql: string, catalog, planner, session) -> string {
+    let pr = parser.parse_sql(sql);
+    if pr.is_err() { return string(pr.unwrap_err()); }
+    let b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+    let er = exec_mod.execute_stmt(pr.unwrap(), [], catalog, planner, session, b);
+    assert(er.is_err(), "expected error for: " + sql);
+    return string(er.unwrap_err());
+}
+
+fn main() -> int {
+    let catalog = cat_mod.catalog_new();
+    let planner = planner_mod.planner_new();
+    let sess = exec_mod.session_new(1, 42);
+
+    // 1. Declarative RANGE partitioning (time buckets)
+    let _c0 = must_sql("CREATE TABLE events (id INT8 PRIMARY KEY, ts INT8 NOT NULL, msg TEXT) PARTITION BY RANGE (ts)", catalog, planner, sess);
+    let _p1 = must_sql("CREATE TABLE events_2026_01 PARTITION OF events FOR VALUES FROM (1000) TO (2000)", catalog, planner, sess);
+    let _p2 = must_sql("CREATE TABLE events_2026_02 PARTITION OF events FOR VALUES FROM (2000) TO (3000)", catalog, planner, sess);
+    let _p3 = must_sql("CREATE TABLE events_2026_03 PARTITION OF events FOR VALUES FROM (3000) TO (4000)", catalog, planner, sess);
+
+    // Overlapping RANGE partition must fail closed (42P17)
+    let ov_err = err_sql("CREATE TABLE events_bad PARTITION OF events FOR VALUES FROM (1500) TO (2500)", catalog, planner, sess);
+    assert(ov_err.contains("42P17"), "expected 42P17 overlap error, got: " + ov_err);
+
+    // Routed inserts
+    let _i1 = must_sql("INSERT INTO events (id, ts, msg) VALUES (1, 1200, 'jan')", catalog, planner, sess);
+    let _i2 = must_sql("INSERT INTO events (id, ts, msg) VALUES (2, 2300, 'feb')", catalog, planner, sess);
+    let _i3 = must_sql("INSERT INTO events (id, ts, msg) VALUES (3, 3500, 'mar')", catalog, planner, sess);
+    assert(catalog.get_table("events_2026_01").live_count() == 1, "expected 1 row in jan partition");
+    assert(catalog.get_table("events_2026_02").live_count() == 1, "expected 1 row in feb partition");
+    assert(catalog.get_table("events_2026_03").live_count() == 1, "expected 1 row in mar partition");
+
+    // Out-of-range insert MUST fail with SQLSTATE 23514
+    let oor_err = err_sql("INSERT INTO events (id, ts, msg) VALUES (4, 9999, 'oob')", catalog, planner, sess);
+    assert(oor_err.contains("23514"), "expected 23514 out-of-range error, got: " + oor_err);
+
+    // EXPLAIN partition pruning proof (RANGE)
+    let ex_r = must_sql("EXPLAIN SELECT * FROM events WHERE ts >= 2000 AND ts < 3000", catalog, planner, sess);
+    let ex_lines = [];
+    let ei = 0;
+    while ei < len(ex_r["rows"]) { ex_lines.push(string(ex_r["rows"][ei][0])); ei = ei + 1; }
+    let ex_txt = ex_lines.join("\n");
+    assert(ex_txt.contains("PartitionPrune (RANGE on ts): scanning 1/3 [events_2026_02]"), "bad RANGE explain: " + ex_txt);
+
+    // Cross-partition SELECT returns all 3 rows; pruned SELECT returns 1 row
+    let all_r = must_sql("SELECT id, msg FROM events ORDER BY id", catalog, planner, sess);
+    assert(len(all_r["rows"]) == 3, "expected 3 total rows across partitions");
+    let feb_r = must_sql("SELECT id, msg FROM events WHERE ts >= 2000 AND ts < 3000", catalog, planner, sess);
+    assert(len(feb_r["rows"]) == 1 and string(feb_r["rows"][0][1]) == "feb", "expected only feb row");
+
+    // Instant file-drop retention test
+    let tmp_part_file = "build/_test_p7_jan.seg";
+    let _wf = platform.write_bytes(tmp_part_file, bytes("RETENTION_DATA_JAN"));
+    assert(platform.file_exists(tmp_part_file), "temp partition file missing");
+    catalog.get_table("events_2026_01").set_part_data_file(tmp_part_file);
+    let _dp = catalog.drop_partition_instant("events_2026_01");
+    assert(_dp.is_ok(), "instant drop failed");
+    assert(not platform.file_exists(tmp_part_file), "backing partition file should be unlinked immediately");
+    assert(len(catalog.get_table("events").partitions()) == 2, "expected 2 remaining partitions");
+
+    // DETACH PARTITION
+    let _dt = must_sql("ALTER TABLE events DETACH PARTITION events_2026_02", catalog, planner, sess);
+    assert(len(catalog.get_table("events").partitions()) == 1, "expected 1 remaining partition after detach");
+    assert(catalog.get_table("events_2026_02") != null, "detached table should still exist standalone");
+
+    // 2. Declarative HASH(tenant_id) partitioning + FORCE RLS zero-leak
+    let _h0 = must_sql("CREATE TABLE docs (id INT8 PRIMARY KEY, tenant_id TEXT NOT NULL, title TEXT) PARTITION BY HASH (tenant_id)", catalog, planner, sess);
+    let _hb0 = must_sql("CREATE TABLE docs_p0 PARTITION OF docs FOR VALUES WITH (MODULUS 4, REMAINDER 0)", catalog, planner, sess);
+    let _hb1 = must_sql("CREATE TABLE docs_p1 PARTITION OF docs FOR VALUES WITH (MODULUS 4, REMAINDER 1)", catalog, planner, sess);
+    let _hb2 = must_sql("CREATE TABLE docs_p2 PARTITION OF docs FOR VALUES WITH (MODULUS 4, REMAINDER 2)", catalog, planner, sess);
+    let _hb3 = must_sql("CREATE TABLE docs_p3 PARTITION OF docs FOR VALUES WITH (MODULUS 4, REMAINDER 3)", catalog, planner, sess);
+
+    let _hr1 = must_sql("INSERT INTO docs (id, tenant_id, title) VALUES (1, 'acme', 'doc-a')", catalog, planner, sess);
+    let _hr2 = must_sql("INSERT INTO docs (id, tenant_id, title) VALUES (2, 'globex', 'doc-g')", catalog, planner, sess);
+    let ex_h = must_sql("EXPLAIN SELECT * FROM docs WHERE tenant_id = 'acme'", catalog, planner, sess);
+    let exh_lines = [];
+    let hi = 0;
+    while hi < len(ex_h["rows"]) { exh_lines.push(string(ex_h["rows"][hi][0])); hi = hi + 1; }
+    let exh_txt = exh_lines.join("\n");
+    assert(exh_txt.contains("scanning 1/4") and exh_txt.contains("pruned 3"), "bad HASH explain: " + exh_txt);
+
+    // ys_partitions system view
+    let ysp = must_sql("SELECT * FROM ys_partitions", catalog, planner, sess);
+    assert(len(ysp["rows"]) == 5, "expected 5 total partitions in ys_partitions (1 events + 4 docs), got " + string(len(ysp["rows"])));
+
+    // FORCE RLS over HASH-partitioned table (zero cross-tenant leakage)
+    let _rl1 = must_sql("ALTER TABLE docs ENABLE ROW LEVEL SECURITY", catalog, planner, sess);
+    let _rl2 = must_sql("ALTER TABLE docs FORCE ROW LEVEL SECURITY", catalog, planner, sess);
+    let _rl3 = must_sql("CREATE POLICY p_iso ON docs FOR ALL TO PUBLIC USING (tenant_id = current_setting('app.tenant_id', true))", catalog, planner, sess);
+
+    let app_sess = exec_mod.session_new(2, 99);
+    app_sess.set_user("ys_editor");
+    app_sess.set_role("ys_editor");
+    // Unset tenant_id -> 0 rows
+    let r_un = must_sql("SELECT id FROM docs", catalog, planner, app_sess);
+    assert(len(r_un["rows"]) == 0, "RLS leak on partitioned table when tenant_id unset!");
+    // tenant_id = 'acme' -> 1 row ('doc-a')
+    app_sess.set_var("app.tenant_id", "acme");
+    let r_ac = must_sql("SELECT title FROM docs", catalog, planner, app_sess);
+    assert(len(r_ac["rows"]) == 1 and string(r_ac["rows"][0][0]) == "doc-a", "expected only doc-a for acme");
+    // Partitioned UPDATE / DELETE respecting RLS
+    let _up = must_sql("UPDATE docs SET title = 'changed' WHERE tenant_id = 'globex'", catalog, planner, app_sess);
+    app_sess.set_var("app.tenant_id", "globex");
+    let r_gl = must_sql("SELECT title FROM docs", catalog, planner, app_sess);
+    assert(len(r_gl["rows"]) == 1 and string(r_gl["rows"][0][0]) == "doc-g", "cross-tenant UPDATE leaked across hash partition!");
+
+    // 3. AdmissionController tests
+    let adm = adm_mod.admission_controller_new(2, 1, 2, 1024);
+    assert(adm.try_acquire_conn().is_ok(), "conn 1 should succeed");
+    assert(adm.try_acquire_conn().is_ok(), "conn 2 should succeed");
+    let c3 = adm.try_acquire_conn();
+    assert(c3.is_err() and string(c3.unwrap_err()).contains("53300"), "conn 3 must shed with 53300");
+    adm.release_conn();
+    assert(adm.try_acquire_conn().is_ok(), "conn after release should succeed");
+
+    // Queue depth cap
+    assert(adm.try_admit_query("t1", 256).is_ok(), "q1 should succeed");
+    let q_ov = adm.try_admit_query("t2", 256);
+    assert(q_ov.is_err() and string(q_ov.unwrap_err()).contains("53300"), "queue overflow must shed with 53300");
+    adm.release_query("t1", 256);
+
+    // Tenant QPS quota (2/s)
+    assert(adm.try_admit_query("t1", 100).is_ok(), "q2 should succeed");
+    adm.release_query("t1", 100);
+    let q_qps = adm.try_admit_query("t1", 100);
+    assert(q_qps.is_err() and string(q_qps.unwrap_err()).contains("53300"), "QPS quota exceed must shed with 53300");
+
+    // Tenant memory quota (1024 B)
+    let q_mem = adm.try_admit_query("big_tenant", 2048);
+    assert(q_mem.is_err() and string(q_mem.unwrap_err()).contains("53200"), "mem quota exceed must shed with 53200");
+
+    // 4. SlowQueryLog fingerprinting (zero raw secrets!)
+    let sl = metrics_mod.slow_query_log_new(10, 8);
+    assert(not sl.record("ys_admin", "acme", "select", "SELECT * FROM u WHERE id = 1", 2), "fast query ignored");
+    assert(sl.record("ys_admin", "acme", "select", "SELECT * FROM u WHERE ssn = '999-88-7777'", 25), "slow query logged");
+    let ents = sl.entries();
+    assert(len(ents) == 1, "expected 1 slow query entry");
+    assert(not string(ents[0]["fingerprint"]).contains("999-88-7777"), "slow-query log leaked literal secret!");
+
+    // 5. WatermarkMonitor thresholds (70% WARN, 85% CRITICAL)
+    let wm = metrics_mod.watermark_monitor_new(100, 100, 100);
+    let w_ok = wm.evaluate(50, 40, 20);
+    assert(w_ok["level"] == "OK" and len(w_ok["alerts"]) == 0, "expected OK watermark");
+    let w_warn = wm.evaluate(72, 40, 20);
+    assert(w_warn["level"] == "WARN" and len(w_warn["alerts"]) == 1, "expected WARN at 72%");
+    let w_crit = wm.evaluate(72, 88, 20);
+    assert(w_crit["level"] == "CRITICAL" and len(w_crit["alerts"]) == 2, "expected CRITICAL at 88%");
+
+    println("PHASE7_PARTITION_OPS_TESTS_OK");
+    return 0;
+}

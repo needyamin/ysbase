@@ -1,0 +1,3147 @@
+{
+  "engines": {
+    "ysbase": "sql_batch_runner (src/exec/executor.matrix)",
+    "postgres": "postgres:16-alpine (PG 16.16)"
+  },
+  "scenarios": {
+    "jsonb_ops": {
+      "steps": 33,
+      "matched": 33,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "canonical sort",
+          "matched": true,
+          "ys_sql": "SELECT '{\"b\":1,\"a\":[1,2,3],\"c\":{\"d\":\"x\"}}'::jsonb",
+          "pg_sql": "SELECT '{\"b\":1,\"a\":[1,2,3],\"c\":{\"d\":\"x\"}}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": [1, 2, 3], \"b\": 1, \"c\": {\"d\": \"x\"}}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": [1, 2, 3], \"b\": 1, \"c\": {\"d\": \"x\"}}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "canonical key length sort",
+          "matched": true,
+          "ys_sql": "SELECT '{\"bb\":1,\"a\":2,\"cc\":3,\"dddd\":4,\"b\":5}'::jsonb",
+          "pg_sql": "SELECT '{\"bb\":1,\"a\":2,\"cc\":3,\"dddd\":4,\"b\":5}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": 2, \"b\": 5, \"bb\": 1, \"cc\": 3, \"dddd\": 4}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": 2, \"b\": 5, \"bb\": 1, \"cc\": 3, \"dddd\": 4}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "canonical nested",
+          "matched": true,
+          "ys_sql": "SELECT '{\"z\":1,\"aa\":2,\"m\":3,\"bbb\":4}'::jsonb",
+          "pg_sql": "SELECT '{\"z\":1,\"aa\":2,\"m\":3,\"bbb\":4}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "{\"m\": 3, \"z\": 1, \"aa\": 2, \"bbb\": 4}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"m\": 3, \"z\": 1, \"aa\": 2, \"bbb\": 4}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "json array",
+          "matched": true,
+          "ys_sql": "SELECT '[1, 2.5, true, null, \"x\"]'::jsonb",
+          "pg_sql": "SELECT '[1, 2.5, true, null, \"x\"]'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "[1, 2.5, true, null, \"x\"]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1, 2.5, true, null, \"x\"]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "json escaped quote",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\": \"x\\\"y\"}'::jsonb",
+          "pg_sql": "SELECT '{\"a\": \"x\\\"y\"}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": \"x\\\"y\"}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": \"x\\\"y\"}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "invalid json",
+          "matched": true,
+          "ys_sql": "SELECT 'not json'::jsonb",
+          "pg_sql": "SELECT 'not json'::jsonb",
+          "ys_code": "22P02",
+          "pg_code": "22P02",
+          "ys_msg": "invalid input syntax for type json",
+          "pg_msg": "ERROR:  22P02: invalid input syntax for type json\nLINE 1: SELECT 'not json'::jsonb\n               ^\nDETAIL:  Token \"not\" is invalid.\nCONTEXT:  JSON data, line 1: not...\nLOCATION:  json_errsave_error, jsonfuncs.c:646"
+        },
+        {
+          "step": 7,
+          "label": "typeof object",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_typeof('{\"a\":1}')",
+          "pg_sql": "SELECT jsonb_typeof('{\"a\":1}')",
+          "ys": {
+            "rows": [
+              [
+                "object"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "object"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "typeof all",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_typeof('{\"a\":1}'), jsonb_typeof('[1]'), jsonb_typeof('\"x\"'), jsonb_typeof('1'), jsonb_typeof('true'), jsonb_typeof('null')",
+          "pg_sql": "SELECT jsonb_typeof('{\"a\":1}'), jsonb_typeof('[1]'), jsonb_typeof('\"x\"'), jsonb_typeof('1'), jsonb_typeof('true'), jsonb_typeof('null')",
+          "ys": {
+            "rows": [
+              [
+                "object",
+                "array",
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "object",
+                "array",
+                "string",
+                "number",
+                "boolean",
+                "null"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 9,
+          "label": "array length",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_array_length('[1,2,3]'), jsonb_array_length('[]')",
+          "pg_sql": "SELECT jsonb_array_length('[1,2,3]'), jsonb_array_length('[]')",
+          "ys": {
+            "rows": [
+              [
+                "3",
+                "0"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3",
+                "0"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "label": "array length object",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_array_length('{\"a\":1}')",
+          "pg_sql": "SELECT jsonb_array_length('{\"a\":1}')",
+          "ys_code": "22023",
+          "pg_code": "22023",
+          "ys_msg": "cannot get array length of a non-array",
+          "pg_msg": "ERROR:  22023: cannot get array length of a non-array\nLOCATION:  jsonb_array_length, jsonfuncs.c:1877"
+        },
+        {
+          "step": 11,
+          "label": "build object",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_build_object('b', 1, 'a', 'x')",
+          "pg_sql": "SELECT jsonb_build_object('b', 1, 'a', 'x')",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": \"x\", \"b\": 1}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": \"x\", \"b\": 1}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "build array",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_build_array(1, 'x', true, null)",
+          "pg_sql": "SELECT jsonb_build_array(1, 'x', true, null)",
+          "ys": {
+            "rows": [
+              [
+                "[1, \"x\", true, null]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1, \"x\", true, null]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "to_jsonb",
+          "matched": true,
+          "ys_sql": "SELECT to_jsonb(42), to_jsonb('hi'::text), to_jsonb(true)",
+          "pg_sql": "SELECT to_jsonb(42), to_jsonb('hi'::text), to_jsonb(true)",
+          "ys": {
+            "rows": [
+              [
+                "42",
+                "\"hi\"",
+                "true"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "42",
+                "\"hi\"",
+                "true"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "extract path",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_extract_path('{\"a\":{\"b\":1}}', 'a', 'b'), jsonb_extract_path_text('{\"a\":{\"b\":\"x\"}}', 'a', 'b')",
+          "pg_sql": "SELECT jsonb_extract_path('{\"a\":{\"b\":1}}', 'a', 'b'), jsonb_extract_path_text('{\"a\":{\"b\":\"x\"}}', 'a', 'b')",
+          "ys": {
+            "rows": [
+              [
+                "1",
+                "x"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1",
+                "x"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "arrow text",
+          "matched": true,
+          "ys_sql": "SELECT '{\"b\":1,\"a\":2}'::jsonb -> 'a', '{\"b\":1,\"a\":2}'::jsonb ->> 'a'",
+          "pg_sql": "SELECT '{\"b\":1,\"a\":2}'::jsonb -> 'a', '{\"b\":1,\"a\":2}'::jsonb ->> 'a'",
+          "ys": {
+            "rows": [
+              [
+                "2",
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2",
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "arrow index",
+          "matched": true,
+          "ys_sql": "SELECT '[10,20,30]'::jsonb -> 1, '[10,20,30]'::jsonb -> -1, '[10,20,30]'::jsonb ->> 1",
+          "pg_sql": "SELECT '[10,20,30]'::jsonb -> 1, '[10,20,30]'::jsonb -> -1, '[10,20,30]'::jsonb ->> 1",
+          "ys": {
+            "rows": [
+              [
+                "20",
+                "30",
+                "20"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "20",
+                "30",
+                "20"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "arrow missing",
+          "matched": true,
+          "ys_sql": "SELECT '[1,2,3]'::jsonb -> 5, '[1,2,3]'::jsonb ->> 5",
+          "pg_sql": "SELECT '[1,2,3]'::jsonb -> 5, '[1,2,3]'::jsonb ->> 5",
+          "ys": {
+            "rows": [
+              [
+                null,
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                null,
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "json null arrow",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":null}'::jsonb -> 'a'",
+          "pg_sql": "SELECT '{\"a\":null}'::jsonb -> 'a'",
+          "ys": {
+            "rows": [
+              [
+                "null"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "null"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 19,
+          "label": "json null arrow text",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":null}'::jsonb ->> 'a'",
+          "pg_sql": "SELECT '{\"a\":null}'::jsonb ->> 'a'",
+          "ys": {
+            "rows": [
+              [
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 20,
+          "label": "array to text types",
+          "matched": true,
+          "ys_sql": "SELECT '[true,false,null,\"s\",1,2.5]'::jsonb ->> 0, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 2, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 3, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 5",
+          "pg_sql": "SELECT '[true,false,null,\"s\",1,2.5]'::jsonb ->> 0, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 2, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 3, '[true,false,null,\"s\",1,2.5]'::jsonb ->> 5",
+          "ys": {
+            "rows": [
+              [
+                "true",
+                null,
+                "s",
+                "2.5"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "true",
+                null,
+                "s",
+                "2.5"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 21,
+          "label": "path op",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,b,1}', '{\"a\":{\"b\":[1,2]}}'::jsonb #>> '{a,b,1}', '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,zz}'",
+          "pg_sql": "SELECT '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,b,1}', '{\"a\":{\"b\":[1,2]}}'::jsonb #>> '{a,b,1}', '{\"a\":{\"b\":[1,2]}}'::jsonb #> '{a,zz}'",
+          "ys": {
+            "rows": [
+              [
+                "2",
+                "2",
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2",
+                "2",
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 22,
+          "label": "contains object",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb @> '{\"a\":1}'::jsonb, '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{}}'::jsonb, '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{\"c\":2,\"d\":3}}'::jsonb",
+          "pg_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb @> '{\"a\":1}'::jsonb, '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{}}'::jsonb, '{\"a\":1,\"b\":{\"c\":2}}'::jsonb @> '{\"b\":{\"c\":2,\"d\":3}}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 23,
+          "label": "contains array",
+          "matched": true,
+          "ys_sql": "SELECT '[1,2,3]'::jsonb @> '[2,1]'::jsonb, '[{\"a\":1},{\"b\":2}]'::jsonb @> '[{\"a\":1}]'::jsonb",
+          "pg_sql": "SELECT '[1,2,3]'::jsonb @> '[2,1]'::jsonb, '[{\"a\":1},{\"b\":2}]'::jsonb @> '[{\"a\":1}]'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 24,
+          "label": "contained by",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1}'::jsonb <@ '{\"a\":1,\"b\":2}'::jsonb",
+          "pg_sql": "SELECT '{\"a\":1}'::jsonb <@ '{\"a\":1,\"b\":2}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 25,
+          "label": "key exists",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ? 'a', '{\"a\":1,\"b\":2}'::jsonb ? 'z', '[1,\"a\",true]'::jsonb ? 'a'",
+          "pg_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ? 'a', '{\"a\":1,\"b\":2}'::jsonb ? 'z', '[1,\"a\",true]'::jsonb ? 'a'",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 26,
+          "label": "key exists any",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ?| array['x','b'], '{\"a\":1}'::jsonb ?| array['b','c']",
+          "pg_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ?| array['x','b'], '{\"a\":1}'::jsonb ?| array['b','c']",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 27,
+          "label": "key exists all",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ?& array['a','b'], '{\"a\":1}'::jsonb ?& array['a','b']",
+          "pg_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb ?& array['a','b'], '{\"a\":1}'::jsonb ?& array['a','b']",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 28,
+          "label": "concat objects",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1}'::jsonb || '{\"b\":2}'::jsonb, '{\"a\":1,\"b\":2}'::jsonb || '{\"b\":3}'::jsonb",
+          "pg_sql": "SELECT '{\"a\":1}'::jsonb || '{\"b\":2}'::jsonb, '{\"a\":1,\"b\":2}'::jsonb || '{\"b\":3}'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": 1, \"b\": 2}",
+                "{\"a\": 1, \"b\": 3}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": 1, \"b\": 2}",
+                "{\"a\": 1, \"b\": 3}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 29,
+          "label": "concat arrays",
+          "matched": true,
+          "ys_sql": "SELECT '[1,2]'::jsonb || '[3]'::jsonb",
+          "pg_sql": "SELECT '[1,2]'::jsonb || '[3]'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "[1, 2, 3]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1, 2, 3]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 30,
+          "label": "concat mixed",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1}'::jsonb || '5'::jsonb, '[1,2]'::jsonb || '5'::jsonb, '5'::jsonb || '[1,2]'::jsonb",
+          "pg_sql": "SELECT '{\"a\":1}'::jsonb || '5'::jsonb, '[1,2]'::jsonb || '5'::jsonb, '5'::jsonb || '[1,2]'::jsonb",
+          "ys": {
+            "rows": [
+              [
+                "[{\"a\": 1}, 5]",
+                "[1, 2, 5]",
+                "[5, 1, 2]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[{\"a\": 1}, 5]",
+                "[1, 2, 5]",
+                "[5, 1, 2]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 31,
+          "label": "delete key",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb - 'a'",
+          "pg_sql": "SELECT '{\"a\":1,\"b\":2}'::jsonb - 'a'",
+          "ys": {
+            "rows": [
+              [
+                "{\"b\": 2}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"b\": 2}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 32,
+          "label": "delete index",
+          "matched": true,
+          "ys_sql": "SELECT '[1,2,3]'::jsonb - 2, '[1,2]'::jsonb - 5",
+          "pg_sql": "SELECT '[1,2,3]'::jsonb - 2, '[1,2]'::jsonb - 5",
+          "ys": {
+            "rows": [
+              [
+                "[1, 2]",
+                "[1, 2]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1, 2]",
+                "[1, 2]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 33,
+          "label": "delete object by int",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1}'::jsonb - 5",
+          "pg_sql": "SELECT '{\"a\":1}'::jsonb - 5",
+          "ys_code": "22023",
+          "pg_code": "22023",
+          "ys_msg": "cannot delete from object using integer index",
+          "pg_msg": "ERROR:  22023: cannot delete from object using integer index\nLOCATION:  jsonb_delete_idx, jsonfuncs.c:4532"
+        }
+      ]
+    },
+    "jsonpath": {
+      "steps": 23,
+      "matched": 23,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "query wildcard array",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2,3]}', '$.a[*]')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2,3]}', '$.a[*]')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "query object wildcard",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":1,\"b\":2}', '$.*')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":1,\"b\":2}', '$.*')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "query recursive key",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1,\"c\":2}}', '$.**.b')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1,\"c\":2}}', '$.**.b')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "query recursive all",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1},\"x\":[1,2]}', '$.**')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":{\"b\":1},\"x\":[1,2]}', '$.**')",
+          "ys": {
+            "rows": [
+              [
+                "{\"a\": {\"b\": 1}, \"x\": [1, 2]}"
+              ],
+              [
+                "{\"b\": 1}"
+              ],
+              [
+                "1"
+              ],
+              [
+                "[1, 2]"
+              ],
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{\"a\": {\"b\": 1}, \"x\": [1, 2]}"
+              ],
+              [
+                "{\"b\": 1}"
+              ],
+              [
+                "1"
+              ],
+              [
+                "[1, 2]"
+              ],
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "query index range",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('[10,20,30]', '$[0 to 1]')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('[10,20,30]', '$[0 to 1]')",
+          "ys": {
+            "rows": [
+              [
+                "10"
+              ],
+              [
+                "20"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "10"
+              ],
+              [
+                "20"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "query last",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query_first('[10,20,30]', '$[last]')",
+          "pg_sql": "SELECT jsonb_path_query_first('[10,20,30]', '$[last]')",
+          "ys": {
+            "rows": [
+              [
+                "30"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "30"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "label": "query filter field",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"items\":[{\"name\":\"a\",\"price\":5},{\"name\":\"b\",\"price\":15}]}', '$.items[*] ? (@.price > 10).name')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"items\":[{\"name\":\"a\",\"price\":5},{\"name\":\"b\",\"price\":15}]}', '$.items[*] ? (@.price > 10).name')",
+          "ys": {
+            "rows": [
+              [
+                "\"b\""
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "\"b\""
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "query array filtered",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query_array('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')",
+          "pg_sql": "SELECT jsonb_path_query_array('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')",
+          "ys": {
+            "rows": [
+              [
+                "[2, 3]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[2, 3]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 9,
+          "label": "query first",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')",
+          "pg_sql": "SELECT jsonb_path_query_first('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 1)')",
+          "ys": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "label": "query first missing",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query_first('{\"a\":1}', '$.b')",
+          "pg_sql": "SELECT jsonb_path_query_first('{\"a\":1}', '$.b')",
+          "ys": {
+            "rows": [
+              [
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "label": "exists filter",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_exists('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 2)'), jsonb_path_exists('{\"a\":1}', '$.b')",
+          "pg_sql": "SELECT jsonb_path_exists('{\"a\":[1,2,3]}', '$.a[*] ? (@ > 2)'), jsonb_path_exists('{\"a\":1}', '$.b')",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "match cmp",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_match('{\"a\":1}', '$.a == 1'), jsonb_path_match('{\"a\":1}', '$.a > 0'), jsonb_path_match('{\"a\":1}', '$.a < 0')",
+          "pg_sql": "SELECT jsonb_path_match('{\"a\":1}', '$.a == 1'), jsonb_path_match('{\"a\":1}', '$.a > 0'), jsonb_path_match('{\"a\":1}', '$.a < 0')",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "exists func",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a ? (exists (@[*]))')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a ? (exists (@[*]))')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "not filter",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (!(@ == 1))')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (!(@ == 1))')",
+          "ys": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "or filter",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (@ == 1 || @ == 2)')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('{\"a\":[1,2]}', '$.a[*] ? (@ == 1 || @ == 2)')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "scalar wildcard",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_query FROM jsonb_path_query('1', '$[*]')",
+          "pg_sql": "SELECT jsonb_path_query FROM jsonb_path_query('1', '$[*]')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "jsonb @@ jsonpath",
+          "matched": true,
+          "ys_sql": "SELECT '{\"a\":1}'::jsonb @@ '$.a == 1', '{\"a\":1}'::jsonb @? '$.b', '{\"a\":1}'::jsonb @? '$.a'",
+          "pg_sql": "SELECT '{\"a\":1}'::jsonb @@ '$.a == 1', '{\"a\":1}'::jsonb @? '$.b', '{\"a\":1}'::jsonb @? '$.a'",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "invalid path bracket",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_exists('{\"a\":1}', '$.[')",
+          "pg_sql": "SELECT jsonb_path_exists('{\"a\":1}', '$.[')",
+          "ys_code": "42601",
+          "pg_code": "42601",
+          "ys_msg": "syntax error in jsonpath input",
+          "pg_msg": "ERROR:  42601: syntax error at or near \"[\" of jsonpath input\nLINE 1: SELECT jsonb_path_exists('{\"a\":1}', '$.[')\n                                            ^\nLOCATION:  jsonpath_yyerror, jsonpath_scan.l:378"
+        },
+        {
+          "step": 19,
+          "label": "invalid path no dollar",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_path_exists('{\"a\":1}', 'bad')",
+          "pg_sql": "SELECT jsonb_path_exists('{\"a\":1}', 'bad')",
+          "ys_code": "42601",
+          "pg_code": "42601",
+          "ys_msg": "syntax error in jsonpath input",
+          "pg_msg": "ERROR:  42601: syntax error at end of jsonpath input\nLINE 1: SELECT jsonb_path_exists('{\"a\":1}', 'bad')\n                                            ^\nLOCATION:  jsonpath_yyerror, jsonpath_scan.l:371"
+        },
+        {
+          "step": 20,
+          "label": "array elements",
+          "matched": true,
+          "ys_sql": "SELECT value FROM jsonb_array_elements('[1,2]')",
+          "pg_sql": "SELECT value FROM jsonb_array_elements('[1,2]')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 21,
+          "label": "array elements text",
+          "matched": true,
+          "ys_sql": "SELECT value FROM jsonb_array_elements_text('[1,\"x\"]')",
+          "pg_sql": "SELECT value FROM jsonb_array_elements_text('[1,\"x\"]')",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "x"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "x"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 22,
+          "label": "object keys",
+          "matched": true,
+          "ys_sql": "SELECT jsonb_object_keys FROM jsonb_object_keys('{\"b\":1,\"a\":2}')",
+          "pg_sql": "SELECT jsonb_object_keys FROM jsonb_object_keys('{\"b\":1,\"a\":2}')",
+          "ys": {
+            "rows": [
+              [
+                "a"
+              ],
+              [
+                "b"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "a"
+              ],
+              [
+                "b"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 23,
+          "label": "array elements object err",
+          "matched": true,
+          "ys_sql": "SELECT value FROM jsonb_array_elements('{\"a\":1}')",
+          "pg_sql": "SELECT value FROM jsonb_array_elements('{\"a\":1}')",
+          "ys_code": "22023",
+          "pg_code": "22023",
+          "ys_msg": "cannot extract elements from an object",
+          "pg_msg": "ERROR:  22023: cannot extract elements from an object\nLOCATION:  elements_worker_jsonb, jsonfuncs.c:2227"
+        }
+      ]
+    },
+    "fts_gin": {
+      "steps": 35,
+      "matched": 35,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "to_tsvector simple",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'The cat sat on the mat')",
+          "pg_sql": "SELECT to_tsvector('simple', 'The cat sat on the mat')",
+          "ys": {
+            "rows": [
+              [
+                "'cat':2 'mat':6 'on':4 'sat':3 'the':1,5"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat':2 'mat':6 'on':4 'sat':3 'the':1,5"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "to_tsvector repeats",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'a a a')",
+          "pg_sql": "SELECT to_tsvector('simple', 'a a a')",
+          "ys": {
+            "rows": [
+              [
+                "'a':1,2,3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'a':1,2,3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "to_tsvector simple mixed case",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'The Cat')",
+          "pg_sql": "SELECT to_tsvector('simple', 'The Cat')",
+          "ys": {
+            "rows": [
+              [
+                "'cat':2 'the':1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat':2 'the':1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "tsvector literal",
+          "matched": true,
+          "ys_sql": "SELECT 'a:1 b:2'::tsvector, 'the cat'::tsvector",
+          "pg_sql": "SELECT 'a:1 b:2'::tsvector, 'the cat'::tsvector",
+          "ys": {
+            "rows": [
+              [
+                "'a':1 'b':2",
+                "'cat' 'the'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'a':1 'b':2",
+                "'cat' 'the'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "to_tsquery and",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'cat & sat')",
+          "pg_sql": "SELECT to_tsquery('simple', 'cat & sat')",
+          "ys": {
+            "rows": [
+              [
+                "'cat' & 'sat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat' & 'sat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "to_tsquery or",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'cat | dog')",
+          "pg_sql": "SELECT to_tsquery('simple', 'cat | dog')",
+          "ys": {
+            "rows": [
+              [
+                "'cat' | 'dog'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat' | 'dog'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "label": "to_tsquery not",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', '!cat')",
+          "pg_sql": "SELECT to_tsquery('simple', '!cat')",
+          "ys": {
+            "rows": [
+              [
+                "!'cat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "!'cat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "to_tsquery phrase",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'cat <-> sat')",
+          "pg_sql": "SELECT to_tsquery('simple', 'cat <-> sat')",
+          "ys": {
+            "rows": [
+              [
+                "'cat' <-> 'sat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat' <-> 'sat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 9,
+          "label": "to_tsquery precedence",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'a & b | c'), to_tsquery('simple', 'a | b & c'), to_tsquery('simple', '(a | b) & c')",
+          "pg_sql": "SELECT to_tsquery('simple', 'a & b | c'), to_tsquery('simple', 'a | b & c'), to_tsquery('simple', '(a | b) & c')",
+          "ys": {
+            "rows": [
+              [
+                "'a' & 'b' | 'c'",
+                "'a' | 'b' & 'c'",
+                "( 'a' | 'b' ) & 'c'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'a' & 'b' | 'c'",
+                "'a' | 'b' & 'c'",
+                "( 'a' | 'b' ) & 'c'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "label": "plainto",
+          "matched": true,
+          "ys_sql": "SELECT plainto_tsquery('simple', 'the cat sat')",
+          "pg_sql": "SELECT plainto_tsquery('simple', 'the cat sat')",
+          "ys": {
+            "rows": [
+              [
+                "'the' & 'cat' & 'sat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'the' & 'cat' & 'sat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "label": "phraseto",
+          "matched": true,
+          "ys_sql": "SELECT phraseto_tsquery('simple', 'the cat sat')",
+          "pg_sql": "SELECT phraseto_tsquery('simple', 'the cat sat')",
+          "ys": {
+            "rows": [
+              [
+                "'the' <-> 'cat' <-> 'sat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'the' <-> 'cat' <-> 'sat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "tsquery literal",
+          "matched": true,
+          "ys_sql": "SELECT 'cat & sat'::tsquery",
+          "pg_sql": "SELECT 'cat & sat'::tsquery",
+          "ys": {
+            "rows": [
+              [
+                "'cat' & 'sat'"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "'cat' & 'sat'"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "tsquery syntax err",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'a &')",
+          "pg_sql": "SELECT to_tsquery('simple', 'a &')",
+          "ys_code": "42601",
+          "pg_code": "42601",
+          "ys_msg": "syntax error in tsquery",
+          "pg_msg": "ERROR:  42601: no operand in tsquery: \"a &\"\nLOCATION:  gettoken_query_standard, tsquery.c:342"
+        },
+        {
+          "step": 14,
+          "label": "tsquery literal err",
+          "matched": true,
+          "ys_sql": "SELECT 'cat:1'::tsquery",
+          "pg_sql": "SELECT 'cat:1'::tsquery",
+          "ys_code": "42601",
+          "pg_code": "42601",
+          "ys_msg": "syntax error in tsquery",
+          "pg_msg": "ERROR:  42601: syntax error in tsquery: \"cat:1\"\nLINE 1: SELECT 'cat:1'::tsquery\n               ^\nLOCATION:  makepol, tsquery.c:715"
+        },
+        {
+          "step": 15,
+          "label": "match and",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & sat')",
+          "pg_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & sat')",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "match and miss",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & dog')",
+          "pg_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat & dog')",
+          "ys": {
+            "rows": [
+              [
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "match or",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat | dog')",
+          "pg_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat | dog')",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "match phrase",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> sat'), to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> the')",
+          "pg_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> sat'), to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', 'cat <-> the')",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 19,
+          "label": "match not",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!dog'), to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!cat')",
+          "pg_sql": "SELECT to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!dog'), to_tsvector('simple', 'the cat sat') @@ to_tsquery('simple', '!cat')",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 20,
+          "label": "match reversed",
+          "matched": true,
+          "ys_sql": "SELECT to_tsquery('simple', 'cat') @@ to_tsvector('simple', 'the cat')",
+          "pg_sql": "SELECT to_tsquery('simple', 'cat') @@ to_tsvector('simple', 'the cat')",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 21,
+          "label": "match bad query",
+          "matched": true,
+          "ys_sql": "SELECT to_tsvector('simple', 'a') @@ 'a &'",
+          "pg_sql": "SELECT to_tsvector('simple', 'a') @@ 'a &'",
+          "ys_code": "42601",
+          "pg_code": "42601",
+          "ys_msg": "syntax error in tsquery",
+          "pg_msg": "ERROR:  42601: no operand in tsquery: \"a &\"\nLINE 1: SELECT to_tsvector('simple', 'a') @@ 'a &'\n                                             ^\nLOCATION:  gettoken_query_standard, tsquery.c:342"
+        },
+        {
+          "step": 22,
+          "label": "create docs",
+          "matched": true,
+          "ys_sql": "CREATE TABLE docs (id INT8 PRIMARY KEY, body TSVECTOR) MODE CACHE",
+          "pg_sql": "CREATE TABLE docs (id INT8 PRIMARY KEY, body TSVECTOR)",
+          "ys": {
+            "tag": "CREATE TABLE"
+          },
+          "pg": {
+            "tag": "CREATE TABLE"
+          }
+        },
+        {
+          "step": 23,
+          "label": "insert docs",
+          "matched": true,
+          "ys_sql": "INSERT INTO docs VALUES (1, 'the cat sat'), (2, 'the dog ran'), (3, 'a cat and a dog')",
+          "pg_sql": "INSERT INTO docs VALUES (1, 'the cat sat'), (2, 'the dog ran'), (3, 'a cat and a dog')",
+          "ys": {
+            "tag": "INSERT 0 3"
+          },
+          "pg": {
+            "tag": "INSERT 0 3"
+          }
+        },
+        {
+          "step": 24,
+          "label": "create gin",
+          "matched": true,
+          "ys_sql": "CREATE INDEX docs_body_gin ON docs USING GIN (body)",
+          "pg_sql": "CREATE INDEX docs_body_gin ON docs USING GIN (body)",
+          "ys": {
+            "tag": "CREATE INDEX"
+          },
+          "pg": {
+            "tag": "CREATE INDEX"
+          }
+        },
+        {
+          "step": 25,
+          "label": "gin and",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat & sat') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat & sat') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 26,
+          "label": "gin term",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 27,
+          "label": "gin and extra",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') AND id > 1 ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') AND id > 1 ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 28,
+          "label": "gin or",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat | ran') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat | ran') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 29,
+          "label": "gin not",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', '!cat') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', '!cat') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 30,
+          "label": "gin phrase",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat <-> sat') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat <-> sat') ORDER BY id",
+          "ys": {
+            "rows": []
+          },
+          "pg": {
+            "rows": []
+          }
+        },
+        {
+          "step": 31,
+          "label": "update docs",
+          "matched": true,
+          "ys_sql": "UPDATE docs SET body = 'quiet mouse' WHERE id = 1",
+          "pg_sql": "UPDATE docs SET body = 'quiet mouse' WHERE id = 1",
+          "ys": {
+            "tag": "UPDATE 1"
+          },
+          "pg": {
+            "tag": "UPDATE 1"
+          }
+        },
+        {
+          "step": 32,
+          "label": "gin after update",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'cat') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 33,
+          "label": "gin mouse",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'mouse') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'mouse') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 34,
+          "label": "delete docs",
+          "matched": true,
+          "ys_sql": "DELETE FROM docs WHERE id = 2",
+          "pg_sql": "DELETE FROM docs WHERE id = 2",
+          "ys": {
+            "tag": "DELETE 1"
+          },
+          "pg": {
+            "tag": "DELETE 1"
+          }
+        },
+        {
+          "step": 35,
+          "label": "gin after delete",
+          "matched": true,
+          "ys_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'dog') ORDER BY id",
+          "pg_sql": "SELECT id FROM docs WHERE body @@ to_tsquery('simple', 'dog') ORDER BY id",
+          "ys": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3"
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    "arrays": {
+      "steps": 26,
+      "matched": 26,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "int array cast",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2,3}'::int[]",
+          "pg_sql": "SELECT '{1,2,3}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                "{1,2,3}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{1,2,3}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "int array spaces",
+          "matched": true,
+          "ys_sql": "SELECT '{ 1 , 2 }'::int[]",
+          "pg_sql": "SELECT '{ 1 , 2 }'::int[]",
+          "ys": {
+            "rows": [
+              [
+                "{1,2}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{1,2}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "array ctor",
+          "matched": true,
+          "ys_sql": "SELECT ARRAY[1,2,3]",
+          "pg_sql": "SELECT ARRAY[1,2,3]",
+          "ys": {
+            "rows": [
+              [
+                "{1,2,3}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{1,2,3}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "text array quoting",
+          "matched": true,
+          "ys_sql": "SELECT ARRAY['a','b c','d\"e','',NULL]",
+          "pg_sql": "SELECT ARRAY['a','b c','d\"e','',NULL]",
+          "ys": {
+            "rows": [
+              [
+                "{a,\"b c\",\"d\\\"e\",\"\",NULL}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{a,\"b c\",\"d\\\"e\",\"\",NULL}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "text array literal",
+          "matched": true,
+          "ys_sql": "SELECT '{a,\"b c\",NULL}'::text[]",
+          "pg_sql": "SELECT '{a,\"b c\",NULL}'::text[]",
+          "ys": {
+            "rows": [
+              [
+                "{a,\"b c\",NULL}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{a,\"b c\",NULL}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "contains",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2,3}'::int[] @> '{2,1}'::int[], '{1,2,3}'::int[] @> '{4}'::int[]",
+          "pg_sql": "SELECT '{1,2,3}'::int[] @> '{2,1}'::int[], '{1,2,3}'::int[] @> '{4}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "label": "contained",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2}'::int[] <@ '{1,2,3}'::int[]",
+          "pg_sql": "SELECT '{1,2}'::int[] <@ '{1,2,3}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "overlap",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2}'::int[] && '{2,3}'::int[], '{1,2}'::int[] && '{3,4}'::int[]",
+          "pg_sql": "SELECT '{1,2}'::int[] && '{2,3}'::int[], '{1,2}'::int[] && '{3,4}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 9,
+          "label": "concat",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2}'::int[] || '{3}'::int[], '{1,2}'::int[] || 3, 0 || '{1,2}'::int[]",
+          "pg_sql": "SELECT '{1,2}'::int[] || '{3}'::int[], '{1,2}'::int[] || 3, 0 || '{1,2}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                "{1,2,3}",
+                "{1,2,3}",
+                "{0,1,2}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{1,2,3}",
+                "{1,2,3}",
+                "{0,1,2}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 10,
+          "label": "subscript",
+          "matched": true,
+          "ys_sql": "SELECT ('{10,20,30}'::int[])[2], ('{10,20,30}'::int[])[5], (ARRAY['a','b'])[1]",
+          "pg_sql": "SELECT ('{10,20,30}'::int[])[2], ('{10,20,30}'::int[])[5], (ARRAY['a','b'])[1]",
+          "ys": {
+            "rows": [
+              [
+                "20",
+                null,
+                "a"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "20",
+                null,
+                "a"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 11,
+          "label": "equality",
+          "matched": true,
+          "ys_sql": "SELECT '{1,2}'::int[] = '{1,2}'::int[], '{1,2}'::int[] = '{2,1}'::int[]",
+          "pg_sql": "SELECT '{1,2}'::int[] = '{1,2}'::int[], '{1,2}'::int[] = '{2,1}'::int[]",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "any all",
+          "matched": true,
+          "ys_sql": "SELECT 2 = ANY('{1,2,3}'::int[]), 5 = ANY('{1,2,3}'::int[]), 5 <> ALL('{1,2,3}'::int[]), 2 <> ALL('{1,2,3}'::int[])",
+          "pg_sql": "SELECT 2 = ANY('{1,2,3}'::int[]), 5 = ANY('{1,2,3}'::int[]), 5 <> ALL('{1,2,3}'::int[]), 2 <> ALL('{1,2,3}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false,
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false,
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "any empty",
+          "matched": true,
+          "ys_sql": "SELECT 5 = ANY('{}'::int[])",
+          "pg_sql": "SELECT 5 = ANY('{}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "any text",
+          "matched": true,
+          "ys_sql": "SELECT 'a' = ANY(ARRAY['a','b'])",
+          "pg_sql": "SELECT 'a' = ANY(ARRAY['a','b'])",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "any nulls",
+          "matched": true,
+          "ys_sql": "SELECT 1 = ANY('{NULL,1}'::int[]), 2 = ANY('{NULL,1}'::int[]), NULL = ANY('{1,2}'::int[])",
+          "pg_sql": "SELECT 1 = ANY('{NULL,1}'::int[]), 2 = ANY('{NULL,1}'::int[]), NULL = ANY('{1,2}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                true,
+                null,
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                null,
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "any non array",
+          "matched": true,
+          "ys_sql": "SELECT 1 = ANY(1)",
+          "pg_sql": "SELECT 1 = ANY(1)",
+          "ys_code": "42809",
+          "pg_code": "42809",
+          "ys_msg": "op ANY/ALL (array) requires array on right side",
+          "pg_msg": "ERROR:  42809: op ANY/ALL (array) requires array on right side\nLINE 1: SELECT 1 = ANY(1)\n                 ^\nLOCATION:  make_scalar_array_op, parse_oper.c:836"
+        },
+        {
+          "step": 17,
+          "label": "length",
+          "matched": true,
+          "ys_sql": "SELECT array_length('{1,2,3}'::int[], 1), array_length('{}'::int[], 1)",
+          "pg_sql": "SELECT array_length('{1,2,3}'::int[], 1), array_length('{}'::int[], 1)",
+          "ys": {
+            "rows": [
+              [
+                "3",
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3",
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "bounds",
+          "matched": true,
+          "ys_sql": "SELECT array_upper('{1,2,3}'::int[], 1), array_lower('{1,2,3}'::int[], 1)",
+          "pg_sql": "SELECT array_upper('{1,2,3}'::int[], 1), array_lower('{1,2,3}'::int[], 1)",
+          "ys": {
+            "rows": [
+              [
+                "3",
+                "1"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3",
+                "1"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 19,
+          "label": "position",
+          "matched": true,
+          "ys_sql": "SELECT array_position('{10,20,30}'::int[], 20), array_position('{10,20,30}'::int[], 99)",
+          "pg_sql": "SELECT array_position('{10,20,30}'::int[], 20), array_position('{10,20,30}'::int[], 99)",
+          "ys": {
+            "rows": [
+              [
+                "2",
+                null
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "2",
+                null
+              ]
+            ]
+          }
+        },
+        {
+          "step": 20,
+          "label": "append prepend cat",
+          "matched": true,
+          "ys_sql": "SELECT array_append('{1,2}'::int[], 3), array_prepend(0, '{1,2}'::int[]), array_cat('{1}'::int[], '{2,3}'::int[])",
+          "pg_sql": "SELECT array_append('{1,2}'::int[], 3), array_prepend(0, '{1,2}'::int[]), array_cat('{1}'::int[], '{2,3}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                "{1,2,3}",
+                "{0,1,2}",
+                "{1,2,3}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{1,2,3}",
+                "{0,1,2}",
+                "{1,2,3}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 21,
+          "label": "remove",
+          "matched": true,
+          "ys_sql": "SELECT array_remove('{1,2,1}'::int[], 1)",
+          "pg_sql": "SELECT array_remove('{1,2,1}'::int[], 1)",
+          "ys": {
+            "rows": [
+              [
+                "{2}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "{2}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 22,
+          "label": "cardinality dims",
+          "matched": true,
+          "ys_sql": "SELECT cardinality('{1,2,3}'::int[]), cardinality('{}'::int[]), array_dims('{1,2,3}'::int[])",
+          "pg_sql": "SELECT cardinality('{1,2,3}'::int[]), cardinality('{}'::int[]), array_dims('{1,2,3}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                "3",
+                "0",
+                "[1:3]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "3",
+                "0",
+                "[1:3]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 23,
+          "label": "to from string",
+          "matched": true,
+          "ys_sql": "SELECT array_to_string('{1,2,3}'::int[], '-'), string_to_array('a,b,c', ',')",
+          "pg_sql": "SELECT array_to_string('{1,2,3}'::int[], '-'), string_to_array('a,b,c', ',')",
+          "ys": {
+            "rows": [
+              [
+                "1-2-3",
+                "{a,b,c}"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1-2-3",
+                "{a,b,c}"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 24,
+          "label": "unnest int",
+          "matched": true,
+          "ys_sql": "SELECT unnest FROM unnest('{1,2,3}'::int[])",
+          "pg_sql": "SELECT unnest FROM unnest('{1,2,3}'::int[])",
+          "ys": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1"
+              ],
+              [
+                "2"
+              ],
+              [
+                "3"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 25,
+          "label": "unnest text",
+          "matched": true,
+          "ys_sql": "SELECT unnest FROM unnest(ARRAY['x','y'])",
+          "pg_sql": "SELECT unnest FROM unnest(ARRAY['x','y'])",
+          "ys": {
+            "rows": [
+              [
+                "x"
+              ],
+              [
+                "y"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "x"
+              ],
+              [
+                "y"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 26,
+          "label": "unnest scalar err",
+          "matched": true,
+          "ys_sql": "SELECT unnest FROM unnest(1)",
+          "pg_sql": "SELECT unnest FROM unnest(1)",
+          "ys_code": "42883",
+          "pg_code": "42883",
+          "ys_msg": "function unnest(int) does not exist",
+          "pg_msg": "ERROR:  42883: function unnest(integer) does not exist\nLINE 1: SELECT unnest FROM unnest(1)\n                           ^\nHINT:  No function matches the given name and argument types. You might need to add explicit type casts.\nLOCATION:  ParseFuncOrColumn, parse_func.c:629"
+        }
+      ]
+    },
+    "ranges": {
+      "steps": 27,
+      "matched": 27,
+      "diverged": 0,
+      "results": [
+        {
+          "step": 1,
+          "label": "int4range ctor",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1, 10), int4range(1, 10, '[]'), int4range(1, 10, '(]'), int4range(1, 1)",
+          "pg_sql": "SELECT int4range(1, 10), int4range(1, 10, '[]'), int4range(1, 10, '(]'), int4range(1, 1)",
+          "ys": {
+            "rows": [
+              [
+                "[1,10)",
+                "[1,11)",
+                "[2,11)",
+                "empty"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,10)",
+                "[1,11)",
+                "[2,11)",
+                "empty"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 2,
+          "label": "int8range ctor",
+          "matched": true,
+          "ys_sql": "SELECT int8range(1, 5)",
+          "pg_sql": "SELECT int8range(1, 5)",
+          "ys": {
+            "rows": [
+              [
+                "[1,5)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,5)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 3,
+          "label": "numrange ctor",
+          "matched": true,
+          "ys_sql": "SELECT numrange(1.5, 2.5), numrange(1.5, 2.5, '(]')",
+          "pg_sql": "SELECT numrange(1.5, 2.5), numrange(1.5, 2.5, '(]')",
+          "ys": {
+            "rows": [
+              [
+                "[1.5,2.5)",
+                "(1.5,2.5]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1.5,2.5)",
+                "(1.5,2.5]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 4,
+          "label": "casts",
+          "matched": true,
+          "ys_sql": "SELECT '[1,10)'::int4range, '(,5]'::int4range, '[1,)'::int4range, 'empty'::int4range",
+          "pg_sql": "SELECT '[1,10)'::int4range, '(,5]'::int4range, '[1,)'::int4range, 'empty'::int4range",
+          "ys": {
+            "rows": [
+              [
+                "[1,10)",
+                "(,6)",
+                "[1,)",
+                "empty"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,10)",
+                "(,6)",
+                "[1,)",
+                "empty"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 5,
+          "label": "discrete cast",
+          "matched": true,
+          "ys_sql": "SELECT '[1,5]'::int4range",
+          "pg_sql": "SELECT '[1,5]'::int4range",
+          "ys": {
+            "rows": [
+              [
+                "[1,6)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,6)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 6,
+          "label": "continuous cast",
+          "matched": true,
+          "ys_sql": "SELECT '[1,5]'::numrange",
+          "pg_sql": "SELECT '[1,5]'::numrange",
+          "ys": {
+            "rows": [
+              [
+                "[1,5]"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,5]"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 7,
+          "label": "equality",
+          "matched": true,
+          "ys_sql": "SELECT '[1,5)'::int4range = int4range(1,5)",
+          "pg_sql": "SELECT '[1,5)'::int4range = int4range(1,5)",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 8,
+          "label": "lower gt upper",
+          "matched": true,
+          "ys_sql": "SELECT int4range(5, 1)",
+          "pg_sql": "SELECT int4range(5, 1)",
+          "ys_code": "22000",
+          "pg_code": "22000",
+          "ys_msg": "range lower bound must be less than or equal to range upper bound",
+          "pg_msg": "ERROR:  22000: range lower bound must be less than or equal to range upper bound\nLOCATION:  range_serialize, rangetypes.c:1771"
+        },
+        {
+          "step": 9,
+          "label": "numrange lower gt upper",
+          "matched": true,
+          "ys_sql": "SELECT '[5,1)'::numrange",
+          "pg_sql": "SELECT '[5,1)'::numrange",
+          "ys_code": "22000",
+          "pg_code": "22000",
+          "ys_msg": "range lower bound must be less than or equal to range upper bound",
+          "pg_msg": "ERROR:  22000: range lower bound must be less than or equal to range upper bound\nLINE 1: SELECT '[5,1)'::numrange\n               ^\nLOCATION:  range_serialize, rangetypes.c:1771"
+        },
+        {
+          "step": 10,
+          "label": "malformed",
+          "matched": true,
+          "ys_sql": "SELECT 'abc'::int4range",
+          "pg_sql": "SELECT 'abc'::int4range",
+          "ys_code": "22P02",
+          "pg_code": "22P02",
+          "ys_msg": "malformed range literal: \"abc\"",
+          "pg_msg": "ERROR:  22P02: malformed range literal: \"abc\"\nLINE 1: SELECT 'abc'::int4range\n               ^\nDETAIL:  Missing left parenthesis or bracket.\nLOCATION:  range_parse, rangetypes.c:2331"
+        },
+        {
+          "step": 11,
+          "label": "contains elem",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,10) @> 5, int4range(1,10) @> 10",
+          "pg_sql": "SELECT int4range(1,10) @> 5, int4range(1,10) @> 10",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 12,
+          "label": "contains range",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,10) @> int4range(2,5), int4range(2,5) <@ int4range(1,10), 5 <@ int4range(1,10)",
+          "pg_sql": "SELECT int4range(1,10) @> int4range(2,5), int4range(2,5) <@ int4range(1,10), 5 <@ int4range(1,10)",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 13,
+          "label": "overlap",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) && int4range(3,8), int4range(1,5) && int4range(5,8)",
+          "pg_sql": "SELECT int4range(1,5) && int4range(3,8), int4range(1,5) && int4range(5,8)",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 14,
+          "label": "left right",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) << int4range(5,8), int4range(5,8) >> int4range(1,5)",
+          "pg_sql": "SELECT int4range(1,5) << int4range(5,8), int4range(5,8) >> int4range(1,5)",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 15,
+          "label": "not extend",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) &< int4range(3,8), int4range(3,8) &> int4range(1,5)",
+          "pg_sql": "SELECT int4range(1,5) &< int4range(3,8), int4range(3,8) &> int4range(1,5)",
+          "ys": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 16,
+          "label": "adjacent",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) -|- int4range(5,8)",
+          "pg_sql": "SELECT int4range(1,5) -|- int4range(5,8)",
+          "ys": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 17,
+          "label": "union",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) + int4range(5,8)",
+          "pg_sql": "SELECT int4range(1,5) + int4range(5,8)",
+          "ys": {
+            "rows": [
+              [
+                "[1,8)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,8)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 18,
+          "label": "intersect",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) * int4range(3,8)",
+          "pg_sql": "SELECT int4range(1,5) * int4range(3,8)",
+          "ys": {
+            "rows": [
+              [
+                "[3,5)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[3,5)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 19,
+          "label": "difference",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,10) - int4range(1,3), int4range(1,10) - int4range(8,10)",
+          "pg_sql": "SELECT int4range(1,10) - int4range(1,3), int4range(1,10) - int4range(8,10)",
+          "ys": {
+            "rows": [
+              [
+                "[3,10)",
+                "[1,8)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[3,10)",
+                "[1,8)"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 20,
+          "label": "union gap err",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,5) + int4range(8,10)",
+          "pg_sql": "SELECT int4range(1,5) + int4range(8,10)",
+          "ys_code": "22000",
+          "pg_code": "22000",
+          "ys_msg": "result of range union would not be contiguous",
+          "pg_msg": "ERROR:  22000: result of range union would not be contiguous\nLOCATION:  range_union_internal, rangetypes.c:1075"
+        },
+        {
+          "step": 21,
+          "label": "difference split err",
+          "matched": true,
+          "ys_sql": "SELECT int4range(1,10) - int4range(3,5)",
+          "pg_sql": "SELECT int4range(1,10) - int4range(3,5)",
+          "ys_code": "22000",
+          "pg_code": "22000",
+          "ys_msg": "result of range difference would not be contiguous",
+          "pg_msg": "ERROR:  22000: result of range difference would not be contiguous\nLOCATION:  range_minus_internal, rangetypes.c:1014"
+        },
+        {
+          "step": 22,
+          "label": "numrange contains",
+          "matched": true,
+          "ys_sql": "SELECT numrange(1.5, 2.5) @> 2.5, numrange(1.5, 2.5, '[]') @> 2.5",
+          "pg_sql": "SELECT numrange(1.5, 2.5) @> 2.5, numrange(1.5, 2.5, '[]') @> 2.5",
+          "ys": {
+            "rows": [
+              [
+                false,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                false,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 23,
+          "label": "lower upper",
+          "matched": true,
+          "ys_sql": "SELECT lower(int4range(1,10)), upper(int4range(1,10)), lower('ABC'), upper('abc')",
+          "pg_sql": "SELECT lower(int4range(1,10)), upper(int4range(1,10)), lower('ABC'), upper('abc')",
+          "ys": {
+            "rows": [
+              [
+                "1",
+                "10",
+                "abc",
+                "ABC"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "1",
+                "10",
+                "abc",
+                "ABC"
+              ]
+            ]
+          }
+        },
+        {
+          "step": 24,
+          "label": "inc flags",
+          "matched": true,
+          "ys_sql": "SELECT lower_inc(int4range(1,10)), upper_inc(int4range(1,10))",
+          "pg_sql": "SELECT lower_inc(int4range(1,10)), upper_inc(int4range(1,10))",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 25,
+          "label": "inf flags",
+          "matched": true,
+          "ys_sql": "SELECT lower_inf('(,5]'::int4range), upper_inf('(,5]'::int4range), upper_inf('[1,)'::int4range)",
+          "pg_sql": "SELECT lower_inf('(,5]'::int4range), upper_inf('(,5]'::int4range), upper_inf('[1,)'::int4range)",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false,
+                true
+              ]
+            ]
+          }
+        },
+        {
+          "step": 26,
+          "label": "isempty",
+          "matched": true,
+          "ys_sql": "SELECT isempty('empty'::int4range), isempty(int4range(1,5))",
+          "pg_sql": "SELECT isempty('empty'::int4range), isempty(int4range(1,5))",
+          "ys": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                true,
+                false
+              ]
+            ]
+          }
+        },
+        {
+          "step": 27,
+          "label": "range_merge",
+          "matched": true,
+          "ys_sql": "SELECT range_merge(int4range(1,3), int4range(5,8))",
+          "pg_sql": "SELECT range_merge(int4range(1,3), int4range(5,8))",
+          "ys": {
+            "rows": [
+              [
+                "[1,8)"
+              ]
+            ]
+          },
+          "pg": {
+            "rows": [
+              [
+                "[1,8)"
+              ]
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "totals": {
+    "steps": 144,
+    "matched": 144,
+    "diverged": 0
+  },
+  "all_matched": true
+}

@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_phase7_fuzz.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.47
+
+--- stdout ---
+PHASE7_FUZZ_OK pgwire=2000 sql=2000 plan=21 wal=2000 page=2000 bloom=2000 errors_handled=1965 seeds=12
+
+--- stderr ---
+

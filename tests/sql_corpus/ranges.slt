@@ -1,0 +1,71 @@
+# area: ranges
+# baseline: pg16
+# description: int4range/int8range/numrange constructors, canonical bounds, operators and functions
+
+# case: range_canonical
+query TTT
+SELECT '[1,5)'::int4range, '(1,5]'::int4range, '[1,5]'::int4range
+----
+[1,5)	[2,6)	[1,6)
+
+# case: range_contains
+query BBB
+SELECT '[1,10)'::int4range @> 5, '[1,10)'::int4range @> 10, '[1,10)'::int4range @> '[2,3)'::int4range
+----
+true	false	true
+
+# case: range_contained_by
+query BB
+SELECT '[2,3)'::int4range <@ '[1,10)'::int4range, '[1,12)'::int4range <@ '[1,10)'::int4range
+----
+true	false
+
+# case: range_overlap
+query BB
+SELECT '[1,5)'::int4range && '[4,8)'::int4range, '[1,5)'::int4range && '[5,8)'::int4range
+----
+true	false
+
+# case: range_union_intersection
+query TT
+SELECT '[1,5)'::int4range + '[4,8)'::int4range, '[1,8)'::int4range * '[4,10)'::int4range
+----
+[1,8)	[4,8)
+
+# case: range_difference_contiguous
+query T
+SELECT '[1,5)'::int4range - '[3,5)'::int4range
+----
+[1,3)
+
+# case: range_difference_noncontiguous_error
+statement error 22000
+SELECT '[1,10)'::int4range - '[3,5)'::int4range
+
+# case: range_bounds_functions
+query IITT
+SELECT lower('[1,5)'::int4range), upper('[1,5)'::int4range), lower_inc('[1,5)'::int4range), upper_inc('[1,5]'::int4range)
+----
+1	5	true	false
+
+# case: range_lower_gt_upper_error
+statement error 22000
+SELECT '[5,1)'::int4range
+
+# case: range_numrange
+query TR
+SELECT '[1.5,2.5)'::numrange @> 2.0, lower('[1.5,2.5)'::numrange)
+----
+true	1.5
+
+# case: range_int8range
+query B
+SELECT '[10,20)'::int8range @> 15::bigint
+----
+true
+
+# case: range_int8range_miss
+query B
+SELECT '[10,20)'::int8range @> 20::bigint
+----
+false

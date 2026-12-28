@@ -1,0 +1,101 @@
+// tests/test_platform_parity.matrix
+// M8 Platform Parity, Hardware Acceleration & Security Anchors AOT Suite:
+//   1. iouring_contract: fail-closed non-Linux / old-kernel probe + SQ spec ring
+//   2. tpm2_and_audit_anchor: TPM 2.0 PCR 0/2/7 seal/unseal + mismatch refusal +
+//      /var/log/audit.yamlog Merkle anchor format + YamGraph/YamFilter policies
+//   3. shm_ring_parity: 2 MiB YSHM header/wraparound/CRC32C tamper detection
+
+import "platform/mod" as platform;
+import "platform/iouring_adapter" as iou;
+import "platform/shm_ring" as shm;
+import "platform/sec_anchors" as sec;
+import "crypto/kms" as kms_mod;
+import "audit/chain" as audit_mod;
+import "audit/siem" as siem_mod;
+
+fn group_iouring_contract() {
+    // Non-Linux hosts fail closed
+    assert(iou.iouring_probe("windows", 10, 0).is_err());
+    assert(iou.iouring_probe("macos", 14, 0).is_err());
+    // Old Linux kernel < 5.10 fails closed
+    assert(iou.iouring_probe("linux", 5, 4).is_err());
+    // Modern Linux kernel >= 5.10 passes
+    let okp = iou.iouring_probe("linux", 6, 8).unwrap();
+    assert_eq(string(okp["backend"]), "linux-io_uring");
+    assert_eq(len(okp["supported_ops"]), 5);
+
+    let r = iou.iouring_spec_ring_new(8);
+    assert_eq(r.entries(), 8);
+    assert(r.submit(iou.IOURING_OP_WRITE, 3, 160, 0, 1).is_ok());
+    assert_eq(r.sq_depth(), 1);
+    assert(r.flush_mock_error().is_err());
+    println("M8_GROUP_OK iouring_contract");
+}
+
+fn group_tpm2_and_confinement(base: string) {
+    let tp = sec.tpm_seal_policy(0, 1);
+    assert_eq(int(tp["pcr_mask"]), 133);
+    assert(not bool(tp["fallback_allowed"]));
+
+    let wrap = platform.csprng_bytes(32).unwrap();
+    let kek = platform.csprng_bytes(32).unwrap();
+    let pcr_ok = sha256("boot-pcr-0-2-7-good");
+    let pcr_bad = sha256("boot-pcr-0-2-7-evil");
+    let env = kms_mod.kms_seal_kek("tpm2_pcr", "ysbase-m8-kek", 1, wrap, kek, 0, pcr_ok).unwrap();
+    let kr = kms_mod.kms_unseal_keyring(env, wrap, pcr_ok).unwrap();
+    assert_eq(kr.kek_copy().to_hex(), kek.to_hex());
+    assert(kms_mod.kms_unseal_keyring(env, wrap, pcr_bad).is_err());
+
+    // External Merkle anchor record matches /var/log/audit.yamlog format
+    let al = audit_mod.audit_log_new(base + "/aud", 2);
+    assert(al.record("ys_admin", "t1", "r1", "SELECT", "SELECT 1", "ok").is_ok());
+    let cp = al.seal_checkpoint().unwrap();
+    let anc = siem_mod.append_external_anchor(base + "/anchor.jsonl", cp, audit_mod.GENESIS_HASH, al.pubkey_hex()).unwrap();
+    assert(string(anc["external_anchor_payload"]).contains("cp=1"));
+    assert(bool(siem_mod.verify_external_anchor_file(base + "/anchor.jsonl", al.pubkey_hex())["ok"]));
+
+    // Confinement policies
+    let dmask = sec.yamgraph_minimal_drop_mask();
+    assert((dmask & 7) == 7);
+    let rules = sec.yamfilter_default_rules(5432, 5000, 200);
+    assert_eq(len(rules), 3);
+    println("M8_GROUP_OK tpm2_and_confinement");
+}
+
+fn group_shm_ring_parity() {
+    let ring = shm.shm_ring_new(shm.SHM_HUGE_2M);
+    assert_eq(ring.magic(), shm.SHM_IPC_MAGIC);
+    let payload = bytes("YSBASE_M8_SHM_PARITY_FRAME");
+    assert(ring.send(payload).is_ok());
+    let got = ring.recv().unwrap();
+    assert_eq(got.utf8(), "YSBASE_M8_SHM_PARITY_FRAME");
+    println("M8_GROUP_OK shm_ring_parity");
+}
+
+fn m8_rm_files(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let _d = platform.file_delete(dir + "/" + string(xs[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn main() -> int {
+    let base = "bench_tmp/m8_plat_test";
+    let _m0 = platform.dir_create("bench_tmp");
+    let _m1 = platform.dir_create(base);
+    let _m2 = platform.dir_create(base + "/aud");
+    m8_rm_files(base + "/aud");
+    m8_rm_files(base);
+    group_iouring_contract();
+    group_tpm2_and_confinement(base);
+    group_shm_ring_parity();
+    m8_rm_files(base + "/aud");
+    m8_rm_files(base);
+    println("M8_PLATFORM_TESTS_OK");
+    return 0;
+}

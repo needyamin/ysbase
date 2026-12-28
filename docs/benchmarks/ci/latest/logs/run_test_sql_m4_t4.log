@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_sql_m4_t4.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=2.35
+
+--- stdout ---
+SQL_M4_T4_TESTS_OK
+
+--- stderr ---
+

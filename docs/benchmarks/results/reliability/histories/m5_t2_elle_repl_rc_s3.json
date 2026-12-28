@@ -1,0 +1,423 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "elle_repl_rc_s3",
+  "scenario": "elle_repl",
+  "group": "elle_repl_rc",
+  "topology": "repl",
+  "model": "elle",
+  "iso": "RC",
+  "seed": 3,
+  "spec": {
+    "name": "elle_repl",
+    "seed": 3,
+    "iso": "RC",
+    "procs": 3,
+    "txns_per": 5,
+    "failover_step": 17,
+    "promote_delay": 3
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "core_ok (no G0/G1a/G1b/G1c; G2-item/G-single/non-repeatable allowed at RC)"
+  },
+  "check": {
+    "ok": true,
+    "si_ok": false,
+    "serializable_ok": false,
+    "txs": 12,
+    "committed": 10,
+    "aborted": 2,
+    "edges": 118,
+    "g0": 0,
+    "g1a": 0,
+    "g1b": 0,
+    "g1c": 0,
+    "g_single": 1,
+    "g2_item": 22,
+    "non_repeatable": 1,
+    "anomalies": [
+      {
+        "class": "non_repeatable",
+        "detail": "tx12 read1 != read2"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx1->rw tx2 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx2->rw tx1 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx2->rw tx1 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx7->rw tx8 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx7->rw tx10 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx7->rw tx6 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx7->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx8->rw tx7 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx8->rw tx10 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx8->rw tx6 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx8->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx10->rw tx6 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx10->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx11->rw tx6 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx11->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx11->rw tx6 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx11->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx6->rw tx7 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx6->rw tx8 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx6->rw tx10 closes dependency cycle"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx6->rw tx12 closes dependency cycle"
+      },
+      {
+        "class": "G-single",
+        "detail": "tx12->rw tx6 closes wr/ww/rt path"
+      },
+      {
+        "class": "G2-item",
+        "detail": "tx12->rw tx6 closes dependency cycle"
+      }
+    ]
+  },
+  "stats": {
+    "steps": 49,
+    "procs": 3,
+    "txns_per": 5,
+    "committed": 10,
+    "aborted": 2,
+    "refused": 3,
+    "failover_step": 17,
+    "promote_delay": 3,
+    "failed_over": true,
+    "promoted": true,
+    "failover_aborted": 1,
+    "shipped": 4,
+    "repl_errors": 0,
+    "fenced_old_primary_probe": true,
+    "split_brain_writes": 0,
+    "new_epoch": 2,
+    "rpo_lost": 0,
+    "rpo_order_ok": true,
+    "expected_items": 10,
+    "actual_items": 10
+  },
+  "history_sha256": "22b82cba5d681a85ffbc9e5950b54f28564ab3c9b95289747c297ebc92517478",
+  "history": {
+    "kind": "elle",
+    "iso": "RC",
+    "seed": 3,
+    "initial": 0,
+    "events": [],
+    "txs": [
+      {
+        "tx": 1,
+        "proc": 2,
+        "iso": "RC",
+        "appends": [
+          16,
+          17
+        ],
+        "has_read": true,
+        "read": [],
+        "committed": true,
+        "start": 1,
+        "end": 4
+      },
+      {
+        "tx": 3,
+        "proc": 1,
+        "iso": "RC",
+        "appends": [],
+        "has_read": true,
+        "read": [],
+        "committed": true,
+        "start": 3,
+        "end": 5
+      },
+      {
+        "tx": 2,
+        "proc": 0,
+        "iso": "RC",
+        "appends": [
+          32
+        ],
+        "has_read": true,
+        "read": [],
+        "committed": true,
+        "start": 2,
+        "end": 6,
+        "read1": [],
+        "read2": []
+      },
+      {
+        "tx": 4,
+        "proc": 1,
+        "iso": "RC",
+        "appends": [],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32
+        ],
+        "committed": true,
+        "start": 7,
+        "end": 9
+      },
+      {
+        "tx": 5,
+        "proc": 2,
+        "iso": "RC",
+        "appends": [
+          80
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32
+        ],
+        "committed": false,
+        "start": 8,
+        "end": 10
+      },
+      {
+        "tx": 7,
+        "proc": 0,
+        "iso": "RC",
+        "appends": [
+          112
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32
+        ],
+        "committed": true,
+        "start": 12,
+        "end": 14
+      },
+      {
+        "tx": 8,
+        "proc": 1,
+        "iso": "RC",
+        "appends": [
+          128
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32
+        ],
+        "committed": true,
+        "start": 13,
+        "end": 16
+      },
+      {
+        "tx": 10,
+        "proc": 1,
+        "iso": "RC",
+        "appends": [
+          160
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32,
+          112,
+          128
+        ],
+        "committed": true,
+        "start": 17,
+        "end": 18
+      },
+      {
+        "tx": 9,
+        "proc": 0,
+        "iso": "RC",
+        "appends": [
+          144
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ],
+        "committed": false,
+        "start": 15,
+        "end": 19,
+        "read1": [
+          16,
+          17,
+          32,
+          112
+        ],
+        "read2": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ]
+      },
+      {
+        "tx": 11,
+        "proc": 0,
+        "iso": "RC",
+        "appends": [],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ],
+        "committed": true,
+        "start": 20,
+        "end": 21,
+        "read1": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ],
+        "read2": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ]
+      },
+      {
+        "tx": 6,
+        "proc": 2,
+        "iso": "RC",
+        "appends": [
+          96,
+          97
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32
+        ],
+        "committed": true,
+        "start": 11,
+        "end": 23
+      },
+      {
+        "tx": 12,
+        "proc": 0,
+        "iso": "RC",
+        "appends": [
+          192,
+          193
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160,
+          96,
+          97
+        ],
+        "committed": true,
+        "start": 22,
+        "end": 24,
+        "read1": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160
+        ],
+        "read2": [
+          16,
+          17,
+          32,
+          112,
+          128,
+          160,
+          96,
+          97
+        ]
+      }
+    ],
+    "seq": 24,
+    "next_op": 1
+  }
+}

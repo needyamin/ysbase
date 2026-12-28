@@ -1,0 +1,1 @@
+SELECT * FROM fz_ev WHERE ts = 120

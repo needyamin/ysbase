@@ -1,0 +1,255 @@
+// tools/reliability/chaos_net_worker.matrix
+// Real-TCP replication chaos worker for M5-T3 (network partition and
+// asymmetric delay). Usage:
+//   chaos_net_worker <dir_primary> <dir_standby> <cmd_file>
+// The worker starts a live WAL streaming primary (ReplPrimary) on 127.0.0.1:0,
+// prints {"event":"listening","addr":...}, then polls <cmd_file> for JSON
+// command lines appended by the Python harness and prints one JSON response
+// line per command. The standby connects through a Python TCP proxy that can
+// blackhole traffic (partition) or delay one direction (asymmetric delay).
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+import "repl/fencing" as fence_mod;
+import "repl/stream" as stream_mod;
+import "repl/failover" as fo_mod;
+
+fn nw_clean_dir(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let _d = platform.file_delete(dir + "/" + string(xs[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn nw_read_cmds(path: string) {
+    if not platform.file_exists(path) {
+        return [];
+    }
+    let rr = platform.read_bytes(path);
+    if rr.is_err() {
+        return [];
+    }
+    let txt = rr.unwrap().utf8();
+    let lines = txt.split("\n");
+    let out = [];
+    let i = 0;
+    while i < len(lines) {
+        let ln = string(lines[i]).trim();
+        if ln != "" {
+            out.push(ln);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 3 {
+        println(json_stringify(map("event", "error", "error", "usage: chaos_net_worker <dir_primary> <dir_standby> <cmd_file>")));
+        return 2;
+    }
+    let dir_p = argv[0];
+    let dir_s = argv[1];
+    let cmd_file = argv[2];
+    let _mk = platform.dir_create("bench_tmp");
+    nw_clean_dir(dir_p);
+    nw_clean_dir(dir_s);
+    let _dkp = platform.dir_create(dir_p);
+    let _dks = platform.dir_create(dir_s);
+
+    let tok = "chaos-net-tok";
+    let witness = fence_mod.witness_lease_new("primary-1", 1, platform.mono_ms() + 600000);
+    let pri_r = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 64);
+    let syn_r = eng.storage_engine_open(dir_s, shard.MODE_STRICT, 2, 64);
+    if pri_r.is_err() or syn_r.is_err() {
+        println(json_stringify(map("event", "error", "error", "open_failed")));
+        return 1;
+    }
+    let pri = pri_r.unwrap();
+    let syn = syn_r.unwrap();
+    pri.attach_fencing("primary-1", witness);
+    syn.set_read_only(true);
+
+    let rpri = stream_mod.repl_primary_new(tok, 1, 1500);
+    let lr = rpri.listen("127.0.0.1:0", "", "");
+    if lr.is_err() {
+        println(json_stringify(map("event", "error", "error", "listen_failed: " + string(lr.unwrap_err()))));
+        return 1;
+    }
+    let addr = string(lr.unwrap());
+    pri.set_repl_hook(fn(rec) {
+        return rpri.ship_record(rec);
+    });
+    let p_task = spawn fn() {
+        let _r = rpri.serve_forever();
+        return 0;
+    };
+    println(json_stringify(map("event", "listening", "addr", addr)));
+
+    let rsyn = null;
+    let s_task = null;
+    let connected = false;
+    let new_pri = null;
+    let has_new_pri = false;
+    let processed = 0;
+    let loops = 0;
+    let done = false;
+    while not done and loops < 30000 {
+        loops = loops + 1;
+        let cmds = nw_read_cmds(cmd_file);
+        if processed >= len(cmds) {
+            sleep_ms(3);
+            continue;
+        }
+        let line = string(cmds[processed]);
+        processed = processed + 1;
+        let cmd = null;
+        try {
+            cmd = json_parse(line);
+        } catch (e) {
+            println(json_stringify(map("event", "error", "error", "bad_json: " + string(e))));
+            continue;
+        }
+        let name = string(cmd["cmd"]);
+        if name == "connect_standby" {
+            let paddr = string(cmd["addr"]);
+            let rs = stream_mod.repl_standby_new("standby-sync", "sync", tok, syn);
+            rsyn = rs;
+            let cr = rs.connect(paddr);
+            if cr.is_err() {
+                println(json_stringify(map("event", "standby_connected", "ok", false, "err", string(cr.unwrap_err()))));
+            } else {
+                s_task = spawn fn() {
+                    let _r = rs.run_loop();
+                    return 0;
+                };
+                let w = 0;
+                while w < 500 and rpri.connected_count() < 1 {
+                    sleep_ms(10);
+                    w = w + 1;
+                }
+                connected = rpri.connected_count() >= 1;
+                println(json_stringify(map("event", "standby_connected", "ok", connected, "connected", rpri.connected_count())));
+            }
+        } else if name == "put" {
+            let pk = int(cmd["pk"]);
+            let val = int(cmd["val"]);
+            let t0 = platform.mono_ms();
+            let r = pri.put(pk, val, 0, 0, platform.mono_ms());
+            let dt = platform.mono_ms() - t0;
+            let okv = r.is_ok();
+            let err = "";
+            if r.is_err() { err = string(r.unwrap_err()); }
+            println(json_stringify(map("event", "put", "pk", pk, "ok", okv, "err", err, "latency_ms", dt)));
+        } else if name == "checksum" {
+            let pcs = pri.compute_table_checksum();
+            let scs = syn.compute_table_checksum();
+            let ps = platform.mono_ms();
+            let now_ps = ps;
+            let _x = now_ps;
+            println(json_stringify(map(
+                "event", "checksum",
+                "pri_rows", pcs["row_count"], "pri_sum", pcs["checksum"],
+                "syn_rows", scs["row_count"], "syn_sum", scs["checksum"],
+                "equal", pcs["checksum"] == scs["checksum"]
+            )));
+        } else if name == "partition_witness" {
+            witness.partition_node("primary-1", true);
+            println(json_stringify(map("event", "partition_witness", "ok", true)));
+        } else if name == "stop_stream" {
+            rpri.stop();
+            if rsyn != null {
+                rsyn.stop();
+            }
+            let _pj = p_task.join();
+            if s_task != null {
+                let _sj = s_task.join();
+            }
+            let _cp = pri.close();
+            let _cs = syn.close();
+            println(json_stringify(map("event", "stream_stopped", "ok", true, "pri_lsn", rpri.primary_lsn())));
+        } else if name == "promote" {
+            let t0 = platform.mono_ms();
+            let promo = fo_mod.promote_standby(dir_s, 2, witness, "standby-sync");
+            let rto = platform.mono_ms() - t0;
+            if promo.is_ok() {
+                let pm = promo.unwrap();
+                println(json_stringify(map(
+                    "event", "promoted", "ok", true, "old_epoch", pm["old_epoch"],
+                    "new_epoch", pm["new_epoch"], "rto_ms", rto
+                )));
+            } else {
+                println(json_stringify(map("event", "promoted", "ok", false, "err", string(promo.unwrap_err()), "rto_ms", rto)));
+            }
+        } else if name == "open_new_primary" {
+            let nr = eng.storage_engine_open(dir_s, shard.MODE_STRICT, 2, 64);
+            if nr.is_err() {
+                println(json_stringify(map("event", "new_primary", "ok", false, "err", string(nr.unwrap_err()))));
+            } else {
+                new_pri = nr.unwrap();
+                new_pri.attach_fencing("standby-sync", witness);
+                has_new_pri = true;
+                println(json_stringify(map("event", "new_primary", "ok", true, "epoch", new_pri.fencing_epoch())));
+            }
+        } else if name == "new_put" {
+            let pk = int(cmd["pk"]);
+            let val = int(cmd["val"]);
+            let r = new_pri.put(pk, val, 0, 0, platform.mono_ms());
+            let okv = r.is_ok();
+            let err = "";
+            if r.is_err() { err = string(r.unwrap_err()); }
+            println(json_stringify(map("event", "new_put", "pk", pk, "ok", okv, "err", err)));
+        } else if name == "new_get" {
+            let pk = int(cmd["pk"]);
+            let g = new_pri.get(pk, 0);
+            let val = -1;
+            let found = false;
+            if g.is_ok() {
+                let row = g.unwrap();
+                if row != null {
+                    val = int(row["int_v0"]);
+                    found = true;
+                }
+            }
+            println(json_stringify(map("event", "new_get", "pk", pk, "found", found, "val", val)));
+        } else if name == "stale_probe" {
+            let sr = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 64);
+            if sr.is_err() {
+                println(json_stringify(map("event", "stale_probe", "opened", false, "err", string(sr.unwrap_err()))));
+            } else {
+                let oldp = sr.unwrap();
+                oldp.attach_fencing("primary-1", witness);
+                let pr = oldp.put(999999, 1, 0, 0, platform.mono_ms());
+                let refused = pr.is_err() and string(pr.unwrap_err()).contains("57P03");
+                let err = "";
+                if pr.is_err() { err = string(pr.unwrap_err()); }
+                let _co = oldp.close();
+                println(json_stringify(map("event", "stale_probe", "opened", true, "refused", refused, "err", err, "epoch", oldp.fencing_epoch())));
+            }
+        } else if name == "verify" {
+            let vp = verifier.verify_data_dir(dir_p);
+            let vs = verifier.verify_data_dir(dir_s);
+            println(json_stringify(map(
+                "event", "verify", "pri_ok", vp["ok"], "pri_errors", vp["errors"],
+                "syn_ok", vs["ok"], "syn_errors", vs["errors"]
+            )));
+        } else if name == "quit" {
+            if has_new_pri {
+                let _cn = new_pri.close();
+            }
+            done = true;
+            println(json_stringify(map("event", "bye", "ok", true)));
+        } else {
+            println(json_stringify(map("event", "error", "error", "unknown cmd: " + name)));
+        }
+    }
+    return 0;
+}

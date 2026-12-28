@@ -1,0 +1,213 @@
+// tests/test_security_rls.matrix
+// Phase 5 Gate p5-g1: TLS 1.3 policy, SCRAM-SHA-256 (RFC 5802/7677),
+// hashed enrollment keys, RBAC (NOLOGIN owner, conn caps, PUBLIC default-deny,
+// plan-time table & column privileges), and cross-tenant RLS zero-leak matrix
+// across SELECT, FastPath, JOIN, views, subqueries, UPDATE, DELETE, and missing
+// app.tenant_id (including SET LOCAL transaction scoping).
+
+import "auth/tls" as tls_mod;
+import "auth/scram" as scram_mod;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as plan_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "sql/parser" as parser_mod;
+import "fastpath/compiler" as fp_mod;
+
+fn exec_one(sql: string, catalog, planner, session) {
+    let pr = parser_mod.parse_sql(sql);
+    assert(pr.is_ok());
+    let b = budget_mod.query_budget_new(5000, 5000, 4194304, session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), [], catalog, planner, session, b);
+}
+
+fn test_tls_policy() {
+    // Require TLS strictly rejects plaintext even on loopback
+    let strict_p = tls_mod.tls_policy_new(true, false, "", "", "1.3");
+    assert(tls_mod.validate_startup_transport(strict_p, "127.0.0.1:54321", false).is_err());
+    assert(tls_mod.validate_startup_transport(strict_p, "127.0.0.1:54321", true).is_ok());
+    assert(tls_mod.validate_startup_transport(strict_p, "10.0.0.5:54321", true).is_ok());
+
+    // Loopback-dev policy allows plaintext ONLY on loopback
+    let dev_p = tls_mod.tls_policy_new(false, true, "", "", "1.3");
+    assert(tls_mod.validate_startup_transport(dev_p, "127.0.0.1:54321", false).is_ok());
+    assert(tls_mod.validate_startup_transport(dev_p, "[::1]:54321", false).is_ok());
+    assert(tls_mod.validate_startup_transport(dev_p, "10.0.0.5:54321", false).is_err());
+    assert(tls_mod.validate_startup_transport(dev_p, "10.0.0.5:54321", true).is_ok());
+}
+
+fn test_scram_and_enrollment_keys() {
+    let ver = scram_mod.scram_make_verifier("s3cr3t-pass!", 4096).unwrap();
+    assert(ver.starts_with("SCRAM-SHA-256$4096:"));
+    // Verifier must NEVER contain plaintext password
+    assert(not ver.contains("s3cr3t-pass!"));
+
+    let srv = scram_mod.scram_server_new();
+    let cf = scram_mod.scram_client_first("alice", "fyko+d2lbbFgONRv9qkxdawL");
+    let sf = srv.step1_client_first(cf, ver).unwrap();
+    let cfin = scram_mod.scram_client_final(cf, sf, "s3cr3t-pass!").unwrap();
+    let sfin = srv.step2_client_final(cfin["client_final"]).unwrap();
+    assert(scram_mod.scram_verify_server_final(sfin, cfin["expected_server_sig"]));
+
+    // Wrong password must fail
+    let srv_bad = scram_mod.scram_server_new();
+    let sf2 = srv_bad.step1_client_first(cf, ver).unwrap();
+    let bad_cfin = scram_mod.scram_client_final(cf, sf2, "wrong-pass").unwrap();
+    assert(srv_bad.step2_client_final(bad_cfin["client_final"]).is_err());
+
+    // 256-bit hashed service enrollment keys
+    let ks = scram_mod.enroll_key_store_new();
+    let issued = ks.issue_key("ys_editor", "ci-worker", 3600).unwrap();
+    assert(issued["token"].starts_with("ysbk_"));
+    assert(len(issued["token"]) == 69); // "ysbk_" + 64 hex chars
+    let v_ok = ks.verify_key(issued["token"], 1700000000);
+    assert(v_ok.is_ok());
+    assert_eq(v_ok.unwrap()["role"], "ys_editor");
+    assert(ks.verify_key("ysbk_deadbeef", 1700000000).is_err());
+    assert(ks.revoke_key(issued["id"]));
+    assert(ks.verify_key(issued["token"], 1700000000).is_err());
+}
+
+fn test_rbac_and_conn_caps() {
+    let cat = cat_mod.catalog_new();
+    let pl = plan_mod.planner_new();
+    let admin = exec_mod.session_new(1, 1);
+    admin.set_role("ys_admin");
+
+    // NOLOGIN owner role cannot acquire connections
+    let own_conn = cat.rbac().acquire_conn("ysbase_owner");
+    assert(own_conn.is_err());
+    assert(string(own_conn.unwrap_err()).contains("28000"));
+
+    // Create custom role with connection cap = 1
+    assert(exec_one("CREATE ROLE tenant_app LOGIN PASSWORD 'pw123' CONNECTION LIMIT 1", cat, pl, admin).is_ok());
+    assert(cat.rbac().acquire_conn("tenant_app").is_ok());
+    let cap_err = cat.rbac().acquire_conn("tenant_app");
+    assert(cap_err.is_err());
+    assert(string(cap_err.unwrap_err()).contains("53300"));
+    cat.rbac().release_conn("tenant_app");
+    assert(cat.rbac().acquire_conn("tenant_app").is_ok());
+
+    // Create table and test PUBLIC default-deny + column-level grant
+    assert(exec_one("CREATE TABLE secrets (id INT8 PRIMARY KEY, label TEXT, ssn TEXT)", cat, pl, admin).is_ok());
+    assert(exec_one("INSERT INTO secrets (id, label, ssn) VALUES (1, 'ok', '999-00')", cat, pl, admin).is_ok());
+
+    let app_s = exec_mod.session_new(2, 2);
+    app_s.set_role("tenant_app");
+    // Denied by default (no PUBLIC privilege!)
+    assert(exec_one("SELECT id, label FROM secrets", cat, pl, app_s).is_err());
+    assert(exec_one("SELECT id, ssn FROM secrets", cat, pl, app_s).is_err());
+
+    // Grant column-level SELECT (id, label) only
+    assert(exec_one("GRANT SELECT (id, label) ON secrets TO tenant_app", cat, pl, admin).is_ok());
+    assert(exec_one("SELECT id, label FROM secrets", cat, pl, app_s).is_ok());
+    // ssn MUST still be denied!
+    let deny_ssn = exec_one("SELECT id, ssn FROM secrets", cat, pl, app_s);
+    assert(deny_ssn.is_err());
+    assert(string(deny_ssn.unwrap_err()).contains("42501"));
+    // SELECT * must be denied because ssn is not granted!
+    assert(exec_one("SELECT * FROM secrets", cat, pl, app_s).is_err());
+    // INSERT denied
+    assert(exec_one("INSERT INTO secrets (id, label, ssn) VALUES (2, 'x', 'y')", cat, pl, app_s).is_err());
+    cat.rbac().release_conn("tenant_app");
+}
+
+fn test_rls_zero_leak_matrix() {
+    let cat = cat_mod.catalog_new();
+    let pl = plan_mod.planner_new();
+    let su = exec_mod.session_new(10, 10);
+    su.set_role("ysbase");
+
+    assert(exec_one("CREATE TABLE orders (id INT8 PRIMARY KEY, tenant_id TEXT NOT NULL, amount INT4)", cat, pl, su).is_ok());
+    assert(exec_one("CREATE TABLE notes (id INT8 PRIMARY KEY, order_id INT8, tenant_id TEXT NOT NULL, body TEXT)", cat, pl, su).is_ok());
+    assert(exec_one("INSERT INTO orders (id, tenant_id, amount) VALUES (1, 'acme', 100)", cat, pl, su).is_ok());
+    assert(exec_one("INSERT INTO orders (id, tenant_id, amount) VALUES (2, 'acme', 200)", cat, pl, su).is_ok());
+    assert(exec_one("INSERT INTO orders (id, tenant_id, amount) VALUES (3, 'globex', 300)", cat, pl, su).is_ok());
+    assert(exec_one("INSERT INTO notes (id, order_id, tenant_id, body) VALUES (10, 1, 'acme', 'a-note')", cat, pl, su).is_ok());
+    assert(exec_one("INSERT INTO notes (id, order_id, tenant_id, body) VALUES (20, 3, 'globex', 'g-note')", cat, pl, su).is_ok());
+
+    // View over orders
+    assert(exec_one("CREATE VIEW v_orders AS SELECT id, tenant_id, amount FROM orders", cat, pl, su).is_ok());
+
+    // Enable & FORCE RLS + tenant isolation policy with USING + WITH CHECK
+    assert(exec_one("ALTER TABLE orders ENABLE ROW LEVEL SECURITY", cat, pl, su).is_ok());
+    assert(exec_one("ALTER TABLE orders FORCE ROW LEVEL SECURITY", cat, pl, su).is_ok());
+    assert(exec_one("ALTER TABLE notes ENABLE ROW LEVEL SECURITY", cat, pl, su).is_ok());
+    assert(exec_one("ALTER TABLE notes FORCE ROW LEVEL SECURITY", cat, pl, su).is_ok());
+    assert(exec_one("CREATE POLICY ord_iso ON orders FOR ALL TO PUBLIC USING (tenant_id = current_setting('app.tenant_id', true)) WITH CHECK (tenant_id = current_setting('app.tenant_id', true))", cat, pl, su).is_ok());
+    assert(exec_one("CREATE POLICY note_iso ON notes FOR ALL TO PUBLIC USING (tenant_id = current_setting('app.tenant_id', true)) WITH CHECK (tenant_id = current_setting('app.tenant_id', true))", cat, pl, su).is_ok());
+
+    // FastPath MUST refuse to compile for RLS-enabled tables!
+    let sel_pk = parser_mod.parse_sql("SELECT id, amount FROM orders WHERE id = 3").unwrap();
+    assert(fp_mod.try_compile_fastpath(sel_pk, cat) == null);
+
+    // 1. Missing app.tenant_id MUST return 0 rows everywhere (even under ysbase because FORCE RLS!)
+    let s_none = exec_mod.session_new(11, 11);
+    s_none.set_role("ys_editor");
+    assert_eq(len(exec_one("SELECT * FROM orders", cat, pl, s_none).unwrap()["rows"]), 0);
+    assert_eq(len(exec_one("SELECT * FROM orders WHERE id = 3", cat, pl, s_none).unwrap()["rows"]), 0);
+    assert_eq(len(exec_one("SELECT * FROM v_orders", cat, pl, s_none).unwrap()["rows"]), 0);
+    assert_eq(len(exec_one("SELECT o.id, n.body FROM orders o INNER JOIN notes n ON o.id = n.order_id", cat, pl, s_none).unwrap()["rows"]), 0);
+    assert_eq(len(exec_one("SELECT * FROM (SELECT id, tenant_id FROM orders) sub", cat, pl, s_none).unwrap()["rows"]), 0);
+
+    // 2. Tenant 'acme' sees ONLY acme rows across SELECT, PK lookup, JOIN, LEFT JOIN, View, Subquery
+    let s_acme = exec_mod.session_new(12, 12);
+    s_acme.set_role("ys_editor");
+    assert(exec_one("BEGIN", cat, pl, s_acme).is_ok());
+    assert(exec_one("SET LOCAL app.tenant_id = 'acme'", cat, pl, s_acme).is_ok());
+
+    assert_eq(len(exec_one("SELECT * FROM orders", cat, pl, s_acme).unwrap()["rows"]), 2);
+    // Cross-tenant PK lookup must return 0 rows
+    assert_eq(len(exec_one("SELECT id, amount FROM orders WHERE id = 3", cat, pl, s_acme).unwrap()["rows"]), 0);
+    // Same-tenant PK lookup returns 1 row
+    assert_eq(len(exec_one("SELECT id, amount FROM orders WHERE id = 1", cat, pl, s_acme).unwrap()["rows"]), 1);
+    // View
+    assert_eq(len(exec_one("SELECT * FROM v_orders", cat, pl, s_acme).unwrap()["rows"]), 2);
+    // Subquery
+    assert_eq(len(exec_one("SELECT * FROM (SELECT id, tenant_id FROM orders) sub", cat, pl, s_acme).unwrap()["rows"]), 2);
+    // INNER JOIN & LEFT JOIN
+    let ij = exec_one("SELECT o.id, n.body FROM orders o INNER JOIN notes n ON o.id = n.order_id", cat, pl, s_acme).unwrap()["rows"];
+    assert_eq(len(ij), 1);
+    let lj = exec_one("SELECT o.id, n.body FROM orders o LEFT JOIN notes n ON o.id = n.order_id", cat, pl, s_acme).unwrap()["rows"];
+    assert_eq(len(lj), 2);
+
+    // Cross-tenant INSERT must fail WITH CHECK (42501)
+    let bad_ins = exec_one("INSERT INTO orders (id, tenant_id, amount) VALUES (99, 'globex', 500)", cat, pl, s_acme);
+    assert(bad_ins.is_err());
+    assert(string(bad_ins.unwrap_err()).contains("42501"));
+
+    // Cross-tenant UPDATE (moving acme row to globex) must fail WITH CHECK (42501)
+    let bad_upd = exec_one("UPDATE orders SET tenant_id = 'globex' WHERE id = 1", cat, pl, s_acme);
+    assert(bad_upd.is_err());
+    assert(string(bad_upd.unwrap_err()).contains("42501"));
+
+    // Cross-tenant UPDATE targeting globex row modifies 0 rows (hidden by USING)
+    let u0 = exec_one("UPDATE orders SET amount = 999 WHERE id = 3", cat, pl, s_acme).unwrap();
+    assert_eq(u0["tag"], "UPDATE 0");
+
+    // Cross-tenant DELETE targeting globex row deletes 0 rows (hidden by USING)
+    let d0 = exec_one("DELETE FROM orders WHERE id = 3", cat, pl, s_acme).unwrap();
+    assert_eq(d0["tag"], "DELETE 0");
+
+    // COMMIT clears SET LOCAL app.tenant_id -> back to 0 visible rows!
+    assert(exec_one("COMMIT", cat, pl, s_acme).is_ok());
+    assert_eq(len(exec_one("SELECT * FROM orders", cat, pl, s_acme).unwrap()["rows"]), 0);
+
+    // Verify globex row 3 is completely intact
+    assert(exec_one("BEGIN", cat, pl, s_acme).is_ok());
+    assert(exec_one("SET LOCAL app.tenant_id = 'globex'", cat, pl, s_acme).is_ok());
+    let g_rows = exec_one("SELECT id, amount FROM orders", cat, pl, s_acme).unwrap()["rows"];
+    assert_eq(len(g_rows), 1);
+    assert_eq(int(g_rows[0][0]), 3);
+    assert_eq(int(g_rows[0][1]), 300);
+    assert(exec_one("ROLLBACK", cat, pl, s_acme).is_ok());
+}
+
+fn main() -> int {
+    test_tls_policy();
+    test_scram_and_enrollment_keys();
+    test_rbac_and_conn_caps();
+    test_rls_zero_leak_matrix();
+    println("PHASE5_SECURITY_RLS_TESTS_OK");
+    return 0;
+}

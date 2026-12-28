@@ -1,0 +1,348 @@
+// benchmarks/resp_client.matrix
+// Native RESP2 benchmark client for M3 tier B2. The SAME client binary is used
+// against YSBASE RESP and Redis 7 so the comparison is client-symmetric.
+//
+// Usage:
+//   resp_client.exe <host:port> <get|get_pipe|set|set_pipe|ping> <conns> <ops_per_conn> [pipe_depth] [keys]
+//
+// Dataset: keys k:0 .. k:<keys-1>, 64-byte values (preloaded by the harness).
+//   get / set           : one command per round trip (non-pipelined)
+//   get_pipe / set_pipe : <pipe_depth> commands per round trip (pipelined)
+//   ping                : PING per round trip (connection sanity)
+// Output:
+//   RESP_LAT conn=<i> n=<n> p50_us=<x> p99_us=<y>
+//   RESP_RESULT conns=<C> mode=<mode> pipe=<P> ops=<total> elapsed_ms=<ms> ops_per_s=<rate> errors=<n>
+
+import "platform/mod" as platform;
+
+public class RespBenchClient {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rcap: int;
+    private let _rpos: int;
+    private let _rlen: int;
+    private let _out;
+    private let _ocap: int;
+
+    fn new(addr: string) {
+        self._conn = platform.tcp_connect(addr).unwrap();
+        let _nd = platform.tcp_set_nodelay(self._conn, true);
+        self._rcap = 65536;
+        self._rbuf = platform.alloc_iobuf(self._rcap);
+        self._rpos = 0;
+        self._rlen = 0;
+        self._ocap = 131072;
+        self._out = platform.alloc_iobuf(self._ocap);
+    }
+
+    public fn close(self) {
+        let _c = platform.tcp_close(self._conn);
+        return ok(true);
+    }
+
+    fn fill_more(self) -> bool {
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 {
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+        }
+        if self._rlen >= self._rcap { return false; }
+        let r = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, self._rcap - self._rlen);
+        if r.is_err() { return false; }
+        let n = r.unwrap();
+        if n <= 0 { return false; }
+        self._rlen = self._rlen + n;
+        return true;
+    }
+
+    // Returns 1 for a successful reply, 0 for an error reply, -1 for I/O or protocol failure.
+    fn read_reply(self) -> int {
+        if self._rlen - self._rpos < 1 {
+            if not self.fill_more() { return -1; }
+        }
+        let t = self._rbuf.get(self._rpos);
+        if t == 43 or t == 45 or t == 58 {
+            let ok = true;
+            if t == 45 { ok = false; }
+            while true {
+                let i = self._rpos;
+                let found = -1;
+                while i + 1 < self._rlen {
+                    if self._rbuf.get(i) == 13 and self._rbuf.get(i + 1) == 10 {
+                        found = i;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if found >= 0 {
+                    self._rpos = found + 2;
+                    if ok { return 1; }
+                    return 0;
+                }
+                if not self.fill_more() { return -1; }
+            }
+        }
+        if t == 36 {
+            let found = -1;
+            while found < 0 {
+                let i = self._rpos;
+                while i + 1 < self._rlen {
+                    if self._rbuf.get(i) == 13 and self._rbuf.get(i + 1) == 10 {
+                        found = i;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if found < 0 {
+                    if not self.fill_more() { return -1; }
+                }
+            }
+            let j = self._rpos + 1;
+            let neg = false;
+            if self._rbuf.get(j) == 45 {
+                neg = true;
+                j = j + 1;
+            }
+            let blen = 0;
+            while j < found {
+                blen = blen * 10 + (self._rbuf.get(j) - 48);
+                j = j + 1;
+            }
+            let total = found + 2 - self._rpos;
+            if not neg { total = total + blen + 2; }
+            while self._rlen - self._rpos < total {
+                if not self.fill_more() { return -1; }
+            }
+            self._rpos = self._rpos + total;
+            return 1;
+        }
+        return -1;
+    }
+
+    fn write_out(self, n: int) -> bool {
+        let sent = 0;
+        while sent < n {
+            let r = platform.tcp_write_from(self._conn, self._out, sent, n - sent);
+            if r.is_err() { return false; }
+            let c = r.unwrap();
+            if c <= 0 { return false; }
+            sent = sent + c;
+        }
+        return true;
+    }
+
+    fn put_key(self, off: int, key: string) -> int {
+        let b = self._out;
+        let kb = bytes(key);
+        let n = len(kb);
+        b.set(off, 36);
+        off = off + 1;
+        let db = bytes(string(n));
+        b.copy_from(db, 0, off, len(db));
+        off = off + len(db);
+        b.set(off, 13);
+        b.set(off + 1, 10);
+        off = off + 2;
+        b.copy_from(kb, 0, off, n);
+        off = off + n;
+        b.set(off, 13);
+        b.set(off + 1, 10);
+        off = off + 2;
+        return off;
+    }
+
+    // Appends "*2\r\n$3\r\nGET\r\n$<klen>\r\n<key>\r\n" at off; returns new offset.
+    public fn put_get(self, off: int, key: string) -> int {
+        let b = self._out;
+        b.set(off, 42); b.set(off + 1, 50); b.set(off + 2, 13); b.set(off + 3, 10); off = off + 4;
+        b.set(off, 36); b.set(off + 1, 51); b.set(off + 2, 13); b.set(off + 3, 10); off = off + 4;
+        b.set(off, 71); b.set(off + 1, 69); b.set(off + 2, 84); off = off + 3;
+        b.set(off, 13); b.set(off + 1, 10); off = off + 2;
+        return self.put_key(off, key);
+    }
+
+    // Appends "*3\r\n$3\r\nSET\r\n$<klen>\r\n<key>\r\n$<vlen>\r\n<val>\r\n" at off.
+    public fn put_set(self, off: int, key: string, val: string) -> int {
+        let b = self._out;
+        b.set(off, 42); b.set(off + 1, 51); b.set(off + 2, 13); b.set(off + 3, 10); off = off + 4;
+        b.set(off, 36); b.set(off + 1, 51); b.set(off + 2, 13); b.set(off + 3, 10); off = off + 4;
+        b.set(off, 83); b.set(off + 1, 69); b.set(off + 2, 84); off = off + 3;
+        b.set(off, 13); b.set(off + 1, 10); off = off + 2;
+        off = self.put_key(off, key);
+        let vb = bytes(val);
+        let vn = len(vb);
+        b.set(off, 36);
+        off = off + 1;
+        let db = bytes(string(vn));
+        b.copy_from(db, 0, off, len(db));
+        off = off + len(db);
+        b.set(off, 13);
+        b.set(off + 1, 10);
+        off = off + 2;
+        b.copy_from(vb, 0, off, vn);
+        off = off + vn;
+        b.set(off, 13);
+        b.set(off + 1, 10);
+        off = off + 2;
+        return off;
+    }
+
+    public fn send_and_read(self, off: int, n_replies: int) -> bool {
+        if not self.write_out(off) { return false; }
+        let i = 0;
+        while i < n_replies {
+            if self.read_reply() != 1 { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public fn get_one(self, key: string) -> bool {
+        let off = self.put_get(0, key);
+        return self.send_and_read(off, 1);
+    }
+
+    public fn set_one(self, key: string, val: string) -> bool {
+        let off = self.put_set(0, key, val);
+        return self.send_and_read(off, 1);
+    }
+
+    public fn ping(self) -> bool {
+        let b = self._out;
+        let n = 14;
+        b.set(0, 42); b.set(1, 49); b.set(2, 13); b.set(3, 10);
+        b.set(4, 36); b.set(5, 52); b.set(6, 13); b.set(7, 10);
+        b.set(8, 80); b.set(9, 73); b.set(10, 78); b.set(11, 71);
+        b.set(12, 13); b.set(13, 10);
+        return self.send_and_read(n, 1);
+    }
+}
+
+fn rb_sort_ints(arr: list<int>) {
+    let n = len(arr);
+    let gap = n >> 1;
+    while gap > 0 {
+        let i = gap;
+        while i < n {
+            let cur = arr[i];
+            let j = i;
+            while j >= gap and arr[j - gap] > cur {
+                arr[j] = arr[j - gap];
+                j = j - gap;
+            }
+            arr[j] = cur;
+            i = i + 1;
+        }
+        gap = gap >> 1;
+    }
+}
+
+fn bench_worker(addr: string, mode: string, n_ops: int, pipe: int, keys: int, idx: int) -> float {
+    let c = RespBenchClient(addr);
+    if not c.ping() { return -1.0; }
+    let val = "v0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde";
+    let errs = 0;
+    let lats: list<int> = [];
+    let t0 = platform.mono_ns();
+    if mode == "get" or mode == "set" or mode == "ping" {
+        let i = 0;
+        while i < n_ops {
+            let k = "k:" + string((i * 37 + idx * 13) % keys);
+            let a = platform.mono_ns();
+            let ok = false;
+            if mode == "get" { ok = c.get_one(k); }
+            else if mode == "set" { ok = c.set_one(k, val); }
+            else { ok = c.ping(); }
+            let b = platform.mono_ns();
+            lats.push(b - a);
+            if not ok { errs = errs + 1; }
+            i = i + 1;
+        }
+    } else {
+        let batches = n_ops / pipe;
+        let bi = 0;
+        while bi < batches {
+            let a = platform.mono_ns();
+            let off = 0;
+            let j = 0;
+            while j < pipe {
+                let k = "k:" + string(((bi * pipe + j) * 37 + idx * 13) % keys);
+                if mode == "get_pipe" { off = c.put_get(off, k); }
+                else { off = c.put_set(off, k, val); }
+                j = j + 1;
+            }
+            let ok = c.send_and_read(off, pipe);
+            let b = platform.mono_ns();
+            lats.push(b - a);
+            if not ok { errs = errs + 1; }
+            bi = bi + 1;
+        }
+    }
+    let t1 = platform.mono_ns();
+    let _cl = c.close();
+    rb_sort_ints(lats);
+    let n = len(lats);
+    let p50_us = 0.0;
+    let p99_us = 0.0;
+    if n > 0 {
+        let i50 = (n * 50) / 100;
+        let i99 = (n * 99) / 100;
+        if i50 >= n { i50 = n - 1; }
+        if i99 >= n { i99 = n - 1; }
+        p50_us = float(lats[i50]) / 1000.0;
+        p99_us = float(lats[i99]) / 1000.0;
+    }
+    println("RESP_LAT conn=" + string(idx) + " n=" + string(n) + " p50_us=" + string(p50_us) + " p99_us=" + string(p99_us));
+    if errs > 0 { return -1.0 - float(errs); }
+    let dt = float(t1 - t0) / 1000000000.0;
+    if dt <= 0.0 { return 0.0; }
+    let done = 0;
+    if mode == "get" or mode == "set" or mode == "ping" { done = n_ops; }
+    else { done = (n_ops / pipe) * pipe; }
+    return float(done) / dt;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 4 {
+        println("usage: <host:port> <get|get_pipe|set|set_pipe|ping> <conns> <ops_per_conn> [pipe_depth] [keys]");
+        return 2;
+    }
+    let addr = argv[0];
+    let mode = argv[1];
+    let conns = int(argv[2]);
+    let n_ops = int(argv[3]);
+    let pipe = 16;
+    if len(argv) >= 5 { pipe = int(argv[4]); }
+    let keys = 1000;
+    if len(argv) >= 6 { keys = int(argv[5]); }
+
+    let t0 = platform.mono_ns();
+    let tasks = [];
+    let i = 0;
+    while i < conns {
+        let idx = i;
+        let t = spawn fn() {
+            return bench_worker(addr, mode, n_ops, pipe, keys, idx);
+        };
+        tasks.push(t);
+        i = i + 1;
+    }
+    let total_rate = 0.0;
+    let errors = 0;
+    let ti = 0;
+    while ti < len(tasks) {
+        let r = float(tasks[ti].join());
+        if r < 0.0 { errors = errors + 1; } else { total_rate = total_rate + r; }
+        ti = ti + 1;
+    }
+    let t1 = platform.mono_ns();
+    let elapsed_ms = float(t1 - t0) / 1000000.0;
+    let per_conn = n_ops;
+    if mode == "get_pipe" or mode == "set_pipe" { per_conn = (n_ops / pipe) * pipe; }
+    let total_ops = conns * per_conn;
+    println("RESP_RESULT conns=" + string(conns) + " mode=" + mode + " pipe=" + string(pipe) + " ops=" + string(total_ops)
+        + " elapsed_ms=" + string(elapsed_ms) + " ops_per_s=" + string(total_rate) + " errors=" + string(errors));
+    return 0;
+}

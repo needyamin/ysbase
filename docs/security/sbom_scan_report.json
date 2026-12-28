@@ -1,0 +1,30 @@
+{
+  "schema": "ysbase.m6_sbom_scan/1",
+  "generated_at_utc": "2026-12-28T16:25:00Z",
+  "sbom": {
+    "path": "docs/release/ysbase-0.1.0.spdx.json",
+    "spdx_version": "SPDX-2.3",
+    "packages": [
+      {
+        "name": "ysbase",
+        "version": "0.1.0",
+        "license": "NOASSERTION"
+      },
+      {
+        "name": "spid3r",
+        "version": "1.7.5",
+        "license": "GPL-3.0-or-later"
+      }
+    ],
+    "files_hashed": 4,
+    "files_total": 4
+  },
+  "engine_runtime_deps_count": 0,
+  "engine_runtime_deps": [],
+  "src_files_scanned": 113,
+  "findings": [],
+  "critical_high_count": 0,
+  "verdict": "PASS",
+  "ok": true,
+  "non_claim": "Local SBOM & static pattern scan only; not a replacement for continuous commercial SCA feeds or third-party audits."
+}

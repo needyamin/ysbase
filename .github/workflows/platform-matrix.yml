@@ -1,0 +1,51 @@
+name: m8-platform-matrix
+
+# Cross-platform parity CI workflow (M8-T5):
+#   - x86_64 Linux, ARM64 Linux, macOS (ARM64), x86_64 Windows
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1"  # Weekly Monday 04:00 UTC
+
+jobs:
+  parity:
+    name: parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build Spid3r (release)
+        shell: bash
+        run: cd spid3r-src && cargo build --release --locked
+
+      - name: Run platform boundary & CI gates
+        shell: bash
+        run: |
+          python tools/check_platform_boundary.py
+          python tools/ci_gate.py --build --skip-drivers --artifacts-dir artifacts/m8-${{ matrix.os }}
+
+      - name: Upload parity artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m8-parity-${{ matrix.os }}
+          path: artifacts/m8-${{ matrix.os }}
+          retention-days: 30

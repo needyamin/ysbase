@@ -1,0 +1,107 @@
+// benchmarks/soak_oltp.matrix
+// Phase 7 2x peak OLTP soak harness (p7-t6, p7-g2):
+//   - Partitioned RANGE & HASH writes/reads
+//   - Multi-tenant FORCE RLS checks (zero cross-tenant leakage)
+//   - Storage engine WAL + checkpoint + CRC32C verify
+// Usage: soak_oltp [duration_seconds] (pass 86400 for 24-hour gate)
+
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "txn/shard" as shard;
+import "storage/engine" as st_eng;
+import "storage/verify" as verifier;
+
+fn main() -> int {
+    let argv = args();
+    let dur_s = 15;
+    if len(argv) >= 1 { dur_s = int(argv[0]); }
+    if dur_s < 1 { dur_s = 1; }
+
+    let data_dir = "bench_tmp/p7_soak";
+    let eng_r = st_eng.storage_engine_open(data_dir, shard.MODE_TURBO, 200, 32);
+    assert(eng_r.is_ok(), "soak storage_engine_open failed");
+    let eng = eng_r.unwrap();
+
+    let cat = cat_mod.catalog_new();
+    let planner = planner_mod.planner_new();
+    let admin = exec_mod.session_new(1, 1);
+    let tenant = exec_mod.session_new(2, 2);
+    tenant.set_user("ys_editor");
+    tenant.set_role("ys_editor");
+    let b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+
+    let _t0 = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE soak_docs (id INT8 PRIMARY KEY, tenant_id TEXT NOT NULL, v INT8) PARTITION BY HASH (tenant_id)").unwrap(), [], cat, planner, admin, b);
+    let p = 0;
+    while p < 4 {
+        let _cp = exec_mod.execute_stmt(parser.parse_sql("CREATE TABLE soak_docs_p" + string(p) + " PARTITION OF soak_docs FOR VALUES WITH (MODULUS 4, REMAINDER " + string(p) + ")").unwrap(), [], cat, planner, admin, b);
+        p = p + 1;
+    }
+    let _rl1 = exec_mod.execute_stmt(parser.parse_sql("ALTER TABLE soak_docs ENABLE ROW LEVEL SECURITY").unwrap(), [], cat, planner, admin, b);
+    let _rl2 = exec_mod.execute_stmt(parser.parse_sql("ALTER TABLE soak_docs FORCE ROW LEVEL SECURITY").unwrap(), [], cat, planner, admin, b);
+    let _rl3 = exec_mod.execute_stmt(parser.parse_sql("CREATE POLICY soak_iso ON soak_docs FOR ALL TO PUBLIC USING (tenant_id = current_setting('app.tenant_id', true))").unwrap(), [], cat, planner, admin, b);
+
+    // Seed two tenants (FORCE RLS applies to admin too!)
+    admin.set_var("app.tenant_id", "acme");
+    let _s1 = exec_mod.execute_stmt(parser.parse_sql("INSERT INTO soak_docs (id, tenant_id, v) VALUES (1, 'acme', 100)").unwrap(), [], cat, planner, admin, b);
+    assert(_s1.is_ok(), "seed acme failed");
+    admin.set_var("app.tenant_id", "globex");
+    let _s2 = exec_mod.execute_stmt(parser.parse_sql("INSERT INTO soak_docs (id, tenant_id, v) VALUES (2, 'globex', 200)").unwrap(), [], cat, planner, admin, b);
+    assert(_s2.is_ok(), "seed globex failed");
+
+    let start_s = platform.unix_time_s();
+    let ops = 0;
+    let rls_leaks = 0;
+    let crc_errs = 0;
+
+    let now_ms = platform.mono_ms();
+    while (platform.unix_time_s() - start_s) < dur_s {
+        let k = ops % 500;
+        let _pw = eng.put(k, ops, k, k, now_ms);
+        let _gr = eng.get(k, eng.commit_seq());
+        if ((ops + 1) % 200) == 0 {
+            let _fl = eng.flush_turbo_now(now_ms);
+        }
+        if ((ops + 1) % 1000) == 0 {
+            let _cp = eng.checkpoint(false);
+        }
+        if (ops % 25) == 0 {
+            tenant.set_var("app.tenant_id", "acme");
+            // Pooled per-session budget re-armed per statement: QueryBudget
+            // measures statement_timeout from construction, so a shared budget
+            // expires after 30 s and would fail every RLS check in a 24 h gate
+            // (found by M5-T4 soak); fresh budgets leak under AOT (BUG-003).
+            let bq = tenant.exec_budget();
+            let rr = exec_mod.execute_stmt(parser.parse_sql("SELECT v FROM soak_docs").unwrap(), [], cat, planner, tenant, bq);
+            if rr.is_err() {
+                if rls_leaks == 0 { println("SOAK_RLS_ERR: " + string(rr.unwrap_err())); }
+                rls_leaks = rls_leaks + 1;
+            } else if len(rr.unwrap()["rows"]) != 1 {
+                if rls_leaks == 0 { println("SOAK_RLS_BAD_COUNT: " + string(len(rr.unwrap()["rows"]))); }
+                rls_leaks = rls_leaks + 1;
+            }
+        }
+        ops = ops + 1;
+    }
+
+    let _fl_end = eng.flush_turbo_now(now_ms);
+    let _cp_end = eng.checkpoint(false);
+    let _cl = eng.close();
+
+    let vrep = verifier.verify_data_dir(data_dir);
+    if not vrep["ok"] { crc_errs = len(vrep["errors"]); }
+
+    println(
+        "PHASE7_SOAK_OK duration_s=" + string(platform.unix_time_s() - start_s)
+        + " ops=" + string(ops)
+        + " rls_leaks=" + string(rls_leaks)
+        + " crc_errors=" + string(crc_errs)
+        + " pages_checked=" + string(vrep["pages_checked"])
+    );
+    assert(rls_leaks == 0, "RLS leak during soak!");
+    assert(crc_errs == 0, "CRC errors during soak!");
+    return 0;
+}

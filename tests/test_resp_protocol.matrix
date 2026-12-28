@@ -1,0 +1,310 @@
+// tests/test_resp_protocol.matrix
+// Unit suite for the M3 RESP3 building blocks:
+//   protocol parsing/encoding, keyspace store (TTL/SCAN/versions), HyperLogLog,
+//   geo encoding/distance, bitmaps, script parser, AOF records + replay.
+
+import "platform/mod" as platform;
+import "resp/protocol" as rp;
+import "resp/store" as store;
+import "resp/hll" as hll;
+import "resp/geo" as geo;
+import "resp/bitmap" as bmp;
+import "resp/script" as script;
+import "resp/aof" as aof;
+import "resp/commands" as cmds;
+import "resp/server" as rsrv_mod;
+import "resp/client" as client_mod;
+
+fn test_int_and_float_parsing() {
+    assert_eq(rp.rp_parse_int_bytes(bytes("0"))["val"], 0);
+    assert_eq(rp.rp_parse_int_bytes(bytes("12345"))["val"], 12345);
+    assert_eq(rp.rp_parse_int_bytes(bytes("-42"))["val"], -42);
+    assert_eq(rp.rp_parse_int_bytes(bytes("9223372036854775807"))["val"], 9223372036854775807);
+    assert_eq(rp.rp_parse_int_bytes(bytes("-9223372036854775808"))["val"], -9223372036854775807 - 1);
+    assert(not rp.rp_parse_int_bytes(bytes("9223372036854775808"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes("-9223372036854775809"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes("012"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes("+1"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes(" 1"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes("1x"))["ok"]);
+    assert(not rp.rp_parse_int_bytes(bytes(""))["ok"]);
+    assert(rp.rp_parse_float_bytes(bytes("1.5"))["ok"]);
+    assert_eq(rp.rp_parse_float_bytes(bytes("1.5"))["val"], 1.5);
+    assert(rp.rp_parse_float_bytes(bytes("-1e3"))["ok"]);
+    assert(not rp.rp_parse_float_bytes(bytes("nan"))["ok"]);
+    assert(not rp.rp_parse_float_bytes(bytes("1.5x"))["ok"]);
+    assert(not rp.rp_parse_float_bytes(bytes("0x10"))["ok"]);
+    assert_eq(rp.rp_format_double(1.5), "1.5");
+    assert_eq(rp.rp_format_double(3.0), "3");
+    assert_eq(rp.rp_format_double(0.1 + 0.2), "0.3");
+    assert_eq(rp.rp_format_double(-0.25), "-0.25");
+    // Encoders
+    let buf = platform.alloc_iobuf(128);
+    let o = rp.enc_int(buf, 0, -7);
+    assert_eq(buf.slice(0, o).to_bytes().utf8(), ":-7\r\n");
+    let mb = rp.enc_multibulk_bytes([bytes("SET"), bytes("k"), bytes("v")]);
+    assert_eq(mb.utf8(), "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    let sp = rp.resp_split_inline("SET foo \"hello world\"");
+    assert_eq(len(sp["args"]), 3);
+    assert_eq(sp["args"][2].utf8(), "hello world");
+    let sp2 = rp.resp_split_inline("SET foo \"unbalanced");
+    assert(sp2["err"] != "");
+}
+
+fn test_store_ttl_scan_versions() {
+    let st = store.resp_store_new();
+    let now = 1000000;
+    st.put_string(bytes("alpha"), bytes("1"), 0);
+    st.put_string(bytes("beta"), bytes("2"), now + 100);
+    assert_eq(st.dbsize(now), 2);
+    assert_eq(st.type_of(bytes("alpha"), now), store.RT_STRING);
+    assert_eq(st.ttl_ms(bytes("beta"), now), 100);
+    assert_eq(st.ttl_ms(bytes("alpha"), now), -1);
+    assert_eq(st.ttl_ms(bytes("missing"), now), -2);
+    // Lazy expiry
+    assert(st.lookup(bytes("beta"), now + 101) == null);
+    assert_eq(st.dbsize(now + 101), 1);
+    assert_eq(st.ttl_ms(bytes("beta"), now + 101), -2);
+    // Active expiry cycle
+    st.put_string(bytes("gamma"), bytes("3"), now + 50);
+    assert_eq(st.expire_cycle(now + 60, 100), 1);
+    assert_eq(st.dbsize(now + 60), 1);
+    // Expire/persist + version bump
+    let v0 = st.version(bytes("alpha"));
+    st.set_expire(bytes("alpha"), now + 500, now);
+    assert_eq(st.ttl_ms(bytes("alpha"), now), 500);
+    assert(st.version(bytes("alpha")) != v0);
+    assert(st.persist(bytes("alpha"), now));
+    assert_eq(st.ttl_ms(bytes("alpha"), now), -1);
+    assert(not st.persist(bytes("alpha"), now));
+    // Scan + glob
+    st.put_string(bytes("user:1"), bytes("a"), 0);
+    st.put_string(bytes("user:2"), bytes("b"), 0);
+    st.put_string(bytes("other"), bytes("c"), 0);
+    let r = st.scan(0, 1000, "user:*", now);
+    assert_eq(r["cursor"], 0);
+    assert_eq(len(r["keys"]), 2);
+    assert(store.rp_glob_match(bytes("user:[12]"), bytes("user:1")));
+    assert(not store.rp_glob_match(bytes("user:[12]"), bytes("user:3")));
+    assert(store.rp_glob_match(bytes("u?er:*"), bytes("user:9")));
+    assert(store.rp_glob_match(bytes("*"), bytes("anything")));
+    // Normalise range
+    let nr = store.rp_norm_range(5, -2, -1);
+    assert_eq(nr[0], 3);
+    assert_eq(nr[1], 5);
+    let nr2 = store.rp_norm_range(5, 4, 1);
+    assert_eq(nr2[0], 0);
+    assert_eq(nr2[1], 0);
+    // Flush
+    st.flush();
+    assert_eq(st.dbsize(now), 0);
+}
+
+fn test_hll() {
+    let raw = hll.hll_new();
+    assert(hll.hll_valid(raw));
+    assert(not hll.hll_valid(bytes("plain")));
+    let i = 0;
+    while i < 1000 {
+        let _c = hll.hll_add_raw(raw, bytes("element-" + string(i)));
+        i = i + 1;
+    }
+    let est = hll.hll_estimate(raw);
+    assert(est > 930 and est < 1070);
+    // Idempotent adds do not change registers
+    let before = raw.to_hex();
+    let _c2 = hll.hll_add_raw(raw, bytes("element-7"));
+    assert_eq(raw.to_hex(), before);
+    // Merge
+    let raw2 = hll.hll_new();
+    let j = 0;
+    while j < 1000 {
+        let _c = hll.hll_add_raw(raw2, bytes("other-" + string(j)));
+        j = j + 1;
+    }
+    let merged = hll.hll_merge_raws([raw, raw2]);
+    let mest = hll.hll_estimate(merged);
+    assert(mest > 1880 and mest < 2120);
+}
+
+fn test_geo() {
+    // Redis-compatible score for Palermo (13.361389, 38.115556).
+    let enc = geo.geo_encode(13.361389, 38.115556);
+    assert(enc["ok"]);
+    assert_eq(enc["score"], 3479099956230698);
+    let pos = geo.geo_decode(enc["score"]);
+    assert(abs(pos[0] - 13.361389) < 0.001);
+    assert(abs(pos[1] - 38.115556) < 0.001);
+    let cat = geo.geo_encode(15.087269, 37.502669);
+    let p1 = geo.geo_decode(enc["score"]);
+    let p2 = geo.geo_decode(cat["score"]);
+    let d = geo.geo_distance_m(p1[0], p1[1], p2[0], p2[1]);
+    // Palermo-Catania is ~166.3 km
+    assert(d > 165000.0 and d < 167500.0);
+    assert(not geo.geo_encode(200.0, 38.0)["ok"]);
+    assert(not geo.geo_encode(13.0, 95.0)["ok"]);
+    assert_eq(geo.geo_unit_meters("km"), 1000.0);
+    assert(geo.geo_unit_meters("bogus") < 0.0);
+    let h = geo.geo_hash_string(13.361389, 38.115556);
+    assert_eq(len(h), 11);
+}
+
+fn test_bitmaps() {
+    let b = bytes(2, 0);
+    assert_eq(bmp.bit_set_byte(b, 0, 0, 1), 0);
+    assert_eq(b.get(0), 128);
+    assert_eq(bmp.bit_get_byte(b, 0, 0), 1);
+    assert_eq(bmp.bit_set_byte(b, 0, 0, 0), 1);
+    assert_eq(b.get(0), 0);
+    // "foobar" -> 26 set bits
+    let a = bytes("foobar");
+    assert_eq(bmp.bitmap_popcount(a), 26);
+    assert_eq(bmp.bitmap_count_range(a, 0, 7), 4);
+    let g = bmp.bitmap_grow(bytes("a"), 4);
+    assert_eq(len(g), 4);
+    assert_eq(g.get(0), 97);
+    let x = bytes(1, 0);
+    x.set(0, 15);
+    let y = bytes(1, 0);
+    y.set(0, 51);
+    let r_and = bmp.bitmap_op("and", [x, y]);
+    assert_eq(r_and.get(0), 3);
+    let r_or = bmp.bitmap_op("or", [x, y]);
+    assert_eq(r_or.get(0), 63);
+    let r_xor = bmp.bitmap_op("xor", [x, y]);
+    assert_eq(r_xor.get(0), 60);
+    let r_not = bmp.bitmap_op("not", [x]);
+    assert_eq(r_not.get(0), 240);
+}
+
+fn test_script_parser() {
+    let keys = [bytes("k1"), bytes("k2")];
+    let argv = [bytes("v1"), bytes("42")];
+    let ok_r = script.resp_script_parse("SET KEYS[1] ARGV[1]; INCR KEYS[2]; GET KEYS[1]", keys, argv);
+    assert(ok_r["ok"]);
+    assert_eq(len(ok_r["stmts"]), 3);
+    assert_eq(ok_r["stmts"][0]["args"][1].utf8(), "k1");
+    assert_eq(ok_r["stmts"][0]["args"][2].utf8(), "v1");
+    assert_eq(ok_r["stmts"][1]["name"], "INCR");
+    // Disallowed commands
+    let bad = script.resp_script_parse("TIME", keys, argv);
+    assert(not bad["ok"]);
+    assert(bad["err"].contains("not allowed from script"));
+    let bad2 = script.resp_script_parse("FLUSHDB", keys, argv);
+    assert(not bad2["ok"]);
+    let bad3 = script.resp_script_parse("SET KEYS[9] v", keys, argv);
+    assert(not bad3["ok"]);
+    let bad4 = script.resp_script_parse("EVAL x 0", keys, argv);
+    assert(not bad4["ok"]);
+    // Statement budget
+    let many = "";
+    let i = 0;
+    while i < 300 {
+        many = many + "GET KEYS[1]; ";
+        i = i + 1;
+    }
+    let over = script.resp_script_parse(many, keys, argv);
+    assert(not over["ok"]);
+    assert(over["err"].contains("statement budget"));
+    // Quoted args with spaces
+    let q = script.resp_script_parse("SET KEYS[1] \"hello world\"", keys, argv);
+    assert(q["ok"]);
+    assert_eq(q["stmts"][0]["args"][2].utf8(), "hello world");
+}
+
+fn test_aof_roundtrip() {
+    let dir = "build/test_tmp_resp_aof";
+    let _d = platform.dir_create(dir);
+    let path = dir + "/test.aof";
+    if platform.file_exists(path) { let _x = platform.file_delete(path); }
+    let open_r = aof.resp_aof_open_raw(path);
+    assert(open_r.is_ok());
+    let a = open_r.unwrap()["aof"];
+    let p1 = rp.enc_multibulk_bytes([bytes("SET"), bytes("k1"), bytes("v1")]);
+    let p2 = rp.enc_multibulk_bytes([bytes("RPUSH"), bytes("l"), bytes("a"), bytes("b")]);
+    let p3 = rp.enc_multibulk_bytes([bytes("SET"), bytes("exp"), bytes("v"), bytes("PXAT"), bytes("4102444800000")]);
+    assert_eq(a.append(p1, false).unwrap(), 1);
+    assert_eq(a.append(p2, false).unwrap(), 2);
+    assert_eq(a.append(p3, true).unwrap(), 3);
+    let stt = a.stats();
+    assert_eq(stt["records"], 3);
+    let _s = a.sync();
+    let _c = a.close();
+    // Reopen and verify records
+    let r2 = aof.resp_aof_open_raw(path);
+    assert(r2.is_ok());
+    let info = r2.unwrap();
+    let payloads = info["payloads"];
+    assert_eq(len(payloads), 3);
+    let st = store.resp_store_new();
+    let i = 0;
+    while i < len(payloads) {
+        let cl = aof.resp_parse_multibulk_payload(payloads[i]);
+        assert_eq(len(cl), 1);
+        assert(cmds.resp_apply_effect(st, cl[0]));
+        i = i + 1;
+    }
+    let now = platform.unix_time_ms();
+    assert_eq(st.type_of(bytes("k1"), now), store.RT_STRING);
+    assert_eq(st.type_of(bytes("l"), now), store.RT_LIST);
+    assert_eq(st.type_of(bytes("exp"), now), store.RT_STRING);
+    let e = st.lookup(bytes("l"), now);
+    assert_eq(len(e["v"]), 2);
+    // Torn tail: append garbage bytes then reopen -> tail truncated, valid records kept
+    let _c2 = info["aof"].close();
+    let raw = platform.read_bytes(path).unwrap();
+    let bad = bytes(len(raw) + 7, 0);
+    bad.copy_from(raw, 0, 0, len(raw));
+    bad.set(len(raw), 89);
+    let _wb = platform.write_bytes(path, bad);
+    let r3 = aof.resp_aof_open_raw(path);
+    assert(r3.is_ok());
+    let info3 = r3.unwrap();
+    assert_eq(len(info3["payloads"]), 3);
+    assert(info3["aof"].stats()["truncated_tail"]);
+    let _c3 = info3["aof"].close();
+    let _del = platform.file_delete(path);
+}
+
+fn test_null_sink_dispatch() {
+    let srv = rsrv_mod.resp_server_new();
+    let rc = rp.resp_conn_new(-1);
+    let c = client_mod.resp_client_new(rc, 1, "default", true, "unit");
+    let p1 = cmds.resp_exec_inner(srv, c, [bytes("SET"), bytes("k"), bytes("v")], "SET", false);
+    assert_eq(len(p1), 1);
+    assert(not rc.reply_is_error());
+    let _p2 = cmds.resp_exec_inner(srv, c, [bytes("GET"), bytes("k")], "GET", false);
+    assert(not rc.reply_is_error());
+    rc.begin_reply();
+    let _p3 = cmds.resp_exec_inner(srv, c, [bytes("GET")], "GET", false);
+    assert(rc.reply_is_error());
+    // Unknown command names the command deterministically
+    rc.begin_reply();
+    let _p4 = cmds.resp_exec_inner(srv, c, [bytes("NOSUCHCMD"), bytes("a")], "NOSUCHCMD", false);
+    assert(rc.reply_is_error());
+    // Scripting: deterministic EVAL effect propagation
+    rc.begin_reply();
+    let p5 = cmds.resp_exec_inner(srv, c, [bytes("EVAL"), bytes("SET KEYS[1] ARGV[1]; INCR KEYS[2]"), bytes("2"), bytes("ek"), bytes("ctr"), bytes("5")], "EVAL", false);
+    assert(not rc.reply_is_error());
+    assert_eq(len(p5), 2);
+    // EVAL cannot nest and cannot run TIME
+    rc.begin_reply();
+    let _p6 = cmds.resp_exec_inner(srv, c, [bytes("EVAL"), bytes("EVAL x 0"), bytes("0")], "EVAL", false);
+    assert(rc.reply_is_error());
+    rc.begin_reply();
+    let _p7 = cmds.resp_exec_inner(srv, c, [bytes("EVAL"), bytes("TIME"), bytes("0")], "EVAL", false);
+    assert(rc.reply_is_error());
+}
+
+fn main() -> int {
+    test_int_and_float_parsing();
+    test_store_ttl_scan_versions();
+    test_hll();
+    test_geo();
+    test_bitmaps();
+    test_script_parser();
+    test_aof_roundtrip();
+    test_null_sink_dispatch();
+    println("RESP_PROTOCOL_OK");
+    return 0;
+}

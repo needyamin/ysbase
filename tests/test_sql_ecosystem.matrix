@@ -1,0 +1,230 @@
+// tests/test_sql_ecosystem.matrix
+// M4-T6 migration/ecosystem primitives:
+//   - DDL registry (ys_ddl) for table/alter/rename/index/view/function/trigger
+//   - CREATE/DROP PUBLICATION validation and catalog state
+//   - logical CDC capture via ys_cdc_changes(): I/U/D records, lsn ordering,
+//     publication filtering, transactional buffering (COMMIT vs ROLLBACK)
+//   - ys_columns.is_generated introspection
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn rows_of(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r.unwrap()["rows"];
+}
+
+fn ok_q(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r;
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 777);
+
+    // ------------------------------------------------------------ DDL registry
+    ok_q("CREATE TABLE ddl_t (id INT8 PRIMARY KEY, v TEXT)", c, pl, sess);
+    ok_q("CREATE INDEX idx_ddl_t ON ddl_t (v)", c, pl, sess);
+    ok_q("CREATE VIEW v_ddl_t AS SELECT id FROM ddl_t WHERE id > 0", c, pl, sess);
+    ok_q("CREATE FUNCTION f_ddl_t() RETURNS INT LANGUAGE spid3r AS $$ return 7; $$", c, pl, sess);
+    ok_q("CREATE TRIGGER trg_ddl_t AFTER INSERT ON ddl_t FOR EACH ROW EXECUTE FUNCTION f_ddl_t()", c, pl, sess);
+
+    let d0 = rows_of("SELECT obj_type, obj_name, seq, ddl FROM ys_ddl ORDER BY obj_type, obj_name, seq", c, pl, sess);
+    assert_eq(len(d0), 5);
+    let kinds = [];
+    let di = 0;
+    while di < len(d0) {
+        kinds.push(string(d0[di][0]) + ":" + string(d0[di][1]));
+        di = di + 1;
+    }
+    let kstr = json_stringify(kinds);
+    assert(kstr.contains("function:f_ddl_t"));
+    assert(kstr.contains("index:idx_ddl_t"));
+    assert(kstr.contains("table:ddl_t"));
+    assert(kstr.contains("trigger:trg_ddl_t"));
+    assert(kstr.contains("view:v_ddl_t"));
+    // raw DDL text is preserved verbatim
+    let trow = rows_of("SELECT ddl FROM ys_ddl WHERE obj_type = 'table' AND obj_name = 'ddl_t'", c, pl, sess);
+    assert(string(trow[0][0]).contains("CREATE TABLE ddl_t"));
+
+    // ALTER TABLE appends a new revision
+    ok_q("ALTER TABLE ddl_t ADD COLUMN extra INT8 DEFAULT 5", c, pl, sess);
+    let trows = rows_of("SELECT seq, ddl FROM ys_ddl WHERE obj_type = 'table' AND obj_name = 'ddl_t' ORDER BY seq", c, pl, sess);
+    assert_eq(len(trows), 2);
+    assert_eq(trows[1][0], 2);
+    assert(string(trows[1][1]).contains("ADD COLUMN extra"));
+
+    // RENAME renames the registry key
+    ok_q("ALTER TABLE ddl_t RENAME TO ddl_t2", c, pl, sess);
+    let old_t = rows_of("SELECT COUNT(*) FROM ys_ddl WHERE obj_name = 'ddl_t'", c, pl, sess);
+    assert_eq(old_t[0][0], 0);
+    let new_t = rows_of("SELECT COUNT(*) FROM ys_ddl WHERE obj_name = 'ddl_t2'", c, pl, sess);
+    assert_eq(new_t[0][0], 3);
+
+    // DROP removes registry entries
+    ok_q("DROP TRIGGER trg_ddl_t ON ddl_t2", c, pl, sess);
+    ok_q("DROP INDEX idx_ddl_t", c, pl, sess);
+    ok_q("DROP VIEW v_ddl_t", c, pl, sess);
+    ok_q("DROP FUNCTION f_ddl_t()", c, pl, sess);
+    ok_q("DROP TABLE ddl_t2", c, pl, sess);
+    let dleft = rows_of("SELECT COUNT(*) FROM ys_ddl", c, pl, sess);
+    assert_eq(dleft[0][0], 0);
+
+    // ------------------------------------------------------------ publications
+    ok_q("CREATE TABLE pub_a (id INT8 PRIMARY KEY, v INT8)", c, pl, sess);
+    ok_q("CREATE TABLE pub_b (id INT8 PRIMARY KEY, v INT8)", c, pl, sess);
+    ok_q("CREATE TABLE pub_c (id INT8 PRIMARY KEY, v INT8)", c, pl, sess);
+    ok_q("CREATE PUBLICATION p_main FOR TABLE pub_a, pub_b", c, pl, sess);
+    assert_sqlstate(run_q("CREATE PUBLICATION p_main FOR TABLE pub_a", [], c, pl, sess), "42710");
+    assert_sqlstate(run_q("CREATE PUBLICATION p_bad FOR TABLE no_such_table", [], c, pl, sess), sqlerr.ERR_UNDEF_TABLE);
+    let pm = c.get_publication("p_main");
+    assert(pm != null);
+    assert_eq(len(pm["tables"]), 2);
+    assert_eq(pm["all"], false);
+    ok_q("CREATE PUBLICATION p_all FOR ALL TABLES", c, pl, sess);
+    assert_eq(c.get_publication("p_all")["all"], true);
+    ok_q("DROP PUBLICATION p_all", c, pl, sess);
+    assert_sqlstate(run_q("DROP PUBLICATION p_all", [], c, pl, sess), "42704");
+    ok_q("DROP PUBLICATION IF EXISTS p_all", c, pl, sess);
+    assert(c.get_publication("p_main") != null);
+
+    // ------------------------------------------------------------ CDC capture
+    ok_q("INSERT INTO pub_a VALUES (1, 10)", c, pl, sess);
+    let ch1 = rows_of("SELECT lsn, op, tbl, old_row, new_row FROM ys_cdc_changes('p_main', 0) ORDER BY lsn", c, pl, sess);
+    assert_eq(len(ch1), 1);
+    assert_eq(ch1[0][1], "I");
+    assert_eq(ch1[0][2], "pub_a");
+    assert(ch1[0][3] == null);
+    assert(string(ch1[0][4]).contains("\"id\":1"));
+
+    ok_q("UPDATE pub_a SET v = 20 WHERE id = 1", c, pl, sess);
+    ok_q("DELETE FROM pub_a WHERE id = 1", c, pl, sess);
+    // unpublished table must not be captured
+    ok_q("INSERT INTO pub_c VALUES (9, 90)", c, pl, sess);
+    let ch2 = rows_of("SELECT lsn, op, tbl, old_row, new_row FROM ys_cdc_changes('p_main', 0) ORDER BY lsn", c, pl, sess);
+    assert_eq(len(ch2), 3);
+    assert_eq(ch2[1][1], "U");
+    assert(string(ch2[1][3]).contains("\"v\":10"));
+    assert(string(ch2[1][4]).contains("\"v\":20"));
+    assert_eq(ch2[2][1], "D");
+    assert(string(ch2[2][3]).contains("\"id\":1"));
+    assert(ch2[2][4] == null);
+    let lsn_after_del = int(ch2[2][0]);
+
+    // incremental read: since_lsn filters older records
+    let ch_since = rows_of("SELECT lsn, op FROM ys_cdc_changes('p_main', " + string(lsn_after_del) + ")", c, pl, sess);
+    assert_eq(len(ch_since), 0);
+
+    // transactional buffering: COMMIT publishes both changes
+    ok_q("BEGIN", c, pl, sess);
+    ok_q("INSERT INTO pub_a VALUES (2, 30)", c, pl, sess);
+    ok_q("INSERT INTO pub_b VALUES (2, 40)", c, pl, sess);
+    let mid = rows_of("SELECT COUNT(*) FROM ys_cdc_changes('p_main', " + string(lsn_after_del) + ")", c, pl, sess);
+    assert_eq(mid[0][0], 0);
+    ok_q("COMMIT", c, pl, sess);
+    let ch3 = rows_of("SELECT lsn, op, tbl FROM ys_cdc_changes('p_main', " + string(lsn_after_del) + ") ORDER BY lsn", c, pl, sess);
+    assert_eq(len(ch3), 2);
+    assert_eq(ch3[0][2], "pub_a");
+    assert_eq(ch3[1][2], "pub_b");
+    let lsn_after_commit = int(ch3[1][0]);
+
+    // transactional buffering: ROLLBACK discards changes
+    ok_q("BEGIN", c, pl, sess);
+    ok_q("INSERT INTO pub_a VALUES (3, 50)", c, pl, sess);
+    ok_q("UPDATE pub_a SET v = 999 WHERE id = 2", c, pl, sess);
+    ok_q("ROLLBACK", c, pl, sess);
+    let ch_rb = rows_of("SELECT COUNT(*) FROM ys_cdc_changes('p_main', " + string(lsn_after_commit) + ")", c, pl, sess);
+    assert_eq(ch_rb[0][0], 0);
+    let a_rows = rows_of("SELECT id, v FROM pub_a ORDER BY id", c, pl, sess);
+    assert_eq(len(a_rows), 1);
+    assert_eq(a_rows[0][1], 30);
+
+    // ALL TABLES publication includes everything; invalid publication errors
+    ok_q("CREATE PUBLICATION p_every FOR ALL TABLES", c, pl, sess);
+    ok_q("INSERT INTO pub_c VALUES (10, 100)", c, pl, sess);
+    let ch_all = rows_of("SELECT COUNT(*) FROM ys_cdc_changes('p_every', 0)", c, pl, sess);
+    let ch_main_all = rows_of("SELECT COUNT(*) FROM ys_cdc_changes('p_main', 0)", c, pl, sess);
+    assert(int(ch_all[0][0]) > int(ch_main_all[0][0]));
+    assert_sqlstate(run_q("SELECT * FROM ys_cdc_changes('nope', 0)", [], c, pl, sess), "42704");
+
+    // max lsn is monotonic and exposed by the catalog
+    assert(c.cdc_max_lsn() >= lsn_after_commit);
+
+    // ------------------------------------------------------------ generated col
+    ok_q("CREATE TABLE gen_t (id INT8 PRIMARY KEY, x INT8, y INT8 GENERATED ALWAYS AS (x * 2) STORED)", c, pl, sess);
+    let gcol = rows_of("SELECT column_name, is_generated FROM ys_columns WHERE table_name = 'gen_t' ORDER BY ordinal_position", c, pl, sess);
+    assert_eq(len(gcol), 3);
+    assert_eq(gcol[2][0], "y");
+    assert_eq(gcol[2][1], true);
+    assert_eq(gcol[1][1], false);
+
+    // ------------------------------------------------------------ ORM/ecosystem SQL surface
+    // array_agg aggregate (Sequelize showIndex), grouped and empty cases
+    ok_q("CREATE TABLE agg_t (id INT8 PRIMARY KEY, grp TEXT, v INT4)", c, pl, sess);
+    ok_q("INSERT INTO agg_t VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)", c, pl, sess);
+    let ag1 = rows_of("SELECT array_agg(v) FROM agg_t WHERE grp = 'a'", c, pl, sess);
+    assert_eq(ag1[0][0], "{10,20}");
+    let ag2 = rows_of("SELECT grp, array_agg(v) AS vs FROM agg_t GROUP BY grp ORDER BY grp", c, pl, sess);
+    assert_eq(ag2[0][1], "{10,20}");
+    assert_eq(ag2[1][1], "{5}");
+    let ag3 = rows_of("SELECT array_agg(v) FROM agg_t WHERE grp = 'zzz'", c, pl, sess);
+    assert(ag3[0][0] == null);
+    let ag4 = rows_of("SELECT array_agg(nspname) FROM pg_namespace", c, pl, sess);
+    assert(string(ag4[0][0]).starts_with("{"));
+
+    // simple CASE expression (Prisma index introspection)
+    let cs1 = rows_of("SELECT CASE 1 & 1 WHEN 1 THEN 'DESC' ELSE 'ASC' END AS o", c, pl, sess);
+    assert_eq(cs1[0][0], "DESC");
+    let cs2 = rows_of("SELECT CASE 2 & 1 WHEN 1 THEN 'DESC' ELSE 'ASC' END AS o", c, pl, sess);
+    assert_eq(cs2[0][0], "ASC");
+
+    // SELECT-list set-returning functions (lockstep unnest / generate_subscripts)
+    let sr1 = rows_of("SELECT unnest(ARRAY[10, 20]) AS u, generate_subscripts(ARRAY[10, 20], 1) AS i", c, pl, sess);
+    assert_eq(len(sr1), 2);
+    assert_eq(sr1[0][0], 10);
+    assert_eq(sr1[0][1], 1);
+    assert_eq(sr1[1][0], 20);
+    assert_eq(sr1[1][1], 2);
+    // pg_index vector columns are 0-based (PostgreSQL int2vector semantics)
+    let sr2 = rows_of("SELECT generate_subscripts(indkey, 1) FROM pg_index LIMIT 1", c, pl, sess);
+    assert_eq(sr2[0][0], 0);
+
+    // pg_index / pg_class index relations / pg_get_indexdef / pg_opclass
+    let pk_idx = rows_of("SELECT relname, relkind, relam FROM pg_class WHERE relkind = 'i' ORDER BY relname", c, pl, sess);
+    assert(len(pk_idx) > 0);
+    let defs = rows_of("SELECT pg_get_indexdef(indexrelid) AS d FROM pg_index WHERE indisprimary = true AND indrelid = (SELECT oid FROM pg_class WHERE relname = 'agg_t')", c, pl, sess);
+    assert(len(defs) == 1);
+    assert(string(defs[0][0]).contains("ON agg_t"));
+    assert(string(defs[0][0]).contains("(id)"));
+    let opc = rows_of("SELECT COUNT(*) FROM pg_opclass WHERE opcdefault = true", c, pl, sess);
+    assert(int(opc[0][0]) >= 5);
+
+    // empty / comment-only statement parses to null (pgx Conn.Ping sends "-- ping")
+    let empty_p = parser.parse_sql("-- ping");
+    assert(empty_p.is_ok());
+    assert(empty_p.unwrap() == null);
+
+    print("SQL_M4_T6_TESTS_OK");
+    return 0;
+}

@@ -1,0 +1,191 @@
+// src/sim/lin.matrix
+// Linearizability checkers (Wing-Gong / Lowe style backtracking search) for
+// M5-T2 Jepsen-style verification.
+//
+// Models:
+//   register : write(v) -> true ; read() -> v ; cas(old, new) -> bool
+//   list     : append(x) -> true ; read() -> [x1, x2, ...] (append at tail)
+//
+// An operation participates only if it completed with "ok". "fail" operations
+// are treated as not having taken effect (Jepsen :fail semantics); histories
+// produced by the M5-T2 workloads contain no :info (indeterminate) events.
+//
+// Real-time constraint: if op A returned before op B was invoked, A must
+// precede B in the linearization. Sequence numbers come from the history's
+// logical clock (hist.matrix), so there is no clock-resolution ambiguity.
+
+import "sim/history" as hist;
+
+fn lin_extract_ops(events) {
+    let by_op = map();
+    let order = [];
+    let i = 0;
+    while i < len(events) {
+        let e = events[i];
+        let op = int(e["op"]);
+        let key = string(op);
+        let t = string(e["type"]);
+        if t == "invoke" {
+            let rec = map(
+                "op", op, "proc", int(e["proc"]), "f", string(e["f"]),
+                "value", e["value"], "inv", int(e["seq"]), "ret", -1,
+                "result", null, "status", "pending"
+            );
+            by_op.set(key, rec);
+            order.push(op);
+        } else if t == "ok" or t == "fail" {
+            if by_op.has(key) {
+                let rec = by_op[key];
+                rec.set("ret", int(e["seq"]));
+                if t == "ok" {
+                    rec.set("status", "ok");
+                    rec.set("result", e["result"]);
+                } else {
+                    rec.set("status", "fail");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let ops = [];
+    let j = 0;
+    while j < len(order) {
+        let rec = by_op[string(order[j])];
+        if string(rec["status"]) == "ok" {
+            ops.push(rec);
+        }
+        j = j + 1;
+    }
+    return ops;
+}
+
+fn lin_apply_register(state: int, op) {
+    let f = string(op["f"]);
+    if f == "write" {
+        return map("ok", true, "state", int(op["value"]));
+    }
+    if f == "read" {
+        return map("ok", int(op["result"]) == state, "state", state);
+    }
+    if f == "cas" {
+        let v = op["value"];
+        let old = int(v["old"]);
+        let nv = int(v["new"]);
+        let want = bool(op["result"]);
+        if state == old {
+            return map("ok", want == true, "state", nv);
+        }
+        return map("ok", want == false, "state", state);
+    }
+    return map("ok", false, "state", state);
+}
+
+fn lin_apply_list(state, op) {
+    let f = string(op["f"]);
+    if f == "append" {
+        let ns = hist.hist_int_list_copy(state);
+        ns.push(int(op["value"]));
+        return map("ok", true, "state", ns);
+    }
+    if f == "read" {
+        let ok = hist.hist_int_list_eq(state, op["result"]);
+        return map("ok", ok, "state", state);
+    }
+    return map("ok", false, "state", state);
+}
+
+fn lin_remaining_without(remaining, skip: int) {
+    let out = [];
+    let i = 0;
+    while i < len(remaining) {
+        if int(remaining[i]) != skip {
+            out.push(int(remaining[i]));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// True when no other remaining op returned before `cand` was invoked.
+fn lin_is_minimal(ops, remaining, cand_idx: int) -> bool {
+    let inv = int(ops[cand_idx]["inv"]);
+    let i = 0;
+    while i < len(remaining) {
+        let j = int(remaining[i]);
+        if j != cand_idx {
+            if int(ops[j]["ret"]) < inv {
+                return false;
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn lin_dfs(ops, remaining, state, kind: string, nodes, limit: int) {
+    nodes[0] = int(nodes[0]) + 1;
+    if int(nodes[0]) > limit {
+        return null;
+    }
+    if len(remaining) == 0 {
+        return [];
+    }
+    let ri = 0;
+    while ri < len(remaining) {
+        let idx = int(remaining[ri]);
+        if lin_is_minimal(ops, remaining, idx) {
+            let cand = ops[idx];
+            let res = null;
+            if kind == "register" {
+                res = lin_apply_register(state, cand);
+            } else {
+                res = lin_apply_list(state, cand);
+            }
+            if bool(res["ok"]) {
+                let next_rem = lin_remaining_without(remaining, idx);
+                let sub = lin_dfs(ops, next_rem, res["state"], kind, nodes, limit);
+                if sub != null {
+                    let path = [int(cand["op"])];
+                    let pk = 0;
+                    while pk < len(sub) {
+                        path.push(sub[pk]);
+                        pk = pk + 1;
+                    }
+                    return path;
+                }
+            }
+        }
+        ri = ri + 1;
+    }
+    return null;
+}
+
+fn lin_check(events, initial_state, kind: string, limit: int) {
+    let ops = lin_extract_ops(events);
+    let remaining = [];
+    let i = 0;
+    while i < len(ops) {
+        remaining.push(i);
+        i = i + 1;
+    }
+    let nodes = [0];
+    let path = lin_dfs(ops, remaining, initial_state, kind, nodes, limit);
+    let ok = path != null;
+    let timeout = (not ok) and (int(nodes[0]) > limit);
+    return map(
+        "kind", kind,
+        "ok", ok,
+        "checked", len(ops),
+        "nodes", int(nodes[0]),
+        "timeout", timeout,
+        "linearization", path
+    );
+}
+
+public fn lin_check_register(events, initial: int, limit: int) {
+    return lin_check(events, initial, "register", limit);
+}
+
+public fn lin_check_list(events, limit: int) {
+    return lin_check(events, [], "list", limit);
+}

@@ -1,0 +1,10 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_pgwire_db_driver.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.24
+
+--- stdout ---
+PGWIRE_SPID3R_DB_DRIVER_OK
+
+--- stderr ---
+warning: pg_connect: sslmode='disable' with a password sends credentials in cleartext; use sslmode=require or provide ca_cert
+

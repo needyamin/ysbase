@@ -1,0 +1,87 @@
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "build/ysbased.exe",
+      "digest": {
+        "sha256": "b06ddc3d34c2fdea81b66c2d85e9872d1a6b00909763946fd1dcc76b098acb22"
+      }
+    },
+    {
+      "name": "build/ysbase-console.exe",
+      "digest": {
+        "sha256": "89068b0d19fa80e5dd41b12a1881e2da3f207dce9d147aed17eb790aab472a6b"
+      }
+    },
+    {
+      "name": "build/ysbase-console-desktop.exe",
+      "digest": {
+        "sha256": "cb5aa60fe14b2ee96d95a6bd91ebde6b100a574c120d8125920bbd08b8e79960"
+      }
+    },
+    {
+      "name": "build/ysbased.elf",
+      "digest": {
+        "sha256": "9a620563829d69d75ab85c2eecb1d5eb950f256fbc3a528e995301af287d35d1"
+      }
+    }
+  ],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://ysbase.dev/buildtypes/spid3r-aot-release/v1",
+      "externalParameters": {
+        "version": "0.1.0",
+        "commands": [
+          "spid3r build src/main.matrix --release -o build/ysbased.exe",
+          "spid3r build src/console/main.matrix --release -o build/ysbase-console.exe",
+          "spid3r bundle src/console/desktop.matrix --target desktop --single-file --stub <spid3r-gui.exe> -o build/ysbase-console-desktop.exe",
+          "# YamOS ELF: python tools/build_yamos.py (see docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)"
+        ],
+        "spid3rVersion": "1.7.5",
+        "targetTriple": "x86_64-pc-windows-msvc",
+        "rustc": "1.99.1"
+      },
+      "internalParameters": {
+        "sourceCommit": "2b4303f97605e966d697a57a036272b302d6539d",
+        "sourceCommitDate": "2026-12-26T21:20:51+06:00",
+        "sourceTreeCleanAtM1Artifacts": false,
+        "note": "M0/M1 artifacts are uncommitted working-tree changes on top of the tagged baseline commit; SOURCE_SHA256SUMS.txt pins every source file used."
+      },
+      "resolvedDependencies": [
+        {
+          "uri": "git+https://github.com/needyamin/spid3r@v1.7.5",
+          "digest": {
+            "sha256": "c3d7f0023a21f6fc75c88a7659e24daf88fccd3e520fafb6e57711d724980169"
+          }
+        },
+        {
+          "uri": "file:SOURCE_SHA256SUMS.txt",
+          "digest": {
+            "sha256": "31b3da3a61aa1b8453b95e561abc39f0533a9f9b3b30337955c674555abb540f"
+          }
+        }
+      ]
+    },
+    "runDetails": {
+      "builder": {
+        "id": "https://ysbase.dev/builders/local-clean-runner"
+      },
+      "metadata": {
+        "invocationId": "release-0.1.0-20261226T175051Z",
+        "startedOn": "2026-12-26T17:50:51Z",
+        "finishedOn": "2026-12-26T17:50:51Z",
+        "host": {
+          "os": "Windows-11-10.0.26300-SP0",
+          "machine": "AMD64",
+          "python": "3.13.14"
+        }
+      }
+    }
+  },
+  "reproducibility": {
+    "bitReproducible": false,
+    "status": "not bit-reproducible at baseline",
+    "note": "Two from-source AOT rebuilds of build/ysbased.exe produced the same size (9,631,744 B) with different SHA-256 (5cea5bae... vs babf72d0...). Tracked as Spid3r OBS-001 in spid3r/bugs.html and as an M1 backlog item; rebuild + full AOT suite verification is the current verification path."
+  }
+}

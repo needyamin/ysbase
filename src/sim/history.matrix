@@ -1,0 +1,134 @@
+// src/sim/history.matrix
+// History model for M5-T2 Jepsen/Elle verification.
+//
+// A history is a map with:
+//   kind      "register" | "list" | "rmw"
+//   iso       "RC" | "RR" | "ATOMIC"
+//   seed      workload seed
+//   initial   initial register value (register/rmw)
+//   events    ordered operation events (register/list linearizability):
+//               {"type":"invoke"|"ok"|"fail","op":N,"proc":P,"f":F,"value"/"result"/"error":V,"seq":S}
+//   txs       transaction records (list Elle / rmw):
+//               {"tx":N,"proc":P,"iso":I,"appends":[..],"has_read":B,"read":[..],
+//                "read1":[..],"read2":[..],"committed":B,"start":S,"end":E}
+//   seq       last logical event sequence number
+//   next_op   next operation id
+//
+// `seq` is a single logical clock incremented on every event, so real-time
+// order is simply seq(a) < seq(b); no wall-clock resolution is involved.
+
+public fn hist_new(kind: string, iso: string, seed: int, initial: int) {
+    return map(
+        "kind", kind,
+        "iso", iso,
+        "seed", seed,
+        "initial", initial,
+        "events", [],
+        "txs", [],
+        "seq", 0,
+        "next_op", 1
+    );
+}
+
+public fn hist_next_op(h) -> int {
+    let op = int(h["next_op"]);
+    h.set("next_op", op + 1);
+    return op;
+}
+
+public fn hist_tick(h) -> int {
+    let s = int(h["seq"]) + 1;
+    h.set("seq", s);
+    return s;
+}
+
+public fn hist_invoke(h, op: int, proc: int, f: string, value) -> int {
+    let s = hist_tick(h);
+    h["events"].push(map("type", "invoke", "op", op, "proc", proc, "f", f, "value", value, "seq", s));
+    return s;
+}
+
+public fn hist_ok(h, op: int, proc: int, f: string, result) -> int {
+    let s = hist_tick(h);
+    h["events"].push(map("type", "ok", "op", op, "proc", proc, "f", f, "result", result, "seq", s));
+    return s;
+}
+
+public fn hist_fail(h, op: int, proc: int, f: string, error: string) -> int {
+    let s = hist_tick(h);
+    h["events"].push(map("type", "fail", "op", op, "proc", proc, "f", f, "error", error, "seq", s));
+    return s;
+}
+
+public fn hist_add_tx(h, tx) {
+    h["txs"].push(tx);
+}
+
+// Counts events by type for summaries: map("invoke", n, "ok", n, "fail", n).
+public fn hist_event_counts(events) {
+    let c = map("invoke", 0, "ok", 0, "fail", 0);
+    let i = 0;
+    while i < len(events) {
+        let t = string(events[i]["type"]);
+        if c.has(t) {
+            c.set(t, int(c[t]) + 1);
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Counts ok events per operation name: map("read", n, "write", n, ...).
+public fn hist_op_counts(events) {
+    let c = map();
+    let i = 0;
+    while i < len(events) {
+        let e = events[i];
+        if string(e["type"]) == "ok" {
+            let f = string(e["f"]);
+            if c.has(f) {
+                c.set(f, int(c[f]) + 1);
+            } else {
+                c.set(f, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Copy a list of ints (Spidr lists have no .copy()).
+public fn hist_int_list_copy(src) {
+    let out = [];
+    let i = 0;
+    while i < len(src) {
+        out.push(int(src[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+public fn hist_int_list_has(src, x: int) -> bool {
+    let i = 0;
+    while i < len(src) {
+        if int(src[i]) == x {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn hist_int_list_eq(a, b) -> bool {
+    if len(a) != len(b) {
+        return false;
+    }
+    let i = 0;
+    while i < len(a) {
+        if int(a[i]) != int(b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}

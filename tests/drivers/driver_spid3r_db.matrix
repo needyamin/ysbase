@@ -24,7 +24,8 @@ fn main() -> int {
     let r2 = conn.query("SELECT cnt FROM drv_spid3r WHERE id = $1", [1]).unwrap();
     assert_eq(r2[0]["cnt"], 15);
 
-    let bad = conn.exec("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r");
+    // M4-T1: WITH RECURSIVE is now supported; use a still-unsupported construct for the 0A000 probe
+    let bad = conn.exec("CREATE EXTENSION pgvector");
     assert(bad.is_err());
     assert(string(bad.unwrap_err()).contains("not supported"));
 

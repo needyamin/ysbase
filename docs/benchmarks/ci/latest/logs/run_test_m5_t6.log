@@ -1,0 +1,15 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m5_t6.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.71
+
+--- stdout ---
+M5_T6_GROUP_OK registry
+M5_T6_GROUP_OK manifest_versions
+M5_T6_GROUP_OK format_refusal
+M5_T6_GROUP_OK upgrade_rollback
+M5_T6_GROUP_OK incomplete_upgrade
+M5_T6_GROUP_OK sql_wal_and_corrupt
+M5_T6_TESTS_OK
+
+--- stderr ---
+

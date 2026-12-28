@@ -1,0 +1,1 @@
+DELETE FROM fz_ev WHERE ts < 50

@@ -1,0 +1,189 @@
+{
+  "schema": "ysbase.quality_report/1",
+  "generated_at_utc": "2026-12-26T17:50:52Z",
+  "ci_run": "20261226-m2",
+  "inputs": {
+    "static_gate": "docs/quality/static_report.json",
+    "coverage": "docs/quality/coverage_latest.json",
+    "harness": "docs/benchmarks/harness_v2/phase7_embedded_latest.json",
+    "ci": "docs/benchmarks/ci/20261226-m2/ci_gate_report.json",
+    "sbom": "docs/release/ysbase-0.1.0.spdx.json"
+  },
+  "characteristics": [
+    {
+      "id": 1,
+      "name": "Functional suitability",
+      "measure": "AOT suite pass rate; driver matrix; boundary violations; open P0/P1",
+      "value": "15/15 AOT suites; 7 driver checks; 0 boundary violations; 0 open P0/P1",
+      "threshold": "15/15 AOT; 6/6 drivers (7 checks); 0 violations; 0 open P0/P1",
+      "status": "PASS",
+      "evidence": "docs/benchmarks/ci/20261226-m2/ci_gate_report.md \u00b7 docs/SQL_COMPATIBILITY_MATRIX.md"
+    },
+    {
+      "id": 2,
+      "name": "Performance efficiency",
+      "measure": "Harness v2 gate (5 runs, pinned CPU 0); CO-corrected tail latency; binary size",
+      "value": "M0-G1 7/7 PASS; pk_get 1,204,335 (+0.4%), incr 1,614,090 (-0.9%), TURBO 149,327 (+13.0%), pk_get_cold 26,924 (+7.9%), partition 1,961 (+2.2%); fsync model B64 1.8% vs predicted",
+      "threshold": "M0-G1 PASS 7/7; 0 errors/timeouts",
+      "status": "PASS",
+      "evidence": "docs/benchmarks/HARNESS_V2_REPORT.md"
+    },
+    {
+      "id": 3,
+      "name": "Compatibility",
+      "measure": "pgwire v3 driver/client matrix; protocol surface",
+      "value": "7 driver checks PASS (Spid3r db, psycopg, node-postgres, psql, pgx v5, JDBC); RESP3 not implemented (M3)",
+      "threshold": "6/6 drivers; RESP3 pending M3",
+      "status": "PARTIAL (M3 target)",
+      "evidence": "docs/benchmarks/ci/20261226-m2/logs/driver_matrix.log \u00b7 docs/SQL_COMPATIBILITY_MATRIX.md"
+    },
+    {
+      "id": 4,
+      "name": "Interaction capability",
+      "measure": "Console E2E; deterministic SQLSTATE; docs",
+      "value": "4/4 E2E PASS (documented); unsupported SQL -> deterministic 0A000; Studio Console web + desktop; docs/dev.html portal",
+      "threshold": "4/4 E2E (documented); every unsupported SQL -> 0A000",
+      "status": "PASS (baseline; formal UX study not run)",
+      "evidence": "docs/dev.html#testing \u00b7 docs/SQL_COMPATIBILITY_MATRIX.md \u00b7 tools/test_phase4_console.py"
+    },
+    {
+      "id": 5,
+      "name": "Reliability",
+      "measure": "Suite pass rate; failover RTO; lost committed txns; soak drift",
+      "value": "15/15 AOT suites; local failover rto_ms=3; 0 lost STRICT txns in crash storms (documented); 50M-op soak -0.05 MiB drift; 30-day soak/Jepsen pending M5",
+      "threshold": "0 lost STRICT txns; RTO <=30 s target; 30-day soak (M5)",
+      "status": "PARTIAL (M5 target)",
+      "evidence": "docs/benchmarks/ci/20261226-m2/logs/run_test_phase6_ha_failover.log \u00b7 README measured table"
+    },
+    {
+      "id": 6,
+      "name": "Security",
+      "measure": "Secret-scan findings; third-party packages; audit; security suites; tamper detection",
+      "value": "secret findings 0 (allowlisted test canaries 1); third-party packages []; audit ok=True; TLS 1.3/SCRAM/RBAC/FORCE RLS/AES-256-GCM/Ed25519 suites PASS; external pen-test pending M6",
+      "threshold": "0 secret findings; 0 third-party packages; security suites PASS; pen-test (M6)",
+      "status": "PASS",
+      "evidence": "docs/quality/static_report.json \u00b7 Phase 5 suites"
+    },
+    {
+      "id": 7,
+      "name": "Maintainability",
+      "measure": "Regular static diagnostics; boundary violations; complexity; core-module line coverage; ADRs",
+      "value": "static gate PASS (regular diagnostics 0, strict-types advisory 229, max complexity 167, hotspots >60: 11); boundary 0 violations; core coverage 61.92% (6/6 gated modules); src coverage 51.82%; 5 ADRs; formatting 15/73 canonical (advisory)",
+      "threshold": "0 regular diagnostics; 0 boundary violations; max complexity <=200; core-module thresholds met; >=5 ADRs",
+      "status": "PASS",
+      "evidence": "docs/quality/STATIC_ANALYSIS.md \u00b7 docs/quality/COVERAGE.md"
+    },
+    {
+      "id": 8,
+      "name": "Flexibility",
+      "measure": "Platforms passing identical suite; engine changes outside src/platform/",
+      "value": "Stage 1 Windows PASS (local clean-runner 8/8 gates); Stage 2 YamOS QEMU 15/15 suites with 0 engine changes outside src/platform/ (documented); Linux CI job authored (remote run awaits push); ARM64 pending M8",
+      "threshold": "Windows + Linux + YamOS parity; 0 engine changes outside platform layer",
+      "status": "PARTIAL (Linux CI run + ARM64 are M8)",
+      "evidence": "docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md \u00b7 .github/workflows/ci.yml"
+    },
+    {
+      "id": 9,
+      "name": "Safety",
+      "measure": "Overload shed correctness; corruption detection; budgets",
+      "value": "5x burst ok=16, shed_53300=64, other=0 (documented); verify catches bit flips; statement_timeout/lock_timeout/work_mem budgets enforced; full chaos/corruption matrix in M5",
+      "threshold": "5x burst sheds only with 53300; 100% injected corruption caught (M5)",
+      "status": "PASS (full chaos/corruption matrix in M5)",
+      "evidence": "docs/dev.html#testing \u00b7 Phase 7 suites"
+    }
+  ],
+  "gate_matrix": [
+    {
+      "item": 1,
+      "name": "Platform boundary",
+      "status": "PASS",
+      "detail": "Platform boundary check PASSED (93 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "item": 2,
+      "name": "Test suites (AOT)",
+      "status": "PASS",
+      "detail": "15/15 AOT suites passed"
+    },
+    {
+      "item": 3,
+      "name": "Driver matrix",
+      "status": "PASS",
+      "detail": "7 driver checks PASS"
+    },
+    {
+      "item": 4,
+      "name": "Fuzzing 24 h continuous",
+      "status": "PENDING-M5",
+      "detail": "\u00a74.2 annotates this '(after M5)'; smoke: iterations=300 duration_s=2 -> PHASE7_FUZZ_OK pgwire=14100 sql=14100 plan=148 wal=14100 page=14100 bloom=14100 errors_handled=13891 seeds=12"
+    },
+    {
+      "item": 5,
+      "name": "Soak 30 days",
+      "status": "PENDING-M5",
+      "detail": "\u00a74.2 annotates this '(after M5)'; short soak + 50M-op soak exist (README)"
+    },
+    {
+      "item": 6,
+      "name": "Benchmark evidence (harness v2)",
+      "status": "PASS",
+      "detail": "M0-G1 7/7 rows"
+    },
+    {
+      "item": 7,
+      "name": "Security & supply chain",
+      "status": "PASS",
+      "detail": "static gate PASS; SBOM=yes; provenance=yes; checksums=yes; signature=yes"
+    },
+    {
+      "item": 8,
+      "name": "Documentation",
+      "status": "PASS",
+      "detail": "5 ADRs; quality docs 9/9"
+    },
+    {
+      "item": 9,
+      "name": "Upgrade / restart path",
+      "status": "PASS",
+      "detail": "first release: live restart/kill persistence check \u2014 SERVE_PERSISTENCE_OK (STRICT+params persisted, CACHE skipped, torn tail recovered); upgrade-from-previous mandatory from v0.2.0"
+    }
+  ],
+  "defects": {
+    "open_p0_p1": 0,
+    "spid3r_entries": [
+      {
+        "id": "BUG-001",
+        "severity": "P2",
+        "status": "OPEN",
+        "title": "BUG-001 \u2014 run --engine vm --coverage does not record lines executed inside spawned tasks"
+      },
+      {
+        "id": "OBS-002",
+        "severity": "P2",
+        "status": "OPEN",
+        "title": "OBS-002 \u2014 native-tls server acceptor lacks mTLS client-cert verification and exposes no TLS session-resumption control"
+      },
+      {
+        "id": "OBS-001",
+        "severity": "P2",
+        "status": "UNCONFIRMED",
+        "title": "OBS-001 \u2014 AOT release builds of the same source are not bit-reproducible"
+      }
+    ],
+    "spid3r_bug_log": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\bugs.html"
+  },
+  "m1_g1": {
+    "verdict": "PASS",
+    "criteria": {
+      "ci_gate_overall": true,
+      "static_gate": true,
+      "coverage_gate": true,
+      "harness_gate": true,
+      "release_supply_chain": true,
+      "quality_docs_complete": true,
+      "persistence_check": true,
+      "open_p0_p1_zero": true,
+      "no_failed_matrix_items": true
+    }
+  }
+}

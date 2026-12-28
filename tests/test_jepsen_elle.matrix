@@ -1,0 +1,426 @@
+// tests/test_jepsen_elle.matrix
+// M5-T2: Jepsen-style linearizability (registers/lists) and Elle-style
+// RC/RR anomaly checking on single-node and replication/failover topologies.
+//
+// Groups:
+//   1. History model helpers
+//   2. Register linearizability checker (write/read/cas, stale reads, fail ops, timeout)
+//   3. List linearizability checker (append/read, concurrent orders, stale reads)
+//   4. Elle anomaly checker on crafted histories (clean, G1a, G1b, G1c,
+//      G2-item write skew, G-single, G0 duplicate write, non-repeatable)
+//   5. Workloads: reg_single (+restart), reg_cas, list_single, elle_single RC/RR
+//   6. Replicated workloads: reg_repl, list_repl, elle_repl RC/RR
+//   7. Determinism: same spec -> identical archived history
+//   8. Direct history-check dispatch (negative controls path)
+
+import "sim/history" as hist;
+import "sim/lin" as lin;
+import "sim/elle" as elle;
+import "sim/jepsen" as jepsen;
+
+fn inv(op: int, proc: int, f: string, value, seq: int) {
+    return map("type", "invoke", "op", op, "proc", proc, "f", f, "value", value, "seq", seq);
+}
+
+fn okv(op: int, proc: int, f: string, result, seq: int) {
+    return map("type", "ok", "op", op, "proc", proc, "f", f, "result", result, "seq", seq);
+}
+
+fn failv(op: int, proc: int, f: string, error: string, seq: int) {
+    return map("type", "fail", "op", op, "proc", proc, "f", f, "error", error, "seq", seq);
+}
+
+fn mk_tx(tx: int, iso: string, appends, committed: bool, start: int, end: int, read) {
+    return map(
+        "tx", tx, "proc", 0, "iso", iso, "appends", appends, "has_read", true,
+        "read", read, "committed", committed, "start", start, "end", end
+    );
+}
+
+fn test_history_model() {
+    let h = hist.hist_new("register", "LINEARIZABLE", 7, 0);
+    assert_eq(int(h["seed"]), 7);
+    assert_eq(hist.hist_next_op(h), 1);
+    assert_eq(hist.hist_next_op(h), 2);
+    let s1 = hist.hist_invoke(h, 1, 0, "write", 5);
+    let s2 = hist.hist_ok(h, 1, 0, "write", 5);
+    assert(s2 > s1);
+    let _s3 = hist.hist_fail(h, 2, 1, "write", "conflict");
+    let c = hist.hist_event_counts(h["events"]);
+    assert_eq(int(c["invoke"]), 1);
+    assert_eq(int(c["ok"]), 1);
+    assert_eq(int(c["fail"]), 1);
+    let oc = hist.hist_op_counts(h["events"]);
+    assert_eq(int(oc["write"]), 1);
+    assert(hist.hist_int_list_eq([1, 2, 3], [1, 2, 3]));
+    assert(not hist.hist_int_list_eq([1, 2], [2, 1]));
+    assert(hist.hist_int_list_has([4, 5, 6], 5));
+    assert(not hist.hist_int_list_has([4, 5, 6], 7));
+    let cp = hist.hist_int_list_copy([7, 8]);
+    cp.push(9);
+    assert_eq(len(cp), 3);
+    let h2 = hist.hist_new("elle", "RC", 3, 0);
+    hist.hist_add_tx(h2, map("tx", 1));
+    assert_eq(len(h2["txs"]), 1);
+}
+
+fn test_linearizability_register() {
+    // Sequential valid: write 1, read 1, write 2, read 2
+    let ev = [
+        inv(1, 0, "write", 1, 1), okv(1, 0, "write", 1, 2),
+        inv(2, 0, "read", 0, 3), okv(2, 0, "read", 1, 4),
+        inv(3, 0, "write", 2, 5), okv(3, 0, "write", 2, 6),
+        inv(4, 0, "read", 0, 7), okv(4, 0, "read", 2, 8)
+    ];
+    let r = lin.lin_check_register(ev, 0, 1000);
+    assert(bool(r["ok"]));
+    assert_eq(int(r["checked"]), 4);
+    assert(not bool(r["timeout"]));
+    assert_eq(len(r["linearization"]), 4);
+    assert_eq(int(r["linearization"][0]), 1);
+    assert_eq(int(r["linearization"][3]), 4);
+
+    // Overlapping read may see the concurrent write
+    let ev2 = [
+        inv(1, 0, "write", 1, 1), inv(2, 1, "read", 0, 2),
+        okv(1, 0, "write", 1, 3), okv(2, 1, "read", 1, 4)
+    ];
+    assert(bool(lin.lin_check_register(ev2, 0, 1000)["ok"]));
+
+    // Stale read after write completed -> rejected
+    let ev3 = [
+        inv(1, 0, "write", 1, 1), okv(1, 0, "write", 1, 2),
+        inv(2, 0, "read", 0, 3), okv(2, 0, "read", 0, 4)
+    ];
+    let r3 = lin.lin_check_register(ev3, 0, 1000);
+    assert(not bool(r3["ok"]));
+    assert(not bool(r3["timeout"]));
+
+    // Read of a value that was never written -> rejected
+    let ev4 = [inv(1, 0, "read", 0, 1), okv(1, 0, "read", 9, 2)];
+    assert(not bool(lin.lin_check_register(ev4, 0, 1000)["ok"]));
+
+    // CAS semantics: success on matching old value, failure otherwise
+    let ev5 = [
+        inv(1, 0, "cas", map("old", 0, "new", 5), 1), okv(1, 0, "cas", true, 2),
+        inv(2, 0, "cas", map("old", 0, "new", 9), 3), okv(2, 0, "cas", false, 4),
+        inv(3, 0, "read", 0, 5), okv(3, 0, "read", 5, 6)
+    ];
+    let r5 = lin.lin_check_register(ev5, 0, 1000);
+    assert(bool(r5["ok"]));
+    assert_eq(int(r5["checked"]), 3);
+
+    // CAS claiming success on a non-matching old value -> rejected
+    let ev6 = [
+        inv(1, 0, "write", 5, 1), okv(1, 0, "write", 5, 2),
+        inv(2, 0, "cas", map("old", 0, "new", 9), 3), okv(2, 0, "cas", true, 4)
+    ];
+    assert(not bool(lin.lin_check_register(ev6, 0, 1000)["ok"]));
+
+    // Failed operations are excluded from the linearization
+    let ev7 = [
+        inv(1, 0, "write", 7, 1), failv(1, 0, "write", "conflict", 2),
+        inv(2, 0, "read", 0, 3), okv(2, 0, "read", 0, 4)
+    ];
+    let r7 = lin.lin_check_register(ev7, 0, 1000);
+    assert(bool(r7["ok"]));
+    assert_eq(int(r7["checked"]), 1);
+
+    // Search-node limit is reported as timeout, not as a wrong verdict
+    let r8 = lin.lin_check_register(ev, 0, 1);
+    assert(not bool(r8["ok"]));
+    assert(bool(r8["timeout"]));
+}
+
+fn test_linearizability_list() {
+    // Sequential valid
+    let ev = [
+        inv(1, 0, "append", 1, 1), okv(1, 0, "append", true, 2),
+        inv(2, 0, "append", 2, 3), okv(2, 0, "append", true, 4),
+        inv(3, 0, "read", 0, 5), okv(3, 0, "read", [1, 2], 6)
+    ];
+    let r = lin.lin_check_list(ev, 1000);
+    assert(bool(r["ok"]));
+    assert_eq(int(r["checked"]), 3);
+    assert(not bool(r["timeout"]));
+
+    // Wrong order -> rejected
+    let bad = [
+        inv(1, 0, "append", 1, 1), okv(1, 0, "append", true, 2),
+        inv(2, 0, "append", 2, 3), okv(2, 0, "append", true, 4),
+        inv(3, 0, "read", 0, 5), okv(3, 0, "read", [2, 1], 6)
+    ];
+    assert(not bool(lin.lin_check_list(bad, 1000)["ok"]));
+
+    // Concurrent appends: either order is a valid linearization
+    let c1 = [
+        inv(1, 0, "append", 1, 1), inv(2, 1, "append", 2, 2),
+        okv(1, 0, "append", true, 3), okv(2, 1, "append", true, 4),
+        inv(3, 0, "read", 0, 5), okv(3, 0, "read", [1, 2], 6)
+    ];
+    let c2 = [
+        inv(1, 0, "append", 1, 1), inv(2, 1, "append", 2, 2),
+        okv(1, 0, "append", true, 3), okv(2, 1, "append", true, 4),
+        inv(3, 0, "read", 0, 5), okv(3, 0, "read", [2, 1], 6)
+    ];
+    assert(bool(lin.lin_check_list(c1, 1000)["ok"]));
+    assert(bool(lin.lin_check_list(c2, 1000)["ok"]));
+
+    // Stale read after append completed -> rejected
+    let stale = [
+        inv(1, 0, "append", 1, 1), okv(1, 0, "append", true, 2),
+        inv(2, 0, "read", 0, 3), okv(2, 0, "read", [], 4)
+    ];
+    assert(not bool(lin.lin_check_list(stale, 1000)["ok"]));
+
+    // Read overlapping an append may return the prefix before the append
+    let overlap = [
+        inv(1, 0, "append", 3, 1), inv(2, 0, "read", 0, 2),
+        okv(2, 0, "read", [], 3), okv(1, 0, "append", true, 4)
+    ];
+    assert(bool(lin.lin_check_list(overlap, 1000)["ok"]));
+}
+
+fn test_elle_checker() {
+    // Clean serial history
+    let t1 = mk_tx(1, "RR", [10], true, 1, 2, []);
+    let t2 = mk_tx(2, "RR", [20], true, 3, 4, [10]);
+    let clean = elle.elle_check([t1, t2]);
+    assert(bool(clean["ok"]));
+    assert(bool(clean["si_ok"]));
+    assert(bool(clean["serializable_ok"]));
+    assert_eq(int(clean["g2_item"]), 0);
+    assert_eq(int(clean["g_single"]), 0);
+    assert_eq(int(clean["non_repeatable"]), 0);
+
+    // G1a: read observed an item from an aborted transaction
+    let a1 = mk_tx(1, "RC", [10], false, 1, 2, []);
+    let a2 = mk_tx(2, "RC", [], true, 3, 4, [10]);
+    let g1a = elle.elle_check([a1, a2]);
+    assert(int(g1a["g1a"]) > 0);
+    assert(not bool(g1a["ok"]));
+
+    // G1b: read observed part of a committed transaction's appends
+    let b1 = mk_tx(1, "RR", [10, 11], true, 1, 2, []);
+    let b2 = mk_tx(2, "RR", [], true, 3, 4, [10]);
+    let g1b = elle.elle_check([b1, b2]);
+    assert(int(g1b["g1b"]) > 0);
+    assert(not bool(g1b["ok"]));
+
+    // G1c: circular write-read dependency
+    let c1 = mk_tx(1, "RR", [10], true, 1, 4, [20]);
+    let c2 = mk_tx(2, "RR", [20], true, 2, 3, [10]);
+    let g1c = elle.elle_check([c1, c2]);
+    assert(int(g1c["g1c"]) > 0);
+    assert(not bool(g1c["ok"]));
+
+    // G2-item write skew: two rw edges forming a cycle. Snapshot isolation
+    // allows this (si_ok true), serializability forbids it.
+    let w1 = mk_tx(1, "RR", [10], true, 1, 4, []);
+    let w2 = mk_tx(2, "RR", [20], true, 2, 3, []);
+    let skew = elle.elle_check([w1, w2]);
+    assert(bool(skew["ok"]));
+    assert(bool(skew["si_ok"]));
+    assert(int(skew["g_single"]) == 0);
+    assert(int(skew["g2_item"]) > 0);
+    assert(not bool(skew["serializable_ok"]));
+
+    // G-single: one rw edge closes a wr path (non-repeatable read / read skew)
+    let s1 = mk_tx(1, "RC", [20], true, 1, 4, [10]);
+    s1.set("read1", []);
+    s1.set("read2", [10]);
+    let s2 = mk_tx(2, "RC", [10], true, 2, 3, []);
+    let gs = elle.elle_check([s1, s2]);
+    assert(bool(gs["ok"]));
+    assert(int(gs["g_single"]) > 0);
+    assert(int(gs["non_repeatable"]) == 1);
+    assert(not bool(gs["si_ok"]));
+
+    // G0: two committed transactions appended the same item (dirty write)
+    let d1 = mk_tx(1, "RC", [10], true, 1, 2, []);
+    let d2 = mk_tx(2, "RC", [10], true, 3, 4, []);
+    let g0 = elle.elle_check([d1, d2]);
+    assert(int(g0["g0"]) > 0);
+    assert(not bool(g0["ok"]));
+}
+
+fn test_single_node_workloads() {
+    // Durable register (single node, write/read)
+    let a = jepsen.jp_run(map("name", "reg_single", "seed", 1, "procs", 3, "ops_per", 6, "max_delay", 3));
+    assert(bool(a["ok"]));
+    assert(bool(a["check"]["ok"]));
+    assert_eq(int(a["check"]["checked"]), 18);
+    assert_eq(int(a["stats"]["fail_ops"]), 0);
+    assert(string(a["history"]["kind"]) == "register");
+
+    // Restart mid-history: close + reopen replays the WAL, history stays linearizable
+    let b = jepsen.jp_run(map("name", "reg_single", "seed", 1, "procs", 3, "ops_per", 6, "max_delay", 3, "restart_at", 5));
+    assert(bool(b["ok"]));
+    assert_eq(int(b["stats"]["restarts"]), 1);
+    assert(bool(b["check"]["ok"]));
+
+    // MVCC register with CAS
+    let c = jepsen.jp_run(map("name", "reg_cas", "seed", 1, "procs", 3, "ops_per", 6, "max_delay", 3));
+    assert(bool(c["ok"]));
+    assert(bool(c["check"]["ok"]));
+    let oc = c["stats"]["op_counts"];
+    assert(oc.has("cas"));
+    assert(int(c["stats"]["cas_true"]) + int(c["stats"]["cas_false"]) > 0);
+
+    // List append/read linearizability on 2-shard 2PC engine
+    let d = jepsen.jp_run(map("name", "list_single", "seed", 1, "procs", 3, "ops_per", 5, "max_delay", 3));
+    assert(bool(d["ok"]));
+    assert(bool(d["check"]["ok"]));
+    assert_eq(int(d["check"]["checked"]), 15);
+    assert(int(d["stats"]["appends_ok"]) > 0);
+
+    // Elle RC: no G0/G1a/G1b/G1c; write-skew / non-repeatable classes may appear
+    let rc = jepsen.jp_run(map("name", "elle_single", "seed", 1, "iso", "RC", "procs", 3, "txns_per", 5));
+    assert(bool(rc["ok"]));
+    assert(bool(rc["check"]["ok"]));
+    assert_eq(int(rc["check"]["g0"]), 0);
+    assert_eq(int(rc["check"]["g1a"]), 0);
+    assert_eq(int(rc["check"]["g1b"]), 0);
+    assert_eq(int(rc["check"]["g1c"]), 0);
+    assert(int(rc["check"]["g2_item"]) > 0);
+    assert(int(rc["stats"]["committed"]) > 0);
+    assert(int(rc["stats"]["aborted"]) > 0);
+
+    // Elle RR (snapshot isolation): no SI-forbidden anomaly at all
+    let rr = jepsen.jp_run(map("name", "elle_single", "seed", 1, "iso", "RR", "procs", 3, "txns_per", 5));
+    assert(bool(rr["ok"]));
+    assert(bool(rr["check"]["ok"]));
+    assert(bool(rr["check"]["si_ok"]));
+    assert_eq(int(rr["check"]["g_single"]), 0);
+    assert_eq(int(rr["check"]["non_repeatable"]), 0);
+    assert_eq(int(rr["check"]["g0"]), 0);
+    assert_eq(int(rr["check"]["g1a"]), 0);
+    assert_eq(int(rr["check"]["g1b"]), 0);
+    assert_eq(int(rr["check"]["g1c"]), 0);
+}
+
+fn test_replicated_workloads() {
+    // Durable register: partition, fencing, promotion, continue on new primary
+    let a = jepsen.jp_run(map(
+        "name", "reg_repl", "seed", 1, "procs", 3, "ops_per", 6, "max_delay", 3,
+        "failover_step", 14, "promote_delay", 5
+    ));
+    assert(bool(a["ok"]));
+    assert(bool(a["check"]["ok"]));
+    assert(bool(a["stats"]["promo_ok"]));
+    assert_eq(int(a["stats"]["new_epoch"]), 2);
+    assert(bool(a["stats"]["fenced_after_promote"]));
+    assert_eq(int(a["stats"]["split_brain_writes"]), 0);
+    assert_eq(int(a["stats"]["rpo_lost"]), 0);
+    assert(int(a["stats"]["refused"]) > 0);
+    assert(int(a["stats"]["shipped"]) > 0);
+    assert(int(a["stats"]["rto_ms"]) >= 0);
+
+    // Durable list: every acked append survives on the promoted primary in order
+    let b = jepsen.jp_run(map(
+        "name", "list_repl", "seed", 1, "procs", 3, "ops_per", 5, "max_delay", 3,
+        "failover_step", 14, "promote_delay", 5
+    ));
+    assert(bool(b["ok"]));
+    assert(bool(b["check"]["ok"]));
+    assert_eq(int(b["stats"]["split_brain_writes"]), 0);
+    assert_eq(int(b["stats"]["rpo_lost"]), 0);
+    assert(bool(b["stats"]["rpo_order_ok"]));
+    assert(int(b["stats"]["refused"]) > 0);
+    assert_eq(int(b["stats"]["expected_items"]), int(b["stats"]["actual_items"]));
+
+    // Elle RC across failover: in-flight txns abort, refusals recorded,
+    // committed appends all present on the new primary, no G0/G1*
+    let rc = jepsen.jp_run(map(
+        "name", "elle_repl", "seed", 1, "iso", "RC", "procs", 3, "txns_per", 5,
+        "failover_step", 15, "promote_delay", 3
+    ));
+    assert(bool(rc["ok"]));
+    assert(bool(rc["stats"]["failed_over"]));
+    assert(bool(rc["stats"]["promoted"]));
+    assert(bool(rc["stats"]["fenced_old_primary_probe"]));
+    assert_eq(int(rc["stats"]["split_brain_writes"]), 0);
+    assert_eq(int(rc["stats"]["rpo_lost"]), 0);
+    assert(int(rc["stats"]["failover_aborted"]) > 0);
+    assert(int(rc["stats"]["refused"]) > 0);
+    assert_eq(int(rc["stats"]["new_epoch"]), 2);
+    assert(bool(rc["check"]["ok"]));
+    assert_eq(int(rc["check"]["g0"]), 0);
+    assert_eq(int(rc["check"]["g1a"]), 0);
+    assert_eq(int(rc["check"]["g1b"]), 0);
+    assert_eq(int(rc["check"]["g1c"]), 0);
+
+    // Elle RR across failover: snapshot isolation holds on the new primary too
+    let rr = jepsen.jp_run(map(
+        "name", "elle_repl", "seed", 1, "iso", "RR", "procs", 3, "txns_per", 5,
+        "failover_step", 15, "promote_delay", 3
+    ));
+    assert(bool(rr["ok"]));
+    assert(bool(rr["check"]["ok"]));
+    assert(bool(rr["check"]["si_ok"]));
+    assert_eq(int(rr["check"]["g_single"]), 0);
+    assert_eq(int(rr["check"]["non_repeatable"]), 0);
+    assert_eq(int(rr["stats"]["split_brain_writes"]), 0);
+    assert_eq(int(rr["stats"]["rpo_lost"]), 0);
+    assert(int(rr["stats"]["failover_aborted"]) > 0);
+}
+
+fn test_determinism() {
+    let spec_a = map("name", "reg_single", "seed", 3, "procs", 3, "ops_per", 5, "max_delay", 3);
+    let a1 = jepsen.jp_run(spec_a);
+    let a2 = jepsen.jp_run(spec_a);
+    assert(bool(a1["ok"]));
+    assert(json_stringify(a1["history"]) == json_stringify(a2["history"]));
+    assert_eq(int(a1["trace_digest"]), int(a2["trace_digest"]));
+
+    let spec_b = map("name", "elle_single", "seed", 2, "iso", "RR", "procs", 3, "txns_per", 4);
+    let b1 = jepsen.jp_run(spec_b);
+    let b2 = jepsen.jp_run(spec_b);
+    assert(bool(b1["ok"]));
+    assert(json_stringify(b1["history"]) == json_stringify(b2["history"]));
+
+    let spec_c = map("name", "elle_repl", "seed", 2, "iso", "RC", "procs", 3, "txns_per", 4, "failover_step", 14, "promote_delay", 2);
+    let c1 = jepsen.jp_run(spec_c);
+    let c2 = jepsen.jp_run(spec_c);
+    assert(bool(c1["ok"]));
+    assert(json_stringify(c1["history"]) == json_stringify(c2["history"]));
+    assert_eq(int(c1["snapshot_digest"]), int(c2["snapshot_digest"]));
+}
+
+fn test_check_history_dispatch() {
+    let reg = jepsen.jp_check_history(map(
+        "kind", "register", "initial", 0,
+        "events", [inv(1, 0, "write", 4, 1), okv(1, 0, "write", 4, 2), inv(2, 0, "read", 0, 3), okv(2, 0, "read", 4, 4)]
+    ));
+    assert(bool(reg["ok"]));
+    let bad_reg = jepsen.jp_check_history(map(
+        "kind", "register", "initial", 0,
+        "events", [inv(1, 0, "write", 4, 1), okv(1, 0, "write", 4, 2), inv(2, 0, "read", 0, 3), okv(2, 0, "read", 0, 4)]
+    ));
+    assert(not bool(bad_reg["ok"]));
+    let lst = jepsen.jp_check_history(map(
+        "kind", "list",
+        "events", [inv(1, 0, "append", 5, 1), okv(1, 0, "append", true, 2), inv(2, 0, "read", 0, 3), okv(2, 0, "read", [5], 4)]
+    ));
+    assert(bool(lst["ok"]));
+    let el = jepsen.jp_check_history(map(
+        "kind", "elle",
+        "txs", [mk_tx(1, "RR", [10], true, 1, 4, []), mk_tx(2, "RR", [20], true, 2, 3, [])]
+    ));
+    assert(bool(el["ok"]));
+    assert(bool(el["si_ok"]));
+    assert(not bool(el["serializable_ok"]));
+}
+
+fn main() -> int {
+    test_history_model();
+    test_linearizability_register();
+    test_linearizability_list();
+    test_elle_checker();
+    test_single_node_workloads();
+    test_replicated_workloads();
+    test_determinism();
+    test_check_history_dispatch();
+    println("M5_T2_TESTS_OK");
+    return 0;
+}

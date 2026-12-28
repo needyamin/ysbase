@@ -1,0 +1,110 @@
+// src/exec/spill.matrix
+// Temp-file spill manager for hash join / hash aggregate partitions.
+// Files live under $YSBASE_SPILL_DIR, else $TEMP/ysbase_spill, else /tmp.
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+
+public fn spill_base_dir() -> string {
+    let d = env("YSBASE_SPILL_DIR").unwrap_or("");
+    if d != "" { return d; }
+    let t = env("TEMP").unwrap_or("");
+    if t != "" { return t + "/ysbase_spill"; }
+    return "/tmp/ysbase_spill";
+}
+
+public fn spill_ctx_new(tag: string) -> map {
+    let dir = spill_base_dir();
+    let _d = platform.dir_create(dir);
+    return map("dir", dir, "tag", tag, "seq", 0, "files", [], "bytes", 0);
+}
+
+fn sp_next_name(ctx) -> string {
+    let seq = int(ctx["seq"]) + 1;
+    ctx.set("seq", seq);
+    return string(platform.mono_ms()) + "_" + string(seq);
+}
+
+public fn spill_open_part(ctx) {
+    let path = string(ctx["dir"]) + "/sp_" + string(ctx["tag"]) + "_" + sp_next_name(ctx) + ".tmp";
+    let fr = platform.file_open(path, "w+");
+    if fr.is_err() { return fr; }
+    let fs = ctx["files"];
+    fs.push(path);
+    return ok(map("fd", fr.unwrap(), "path", path));
+}
+
+public fn spill_write_line(ctx, part, text: string) {
+    let b = bytes(text + "\n");
+    let buf = platform.alloc_iobuf(len(b));
+    if len(b) > 0 { buf.copy_from(b, 0, 0, len(b)); }
+    let wr = platform.file_write(int(part["fd"]), buf, 0, len(b));
+    if wr.is_err() { return wr; }
+    ctx.set("bytes", int(ctx["bytes"]) + len(b));
+    return ok(len(b));
+}
+
+public fn spill_close_part(ctx, part) {
+    let _c = ctx;
+    return platform.file_close(int(part["fd"]));
+}
+
+public fn spill_read_text(ctx, path: string) {
+    let _c = ctx;
+    let fr = platform.file_open(path, "r");
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+    let chunks = [];
+    while true {
+        let rd = platform.file_read(fd, 65536);
+        if rd.is_err() {
+            let _cl = platform.file_close(fd);
+            return rd;
+        }
+        let data = rd.unwrap();
+        if len(data) == 0 { break; }
+        chunks.push(data.utf8());
+    }
+    let _c2 = platform.file_close(fd);
+    let parts = [];
+    let i = 0;
+    while i < len(chunks) {
+        parts.push(chunks[i]);
+        i = i + 1;
+    }
+    return ok(parts.join(""));
+}
+
+public fn spill_read_rows(ctx, path: string) {
+    let tr = spill_read_text(ctx, path);
+    if tr.is_err() { return tr; }
+    let text = tr.unwrap();
+    let rows = [];
+    if text == "" { return ok(rows); }
+    let lines = text.split("\n");
+    let i = 0;
+    while i < len(lines) {
+        let ln = lines[i];
+        if ln != "" {
+            try {
+                rows.push(json_parse(ln));
+            } catch (e) {
+                let _e = e;
+                return err(sqlerr.sql_err(sqlerr.ERR_INTERNAL, "spill file read error: corrupt record"));
+            }
+        }
+        i = i + 1;
+    }
+    return ok(rows);
+}
+
+public fn spill_cleanup(ctx) {
+    let fs = ctx["files"];
+    let i = 0;
+    while i < len(fs) {
+        let _d = platform.file_delete(string(fs[i]));
+        i = i + 1;
+    }
+    ctx.set("files", []);
+    return ok(true);
+}

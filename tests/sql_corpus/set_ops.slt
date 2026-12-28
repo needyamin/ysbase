@@ -1,0 +1,67 @@
+# area: set_ops
+# baseline: pg16
+# description: UNION / UNION ALL, deduplication, ordering and limits
+
+statement ok
+CREATE TABLE s1 (x INT)
+
+statement ok
+INSERT INTO s1 VALUES (1), (1), (2)
+
+statement ok
+CREATE TABLE s2 (x INT)
+
+statement ok
+INSERT INTO s2 VALUES (2), (3)
+
+# case: set_union_const
+query I rowsort
+SELECT 1 UNION SELECT 2
+----
+1
+2
+
+# case: set_union_dedup
+query I rowsort
+SELECT x FROM s1 UNION SELECT x FROM s2
+----
+1
+2
+3
+
+# case: set_union_all
+query I rowsort
+SELECT x FROM s1 UNION ALL SELECT x FROM s2
+----
+1
+1
+2
+2
+3
+
+# case: set_union_order_limit
+query I
+SELECT x FROM s1 UNION SELECT x FROM s2 ORDER BY x DESC LIMIT 2
+----
+3
+2
+
+# case: set_union_text
+query T rowsort
+SELECT 'a' UNION SELECT 'b'
+----
+a
+b
+
+# case: set_union_self_dedup
+query I rowsort
+SELECT x FROM s1 UNION SELECT x FROM s1
+----
+1
+2
+
+# case: set_union_all_count
+query I
+SELECT COUNT(*) FROM (SELECT x FROM s1 UNION ALL SELECT x FROM s2) u
+----
+5

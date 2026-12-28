@@ -29,6 +29,18 @@ public class QueryBudget {
     public fn stmt_timeout_ms(self) -> int { return self._stmt_timeout_ms; }
     public fn lock_timeout_ms(self) -> int { return self._lock_timeout_ms; }
     public fn work_mem_bytes(self) -> int { return self._work_mem_bytes; }
+
+    // Re-arms a pooled budget for a new statement: refreshes the limits from
+    // the session and restarts the statement_timeout clock (the start time is
+    // stamped at construction). One budget per session is enough and avoids
+    // allocating a 64 KiB arena per statement; creating a fresh budget per
+    // statement leaked the budget object under Spid3r AOT (bugs.html BUG-003).
+    public fn reconfigure(self, stmt_timeout_ms: int, lock_timeout_ms: int, work_mem_bytes: int) {
+        self._stmt_timeout_ms = stmt_timeout_ms;
+        self._lock_timeout_ms = lock_timeout_ms;
+        self._work_mem_bytes = work_mem_bytes;
+        self._start_ms = platform.mono_ms();
+    }
     public fn arena(self) { return self._arena; }
     public fn cancel(self) { self._cancel_flag.store(1); }
 

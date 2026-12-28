@@ -1,0 +1,3169 @@
+// src/resp/commands.matrix
+// Command dispatcher for YSBASE's Redis-class in-memory service (M3).
+// Implements the declared core command set with Redis-compatible semantics:
+//   strings, keys/TTL, hashes, lists, sets, sorted sets, streams, pub/sub,
+//   transactions (MULTI/EXEC/DISCARD/WATCH/UNWATCH), scripting (EVAL) and the
+//   connection/server commands required by Redis clients.
+// Every mutating command returns a list of canonical "effect" commands
+// (list<bytes> arg lists) that the server appends to the AOF (M3-T3); the same
+// effect commands are replayed on startup through resp_apply_effect().
+// Unknown commands return a deterministic error naming the command.
+
+import "platform/mod" as platform;
+import "resp/protocol" as rp;
+import "resp/store" as store;
+import "resp/cmd_adv" as adv;
+import "resp/script" as script_mod;
+
+// ------------------------------------------------------------ command metadata
+
+// name -> [min_args (including command name), max_args (-1 = unlimited)]
+public fn resp_cmd_table() {
+    let defs = [
+        ["PING", 1, 2], ["ECHO", 2, 2], ["QUIT", 1, 1], ["RESET", 1, 1],
+        ["HELLO", 1, -1], ["AUTH", 2, 3], ["SELECT", 2, 2], ["CLIENT", 2, -1],
+        ["COMMAND", 1, -1], ["CONFIG", 2, -1], ["INFO", 1, 2], ["DBSIZE", 1, 1],
+        ["FLUSHDB", 1, 2], ["FLUSHALL", 1, 2], ["TIME", 1, 1], ["WAIT", 3, 3],
+        ["ACL", 2, -1], ["SHUTDOWN", 1, -1], ["SUBSCRIBE", 2, -1], ["UNSUBSCRIBE", 1, -1],
+        ["PSUBSCRIBE", 2, -1], ["PUNSUBSCRIBE", 1, -1], ["PUBLISH", 3, 3], ["PUBSUB", 2, -1],
+        ["MULTI", 1, 1], ["EXEC", 1, 1], ["DISCARD", 1, 1], ["WATCH", 2, -1],
+        ["UNWATCH", 1, 1], ["GET", 2, 2], ["SET", 3, -1], ["SETNX", 3, 3],
+        ["SETEX", 4, 4], ["PSETEX", 4, 4], ["GETSET", 3, 3], ["GETDEL", 2, 2],
+        ["GETEX", 2, -1], ["APPEND", 3, 3], ["STRLEN", 2, 2], ["INCR", 2, 2],
+        ["DECR", 2, 2], ["INCRBY", 3, 3], ["DECRBY", 3, 3], ["INCRBYFLOAT", 3, 3],
+        ["MGET", 2, -1], ["MSET", 3, -1], ["MSETNX", 3, -1], ["DEL", 2, -1],
+        ["UNLINK", 2, -1], ["EXISTS", 2, -1], ["TYPE", 2, 2], ["TTL", 2, 2],
+        ["PTTL", 2, 2], ["EXPIRE", 3, 4], ["PEXPIRE", 3, 4], ["EXPIREAT", 3, 4],
+        ["PEXPIREAT", 3, 4], ["EXPIRETIME", 2, 2], ["PEXPIRETIME", 2, 2], ["PERSIST", 2, 2],
+        ["SCAN", 2, -1], ["KEYS", 2, 2], ["RANDOMKEY", 1, 1], ["HSET", 4, -1],
+        ["HMSET", 4, -1], ["HGET", 3, 3], ["HDEL", 3, -1], ["HGETALL", 2, 2],
+        ["HINCRBY", 4, 4], ["HINCRBYFLOAT", 4, 4], ["HLEN", 2, 2], ["HEXISTS", 3, 3],
+        ["HKEYS", 2, 2], ["HVALS", 2, 2], ["HMGET", 3, -1], ["HSETNX", 4, 4],
+        ["HSCAN", 3, -1], ["LPUSH", 3, -1], ["RPUSH", 3, -1], ["LPOP", 2, 3],
+        ["RPOP", 2, 3], ["LRANGE", 4, 4], ["LLEN", 2, 2], ["LINDEX", 3, 3],
+        ["LSET", 4, 4], ["LTRIM", 4, 4], ["LREM", 4, 4], ["SADD", 3, -1],
+        ["SREM", 3, -1], ["SMEMBERS", 2, 2], ["SISMEMBER", 3, 3], ["SMISMEMBER", 3, -1],
+        ["SCARD", 2, 2], ["SPOP", 2, 3], ["SRANDMEMBER", 2, 3], ["SUNION", 2, -1],
+        ["SINTER", 2, -1], ["SDIFF", 2, -1], ["SSCAN", 3, -1], ["ZADD", 4, -1],
+        ["ZRANGE", 4, -1], ["ZRANGEBYSCORE", 4, -1], ["ZREVRANGE", 4, -1], ["ZINCRBY", 4, 4],
+        ["ZSCORE", 3, 3], ["ZCARD", 2, 2], ["ZREM", 3, -1], ["ZCOUNT", 4, 4],
+        ["ZRANK", 3, 3], ["ZREVRANK", 3, 3], ["ZMSCORE", 3, -1], ["ZSCAN", 3, -1],
+        ["XADD", 5, -1], ["XRANGE", 4, -1], ["XREAD", 4, -1], ["XLEN", 2, 2],
+        ["PFADD", 2, -1], ["PFCOUNT", 2, -1], ["PFMERGE", 2, -1], ["GEOADD", 5, -1],
+        ["GEOSEARCH", 7, -1], ["GEOPOS", 3, -1], ["GEODIST", 4, 5], ["SETBIT", 4, 4],
+        ["GETBIT", 3, 3], ["BITCOUNT", 2, 5], ["BITOP", 4, -1], ["EVAL", 3, -1],
+    ];
+    let t = map();
+    let i = 0;
+    while i < len(defs) {
+        t.set(defs[i][0], [defs[i][1], defs[i][2]]);
+        i = i + 1;
+    }
+    return t;
+}
+public fn resp_cmd_names(tbl) {
+    let names = tbl.keys();
+    names.sort();
+    return names;
+}
+
+// --------------------------------------------------------------- error helpers
+
+fn e_arity(c, name: string) {
+    c.w().w_error("ERR wrong number of arguments for '" + name.lower() + "' command");
+}
+
+fn e_wrongtype(c) {
+    c.w().w_error("WRONGTYPE Operation against a key holding the wrong kind of value");
+}
+
+fn e_int(c) {
+    c.w().w_error("ERR value is not an integer or out of range");
+}
+
+fn e_float(c) {
+    c.w().w_error("ERR value is not a valid float");
+}
+
+fn e_syntax(c) {
+    c.w().w_error("ERR syntax error");
+}
+
+fn safe_utf8(b) -> string {
+    let s = "";
+    try {
+        s = b.utf8();
+    } catch _e {
+        s = "";
+    }
+    return s;
+}
+
+fn with_cmd(cmd: string, args, start: int) {
+    let p = [bytes(cmd)];
+    let i = start;
+    while i < len(args) {
+        p.push(args[i]);
+        i = i + 1;
+    }
+    return p;
+}
+
+fn bytes_upper(b) -> string {
+    let s = safe_utf8(b);
+    if s == "" { return ""; }
+    return s.upper();
+}
+
+// Context gate: authentication + ACL. Returns "" when allowed, else the error.
+public fn resp_check(srv, c, name: string) -> string {
+    if not c.authed() and name != "AUTH" and name != "HELLO" and name != "QUIT" and name != "RESET" {
+        return "NOAUTH Authentication required.";
+    }
+    if c.authed() and not srv.acl().allowed(c.user(), name) {
+        return "NOPERM this user has no permissions to run the '" + name.lower() + "' command";
+    }
+    return "";
+}
+
+public fn unknown_command_error(args) {
+    let raw = safe_utf8(args[0]);
+    if raw == "" { raw = "<binary>"; }
+    let pv = "";
+    let i = 1;
+    while i < len(args) and i <= 10 {
+        let s = safe_utf8(args[i]);
+        if s == "" { s = "<binary>"; }
+        if len(s) > 64 { s = s.slice(0, 64); }
+        pv = pv + "'" + s + "', ";
+        i = i + 1;
+    }
+    return "ERR unknown command '" + raw + "', with args beginning with: " + pv;
+}
+
+// ------------------------------------------------------------------ score bounds
+
+fn rp_score_bound(b) {
+    let s = "";
+    try {
+        s = b.utf8().trim();
+    } catch _e {
+        return map("ok", false, "val", 0.0, "excl", false);
+    }
+    let excl = false;
+    if s.starts_with("(") {
+        excl = true;
+        s = s.slice(1, len(s));
+    }
+    let low = s.lower();
+    if low == "-inf" {
+        return map("ok", true, "val", -1.0e308 * 10.0, "excl", excl);
+    }
+    if low == "+inf" or low == "inf" {
+        return map("ok", true, "val", 1.0e308 * 10.0, "excl", excl);
+    }
+    let pf = rp.rp_parse_float_str(s);
+    if not pf["ok"] {
+        return map("ok", false, "val", 0.0, "excl", false);
+    }
+    return map("ok", true, "val", pf["val"], "excl", excl);
+}
+
+fn rp_lex_bound(b) {
+    let s = "";
+    try {
+        s = b.utf8();
+    } catch _e {
+        return map("ok", false, "h", "", "excl", false, "mininf", false, "maxinf", false);
+    }
+    if s == "-" { return map("ok", true, "h", "", "excl", false, "mininf", true, "maxinf", false); }
+    if s == "+" { return map("ok", true, "h", "", "excl", false, "mininf", false, "maxinf", true); }
+    if s.starts_with("[") {
+        return map("ok", true, "h", bytes(s.slice(1, len(s))).to_hex(), "excl", false, "mininf", false, "maxinf", false);
+    }
+    if s.starts_with("(") {
+        return map("ok", true, "h", bytes(s.slice(1, len(s))).to_hex(), "excl", true, "mininf", false, "maxinf", false);
+    }
+    return map("ok", false, "h", "", "excl", false, "mininf", false, "maxinf", false);
+}
+
+// ----------------------------------------------------------------- stream IDs
+
+// "ms-seq" | "ms" -> [ok, ms, seq]
+public fn resp_parse_stream_id(s: string) {
+    let dash = s.index_of("-");
+    let ms_s = s;
+    let seq_s = "0";
+    if dash >= 0 {
+        ms_s = s.slice(0, dash);
+        seq_s = s.slice(dash + 1, len(s));
+    }
+    let mi = rp.rp_parse_int_str(ms_s);
+    let si = rp.rp_parse_int_str(seq_s);
+    if not mi["ok"] or not si["ok"] or mi["val"] < 0 or si["val"] < 0 {
+        return [false, 0, 0];
+    }
+    return [true, mi["val"], si["val"]];
+}
+
+fn stream_id_cmp(ms1: int, sq1: int, ms2: int, sq2: int) -> int {
+    if ms1 < ms2 { return -1; }
+    if ms1 > ms2 { return 1; }
+    if sq1 < sq2 { return -1; }
+    if sq1 > sq2 { return 1; }
+    return 0;
+}
+
+// Collects new entries for XREAD. Returns map("err", string, "items", list,
+// "any", bool) where items = list of map("key", kb, "entries", list).
+public fn resp_xread_collect(st, keys, ids, count: int, now: int) {
+    let out = [];
+    let i = 0;
+    while i < len(keys) {
+        let kb = keys[i];
+        let id_s = safe_utf8(ids[i]);
+        let e = st.lookup(kb, now);
+        let sm = null;
+        let last_ms = 0;
+        let last_seq = 0;
+        if e != null {
+            if e["t"] != store.RT_STREAM {
+                return map("err", "WRONGTYPE Operation against a key holding the wrong kind of value", "items", [], "any", false);
+            }
+            sm = e["v"];
+            last_ms = sm["last_ms"];
+            last_seq = sm["last_seq"];
+        }
+        let start_ms = 0;
+        let start_seq = 0;
+        if id_s == "$" {
+            start_ms = last_ms;
+            start_seq = last_seq;
+        } else {
+            let p = resp_parse_stream_id(id_s);
+            if not p[0] {
+                return map("err", "ERR Invalid stream ID specified as stream command argument", "items", [], "any", false);
+            }
+            start_ms = p[1];
+            start_seq = p[2];
+        }
+        let entries = [];
+        if sm != null {
+            let el = sm["entries"];
+            let j = 0;
+            while j < len(el) {
+                let en = el[j];
+                if stream_id_cmp(en["ms"], en["seq"], start_ms, start_seq) > 0 {
+                    if count <= 0 or len(entries) < count {
+                        entries.push(en);
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        if len(entries) > 0 {
+            out.push(map("key", kb, "entries", entries));
+        }
+        i = i + 1;
+    }
+    return map("err", "", "items", out, "any", len(out) > 0);
+}
+
+public fn resp_write_xread_reply(w, c, items) {
+    let is_map = c.conn().proto() >= 3;
+    if is_map {
+        w.w_map_header(len(items));
+    } else {
+        w.w_array_header(len(items));
+    }
+    let i = 0;
+    while i < len(items) {
+        let it = items[i];
+        if not is_map { w.w_array_header(2); }
+        w.w_bulk(it["key"]);
+        let ents = it["entries"];
+        w.w_array_header(len(ents));
+        let j = 0;
+        while j < len(ents) {
+            let en = ents[j];
+            w.w_array_header(2);
+            w.w_bulk_str(string(en["ms"]) + "-" + string(en["seq"]));
+            let fl = en["fields"];
+            w.w_array_header(len(fl) * 2);
+            let k = 0;
+            while k < len(fl) {
+                w.w_bulk(fl[k][0]);
+                w.w_bulk(fl[k][1]);
+                k = k + 1;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn write_stream_entry(w, en) {
+    w.w_array_header(2);
+    w.w_bulk_str(string(en["ms"]) + "-" + string(en["seq"]));
+    let fl = en["fields"];
+    w.w_array_header(len(fl) * 2);
+    let k = 0;
+    while k < len(fl) {
+        w.w_bulk(fl[k][0]);
+        w.w_bulk(fl[k][1]);
+        k = k + 1;
+    }
+}
+
+// ---------------------------------------------------------------- zset reply
+
+fn write_zrange_items(w, c, items, withscores: bool) {
+    if withscores and c.conn().proto() >= 3 {
+        w.w_array_header(len(items));
+        let i = 0;
+        while i < len(items) {
+            w.w_array_header(2);
+            w.w_bulk(items[i]["m"]);
+            w.w_double(items[i]["s"]);
+            i = i + 1;
+        }
+    } else if withscores {
+        w.w_array_header(len(items) * 2);
+        let i = 0;
+        while i < len(items) {
+            w.w_bulk(items[i]["m"]);
+            w.w_bulk_str(rp.rp_format_double(items[i]["s"]));
+            i = i + 1;
+        }
+    } else {
+        w.w_array_header(len(items));
+        let i = 0;
+        while i < len(items) {
+            w.w_bulk(items[i]["m"]);
+            i = i + 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- ZADD core
+
+// Applies ZADD-style pairs to a zset map. `pairs` is list of [score_float, member_bytes].
+// Returns map("added", int, "changed", int, "prop", list<bytes>).
+fn zset_apply(zm, pairs, nx: bool, xx: bool, gt: bool, lt: bool, ch: bool, incr: bool) {
+    let added = 0;
+    let changed = 0;
+    let prop = [];
+    let i = 0;
+    while i < len(pairs) {
+        let score = pairs[i][0];
+        let member = pairs[i][1];
+        let mhex = member.to_hex();
+        let has = zm.has(mhex);
+        if nx and has { i = i + 1; continue; }
+        if xx and not has { i = i + 1; continue; }
+        let newscore = score;
+        if incr and has {
+            newscore = zm[mhex]["s"] + score;
+        }
+        if has {
+            let old = zm[mhex]["s"];
+            if gt and newscore <= old { i = i + 1; continue; }
+            if lt and newscore >= old { i = i + 1; continue; }
+            if newscore != old {
+                changed = changed + 1;
+                zm[mhex].set("s", newscore);
+                prop.push(bytes(rp.rp_format_double(newscore)));
+                prop.push(member);
+            }
+        } else {
+            added = added + 1;
+            changed = changed + 1;
+            zm.set(mhex, map("h", mhex, "m", member, "s", newscore));
+            prop.push(bytes(rp.rp_format_double(newscore)));
+            prop.push(member);
+        }
+        i = i + 1;
+    }
+    return map("added", added, "changed", changed, "prop", prop);
+}
+
+// ------------------------------------------------------------------ dispatcher
+
+// Locked dispatch entry: runs the auth/ACL gate then the command.
+public fn resp_exec_locked(srv, c, args, name: string) -> list {
+    let cerr = resp_check(srv, c, name);
+    if cerr != "" {
+        c.w().w_error(cerr);
+        return [];
+    }
+    return resp_exec_inner(srv, c, args, name, false);
+}
+
+// `nested` is true for commands executed from EXEC or EVAL.
+// RESP command group: conn. Returns props when handled, null when not.
+fn resp_grp_conn(cx) {
+    let srv = cx["srv"];
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let nested = cx["nested"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    let tbl = cx["tbl"];
+    if name == "PING" {
+        if c.is_subscribed() and c.conn().proto() == 2 {
+            w.w_array_header(2);
+            w.w_bulk_str("pong");
+            if argc == 2 { w.w_bulk(args[1]); } else { w.w_bulk_str(""); }
+            return props;
+        }
+        if argc == 2 { w.w_bulk(args[1]); } else { w.w_simple("PONG"); }
+        return props;
+    }
+    if name == "ECHO" {
+        w.w_bulk(args[1]);
+        return props;
+    }
+    if name == "QUIT" {
+        w.w_ok();
+        c.set_closed(true);
+        return props;
+    }
+    if name == "RESET" {
+        c.multi_clear();
+        c.set_in_multi(false);
+        c.watch_clear();
+        srv.unsubscribe_all(c);
+        c.conn().set_proto(2);
+        c.set_name("");
+        c.set_user("default");
+        if srv.acl().default_needs_auth() { c.set_authed(false); } else { c.set_authed(true); }
+        w.w_simple("RESET");
+        return props;
+    }
+    if name == "HELLO" {
+        let target = c.conn().proto();
+        let i = 1;
+        if argc >= 2 {
+            let pi = rp.rp_parse_int_bytes(args[1]);
+            if not pi["ok"] {
+                w.w_error("ERR Protocol version is not an integer or out of range");
+                return props;
+            }
+            let pv = pi["val"];
+            if pv != 2 and pv != 3 {
+                w.w_error("NOPROTO unsupported protocol version");
+                return props;
+            }
+            target = pv;
+            i = 2;
+        }
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "AUTH" and i + 2 < argc {
+                let u = safe_utf8(args[i + 1]);
+                let p = safe_utf8(args[i + 2]);
+                if srv.acl().authenticate(u, p) {
+                    c.set_user(u);
+                    c.set_authed(true);
+                } else {
+                    w.w_error("WRONGPASS invalid username-password pair or user is disabled.");
+                    return props;
+                }
+                i = i + 3;
+            } else if opt == "SETNAME" and i + 1 < argc {
+                c.set_name(safe_utf8(args[i + 1]));
+                i = i + 2;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        c.conn().set_proto(target);
+        w.w_map_header(8);
+        w.w_bulk_str("server"); w.w_bulk_str("ysbase");
+        w.w_bulk_str("version"); w.w_bulk_str("7.0.0");
+        w.w_bulk_str("proto"); w.w_int(target);
+        w.w_bulk_str("id"); w.w_int(c.id());
+        w.w_bulk_str("mode"); w.w_bulk_str("standalone");
+        w.w_bulk_str("role"); w.w_bulk_str("master");
+        w.w_bulk_str("modules"); w.w_array_header(0);
+        w.w_bulk_str("ysbase_version"); w.w_bulk_str("0.3.0-resp3");
+        return props;
+    }
+    if name == "AUTH" {
+        let u = "default";
+        let p = "";
+        if argc == 2 {
+            p = safe_utf8(args[1]);
+        } else {
+            u = safe_utf8(args[1]);
+            p = safe_utf8(args[2]);
+        }
+        if srv.acl().authenticate(u, p) {
+            c.set_user(u);
+            c.set_authed(true);
+            w.w_ok();
+        } else {
+            w.w_error("WRONGPASS invalid username-password pair or user is disabled.");
+        }
+        return props;
+    }
+    if name == "SELECT" {
+        let pi = rp.rp_parse_int_bytes(args[1]);
+        if not pi["ok"] { e_int(c); return props; }
+        if pi["val"] == 0 { w.w_ok(); } else { w.w_error("ERR DB index is out of range"); }
+        return props;
+    }
+    if name == "CLIENT" {
+        let sub = bytes_upper(args[1]);
+        if sub == "ID" { w.w_int(c.id()); return props; }
+        if sub == "SETNAME" {
+            if argc != 3 { e_arity(c, name); return props; }
+            let nm = safe_utf8(args[2]);
+            if nm.contains(" ") or nm.contains("\n") {
+                w.w_error("ERR Client names cannot contain spaces, newlines or special characters.");
+                return props;
+            }
+            c.set_name(nm);
+            w.w_ok();
+            return props;
+        }
+        if sub == "GETNAME" {
+            w.w_bulk(bytes(c.name()));
+            return props;
+        }
+        if sub == "SETINFO" { w.w_ok(); return props; }
+        if sub == "INFO" { w.w_bulk_str(srv.client_info_line(c)); return props; }
+        if sub == "LIST" { w.w_bulk_str(srv.client_list_text()); return props; }
+        if sub == "NO-EVICT" or sub == "NO-TOUCH" { w.w_ok(); return props; }
+        if sub == "GETREDIR" { w.w_int(-1); return props; }
+        w.w_error("ERR Unknown subcommand or wrong number of arguments for '" + sub + "'. Try CLIENT HELP.");
+        return props;
+    }
+    if name == "COMMAND" {
+        if argc == 1 { w.w_array_header(0); return props; }
+        let sub = bytes_upper(args[1]);
+        if sub == "COUNT" { w.w_int(len(tbl)); return props; }
+        if sub == "DOCS" { w.w_map_header(0); return props; }
+        if sub == "LIST" {
+            let names = resp_cmd_names(tbl);
+            w.w_array_header(len(names));
+            let i = 0;
+            while i < len(names) { w.w_bulk_str(names[i]); i = i + 1; }
+            return props;
+        }
+        if sub == "INFO" {
+            w.w_array_header(argc - 2);
+            let i = 2;
+            while i < argc { w.w_null(); i = i + 1; }
+            return props;
+        }
+        if sub == "GETKEYS" { w.w_array_header(0); return props; }
+        w.w_error("ERR Unknown subcommand or wrong number of arguments for '" + sub + "'. Try COMMAND HELP.");
+        return props;
+    }
+    if name == "CONFIG" {
+        let sub = bytes_upper(args[1]);
+        if sub == "GET" and argc >= 3 {
+            let found = srv.config_get(args.slice(2, argc));
+            w.w_map_header(len(found));
+            let i = 0;
+            while i < len(found) {
+                w.w_bulk_str(found[i][0]);
+                w.w_bulk_str(found[i][1]);
+                i = i + 1;
+            }
+            return props;
+        }
+        if sub == "RESETSTAT" { w.w_ok(); return props; }
+        w.w_error("ERR Unknown subcommand or wrong number of arguments for '" + sub + "'. Try CONFIG HELP.");
+        return props;
+    }
+    if name == "INFO" {
+        let isec = "default";
+        if argc == 2 { isec = safe_utf8(args[1]); }
+        w.w_bulk_str(srv.info_text(c, isec));
+        return props;
+    }
+    if name == "DBSIZE" {
+        w.w_int(st.dbsize(now));
+        return props;
+    }
+    if name == "FLUSHDB" or name == "FLUSHALL" {
+        if argc == 2 {
+            let mode = bytes_upper(args[1]);
+            if mode != "ASYNC" and mode != "SYNC" { e_syntax(c); return props; }
+        }
+        st.flush();
+        props.push([bytes("FLUSHDB")]);
+        w.w_ok();
+        return props;
+    }
+    if name == "TIME" {
+        w.w_array_header(2);
+        w.w_bulk_str(string(int(now / 1000)));
+        w.w_bulk_str(string((now % 1000) * 1000));
+        return props;
+    }
+    if name == "WAIT" {
+        w.w_int(0);
+        return props;
+    }
+    if name == "ACL" {
+        let sub = bytes_upper(args[1]);
+        if sub == "WHOAMI" {
+            w.w_bulk_str(c.user());
+            return props;
+        }
+        if sub == "USERS" {
+            let us = srv.acl().users_list();
+            w.w_array_header(len(us));
+            let i = 0;
+            while i < len(us) { w.w_bulk_str(us[i]); i = i + 1; }
+            return props;
+        }
+        if sub == "LIST" {
+            let us = srv.acl().users_list();
+            w.w_array_header(len(us));
+            let i = 0;
+            while i < len(us) { w.w_bulk_str(srv.acl().describe(us[i])); i = i + 1; }
+            return props;
+        }
+        if sub == "GETUSER" and argc == 3 {
+            let nm = safe_utf8(args[2]);
+            let um = srv.acl().describe_map(nm);
+            if um == null { w.w_null(); return props; }
+            w.w_map_header(6);
+            w.w_bulk_str("flags"); w.w_array_header(len(um["flags"]));
+            let i = 0;
+            while i < len(um["flags"]) { w.w_bulk_str(um["flags"][i]); i = i + 1; }
+            w.w_bulk_str("passwords"); w.w_array_header(len(um["passwords"]));
+            w.w_bulk_str("commands"); w.w_bulk_str(um["commands"]);
+            w.w_bulk_str("keys"); w.w_bulk_str(um["keys"]);
+            w.w_bulk_str("channels"); w.w_bulk_str(um["channels"]);
+            w.w_bulk_str("selectors"); w.w_array_header(len(um["selectors"]));
+            return props;
+        }
+        if sub == "CAT" {
+            let cats = ["read", "write", "keyspace", "string", "list", "set", "sortedset", "hash",
+                        "stream", "pubsub", "transaction", "connection", "server", "hyperloglog",
+                        "geo", "bitmap", "scripting", "fast"];
+            w.w_array_header(len(cats));
+            let i = 0;
+            while i < len(cats) { w.w_bulk_str(cats[i]); i = i + 1; }
+            return props;
+        }
+        w.w_error("ERR Unknown subcommand or wrong number of arguments for '" + sub + "'. Try ACL HELP.");
+        return props;
+    }
+    if name == "SHUTDOWN" {
+        if nested {
+            w.w_error("ERR SHUTDOWN is not allowed in this context");
+            return props;
+        }
+        w.w_ok();
+        srv.request_shutdown();
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: tx. Returns props when handled, null when not.
+fn resp_grp_tx(cx) {
+    let srv = cx["srv"];
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let nested = cx["nested"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "MULTI" {
+        if nested {
+            w.w_error("ERR MULTI calls can not be nested");
+            return props;
+        }
+        if c.in_multi() {
+            w.w_error("ERR MULTI calls can not be nested");
+            return props;
+        }
+        c.set_in_multi(true);
+        c.multi_clear();
+        w.w_ok();
+        return props;
+    }
+    if name == "DISCARD" {
+        if not c.in_multi() {
+            w.w_error("ERR DISCARD without MULTI");
+            return props;
+        }
+        c.multi_clear();
+        c.set_in_multi(false);
+        c.watch_clear();
+        w.w_ok();
+        return props;
+    }
+    if name == "WATCH" {
+        if c.in_multi() {
+            w.w_error("ERR WATCH inside MULTI is not allowed");
+            return props;
+        }
+        let i = 1;
+        while i < argc {
+            let hex = args[i].to_hex();
+            let _e = st.get_hex(hex, now);
+            c.watch_add(hex, st.version_hex(hex));
+            i = i + 1;
+        }
+        w.w_ok();
+        return props;
+    }
+    if name == "UNWATCH" {
+        c.watch_clear();
+        w.w_ok();
+        return props;
+    }
+    if name == "EXEC" {
+        if nested or not c.in_multi() {
+            w.w_error("ERR EXEC without MULTI");
+            return props;
+        }
+        let q = c.multi_queue();
+        if c.multi_error() {
+            c.multi_clear();
+            c.set_in_multi(false);
+            c.watch_clear();
+            w.w_error("EXECABORT Transaction discarded because of previous errors.");
+            return props;
+        }
+        let bad = false;
+        let wm = c.watched();
+        for hex in wm.keys() {
+            let _e = st.get_hex(hex, now);
+            if st.version_hex(hex) != wm[hex] { bad = true; }
+        }
+        if bad {
+            c.multi_clear();
+            c.set_in_multi(false);
+            c.watch_clear();
+            w.w_null_array();
+            return props;
+        }
+        c.set_in_multi(false);
+        let n = len(q);
+        w.w_array_header(n);
+        let i = 0;
+        while i < n {
+            let sub = q[i];
+            let sname = bytes_upper(sub[0]);
+            if sname == "" { sname = "?"; }
+            let sp = resp_exec_inner(srv, c, sub, sname, true);
+            let j = 0;
+            while j < len(sp) {
+                props.push(sp[j]);
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        c.multi_clear();
+        c.watch_clear();
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: string. Returns props when handled, null when not.
+fn resp_grp_string(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "GET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_null(); return props; }
+        w.w_bulk(lt["e"]["v"]);
+        return props;
+    }
+    if name == "SET" {
+        if argc == 3 {
+            st.put_string(args[1], args[2], 0);
+            w.w_ok();
+            props.push(args);
+            return props;
+        }
+        let key = args[1];
+        let val = args[2];
+        let nx = false;
+        let xx = false;
+        let get_old = false;
+        let keepttl = false;
+        let exp_abs = 0;
+        let has_exp = false;
+        let i = 3;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "NX" { nx = true; i = i + 1; }
+            else if opt == "XX" { xx = true; i = i + 1; }
+            else if opt == "GET" { get_old = true; i = i + 1; }
+            else if opt == "KEEPTTL" { keepttl = true; i = i + 1; }
+            else if opt == "EX" or opt == "PX" or opt == "EXAT" or opt == "PXAT" {
+                if i + 1 >= argc { e_syntax(c); return props; }
+                let pi = rp.rp_parse_int_bytes(args[i + 1]);
+                if not pi["ok"] { e_int(c); return props; }
+                let v = pi["val"];
+                if v <= 0 { w.w_error("ERR invalid expire time in 'set' command"); return props; }
+                if v > 9000000000000 { w.w_error("ERR invalid expire time in 'set' command"); return props; }
+                has_exp = true;
+                if opt == "EX" { exp_abs = now + v * 1000; }
+                else if opt == "PX" { exp_abs = now + v; }
+                else if opt == "EXAT" { exp_abs = v * 1000; }
+                else { exp_abs = v; }
+                i = i + 2;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        if nx and xx { e_syntax(c); return props; }
+        let hex = key.to_hex();
+        let old = st.get_hex(hex, now);
+        let oldval = null;
+        if get_old and old != null {
+            if old["t"] != store.RT_STRING { e_wrongtype(c); return props; }
+            oldval = old["v"];
+        }
+        let cond_ok = true;
+        if nx and old != null { cond_ok = false; }
+        if xx and old == null { cond_ok = false; }
+        if not cond_ok {
+            if get_old and oldval != null { w.w_bulk(oldval); } else { w.w_null(); }
+            return props;
+        }
+        let final_exp = 0;
+        if has_exp { final_exp = exp_abs; }
+        else if keepttl and old != null { final_exp = old["exp"]; }
+        st.put_string(key, val, final_exp);
+        if get_old {
+            if oldval == null { w.w_null(); } else { w.w_bulk(oldval); }
+        } else {
+            w.w_ok();
+        }
+        if final_exp > 0 {
+            props.push([bytes("SET"), key, val, bytes("PXAT"), bytes(string(final_exp))]);
+        } else {
+            props.push([bytes("SET"), key, val]);
+        }
+        return props;
+    }
+    if name == "SETNX" {
+        if st.lookup(args[1], now) != null {
+            w.w_int(0);
+        } else {
+            st.put_string(args[1], args[2], 0);
+            w.w_int(1);
+            props.push([bytes("SET"), args[1], args[2]]);
+        }
+        return props;
+    }
+    if name == "SETEX" or name == "PSETEX" {
+        let pi = rp.rp_parse_int_bytes(args[2]);
+        if not pi["ok"] { e_int(c); return props; }
+        let v = pi["val"];
+        let lname = name.lower();
+        if v <= 0 { w.w_error("ERR invalid expire time in '" + lname + "' command"); return props; }
+        if v > 9000000000000 { w.w_error("ERR invalid expire time in '" + lname + "' command"); return props; }
+        let exp = now + v * 1000;
+        if name == "PSETEX" { exp = now + v; }
+        st.put_string(args[1], args[3], exp);
+        w.w_ok();
+        props.push([bytes("SET"), args[1], args[3], bytes("PXAT"), bytes(string(exp))]);
+        return props;
+    }
+    if name == "GETSET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let oldv = null;
+        if lt["e"] != null { oldv = lt["e"]["v"]; }
+        st.put_string(args[1], args[2], 0);
+        if oldv == null { w.w_null(); } else { w.w_bulk(oldv); }
+        props.push([bytes("SET"), args[1], args[2]]);
+        return props;
+    }
+    if name == "GETDEL" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_null(); return props; }
+        let oldv = lt["e"]["v"];
+        let _d = st.del_key(args[1], now);
+        w.w_bulk(oldv);
+        props.push([bytes("DEL"), args[1]]);
+        return props;
+    }
+    if name == "GETEX" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let new_exp = -1; // -1 unchanged, -2 persist
+        let i = 2;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "PERSIST" { new_exp = -2; i = i + 1; }
+            else if opt == "EX" or opt == "PX" or opt == "EXAT" or opt == "PXAT" {
+                if i + 1 >= argc { e_syntax(c); return props; }
+                let pi = rp.rp_parse_int_bytes(args[i + 1]);
+                if not pi["ok"] { e_int(c); return props; }
+                let v = pi["val"];
+                if v <= 0 { w.w_error("ERR invalid expire time in 'getex' command"); return props; }
+                if opt == "EX" { new_exp = now + v * 1000; }
+                else if opt == "PX" { new_exp = now + v; }
+                else if opt == "EXAT" { new_exp = v * 1000; }
+                else { new_exp = v; }
+                i = i + 2;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        if lt["e"] == null { w.w_null(); return props; }
+        let val = lt["e"]["v"];
+        if new_exp == -2 {
+            if lt["e"]["exp"] > 0 {
+                let _p = st.persist(args[1], now);
+                props.push([bytes("PERSIST"), args[1]]);
+            }
+        } else if new_exp >= 0 {
+            let _s = st.set_expire(args[1], new_exp, now);
+            if new_exp <= now { props.push([bytes("DEL"), args[1]]); }
+            else { props.push([bytes("PEXPIREAT"), args[1], bytes(string(new_exp))]); }
+        }
+        w.w_bulk(val);
+        return props;
+    }
+    if name == "APPEND" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let val = args[2];
+        if lt["e"] == null {
+            st.put_string(args[1], val, 0);
+            w.w_int(len(val));
+        } else {
+            let old = lt["e"]["v"];
+            let nb = bytes(len(old) + len(val), 0);
+            if len(old) > 0 { nb.copy_from(old, 0, 0, len(old)); }
+            if len(val) > 0 { nb.copy_from(val, 0, len(old), len(val)); }
+            lt["e"].set("v", nb);
+            st.register(args[1], lt["e"]);
+            w.w_int(len(nb));
+        }
+        props.push([bytes("APPEND"), args[1], val]);
+        return props;
+    }
+    if name == "STRLEN" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); } else { w.w_int(len(lt["e"]["v"])); }
+        return props;
+    }
+    if name == "INCR" or name == "DECR" or name == "INCRBY" or name == "DECRBY" {
+        let delta = 1;
+        if name == "DECR" { delta = -1; }
+        else if name == "INCRBY" or name == "DECRBY" {
+            let di = rp.rp_parse_int_bytes(args[2]);
+            if not di["ok"] { e_int(c); return props; }
+            delta = di["val"];
+            if name == "DECRBY" { delta = -delta; }
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let cur = 0;
+        if lt["e"] != null {
+            let pi = rp.rp_parse_int_bytes(lt["e"]["v"]);
+            if not pi["ok"] { e_int(c); return props; }
+            cur = pi["val"];
+        }
+        if delta > 0 and cur > 9223372036854775807 - delta {
+            w.w_error("ERR increment or decrement would overflow");
+            return props;
+        }
+        if delta < 0 and cur < (-9223372036854775807 - 1) - delta {
+            w.w_error("ERR increment or decrement would overflow");
+            return props;
+        }
+        let nv = cur + delta;
+        let nvb = bytes(string(nv));
+        if lt["e"] != null {
+            lt["e"].set("v", nvb);
+            st.register(args[1], lt["e"]);
+        } else {
+            st.put_string(args[1], nvb, 0);
+        }
+        w.w_int(nv);
+        props.push([bytes("SET"), args[1], nvb]);
+        return props;
+    }
+    if name == "INCRBYFLOAT" {
+        let pf = rp.rp_parse_float_bytes(args[2]);
+        if not pf["ok"] { e_float(c); return props; }
+        let delta = pf["val"];
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let cur = 0.0;
+        if lt["e"] != null {
+            let cf = rp.rp_parse_float_bytes(lt["e"]["v"]);
+            if not cf["ok"] { w.w_error("ERR value is not a valid float"); return props; }
+            cur = cf["val"];
+        }
+        let nv = cur + delta;
+        if nv != nv or nv > 1.0e308 * 9.0 or nv < -1.0e308 * 9.0 {
+            w.w_error("ERR increment would produce NaN or Infinity");
+            return props;
+        }
+        let nvb = bytes(rp.rp_format_double(nv));
+        if lt["e"] != null {
+            lt["e"].set("v", nvb);
+            st.register(args[1], lt["e"]);
+        } else {
+            st.put_string(args[1], nvb, 0);
+        }
+        w.w_bulk(nvb);
+        props.push([bytes("SET"), args[1], nvb]);
+        return props;
+    }
+    if name == "MGET" {
+        w.w_array_header(argc - 1);
+        let i = 1;
+        while i < argc {
+            let lt = st.lookup_typed(args[i], now, store.RT_STRING);
+            if lt["wrong"] or lt["e"] == null { w.w_null(); } else { w.w_bulk(lt["e"]["v"]); }
+            i = i + 1;
+        }
+        return props;
+    }
+    if name == "MSET" {
+        if (argc - 1) % 2 != 0 { e_arity(c, name); return props; }
+        let i = 1;
+        while i + 1 < argc {
+            st.put_string(args[i], args[i + 1], 0);
+            i = i + 2;
+        }
+        w.w_ok();
+        props.push(args);
+        return props;
+    }
+    if name == "MSETNX" {
+        if (argc - 1) % 2 != 0 { e_arity(c, name); return props; }
+        let any = false;
+        let i = 1;
+        while i + 1 < argc {
+            if st.lookup(args[i], now) != null { any = true; }
+            i = i + 2;
+        }
+        if any {
+            w.w_int(0);
+            return props;
+        }
+        i = 1;
+        let prop = [bytes("MSET")];
+        while i + 1 < argc {
+            st.put_string(args[i], args[i + 1], 0);
+            prop.push(args[i]);
+            prop.push(args[i + 1]);
+            i = i + 2;
+        }
+        w.w_int(1);
+        props.push(prop);
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: keys. Returns props when handled, null when not.
+fn resp_grp_keys(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "DEL" or name == "UNLINK" {
+        let n = 0;
+        let i = 1;
+        let prop = [bytes("DEL")];
+        while i < argc {
+            if st.del_key(args[i], now) { n = n + 1; }
+            prop.push(args[i]);
+            i = i + 1;
+        }
+        w.w_int(n);
+        if n > 0 { props.push(prop); }
+        return props;
+    }
+    if name == "EXISTS" {
+        let n = 0;
+        let i = 1;
+        while i < argc {
+            if st.lookup(args[i], now) != null { n = n + 1; }
+            i = i + 1;
+        }
+        w.w_int(n);
+        return props;
+    }
+    if name == "TYPE" {
+        w.w_simple(st.type_of(args[1], now));
+        return props;
+    }
+    if name == "TTL" {
+        let ms = st.ttl_ms(args[1], now);
+        if ms == -2 { w.w_int(-2); }
+        else if ms == -1 { w.w_int(-1); }
+        else { w.w_int(int((ms + 500) / 1000)); }
+        return props;
+    }
+    if name == "PTTL" {
+        w.w_int(st.ttl_ms(args[1], now));
+        return props;
+    }
+    if name == "EXPIRE" or name == "PEXPIRE" or name == "EXPIREAT" or name == "PEXPIREAT" {
+        let pi = rp.rp_parse_int_bytes(args[2]);
+        if not pi["ok"] { e_int(c); return props; }
+        let v = pi["val"];
+        if v > 9000000000000 or v < -9000000000000 {
+            w.w_error("ERR invalid expire time in '" + name.lower() + "' command");
+            return props;
+        }
+        let exp = 0;
+        if name == "EXPIRE" { exp = now + v * 1000; }
+        else if name == "PEXPIRE" { exp = now + v; }
+        else if name == "EXPIREAT" { exp = v * 1000; }
+        else { exp = v; }
+        let opt = "";
+        if argc == 4 {
+            opt = bytes_upper(args[3]);
+            if opt != "NX" and opt != "XX" and opt != "GT" and opt != "LT" {
+                w.w_error("ERR Unsupported option " + opt);
+                return props;
+            }
+        }
+        let e = st.lookup(args[1], now);
+        if e == null { w.w_int(0); return props; }
+        let cur_exp = e["exp"];
+        let ok_opt = true;
+        if opt == "NX" and cur_exp != 0 { ok_opt = false; }
+        if opt == "XX" and cur_exp == 0 { ok_opt = false; }
+        if opt == "GT" {
+            if cur_exp == 0 or exp <= cur_exp { ok_opt = false; }
+        }
+        if opt == "LT" {
+            if cur_exp != 0 and exp >= cur_exp { ok_opt = false; }
+        }
+        if not ok_opt { w.w_int(0); return props; }
+        let _s = st.set_expire(args[1], exp, now);
+        w.w_int(1);
+        if exp <= now {
+            props.push([bytes("DEL"), args[1]]);
+        } else {
+            props.push([bytes("PEXPIREAT"), args[1], bytes(string(exp))]);
+        }
+        return props;
+    }
+    if name == "EXPIRETIME" or name == "PEXPIRETIME" {
+        let exp = st.expire_abs_ms(args[1], now);
+        if exp == -2 or exp == -1 { w.w_int(exp); }
+        else if name == "EXPIRETIME" { w.w_int(int(exp / 1000)); }
+        else { w.w_int(exp); }
+        return props;
+    }
+    if name == "PERSIST" {
+        let okp = st.persist(args[1], now);
+        if okp {
+            w.w_int(1);
+            props.push([bytes("PERSIST"), args[1]]);
+        } else {
+            w.w_int(0);
+        }
+        return props;
+    }
+    if name == "SCAN" {
+        let ci = rp.rp_parse_int_bytes(args[1]);
+        if not ci["ok"] or ci["val"] < 0 { w.w_error("ERR invalid cursor"); return props; }
+        let count = 10;
+        let pat = "";
+        let tfilter = "";
+        let i = 2;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "MATCH" and i + 1 < argc {
+                pat = safe_utf8(args[i + 1]);
+                i = i + 2;
+            } else if opt == "COUNT" and i + 1 < argc {
+                let cni = rp.rp_parse_int_bytes(args[i + 1]);
+                if not cni["ok"] { e_int(c); return props; }
+                if cni["val"] <= 0 { e_syntax(c); return props; }
+                count = cni["val"];
+                i = i + 2;
+            } else if opt == "TYPE" and i + 1 < argc {
+                tfilter = safe_utf8(args[i + 1]).lower();
+                i = i + 2;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        let res = st.scan(ci["val"], count, pat, now);
+        let keys = res["keys"];
+        let kept = [];
+        if tfilter != "" {
+            let ki = 0;
+            while ki < len(keys) {
+                let e = st.lookup(keys[ki], now);
+                if e != null and e["t"] == tfilter { kept.push(keys[ki]); }
+                ki = ki + 1;
+            }
+        } else {
+            kept = keys;
+        }
+        w.w_array_header(2);
+        w.w_bulk_str(string(res["cursor"]));
+        w.w_array_header(len(kept));
+        let ki2 = 0;
+        while ki2 < len(kept) { w.w_bulk(kept[ki2]); ki2 = ki2 + 1; }
+        return props;
+    }
+    if name == "KEYS" {
+        let pat = safe_utf8(args[1]);
+        let res = st.scan(0, 100000000, pat, now);
+        let keys = res["keys"];
+        w.w_array_header(len(keys));
+        let i = 0;
+        while i < len(keys) { w.w_bulk(keys[i]); i = i + 1; }
+        return props;
+    }
+    if name == "RANDOMKEY" {
+        let k = st.random_key(now);
+        if k == null { w.w_null(); } else { w.w_bulk(k); }
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: hash. Returns props when handled, null when not.
+fn resp_grp_hash(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "HSET" or name == "HMSET" {
+        if (argc - 2) % 2 != 0 { e_arity(c, name); return props; }
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let h = null;
+        let existed = lt["e"] != null;
+        if existed {
+            h = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_HASH, map());
+            h = ne["v"];
+            st.register(args[1], ne);
+        }
+        let added = 0;
+        let i = 2;
+        while i + 1 < argc {
+            let fhex = args[i].to_hex();
+            if not h.has(fhex) { added = added + 1; }
+            h.set(fhex, args[i + 1]);
+            i = i + 2;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        if name == "HMSET" { w.w_ok(); } else { w.w_int(added); }
+        props.push(with_cmd("HSET", args, 1));
+        return props;
+    }
+    if name == "HGET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_null(); return props; }
+        let fhex = args[2].to_hex();
+        if lt["e"]["v"].has(fhex) { w.w_bulk(lt["e"]["v"][fhex]); } else { w.w_null(); }
+        return props;
+    }
+    if name == "HDEL" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); return props; }
+        let h = lt["e"]["v"];
+        let removed = 0;
+        let i = 2;
+        while i < argc {
+            let fhex = args[i].to_hex();
+            if h.has(fhex) {
+                h.remove(fhex);
+                removed = removed + 1;
+            }
+            i = i + 1;
+        }
+        if removed > 0 {
+            if len(h) == 0 {
+                let _d = st.del_key(args[1], now);
+            } else {
+                st.register(args[1], lt["e"]);
+            }
+            props.push(with_cmd("HDEL", args, 1));
+        }
+        w.w_int(removed);
+        return props;
+    }
+    if name == "HGETALL" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_map_header(0); return props; }
+        let h = lt["e"]["v"];
+        w.w_map_header(len(h));
+        for fhex in h.keys() {
+            w.w_bulk(bytes("").from_hex(fhex));
+            w.w_bulk(h[fhex]);
+        }
+        return props;
+    }
+    if name == "HINCRBY" {
+        let di = rp.rp_parse_int_bytes(args[3]);
+        if not di["ok"] { e_int(c); return props; }
+        let delta = di["val"];
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let h = null;
+        let existed = lt["e"] != null;
+        if existed {
+            h = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_HASH, map());
+            h = ne["v"];
+            st.register(args[1], ne);
+        }
+        let fhex = args[2].to_hex();
+        let cur = 0;
+        if h.has(fhex) {
+            let pi = rp.rp_parse_int_bytes(h[fhex]);
+            if not pi["ok"] { w.w_error("ERR hash value is not an integer"); return props; }
+            cur = pi["val"];
+        }
+        if delta > 0 and cur > 9223372036854775807 - delta {
+            w.w_error("ERR increment or decrement would overflow");
+            return props;
+        }
+        if delta < 0 and cur < (-9223372036854775807 - 1) - delta {
+            w.w_error("ERR increment or decrement would overflow");
+            return props;
+        }
+        let nv = cur + delta;
+        let nvb = bytes(string(nv));
+        h.set(fhex, nvb);
+        if existed { st.register(args[1], lt["e"]); }
+        w.w_int(nv);
+        props.push([bytes("HSET"), args[1], args[2], nvb]);
+        return props;
+    }
+    if name == "HINCRBYFLOAT" {
+        let pf = rp.rp_parse_float_bytes(args[3]);
+        if not pf["ok"] { e_float(c); return props; }
+        let delta = pf["val"];
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let h = null;
+        let existed = lt["e"] != null;
+        if existed {
+            h = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_HASH, map());
+            h = ne["v"];
+            st.register(args[1], ne);
+        }
+        let fhex = args[2].to_hex();
+        let cur = 0.0;
+        if h.has(fhex) {
+            let cf = rp.rp_parse_float_bytes(h[fhex]);
+            if not cf["ok"] { w.w_error("ERR hash value is not a float"); return props; }
+            cur = cf["val"];
+        }
+        let nv = cur + delta;
+        if nv != nv or nv > 1.0e308 * 9.0 or nv < -1.0e308 * 9.0 {
+            w.w_error("ERR increment would produce NaN or Infinity");
+            return props;
+        }
+        let nvb = bytes(rp.rp_format_double(nv));
+        h.set(fhex, nvb);
+        if existed { st.register(args[1], lt["e"]); }
+        w.w_bulk(nvb);
+        props.push([bytes("HSET"), args[1], args[2], nvb]);
+        return props;
+    }
+    if name == "HLEN" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); } else { w.w_int(len(lt["e"]["v"])); }
+        return props;
+    }
+    if name == "HEXISTS" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); return props; }
+        if lt["e"]["v"].has(args[2].to_hex()) { w.w_int(1); } else { w.w_int(0); }
+        return props;
+    }
+    if name == "HKEYS" or name == "HVALS" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_array_header(0); return props; }
+        let h = lt["e"]["v"];
+        w.w_array_header(len(h));
+        for fhex in h.keys() {
+            if name == "HKEYS" { w.w_bulk(bytes("").from_hex(fhex)); } else { w.w_bulk(h[fhex]); }
+        }
+        return props;
+    }
+    if name == "HMGET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        w.w_array_header(argc - 2);
+        let i = 2;
+        while i < argc {
+            if lt["e"] == null {
+                w.w_null();
+            } else {
+                let fhex = args[i].to_hex();
+                if lt["e"]["v"].has(fhex) { w.w_bulk(lt["e"]["v"][fhex]); } else { w.w_null(); }
+            }
+            i = i + 1;
+        }
+        return props;
+    }
+    if name == "HSETNX" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let h = null;
+        let existed = lt["e"] != null;
+        if existed {
+            h = lt["e"]["v"];
+            if h.has(args[2].to_hex()) { w.w_int(0); return props; }
+        } else {
+            let ne = st.new_entry(args[1], store.RT_HASH, map());
+            h = ne["v"];
+            st.register(args[1], ne);
+        }
+        h.set(args[2].to_hex(), args[3]);
+        if existed { st.register(args[1], lt["e"]); }
+        w.w_int(1);
+        props.push([bytes("HSET"), args[1], args[2], args[3]]);
+        return props;
+    }
+    if name == "HSCAN" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let ci = rp.rp_parse_int_bytes(args[2]);
+        if not ci["ok"] or ci["val"] < 0 { w.w_error("ERR invalid cursor"); return props; }
+        let count = 10;
+        let pat = "";
+        let i = 3;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "MATCH" and i + 1 < argc { pat = safe_utf8(args[i + 1]); i = i + 2; }
+            else if opt == "COUNT" and i + 1 < argc {
+                let cni = rp.rp_parse_int_bytes(args[i + 1]);
+                if not cni["ok"] { e_int(c); return props; }
+                if cni["val"] <= 0 { e_syntax(c); return props; }
+                count = cni["val"];
+                i = i + 2;
+            } else { e_syntax(c); return props; }
+        }
+        if lt["e"] == null {
+            w.w_array_header(2);
+            w.w_bulk_str("0");
+            w.w_array_header(0);
+            return props;
+        }
+        let h = lt["e"]["v"];
+        let all = h.keys().sorted();
+        let cur = ci["val"];
+        if cur > len(all) { cur = 0; }
+        let out = [];
+        let scanned = 0;
+        let patb = null;
+        if pat != "" and pat != "*" { patb = bytes(pat); }
+        while cur < len(all) and scanned < count {
+            let fhex = all[cur];
+            let fb = bytes("").from_hex(fhex);
+            if patb == null or store.rp_glob_match(patb, fb) {
+                out.push(fb);
+                out.push(h[fhex]);
+            }
+            scanned = scanned + 1;
+            cur = cur + 1;
+        }
+        let next = 0;
+        if cur < len(all) { next = cur; }
+        w.w_array_header(2);
+        w.w_bulk_str(string(next));
+        w.w_array_header(len(out));
+        let oi = 0;
+        while oi < len(out) { w.w_bulk(out[oi]); oi = oi + 1; }
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: list. Returns props when handled, null when not.
+fn resp_grp_list(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "LPUSH" or name == "RPUSH" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let l = null;
+        let existed = lt["e"] != null;
+        if existed {
+            l = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_LIST, []);
+            l = ne["v"];
+            st.register(args[1], ne);
+        }
+        let i = 2;
+        while i < argc {
+            if name == "RPUSH" {
+                l.push(args[i]);
+            } else {
+                l.reverse();
+                l.push(args[i]);
+                l.reverse();
+            }
+            i = i + 1;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        w.w_int(len(l));
+        props.push(args);
+        return props;
+    }
+    if name == "LPOP" or name == "RPOP" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let has_count = argc == 3;
+        let count = 1;
+        if has_count {
+            let pi = rp.rp_parse_int_bytes(args[2]);
+            if not pi["ok"] { e_int(c); return props; }
+            if pi["val"] < 0 { w.w_error("ERR value is out of range, must be positive"); return props; }
+            count = pi["val"];
+        }
+        if lt["e"] == null {
+            if has_count { w.w_null_array(); } else { w.w_null(); }
+            return props;
+        }
+        let l = lt["e"]["v"];
+        if count == 0 {
+            w.w_array_header(0);
+            return props;
+        }
+        let popped = [];
+        let k = 0;
+        while k < count and len(l) > 0 {
+            if name == "RPOP" {
+                popped.push(l.pop());
+            } else {
+                l.reverse();
+                popped.push(l.pop());
+                l.reverse();
+            }
+            k = k + 1;
+        }
+        if len(l) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        if has_count {
+            w.w_array_header(len(popped));
+            let pi2 = 0;
+            while pi2 < len(popped) { w.w_bulk(popped[pi2]); pi2 = pi2 + 1; }
+            if len(popped) > 0 { props.push([bytes(name), args[1], bytes(string(len(popped)))]); }
+        } else {
+            if len(popped) == 0 { w.w_null(); } else { w.w_bulk(popped[0]); props.push([bytes(name), args[1]]); }
+        }
+        return props;
+    }
+    if name == "LRANGE" {
+        let si = rp.rp_parse_int_bytes(args[2]);
+        let ei = rp.rp_parse_int_bytes(args[3]);
+        if not si["ok"] or not ei["ok"] { e_int(c); return props; }
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_array_header(0); return props; }
+        let l = lt["e"]["v"];
+        let r = store.rp_norm_range(len(l), si["val"], ei["val"]);
+        let n = r[1] - r[0];
+        w.w_array_header(n);
+        let i = r[0];
+        while i < r[1] { w.w_bulk(l[i]); i = i + 1; }
+        return props;
+    }
+    if name == "LLEN" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); } else { w.w_int(len(lt["e"]["v"])); }
+        return props;
+    }
+    if name == "LINDEX" {
+        let ii = rp.rp_parse_int_bytes(args[2]);
+        if not ii["ok"] { e_int(c); return props; }
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_null(); return props; }
+        let l = lt["e"]["v"];
+        let idx = ii["val"];
+        if idx < 0 { idx = len(l) + idx; }
+        if idx < 0 or idx >= len(l) { w.w_null(); } else { w.w_bulk(l[idx]); }
+        return props;
+    }
+    if name == "LSET" {
+        let ii = rp.rp_parse_int_bytes(args[2]);
+        if not ii["ok"] { e_int(c); return props; }
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_error("ERR no such key"); return props; }
+        let l = lt["e"]["v"];
+        let idx = ii["val"];
+        if idx < 0 { idx = len(l) + idx; }
+        if idx < 0 or idx >= len(l) { w.w_error("ERR index out of range"); return props; }
+        l.set(idx, args[3]);
+        st.register(args[1], lt["e"]);
+        w.w_ok();
+        props.push([bytes("LSET"), args[1], bytes(string(idx)), args[3]]);
+        return props;
+    }
+    if name == "LTRIM" {
+        let si = rp.rp_parse_int_bytes(args[2]);
+        let ei = rp.rp_parse_int_bytes(args[3]);
+        if not si["ok"] or not ei["ok"] { e_int(c); return props; }
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_ok(); return props; }
+        let l = lt["e"]["v"];
+        let r = store.rp_norm_range(len(l), si["val"], ei["val"]);
+        let trimmed = l.slice(r[0], r[1]);
+        if len(trimmed) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            lt["e"].set("v", trimmed);
+            st.register(args[1], lt["e"]);
+        }
+        w.w_ok();
+        props.push([bytes("LTRIM"), args[1], bytes(string(si["val"])), bytes(string(ei["val"]))]);
+        return props;
+    }
+    if name == "LREM" {
+        let ci = rp.rp_parse_int_bytes(args[2]);
+        if not ci["ok"] { e_int(c); return props; }
+        let cnt = ci["val"];
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); return props; }
+        let l = lt["e"]["v"];
+        let target = args[3];
+        let removed = 0;
+        let out = [];
+        if cnt >= 0 {
+            let i = 0;
+            while i < len(l) {
+                if l[i] == target and (cnt == 0 or removed < cnt) { removed = removed + 1; }
+                else { out.push(l[i]); }
+                i = i + 1;
+            }
+        } else {
+            let limit = -cnt;
+            let keep = [];
+            let i = len(l) - 1;
+            while i >= 0 {
+                if l[i] == target and removed < limit { removed = removed + 1; }
+                else { keep.push(l[i]); }
+                i = i - 1;
+            }
+            let j = len(keep) - 1;
+            while j >= 0 {
+                out.push(keep[j]);
+                j = j - 1;
+            }
+        }
+        if removed > 0 {
+            if len(out) == 0 {
+                let _d = st.del_key(args[1], now);
+            } else {
+                lt["e"].set("v", out);
+                st.register(args[1], lt["e"]);
+            }
+            props.push([bytes("LREM"), args[1], bytes(string(cnt)), target]);
+        }
+        w.w_int(removed);
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: set. Returns props when handled, null when not.
+fn resp_grp_set(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "SADD" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let s = null;
+        let existed = lt["e"] != null;
+        if existed {
+            s = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_SET, map());
+            s = ne["v"];
+            st.register(args[1], ne);
+        }
+        let added = 0;
+        let i = 2;
+        while i < argc {
+            let mhex = args[i].to_hex();
+            if not s.has(mhex) {
+                s.set(mhex, args[i]);
+                added = added + 1;
+            }
+            i = i + 1;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        w.w_int(added);
+        props.push(args);
+        return props;
+    }
+    if name == "SREM" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); return props; }
+        let s = lt["e"]["v"];
+        let removed = 0;
+        let i = 2;
+        while i < argc {
+            let mhex = args[i].to_hex();
+            if s.has(mhex) {
+                s.remove(mhex);
+                removed = removed + 1;
+            }
+            i = i + 1;
+        }
+        if removed > 0 {
+            if len(s) == 0 {
+                let _d = st.del_key(args[1], now);
+            } else {
+                st.register(args[1], lt["e"]);
+            }
+            props.push(with_cmd("SREM", args, 1));
+        }
+        w.w_int(removed);
+        return props;
+    }
+    if name == "SMEMBERS" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_set_header(0); return props; }
+        let s = lt["e"]["v"];
+        let hs = s.keys().sorted();
+        w.w_set_header(len(hs));
+        let i = 0;
+        while i < len(hs) { w.w_bulk(s[hs[i]]); i = i + 1; }
+        return props;
+    }
+    if name == "SISMEMBER" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); return props; }
+        if lt["e"]["v"].has(args[2].to_hex()) { w.w_int(1); } else { w.w_int(0); }
+        return props;
+    }
+    if name == "SMISMEMBER" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        w.w_array_header(argc - 2);
+        let i = 2;
+        while i < argc {
+            if lt["e"] != null and lt["e"]["v"].has(args[i].to_hex()) { w.w_int(1); } else { w.w_int(0); }
+            i = i + 1;
+        }
+        return props;
+    }
+    if name == "SCARD" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null { w.w_int(0); } else { w.w_int(len(lt["e"]["v"])); }
+        return props;
+    }
+    if name == "SPOP" {
+        let has_count = argc == 3;
+        let count = 1;
+        if has_count {
+            let pi = rp.rp_parse_int_bytes(args[2]);
+            if not pi["ok"] { e_int(c); return props; }
+            if pi["val"] < 0 { w.w_error("ERR value is out of range, must be positive"); return props; }
+            count = pi["val"];
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null {
+            if has_count { w.w_array_header(0); } else { w.w_null(); }
+            return props;
+        }
+        let s = lt["e"]["v"];
+        if count == 0 {
+            w.w_array_header(0);
+            return props;
+        }
+        let keys = s.keys().sorted();
+        let popped = [];
+        let prop = [bytes("SREM"), args[1]];
+        let k = 0;
+        while k < count and len(keys) > 0 {
+            let idx = platform.csprng_int(0, len(keys) - 1);
+            let mhex = keys[idx];
+            popped.push(s[mhex]);
+            prop.push(s[mhex]);
+            s.remove(mhex);
+            keys.remove_at(idx);
+            k = k + 1;
+        }
+        if len(s) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        if len(popped) > 0 { props.push(prop); }
+        if has_count {
+            w.w_array_header(len(popped));
+            let i = 0;
+            while i < len(popped) { w.w_bulk(popped[i]); i = i + 1; }
+        } else {
+            if len(popped) == 0 { w.w_null(); } else { w.w_bulk(popped[0]); }
+        }
+        return props;
+    }
+    if name == "SRANDMEMBER" {
+        let has_count = argc == 3;
+        let count = 1;
+        if has_count {
+            let pi = rp.rp_parse_int_bytes(args[2]);
+            if not pi["ok"] { e_int(c); return props; }
+            count = pi["val"];
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        if lt["e"] == null {
+            if has_count { w.w_array_header(0); } else { w.w_null(); }
+            return props;
+        }
+        let s = lt["e"]["v"];
+        let keys = s.keys().sorted();
+        let n = len(keys);
+        if n == 0 {
+            if has_count { w.w_array_header(0); } else { w.w_null(); }
+            return props;
+        }
+        if not has_count {
+            let idx = platform.csprng_int(0, n - 1);
+            w.w_bulk(s[keys[idx]]);
+            return props;
+        }
+        if count == 0 {
+            w.w_array_header(0);
+            return props;
+        }
+        if count > 0 {
+            let pool = [];
+            let i = 0;
+            while i < n { pool.push(keys[i]); i = i + 1; }
+            let take = count;
+            if take > n { take = n; }
+            w.w_array_header(take);
+            let k = 0;
+            while k < take {
+                let idx = platform.csprng_int(0, len(pool) - 1);
+                let hx = pool[idx];
+                w.w_bulk(s[hx]);
+                pool.remove_at(idx);
+                k = k + 1;
+            }
+        } else {
+            let take = -count;
+            w.w_array_header(take);
+            let k = 0;
+            while k < take {
+                let idx = platform.csprng_int(0, n - 1);
+                w.w_bulk(s[keys[idx]]);
+                k = k + 1;
+            }
+        }
+        return props;
+    }
+    if name == "SUNION" or name == "SINTER" or name == "SDIFF" {
+        let sets = [];
+        let i = 1;
+        while i < argc {
+            let lt = st.lookup_typed(args[i], now, store.RT_SET);
+            if lt["wrong"] { e_wrongtype(c); return props; }
+            if lt["e"] == null { sets.push(map()); } else { sets.push(lt["e"]["v"]); }
+            i = i + 1;
+        }
+        let acc = map();
+        if name == "SUNION" {
+            let si = 0;
+            while si < len(sets) {
+                for hx in sets[si].keys() { acc.set(hx, sets[si][hx]); }
+                si = si + 1;
+            }
+        } else if name == "SINTER" {
+            let first = sets[0];
+            for hx in first.keys() {
+                let inall = true;
+                let sj = 1;
+                while sj < len(sets) {
+                    if not sets[sj].has(hx) { inall = false; }
+                    sj = sj + 1;
+                }
+                if inall { acc.set(hx, first[hx]); }
+            }
+        } else {
+            let first = sets[0];
+            for hx in first.keys() {
+                let found = false;
+                let sj = 1;
+                while sj < len(sets) {
+                    if sets[sj].has(hx) { found = true; }
+                    sj = sj + 1;
+                }
+                if not found { acc.set(hx, first[hx]); }
+            }
+        }
+        let hs = acc.keys().sorted();
+        w.w_set_header(len(hs));
+        let oi = 0;
+        while oi < len(hs) { w.w_bulk(acc[hs[oi]]); oi = oi + 1; }
+        return props;
+    }
+    if name == "SSCAN" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { e_wrongtype(c); return props; }
+        let ci = rp.rp_parse_int_bytes(args[2]);
+        if not ci["ok"] or ci["val"] < 0 { w.w_error("ERR invalid cursor"); return props; }
+        let count = 10;
+        let pat = "";
+        let i = 3;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "MATCH" and i + 1 < argc { pat = safe_utf8(args[i + 1]); i = i + 2; }
+            else if opt == "COUNT" and i + 1 < argc {
+                let cni = rp.rp_parse_int_bytes(args[i + 1]);
+                if not cni["ok"] { e_int(c); return props; }
+                if cni["val"] <= 0 { e_syntax(c); return props; }
+                count = cni["val"];
+                i = i + 2;
+            } else { e_syntax(c); return props; }
+        }
+        if lt["e"] == null {
+            w.w_array_header(2);
+            w.w_bulk_str("0");
+            w.w_array_header(0);
+            return props;
+        }
+        let s = lt["e"]["v"];
+        let all = s.keys().sorted();
+        let cur = ci["val"];
+        if cur > len(all) { cur = 0; }
+        let out = [];
+        let scanned = 0;
+        let patb = null;
+        if pat != "" and pat != "*" { patb = bytes(pat); }
+        while cur < len(all) and scanned < count {
+            let mhex = all[cur];
+            let mb = s[mhex];
+            if patb == null or store.rp_glob_match(patb, mb) { out.push(mb); }
+            scanned = scanned + 1;
+            cur = cur + 1;
+        }
+        let next = 0;
+        if cur < len(all) { next = cur; }
+        w.w_array_header(2);
+        w.w_bulk_str(string(next));
+        w.w_array_header(len(out));
+        let oi = 0;
+        while oi < len(out) { w.w_bulk(out[oi]); oi = oi + 1; }
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: zset_a. Returns props when handled, null when not.
+fn resp_grp_zset_a(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "ZADD" {
+        let nx = false;
+        let xx = false;
+        let gt = false;
+        let lt = false;
+        let ch = false;
+        let incr = false;
+        let i = 2;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "NX" { nx = true; i = i + 1; }
+            else if opt == "XX" { xx = true; i = i + 1; }
+            else if opt == "GT" { gt = true; i = i + 1; }
+            else if opt == "LT" { lt = true; i = i + 1; }
+            else if opt == "CH" { ch = true; i = i + 1; }
+            else if opt == "INCR" { incr = true; i = i + 1; }
+            else { break; }
+        }
+        let rem = argc - i;
+        if rem < 2 or rem % 2 != 0 { e_syntax(c); return props; }
+        if nx and xx {
+            w.w_error("ERR XX and NX options at the same time are not compatible");
+            return props;
+        }
+        if (gt or lt) and (nx or xx) {
+            w.w_error("ERR GT, LT, and/or NX options at the same time are not compatible");
+            return props;
+        }
+        if gt and lt {
+            w.w_error("ERR GT, LT, and/or NX options at the same time are not compatible");
+            return props;
+        }
+        if incr and rem > 2 {
+            w.w_error("ERR INCR option supports a single increment-element pair");
+            return props;
+        }
+        let pairs = [];
+        let pi = i;
+        while pi + 1 < argc {
+            let pf = rp.rp_parse_float_bytes(args[pi]);
+            if not pf["ok"] { e_float(c); return props; }
+            let sc = pf["val"];
+            if sc != sc { e_float(c); return props; }
+            pairs.push([sc, args[pi + 1]]);
+            pi = pi + 2;
+        }
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        let zm = null;
+        let existed = lt_z["e"] != null;
+        if existed {
+            zm = lt_z["e"]["v"];
+        } else {
+            if xx {
+                if incr { w.w_null(); } else { w.w_int(0); }
+                return props;
+            }
+            zm = map();
+        }
+        let res = zset_apply(zm, pairs, nx, xx, gt, lt, ch, incr);
+        if not existed {
+            if res["added"] == 0 {
+                if incr { w.w_null(); } else { w.w_int(0); }
+                return props;
+            }
+            st.put_new(args[1], store.RT_ZSET, zm);
+        } else if res["changed"] > 0 {
+            st.register(args[1], lt_z["e"]);
+        }
+        if len(res["prop"]) > 0 {
+            let prop = [bytes("ZADD"), args[1]];
+            let pj = 0;
+            while pj < len(res["prop"]) { prop.push(res["prop"][pj]); pj = pj + 1; }
+            props.push(prop);
+        }
+        if incr {
+            if res["changed"] == 0 {
+                w.w_null();
+            } else {
+                let nv = zm[pairs[0][1].to_hex()]["s"];
+                w.w_double(nv);
+            }
+        } else if ch {
+            w.w_int(res["changed"]);
+        } else {
+            w.w_int(res["added"]);
+        }
+        return props;
+    }
+    if name == "ZINCRBY" {
+        let pf = rp.rp_parse_float_bytes(args[2]);
+        if not pf["ok"] { e_float(c); return props; }
+        let delta = pf["val"];
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        let zm = null;
+        let existed = lt_z["e"] != null;
+        if existed {
+            zm = lt_z["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_ZSET, map());
+            zm = ne["v"];
+            st.register(args[1], ne);
+        }
+        let member = args[3];
+        let mhex = member.to_hex();
+        let old = 0.0;
+        if zm.has(mhex) { old = zm[mhex]["s"]; }
+        let nv = old + delta;
+        if nv != nv { w.w_error("ERR resulting score is not a number (NaN)"); return props; }
+        zm.set(mhex, map("h", mhex, "m", member, "s", nv));
+        if existed { st.register(args[1], lt_z["e"]); }
+        let nvs = rp.rp_format_double(nv);
+        w.w_bulk_str(nvs);
+        props.push([bytes("ZADD"), args[1], bytes(nvs), member]);
+        return props;
+    }
+    if name == "ZSCORE" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_null(); return props; }
+        let zm = lt_z["e"]["v"];
+        let mhex = args[2].to_hex();
+        if not zm.has(mhex) { w.w_null(); return props; }
+        w.w_double(zm[mhex]["s"]);
+        return props;
+    }
+    if name == "ZCARD" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_int(0); } else { w.w_int(len(lt_z["e"]["v"])); }
+        return props;
+    }
+    if name == "ZREM" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_int(0); return props; }
+        let zm = lt_z["e"]["v"];
+        let removed = 0;
+        let i = 2;
+        while i < argc {
+            let mhex = args[i].to_hex();
+            if zm.has(mhex) {
+                zm.remove(mhex);
+                removed = removed + 1;
+            }
+            i = i + 1;
+        }
+        if removed > 0 {
+            if len(zm) == 0 {
+                let _d = st.del_key(args[1], now);
+            } else {
+                st.register(args[1], lt_z["e"]);
+            }
+            props.push(with_cmd("ZREM", args, 1));
+        }
+        w.w_int(removed);
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: zset_b. Returns props when handled, null when not.
+fn resp_grp_zset_b(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "ZRANGE" or name == "ZREVRANGE" or name == "ZRANGEBYSCORE" {
+        let is_revrange = name == "ZREVRANGE";
+        let is_byscore = name == "ZRANGEBYSCORE";
+        let a2 = args[2];
+        let a3 = args[3];
+        let byscore = is_byscore;
+        let bylex = false;
+        let rev = is_revrange;
+        let withscores = false;
+        let limit_off = 0;
+        let limit_cnt = -1;
+        let has_limit = false;
+        let i = 4;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "WITHSCORES" { withscores = true; i = i + 1; }
+            else if opt == "REV" and not is_byscore and not is_revrange { rev = true; i = i + 1; }
+            else if opt == "BYSCORE" and not is_byscore and not is_revrange { byscore = true; i = i + 1; }
+            else if opt == "BYLEX" and not is_byscore and not is_revrange { bylex = true; i = i + 1; }
+            else if opt == "LIMIT" {
+                if i + 2 >= argc { e_syntax(c); return props; }
+                let oi = rp.rp_parse_int_bytes(args[i + 1]);
+                let ci = rp.rp_parse_int_bytes(args[i + 2]);
+                if not oi["ok"] or not ci["ok"] { e_int(c); return props; }
+                limit_off = oi["val"];
+                limit_cnt = ci["val"];
+                has_limit = true;
+                i = i + 3;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_array_header(0); return props; }
+        let zm = lt_z["e"]["v"];
+        let items = store.rp_zset_sorted(zm);
+        let ordered = items;
+        if rev { ordered = items.reversed(); }
+        let out = [];
+        if byscore {
+            let lo = rp_score_bound(a2);
+            let hi = rp_score_bound(a3);
+            if not lo["ok"] or not hi["ok"] {
+                w.w_error("ERR min or max is not a float");
+                return props;
+            }
+            let minb = lo;
+            let maxb = hi;
+            if rev {
+                minb = hi;
+                maxb = lo;
+            }
+            let skipped = 0;
+            let taken = 0;
+            let k = 0;
+            while k < len(ordered) {
+                let sc = ordered[k]["s"];
+                let okmin = sc > minb["val"] or (sc == minb["val"] and not minb["excl"]);
+                let okmax = sc < maxb["val"] or (sc == maxb["val"] and not maxb["excl"]);
+                if okmin and okmax {
+                    if has_limit and skipped < limit_off {
+                        skipped = skipped + 1;
+                    } else if has_limit and limit_cnt >= 0 and taken >= limit_cnt {
+                        break;
+                    } else {
+                        out.push(ordered[k]);
+                        taken = taken + 1;
+                    }
+                }
+                k = k + 1;
+            }
+        } else if bylex {
+            let lo = rp_lex_bound(a2);
+            let hi = rp_lex_bound(a3);
+            if not lo["ok"] or not hi["ok"] {
+                w.w_error("ERR min or max not valid string range item");
+                return props;
+            }
+            let minb = lo;
+            let maxb = hi;
+            if rev {
+                minb = hi;
+                maxb = lo;
+            }
+            let skipped = 0;
+            let taken = 0;
+            let k = 0;
+            while k < len(ordered) {
+                let hx = ordered[k]["h"];
+                let okmin = minb["mininf"] or hx > minb["h"] or (hx == minb["h"] and not minb["excl"]);
+                let okmax = maxb["maxinf"] or hx < maxb["h"] or (hx == maxb["h"] and not maxb["excl"]);
+                if okmin and okmax {
+                    if has_limit and skipped < limit_off {
+                        skipped = skipped + 1;
+                    } else if has_limit and limit_cnt >= 0 and taken >= limit_cnt {
+                        break;
+                    } else {
+                        out.push(ordered[k]);
+                        taken = taken + 1;
+                    }
+                }
+                k = k + 1;
+            }
+        } else {
+            let si = rp.rp_parse_int_bytes(a2);
+            let ei = rp.rp_parse_int_bytes(a3);
+            if not si["ok"] or not ei["ok"] { e_int(c); return props; }
+            let r = store.rp_norm_range(len(ordered), si["val"], ei["val"]);
+            let s0 = r[0];
+            let e0 = r[1];
+            if has_limit {
+                if limit_off > 0 { s0 = s0 + limit_off; }
+                if s0 > e0 { s0 = e0; }
+                if limit_cnt >= 0 and s0 + limit_cnt < e0 { e0 = s0 + limit_cnt; }
+            }
+            out = ordered.slice(s0, e0);
+        }
+        write_zrange_items(w, c, out, withscores);
+        return props;
+    }
+    if name == "ZCOUNT" {
+        let lo = rp_score_bound(args[2]);
+        let hi = rp_score_bound(args[3]);
+        if not lo["ok"] or not hi["ok"] { w.w_error("ERR min or max is not a float"); return props; }
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_int(0); return props; }
+        let zm = lt_z["e"]["v"];
+        let n = 0;
+        for hx in zm.keys() {
+            let sc = zm[hx]["s"];
+            let okmin = sc > lo["val"] or (sc == lo["val"] and not lo["excl"]);
+            let okmax = sc < hi["val"] or (sc == hi["val"] and not hi["excl"]);
+            if okmin and okmax { n = n + 1; }
+        }
+        w.w_int(n);
+        return props;
+    }
+    if name == "ZRANK" or name == "ZREVRANK" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        if lt_z["e"] == null { w.w_null(); return props; }
+        let zm = lt_z["e"]["v"];
+        let mhex = args[2].to_hex();
+        if not zm.has(mhex) { w.w_null(); return props; }
+        let items = store.rp_zset_sorted(zm);
+        let rank = -1;
+        let i = 0;
+        while i < len(items) {
+            if items[i]["h"] == mhex {
+                if name == "ZRANK" { rank = i; } else { rank = len(items) - 1 - i; }
+                break;
+            }
+            i = i + 1;
+        }
+        if rank < 0 { w.w_null(); } else { w.w_int(rank); }
+        return props;
+    }
+    if name == "ZMSCORE" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        w.w_array_header(argc - 2);
+        let i = 2;
+        while i < argc {
+            if lt_z["e"] == null or not lt_z["e"]["v"].has(args[i].to_hex()) {
+                w.w_null();
+            } else {
+                w.w_double(lt_z["e"]["v"][args[i].to_hex()]["s"]);
+            }
+            i = i + 1;
+        }
+        return props;
+    }
+    if name == "ZSCAN" {
+        let lt_z = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt_z["wrong"] { e_wrongtype(c); return props; }
+        let ci = rp.rp_parse_int_bytes(args[2]);
+        if not ci["ok"] or ci["val"] < 0 { w.w_error("ERR invalid cursor"); return props; }
+        let count = 10;
+        let pat = "";
+        let i = 3;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "MATCH" and i + 1 < argc { pat = safe_utf8(args[i + 1]); i = i + 2; }
+            else if opt == "COUNT" and i + 1 < argc {
+                let cni = rp.rp_parse_int_bytes(args[i + 1]);
+                if not cni["ok"] { e_int(c); return props; }
+                if cni["val"] <= 0 { e_syntax(c); return props; }
+                count = cni["val"];
+                i = i + 2;
+            } else { e_syntax(c); return props; }
+        }
+        if lt_z["e"] == null {
+            w.w_array_header(2);
+            w.w_bulk_str("0");
+            w.w_array_header(0);
+            return props;
+        }
+        let zm = lt_z["e"]["v"];
+        let all = zm.keys().sorted();
+        let cur = ci["val"];
+        if cur > len(all) { cur = 0; }
+        let out = [];
+        let scanned = 0;
+        let patb = null;
+        if pat != "" and pat != "*" { patb = bytes(pat); }
+        while cur < len(all) and scanned < count {
+            let mhex = all[cur];
+            let mb = zm[mhex]["m"];
+            if patb == null or store.rp_glob_match(patb, mb) {
+                out.push(mb);
+                out.push(bytes(rp.rp_format_double(zm[mhex]["s"])));
+            }
+            scanned = scanned + 1;
+            cur = cur + 1;
+        }
+        let next = 0;
+        if cur < len(all) { next = cur; }
+        w.w_array_header(2);
+        w.w_bulk_str(string(next));
+        w.w_array_header(len(out));
+        let oi = 0;
+        while oi < len(out) { w.w_bulk(out[oi]); oi = oi + 1; }
+        return props;
+    }
+    return null;
+}
+
+// RESP command group: stream. Returns props when handled, null when not.
+fn resp_grp_stream(cx) {
+    let c = cx["c"];
+    let args = cx["args"];
+    let name = cx["name"];
+    let w = cx["w"];
+    let st = cx["st"];
+    let now = cx["now"];
+    let argc = cx["argc"];
+    let props = cx["props"];
+    if name == "XADD" {
+        let key = args[1];
+        let idx = 2;
+        let nomkstream = false;
+        let has_maxlen = false;
+        let maxlen = 0;
+        let has_minid = false;
+        let min_ms = 0;
+        let min_seq = 0;
+        while idx < argc {
+            let opt = bytes_upper(args[idx]);
+            if opt == "NOMKSTREAM" {
+                nomkstream = true;
+                idx = idx + 1;
+            } else if opt == "MAXLEN" or opt == "MINID" {
+                let j = idx + 1;
+                if j < argc {
+                    let nx = safe_utf8(args[j]);
+                    if nx == "=" or nx == "~" { j = j + 1; }
+                }
+                if j >= argc { e_syntax(c); return props; }
+                if opt == "MAXLEN" {
+                    let pi = rp.rp_parse_int_bytes(args[j]);
+                    if not pi["ok"] or pi["val"] < 0 { e_int(c); return props; }
+                    has_maxlen = true;
+                    maxlen = pi["val"];
+                } else {
+                    let sid = resp_parse_stream_id(safe_utf8(args[j]));
+                    if not sid[0] { w.w_error("ERR Invalid stream ID specified as stream command argument"); return props; }
+                    has_minid = true;
+                    min_ms = sid[1];
+                    min_seq = sid[2];
+                }
+                j = j + 1;
+                if j < argc and bytes_upper(args[j]) == "LIMIT" {
+                    if j + 1 >= argc { e_syntax(c); return props; }
+                    j = j + 2;
+                }
+                idx = j;
+            } else {
+                break;
+            }
+        }
+        if idx >= argc { e_arity(c, name); return props; }
+        let id_raw = safe_utf8(args[idx]);
+        let nfields = argc - idx - 1;
+        if nfields < 2 or nfields % 2 != 0 { e_arity(c, name); return props; }
+        let lt_s = st.lookup_typed(key, now, store.RT_STREAM);
+        if lt_s["wrong"] { e_wrongtype(c); return props; }
+        let existed = lt_s["e"] != null;
+        if not existed and nomkstream {
+            w.w_null();
+            return props;
+        }
+        let sm = null;
+        if existed {
+            sm = lt_s["e"]["v"];
+        } else {
+            sm = map("entries", [], "last_ms", 0, "last_seq", 0);
+        }
+        let last_ms = sm["last_ms"];
+        let last_seq = sm["last_seq"];
+        let new_ms = 0;
+        let new_seq = 0;
+        if id_raw == "*" {
+            if now > last_ms {
+                new_ms = now;
+                new_seq = 0;
+            } else {
+                new_ms = last_ms;
+                new_seq = last_seq + 1;
+            }
+        } else {
+            let dash = id_raw.index_of("-");
+            if dash < 0 {
+                w.w_error("ERR Invalid stream ID specified as stream command argument");
+                return props;
+            }
+            let ms_s = id_raw.slice(0, dash);
+            let seq_s = id_raw.slice(dash + 1, len(id_raw));
+            let mi = rp.rp_parse_int_str(ms_s);
+            if not mi["ok"] or mi["val"] < 0 {
+                w.w_error("ERR Invalid stream ID specified as stream command argument");
+                return props;
+            }
+            new_ms = mi["val"];
+            if seq_s == "*" {
+                if new_ms == last_ms {
+                    new_seq = last_seq + 1;
+                } else if new_ms > last_ms {
+                    new_seq = 0;
+                } else {
+                    w.w_error("ERR The ID specified in XADD is equal or smaller than the target stream top item");
+                    return props;
+                }
+            } else {
+                let sqi = rp.rp_parse_int_str(seq_s);
+                if not sqi["ok"] or sqi["val"] < 0 {
+                    w.w_error("ERR Invalid stream ID specified as stream command argument");
+                    return props;
+                }
+                new_seq = sqi["val"];
+            }
+            if new_ms == 0 and new_seq == 0 {
+                w.w_error("ERR The ID specified in XADD must be greater than 0-0");
+                return props;
+            }
+            if stream_id_cmp(new_ms, new_seq, last_ms, last_seq) <= 0 {
+                w.w_error("ERR The ID specified in XADD is equal or smaller than the target stream top item");
+                return props;
+            }
+        }
+        let fl = [];
+        let fi = idx + 1;
+        while fi + 1 < argc {
+            fl.push([args[fi], args[fi + 1]]);
+            fi = fi + 2;
+        }
+        sm["entries"].push(map("ms", new_ms, "seq", new_seq, "fields", fl));
+        sm.set("last_ms", new_ms);
+        sm.set("last_seq", new_seq);
+        if has_maxlen {
+            let el = sm["entries"];
+            if len(el) > maxlen {
+                let keep = [];
+                let start_i = len(el) - maxlen;
+                let k = start_i;
+                while k < len(el) { keep.push(el[k]); k = k + 1; }
+                sm.set("entries", keep);
+            }
+        }
+        if has_minid {
+            let el = sm["entries"];
+            let keep = [];
+            let k = 0;
+            while k < len(el) {
+                let en = el[k];
+                if stream_id_cmp(en["ms"], en["seq"], min_ms, min_seq) >= 0 { keep.push(en); }
+                k = k + 1;
+            }
+            sm.set("entries", keep);
+        }
+        if existed {
+            st.register(key, lt_s["e"]);
+        } else {
+            st.put_new(key, store.RT_STREAM, sm);
+        }
+        let idstr = string(new_ms) + "-" + string(new_seq);
+        w.w_bulk_str(idstr);
+        let prop = [bytes("XADD"), key, bytes(idstr)];
+        let pj = 0;
+        while pj < len(fl) {
+            prop.push(fl[pj][0]);
+            prop.push(fl[pj][1]);
+            pj = pj + 1;
+        }
+        props.push(prop);
+        return props;
+    }
+    if name == "XRANGE" {
+        let lt_s = st.lookup_typed(args[1], now, store.RT_STREAM);
+        if lt_s["wrong"] { e_wrongtype(c); return props; }
+        let s_raw = safe_utf8(args[2]);
+        let e_raw = safe_utf8(args[3]);
+        let s_excl = false;
+        let e_excl = false;
+        if s_raw.starts_with("(") { s_excl = true; s_raw = s_raw.slice(1, len(s_raw)); }
+        if e_raw.starts_with("(") { e_excl = true; e_raw = e_raw.slice(1, len(e_raw)); }
+        let start_ms = 0;
+        let start_seq = 0;
+        if s_raw != "-" {
+            let sp = resp_parse_stream_id(s_raw);
+            if not sp[0] { w.w_error("ERR Invalid stream ID specified as stream command argument"); return props; }
+            start_ms = sp[1];
+            start_seq = sp[2];
+        }
+        let end_ms = 9223372036854775807;
+        let end_seq = 9223372036854775807;
+        if e_raw != "+" {
+            let ep = resp_parse_stream_id(e_raw);
+            if not ep[0] { w.w_error("ERR Invalid stream ID specified as stream command argument"); return props; }
+            end_ms = ep[1];
+            end_seq = ep[2];
+        }
+        let count = -1;
+        let i = 4;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "COUNT" and i + 1 < argc {
+                let ci = rp.rp_parse_int_bytes(args[i + 1]);
+                if not ci["ok"] { e_int(c); return props; }
+                count = ci["val"];
+                i = i + 2;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        let out = [];
+        if lt_s["e"] != null {
+            let el = lt_s["e"]["v"]["entries"];
+            let k = 0;
+            while k < len(el) {
+                let en = el[k];
+                let c1 = stream_id_cmp(en["ms"], en["seq"], start_ms, start_seq);
+                let c2 = stream_id_cmp(en["ms"], en["seq"], end_ms, end_seq);
+                let ok1 = c1 > 0 or (c1 == 0 and not s_excl);
+                let ok2 = c2 < 0 or (c2 == 0 and not e_excl);
+                if ok1 and ok2 {
+                    out.push(en);
+                    if count >= 0 and len(out) >= count { break; }
+                }
+                k = k + 1;
+            }
+        }
+        w.w_array_header(len(out));
+        let oi = 0;
+        while oi < len(out) {
+            write_stream_entry(w, out[oi]);
+            oi = oi + 1;
+        }
+        return props;
+    }
+    if name == "XLEN" {
+        let lt_s = st.lookup_typed(args[1], now, store.RT_STREAM);
+        if lt_s["wrong"] { e_wrongtype(c); return props; }
+        if lt_s["e"] == null { w.w_int(0); } else { w.w_int(len(lt_s["e"]["v"]["entries"])); }
+        return props;
+    }
+    if name == "XREAD" {
+        let count = 0;
+        let i = 1;
+        while i < argc {
+            let opt = bytes_upper(args[i]);
+            if opt == "COUNT" and i + 1 < argc {
+                let ci = rp.rp_parse_int_bytes(args[i + 1]);
+                if not ci["ok"] { e_int(c); return props; }
+                count = ci["val"];
+                i = i + 2;
+            } else if opt == "BLOCK" and i + 1 < argc {
+                w.w_error("ERR XREAD BLOCK must be handled by the server loop");
+                return props;
+            } else if opt == "STREAMS" {
+                i = i + 1;
+                break;
+            } else {
+                e_syntax(c);
+                return props;
+            }
+        }
+        let rest = argc - i;
+        if rest < 2 or rest % 2 != 0 {
+            w.w_error("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.");
+            return props;
+        }
+        let nk = int(rest / 2);
+        let keys = args.slice(i, i + nk);
+        let ids = args.slice(i + nk, argc);
+        let res = resp_xread_collect(st, keys, ids, count, now);
+        if res["err"] != "" { w.w_error(res["err"]); return props; }
+        if not res["any"] { w.w_null_array(); return props; }
+        resp_write_xread_reply(w, c, res["items"]);
+        return props;
+    }
+    return null;
+}
+public fn resp_exec_inner(srv, c, args, name: string, nested: bool) -> list {
+    let w = c.w();
+    let st = srv.store();
+    let now = st.now_ms();
+    let argc = len(args);
+    let props = [];
+    let tbl = srv.cmd_table();
+    let raw_name = safe_utf8(args[0]);
+    if not tbl.has(name) {
+        w.w_error(unknown_command_error(args));
+        return props;
+    }
+    let lim = tbl[name];
+    if argc < lim[0] or (lim[1] >= 0 and argc > lim[1]) {
+        e_arity(c, name);
+        return props;
+    }
+
+    // -------------------------------------------------------- connection / server
+    let cx = map("srv", srv, "c", c, "args", args, "name", name, "nested", nested, "w", w, "st", st, "now", now, "argc", argc, "props", props, "tbl", tbl);
+    let h_conn = resp_grp_conn(cx);
+    if h_conn != null { return h_conn; }
+    let h_tx = resp_grp_tx(cx);
+    if h_tx != null { return h_tx; }
+    let h_string = resp_grp_string(cx);
+    if h_string != null { return h_string; }
+    let h_keys = resp_grp_keys(cx);
+    if h_keys != null { return h_keys; }
+    let h_hash = resp_grp_hash(cx);
+    if h_hash != null { return h_hash; }
+    let h_list = resp_grp_list(cx);
+    if h_list != null { return h_list; }
+    let h_set = resp_grp_set(cx);
+    if h_set != null { return h_set; }
+    let h_zset_a = resp_grp_zset_a(cx);
+    if h_zset_a != null { return h_zset_a; }
+    let h_zset_b = resp_grp_zset_b(cx);
+    if h_zset_b != null { return h_zset_b; }
+    let h_stream = resp_grp_stream(cx);
+    if h_stream != null { return h_stream; }
+
+    // -------------------------------------------------------------- advanced types
+    if adv.resp_exec_adv(srv, c, args, name, now, props) {
+        return props;
+    }
+
+    // ------------------------------------------------------------------ scripting
+    if name == "EVAL" {
+        if nested {
+            w.w_error("ERR EVAL is not allowed in this context");
+            return props;
+        }
+        let script_text = "";
+        try {
+            script_text = args[1].utf8();
+        } catch _e {
+            w.w_error("ERR invalid script encoding");
+            return props;
+        }
+        let nki = rp.rp_parse_int_bytes(args[2]);
+        if not nki["ok"] { e_int(c); return props; }
+        if nki["val"] < 0 { w.w_error("ERR Number of keys can't be negative"); return props; }
+        let nk = nki["val"];
+        if nk > argc - 3 { w.w_error("ERR Number of keys can't be greater than number of args"); return props; }
+        let keys = args.slice(3, 3 + nk);
+        let sargv = args.slice(3 + nk, argc);
+        let pr = script_mod.resp_script_parse(script_text, keys, sargv);
+        if not pr["ok"] {
+            w.w_error(pr["err"]);
+            return props;
+        }
+        let stmts = pr["stmts"];
+        if len(stmts) == 0 {
+            w.w_null();
+            return props;
+        }
+        let si = 0;
+        while si < len(stmts) {
+            let sname = stmts[si]["name"];
+            let sargs = stmts[si]["args"];
+            let saved = w.pending();
+            let sp = resp_exec_inner(srv, c, sargs, sname, true);
+            if si < len(stmts) - 1 {
+                w.truncate_pending(saved);
+            }
+            let j = 0;
+            while j < len(sp) {
+                props.push(sp[j]);
+                j = j + 1;
+            }
+            si = si + 1;
+        }
+        return props;
+    }
+
+    w.w_error(unknown_command_error(args));
+    return props;
+}
+
+// ------------------------------------------------------------------ AOF replay
+
+// Applies one canonical effect command (from the AOF) directly to the store.
+// Returns true on success. No replies, no ACL, no re-logging.
+public fn resp_apply_effect(st, args) -> bool {
+    if len(args) == 0 { return false; }
+    let name = bytes_upper(args[0]);
+    let argc = len(args);
+    let now = st.now_ms();
+    if name == "SET" {
+        if argc < 3 { return false; }
+        let exp = 0;
+        if argc >= 5 and bytes_upper(args[3]) == "PXAT" {
+            let pi = rp.rp_parse_int_bytes(args[4]);
+            if pi["ok"] { exp = pi["val"]; }
+        }
+        st.put_string(args[1], args[2], exp);
+        return true;
+    }
+    if name == "MSET" {
+        let i = 1;
+        while i + 1 < argc {
+            st.put_string(args[i], args[i + 1], 0);
+            i = i + 2;
+        }
+        return true;
+    }
+    if name == "DEL" {
+        let i = 1;
+        while i < argc {
+            let _d = st.del_key(args[i], now);
+            i = i + 1;
+        }
+        return true;
+    }
+    if name == "PEXPIREAT" {
+        let pi = rp.rp_parse_int_bytes(args[2]);
+        if not pi["ok"] { return false; }
+        let _s = st.set_expire(args[1], pi["val"], now);
+        return true;
+    }
+    if name == "PERSIST" {
+        let _p = st.persist(args[1], now);
+        return true;
+    }
+    if name == "APPEND" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { return false; }
+        if lt["e"] == null {
+            st.put_string(args[1], args[2], 0);
+        } else {
+            let old = lt["e"]["v"];
+            let nb = bytes(len(old) + len(args[2]), 0);
+            if len(old) > 0 { nb.copy_from(old, 0, 0, len(old)); }
+            if len(args[2]) > 0 { nb.copy_from(args[2], 0, len(old), len(args[2])); }
+            lt["e"].set("v", nb);
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "FLUSHDB" {
+        st.flush();
+        return true;
+    }
+    if name == "LPUSH" or name == "RPUSH" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] { return false; }
+        let l = null;
+        let existed = lt["e"] != null;
+        if existed {
+            l = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_LIST, []);
+            l = ne["v"];
+            st.register(args[1], ne);
+        }
+        let i = 2;
+        while i < argc {
+            if name == "RPUSH" {
+                l.push(args[i]);
+            } else {
+                l.reverse();
+                l.push(args[i]);
+                l.reverse();
+            }
+            i = i + 1;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        return true;
+    }
+    if name == "LPOP" or name == "RPOP" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let count = 1;
+        if argc >= 3 {
+            let pi = rp.rp_parse_int_bytes(args[2]);
+            if pi["ok"] { count = pi["val"]; }
+        }
+        let l = lt["e"]["v"];
+        let k = 0;
+        while k < count and len(l) > 0 {
+            if name == "RPOP" {
+                let _x = l.pop();
+            } else {
+                l.reverse();
+                let _x = l.pop();
+                l.reverse();
+            }
+            k = k + 1;
+        }
+        if len(l) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "LSET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let pi = rp.rp_parse_int_bytes(args[2]);
+        if not pi["ok"] { return false; }
+        let l = lt["e"]["v"];
+        if pi["val"] < 0 or pi["val"] >= len(l) { return false; }
+        l.set(pi["val"], args[3]);
+        st.register(args[1], lt["e"]);
+        return true;
+    }
+    if name == "LTRIM" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let si = rp.rp_parse_int_bytes(args[2]);
+        let ei = rp.rp_parse_int_bytes(args[3]);
+        if not si["ok"] or not ei["ok"] { return false; }
+        let l = lt["e"]["v"];
+        let r = store.rp_norm_range(len(l), si["val"], ei["val"]);
+        let trimmed = l.slice(r[0], r[1]);
+        if len(trimmed) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            lt["e"].set("v", trimmed);
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "LREM" {
+        let lt = st.lookup_typed(args[1], now, store.RT_LIST);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let ci = rp.rp_parse_int_bytes(args[2]);
+        if not ci["ok"] { return false; }
+        let cnt = ci["val"];
+        let l = lt["e"]["v"];
+        let target = args[3];
+        let removed = 0;
+        let out = [];
+        if cnt >= 0 {
+            let i = 0;
+            while i < len(l) {
+                if l[i] == target and (cnt == 0 or removed < cnt) { removed = removed + 1; }
+                else { out.push(l[i]); }
+                i = i + 1;
+            }
+        } else {
+            let limit = -cnt;
+            let keep = [];
+            let i = len(l) - 1;
+            while i >= 0 {
+                if l[i] == target and removed < limit { removed = removed + 1; }
+                else { keep.push(l[i]); }
+                i = i - 1;
+            }
+            let j = len(keep) - 1;
+            while j >= 0 {
+                out.push(keep[j]);
+                j = j - 1;
+            }
+        }
+        if len(out) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            lt["e"].set("v", out);
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "SADD" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] { return false; }
+        let s = null;
+        let existed = lt["e"] != null;
+        if existed {
+            s = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_SET, map());
+            s = ne["v"];
+            st.register(args[1], ne);
+        }
+        let i = 2;
+        while i < argc {
+            s.set(args[i].to_hex(), args[i]);
+            i = i + 1;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        return true;
+    }
+    if name == "SREM" {
+        let lt = st.lookup_typed(args[1], now, store.RT_SET);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let s = lt["e"]["v"];
+        let i = 2;
+        while i < argc {
+            if s.has(args[i].to_hex()) { s.remove(args[i].to_hex()); }
+            i = i + 1;
+        }
+        if len(s) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "HSET" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] { return false; }
+        let h = null;
+        let existed = lt["e"] != null;
+        if existed {
+            h = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_HASH, map());
+            h = ne["v"];
+            st.register(args[1], ne);
+        }
+        let i = 2;
+        while i + 1 < argc {
+            h.set(args[i].to_hex(), args[i + 1]);
+            i = i + 2;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        return true;
+    }
+    if name == "HDEL" {
+        let lt = st.lookup_typed(args[1], now, store.RT_HASH);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let h = lt["e"]["v"];
+        let i = 2;
+        while i < argc {
+            if h.has(args[i].to_hex()) { h.remove(args[i].to_hex()); }
+            i = i + 1;
+        }
+        if len(h) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "ZADD" {
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] { return false; }
+        let zm = null;
+        let existed = lt["e"] != null;
+        if existed {
+            zm = lt["e"]["v"];
+        } else {
+            let ne = st.new_entry(args[1], store.RT_ZSET, map());
+            zm = ne["v"];
+            st.register(args[1], ne);
+        }
+        let i = 2;
+        while i + 1 < argc {
+            let pf = rp.rp_parse_float_bytes(args[i]);
+            if not pf["ok"] { return false; }
+            let member = args[i + 1];
+            let mhex = member.to_hex();
+            zm.set(mhex, map("h", mhex, "m", member, "s", pf["val"]));
+            i = i + 2;
+        }
+        if existed { st.register(args[1], lt["e"]); }
+        return true;
+    }
+    if name == "ZREM" {
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] or lt["e"] == null { return false; }
+        let zm = lt["e"]["v"];
+        let i = 2;
+        while i < argc {
+            if zm.has(args[i].to_hex()) { zm.remove(args[i].to_hex()); }
+            i = i + 1;
+        }
+        if len(zm) == 0 {
+            let _d = st.del_key(args[1], now);
+        } else {
+            st.register(args[1], lt["e"]);
+        }
+        return true;
+    }
+    if name == "XADD" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STREAM);
+        if lt["wrong"] { return false; }
+        let sm = null;
+        let existed = lt["e"] != null;
+        if existed {
+            sm = lt["e"]["v"];
+        } else {
+            sm = map("entries", [], "last_ms", 0, "last_seq", 0);
+        }
+        let sp = resp_parse_stream_id(safe_utf8(args[2]));
+        if not sp[0] { return false; }
+        let fl = [];
+        let i = 3;
+        while i + 1 < argc {
+            fl.push([args[i], args[i + 1]]);
+            i = i + 2;
+        }
+        sm["entries"].push(map("ms", sp[1], "seq", sp[2], "fields", fl));
+        sm.set("last_ms", sp[1]);
+        sm.set("last_seq", sp[2]);
+        if existed {
+            st.register(args[1], lt["e"]);
+        } else {
+            st.put_new(args[1], store.RT_STREAM, sm);
+        }
+        return true;
+    }
+    if name == "SETBIT" {
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { return false; }
+        let oi = rp.rp_parse_int_bytes(args[2]);
+        let bi = rp.rp_parse_int_bytes(args[3]);
+        if not oi["ok"] or not bi["ok"] { return false; }
+        let off = oi["val"];
+        let byte_idx = int(off / 8);
+        let cur = bytes("");
+        let existed = lt["e"] != null;
+        if existed { cur = lt["e"]["v"]; }
+        let nb = bytes(byte_idx + 1, 0);
+        if len(cur) > 0 { nb.copy_from(cur, 0, 0, len(cur)); }
+        if bi["val"] == 1 {
+            let mask = 1 << (7 - (off % 8));
+            nb.set(byte_idx, nb.get(byte_idx) | mask);
+        }
+        if existed {
+            lt["e"].set("v", nb);
+            st.register(args[1], lt["e"]);
+        } else {
+            st.put_string(args[1], nb, 0);
+        }
+        return true;
+    }
+    return false;
+}

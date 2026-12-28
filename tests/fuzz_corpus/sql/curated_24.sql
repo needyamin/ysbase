@@ -1,0 +1,1 @@
+SELECT sum(a) OVER w FROM fz_t WINDOW w AS (PARTITION BY b)

@@ -4,6 +4,7 @@
 
 import "platform/mod" as platform;
 import "storage/verify" as verifier;
+import "storage/format" as fmt_mod;
 import "wire/server" as pgwire;
 import "auth/tls" as tls_mod;
 import "audit/chain" as audit_mod;
@@ -13,7 +14,10 @@ import "backup/backup" as backup_mod;
 import "backup/pitr" as pitr_mod;
 import "backup/receiver" as receiver_mod;
 import "ops/admission" as adm_mod;
+import "ops/mux" as mux_mod;
 import "ops/metrics" as metrics_mod;
+import "resp/server" as resp_srv;
+import "resp/rdb" as resp_rdb;
 
 fn ysbase_version() -> string {
     return "0.1.0-phase8";
@@ -29,11 +33,21 @@ fn print_help() {
     println("    version                              Print version and platform adapter name");
     println("    status                               Print runtime status, limits, and GC counters");
     println("    serve [--listen 127.0.0.1:5432]      Start pgwire v3 SQL server");
+    println("          [--resp-listen 127.0.0.1:6379] [--resp-tls-listen ADDR --resp-tls-cert P12 --resp-tls-pass P]");
+    println("          [--resp-persist cache|turbo|strict] [--resp-aof PATH] [--resp-requirepass PASS]");
+    println("          [--resp-ro-user NAME:PASS] [--resp-max-conns N] [--resp-only]");
+    println("          [--workers N] [--mux-queue N]  (N > 0: N poller worker loops, default 0 = dedicated thread per connection)");
+    println("    resp-import --aof F [--aof F2] [--rdb F] --out OUT.aof [--report FILE]");
     println("    verify <data_dir>                    Read-only scan of MANIFEST, segments, Bloom & WAL");
     println("    backup --data-dir D --out B --key-file K [--id ID] [--incremental BASE]");
     println("    restore --backup-dir B --backup-id ID --to-dir T --key-file K [--archive-dir A] [--to-lsn N] [--to-time MS]");
     println("    promote --data-dir D --epoch N");
     println("    receive --listen ADDR --archive-dir A --token TOK [--tls-cert P12] [--tls-pass P]");
+    println("    format <data_dir>                    Print on-disk format version and compatibility status");
+    println("    upgrade --data-dir D [--rollback-dir R] [--dry-run]");
+    println("                                         Upgrade a data dir in place to the current data format (writes rollback manifest)");
+    println("    rollback --data-dir D --rollback-dir R [--force]");
+    println("                                         Restore the pre-upgrade snapshot recorded by the rollback manifest");
     println("    help                                 Show this help message");
 }
 
@@ -66,6 +80,11 @@ fn run_verify(data_dir: string) -> int {
     println("  rows_checked:        " + string(rep["rows_checked"]));
     println("  wal_files_checked:   " + string(rep["wal_files_checked"]));
     println("  wal_records_checked: " + string(rep["wal_records_checked"]));
+    println("  format_version:      " + string(rep["format_version"]) + " (manifest_version=" + string(rep["manifest_version"]) + ")");
+    println("  format_features:     required=" + string(rep["required_features"]) + " optional=" + string(rep["optional_features"]) + " upgraded_from=" + string(rep["upgraded_from"]));
+    if string(rep["upgrade_id"]) != "" {
+        println("  upgrade_id:          " + string(rep["upgrade_id"]));
+    }
     let warns = rep["warnings"];
     let wi = 0;
     while wi < len(warns) {
@@ -105,6 +124,19 @@ fn run_serve(argv) -> int {
     let allow_non_loopback_metrics = false;
     let slow_query_ms = 100;
     let disk_cap_mb = 1024;
+    let resp_listen = "";
+    let resp_tls_listen = "";
+    let resp_tls_cert = "";
+    let resp_tls_pass = "";
+    let resp_persist = "cache";
+    let resp_aof = "";
+    let resp_requirepass = "";
+    let resp_ro_user = "";
+    let resp_ro_pass = "";
+    let resp_max_conns = 512;
+    let resp_only = false;
+    let workers = 0;
+    let mux_queue = 1024;
     let i = 1;
     while i < len(argv) {
         if argv[i] == "--listen" and i + 1 < len(argv) {
@@ -162,12 +194,62 @@ fn run_serve(argv) -> int {
         } else if argv[i] == "--disk-cap-mb" and i + 1 < len(argv) {
             disk_cap_mb = int(argv[i + 1]);
             i = i + 2;
+        } else if argv[i] == "--resp-listen" and i + 1 < len(argv) {
+            resp_listen = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-tls-listen" and i + 1 < len(argv) {
+            resp_tls_listen = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-tls-cert" and i + 1 < len(argv) {
+            resp_tls_cert = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-tls-pass" and i + 1 < len(argv) {
+            resp_tls_pass = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-persist" and i + 1 < len(argv) {
+            resp_persist = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-aof" and i + 1 < len(argv) {
+            resp_aof = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-requirepass" and i + 1 < len(argv) {
+            resp_requirepass = argv[i + 1];
+            i = i + 2;
+        } else if argv[i] == "--resp-ro-user" and i + 1 < len(argv) {
+            let spec = argv[i + 1];
+            let colon = spec.index_of(":");
+            if colon > 0 {
+                resp_ro_user = spec.slice(0, colon);
+                resp_ro_pass = spec.slice(colon + 1, len(spec));
+            }
+            i = i + 2;
+        } else if argv[i] == "--resp-max-conns" and i + 1 < len(argv) {
+            resp_max_conns = int(argv[i + 1]);
+            i = i + 2;
+        } else if argv[i] == "--resp-only" {
+            resp_only = true;
+            i = i + 1;
+        } else if argv[i] == "--workers" and i + 1 < len(argv) {
+            workers = int(argv[i + 1]);
+            i = i + 2;
+        } else if argv[i] == "--mux-queue" and i + 1 < len(argv) {
+            mux_queue = int(argv[i + 1]);
+            i = i + 2;
         } else {
             i = i + 1;
         }
     }
+    // M2-T1: one process-wide admission controller and connection multiplexer
+    // shared by the pgwire and RESP servers (N worker poller loops).
+    let shared_adm = adm_mod.admission_controller_new(max_conns, max_queue, tenant_qps, tenant_mem_mb * 1048576);
+    let shared_mux = null;
+    if workers > 0 {
+        shared_mux = mux_mod.connection_mux_new(workers, mux_queue);
+        let _mstart = shared_mux.start();
+    }
     let srv = pgwire.pg_server_new();
-    srv.set_admission(adm_mod.admission_controller_new(max_conns, max_queue, tenant_qps, tenant_mem_mb * 1048576));
+    srv.set_admission(shared_adm);
+    if shared_mux != null { srv.set_mux(shared_mux); }
     srv.set_slow_log(metrics_mod.slow_query_log_new(slow_query_ms, 256));
     srv.set_watermarks(metrics_mod.watermark_monitor_new(disk_cap_mb * 1048576, 268435456, 268435456));
     srv.set_tls_policy(tls_mod.tls_policy_new(require_tls, allow_loopback_plain, tls_cert, tls_pass, "tls1.3"));
@@ -196,6 +278,63 @@ fn run_serve(argv) -> int {
             println("YSBASE_WAL_REPLAYED " + string(replayed_n));
         }
     }
+    if resp_listen != "" or resp_tls_listen != "" {
+        let rsrv = resp_srv.resp_server_new();
+        rsrv.set_max_conns(resp_max_conns);
+        rsrv.set_admission(shared_adm);
+        if shared_mux != null { rsrv.set_mux(shared_mux); }
+        if resp_requirepass != "" or resp_ro_user != "" {
+            rsrv.set_auth(resp_requirepass, resp_ro_user, resp_ro_pass);
+        }
+        let aof_path = resp_aof;
+        if aof_path == "" {
+            if data_dir != "" {
+                aof_path = data_dir + "/resp.aof";
+            } else {
+                aof_path = "resp.aof";
+            }
+        }
+        let ar = rsrv.attach_aof(aof_path, resp_persist);
+        if ar.is_err() {
+            println("ysbased serve: resp aof error: " + string(ar.unwrap_err()));
+            return 1;
+        }
+        let replayed = ar.unwrap();
+        if replayed > 0 {
+            println("YSBASE_RESP_AOF_REPLAYED " + string(replayed));
+        }
+        if resp_listen != "" {
+            let rr = rsrv.listen(resp_listen);
+            if rr.is_err() {
+                println("ysbased serve: resp failed to bind " + resp_listen + ": " + string(rr.unwrap_err()));
+                return 1;
+            }
+            println("YSBASE_RESP_LISTENING " + rr.unwrap());
+        }
+        if resp_tls_listen != "" {
+            if resp_tls_cert == "" {
+                println("ysbased serve: --resp-tls-listen requires --resp-tls-cert");
+                return 1;
+            }
+            let tr = rsrv.listen_tls(resp_tls_listen, resp_tls_cert, resp_tls_pass);
+            if tr.is_err() {
+                println("ysbased serve: resp tls failed to bind " + resp_tls_listen + ": " + string(tr.unwrap_err()));
+                return 1;
+            }
+            println("YSBASE_RESP_TLS_LISTENING " + tr.unwrap());
+        }
+        if resp_only {
+            let _rs = rsrv.serve_forever();
+            if shared_mux != null {
+                let _mstop = shared_mux.stop();
+            }
+            return 0;
+        }
+        let _rt = spawn fn() {
+            let _x = rsrv.serve_forever();
+            return 0;
+        };
+    }
     let lr = srv.listen(listen_addr);
     if lr.is_err() {
         println("ysbased serve: failed to bind " + listen_addr + ": " + string(lr.unwrap_err()));
@@ -217,6 +356,135 @@ fn run_serve(argv) -> int {
     }
     println("YSBASE_LISTENING " + lr.unwrap());
     let _sr = srv.serve_forever();
+    if shared_mux != null {
+        let _mstop = shared_mux.stop();
+    }
+    return 0;
+}
+
+fn run_format(data_dir: string) -> int {
+    let ir = fmt_mod.fmt_data_dir_info(data_dir);
+    if ir.is_err() {
+        println("ysbased format: " + string(ir.unwrap_err()));
+        return 1;
+    }
+    let f = ir.unwrap();
+    let s0 = "bad";
+    if f.has("slot0_ok") and f["slot0_ok"] == true { s0 = "ok"; }
+    let s1 = "bad";
+    if f.has("slot1_ok") and f["slot1_ok"] == true { s1 = "ok"; }
+    println("ysbased format: " + data_dir);
+    println("  source:              " + string(f["source"]));
+    println("  format_version:      " + string(f["format_version"]));
+    println("  status:              " + string(f["status"]));
+    println("  manifest_version:    " + string(f["manifest_version"]));
+    println("  min_reader_format:   " + string(f["min_reader_format"]));
+    println("  required_features:   " + string(f["required_features"]));
+    println("  optional_features:   " + string(f["optional_features"]));
+    println("  upgraded_from:       " + string(f["upgraded_from"]));
+    println("  upgrade_id:          " + string(f["upgrade_id"]));
+    println("  created_by:          " + string(f["created_by"]));
+    if f.has("generation") {
+        println("  generation:          " + string(f["generation"]));
+        println("  commit_seq:          " + string(f["commit_seq"]));
+        println("  checkpoint_lsn:      " + string(f["checkpoint_lsn"]));
+        println("  wal_seq:             " + string(f["wal_seq"]));
+        println("  slots:               slot0=" + s0 + " slot1=" + s1);
+    }
+    if f.has("sql_wal_present") {
+        let sw = "absent";
+        if f["sql_wal_present"] == true { sw = "present"; }
+        println("  sql_wal:             " + sw);
+    }
+    if f.has("note") {
+        println("  note:                " + string(f["note"]));
+    }
+    println("  result: OK (" + string(f["status"]) + ")");
+    return 0;
+}
+
+fn run_upgrade(argv) -> int {
+    let data_dir = "";
+    let rollback_dir = "";
+    let dry_run = false;
+    let i = 1;
+    while i < len(argv) {
+        if argv[i] == "--data-dir" and i + 1 < len(argv) { data_dir = argv[i + 1]; i = i + 2; }
+        else if argv[i] == "--rollback-dir" and i + 1 < len(argv) { rollback_dir = argv[i + 1]; i = i + 2; }
+        else if argv[i] == "--dry-run" { dry_run = true; i = i + 1; }
+        else { i = i + 1; }
+    }
+    if data_dir == "" {
+        println("ysbased upgrade: requires --data-dir <dir> [--rollback-dir <dir>] [--dry-run]");
+        return 2;
+    }
+    let info_r = fmt_mod.fmt_data_dir_info(data_dir);
+    if info_r.is_err() {
+        println("ysbased upgrade: " + string(info_r.unwrap_err()));
+        return 1;
+    }
+    let info = info_r.unwrap();
+    if string(info["source"]) != "manifest" {
+        println("ysbased upgrade: " + data_dir);
+        println("  result: already_current");
+        println("  note: sql.wal-only data dir (record layout v1 unchanged in data format 2); nothing to upgrade");
+        return 0;
+    }
+    if rollback_dir == "" and string(info["status"]) == "upgrade_available" and not dry_run {
+        rollback_dir = data_dir + "_rollback_fmt" + string(int(info["format_version"]));
+    }
+    let opts = map("dry_run", dry_run, "provenance", "cli:ysbased upgrade");
+    let ur = fmt_mod.fmt_upgrade_data_dir(data_dir, rollback_dir, opts);
+    if ur.is_err() {
+        println("ysbased upgrade: FAILED: " + string(ur.unwrap_err()));
+        return 1;
+    }
+    let u = ur.unwrap();
+    println("ysbased upgrade: " + data_dir);
+    println("  result:              " + string(u["result"]));
+    println("  from_format:         " + string(u["from_format"]));
+    println("  to_format:           " + string(u["to_format"]));
+    if u.has("upgrade_id") { println("  upgrade_id:          " + string(u["upgrade_id"])); }
+    if u.has("generation") { println("  manifest_generation: " + string(u["generation"])); }
+    if u.has("rollback_dir") and string(u["rollback_dir"]) != "" {
+        println("  rollback_dir:        " + string(u["rollback_dir"]));
+        println("  rollback_manifest:   " + string(u["rollback_manifest"]));
+        println("  rollback_sha256:     " + string(u["rollback_manifest_sha256"]));
+    }
+    return 0;
+}
+
+fn run_rollback(argv) -> int {
+    let data_dir = "";
+    let rollback_dir = "";
+    let force = false;
+    let i = 1;
+    while i < len(argv) {
+        if argv[i] == "--data-dir" and i + 1 < len(argv) { data_dir = argv[i + 1]; i = i + 2; }
+        else if argv[i] == "--rollback-dir" and i + 1 < len(argv) { rollback_dir = argv[i + 1]; i = i + 2; }
+        else if argv[i] == "--force" { force = true; i = i + 1; }
+        else { i = i + 1; }
+    }
+    if data_dir == "" or rollback_dir == "" {
+        println("ysbased rollback: requires --data-dir <dir> --rollback-dir <dir> [--force]");
+        return 2;
+    }
+    let rr = fmt_mod.fmt_rollback_data_dir(data_dir, rollback_dir, force);
+    if rr.is_err() {
+        println("ysbased rollback: FAILED: " + string(rr.unwrap_err()));
+        return 1;
+    }
+    let r = rr.unwrap();
+    let forced = "no";
+    if r["forced"] == true { forced = "yes"; }
+    println("ysbased rollback: " + data_dir);
+    println("  result:              " + string(r["result"]));
+    println("  from_format:         " + string(r["from_format"]));
+    println("  to_format:           " + string(r["to_format"]));
+    println("  upgrade_id:          " + string(r["upgrade_id"]));
+    println("  forced:              " + forced);
+    println("  restored_files:      " + string(r["restored_files"]));
+    println("  generation:          " + string(r["generation"]));
     return 0;
 }
 
@@ -246,8 +514,47 @@ fn main() -> int {
         }
         return run_verify(argv[1]);
     }
+    if cmd == "format" {
+        if len(argv) < 2 {
+            println("ysbased format: missing <data_dir> argument");
+            return 2;
+        }
+        return run_format(argv[1]);
+    }
+    if cmd == "upgrade" {
+        return run_upgrade(argv);
+    }
+    if cmd == "rollback" {
+        return run_rollback(argv);
+    }
     if cmd == "serve" {
         return run_serve(argv);
+    }
+    if cmd == "resp-import" {
+        let aof_paths = [];
+        let rdb_path = "";
+        let out_path = "";
+        let report_path = "";
+        let i = 1;
+        while i < len(argv) {
+            if argv[i] == "--aof" and i + 1 < len(argv) { aof_paths.push(argv[i + 1]); i = i + 2; }
+            else if argv[i] == "--rdb" and i + 1 < len(argv) { rdb_path = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--out" and i + 1 < len(argv) { out_path = argv[i + 1]; i = i + 2; }
+            else if argv[i] == "--report" and i + 1 < len(argv) { report_path = argv[i + 1]; i = i + 2; }
+            else { i = i + 1; }
+        }
+        if out_path == "" or (len(aof_paths) == 0 and rdb_path == "") {
+            println("ysbased resp-import: requires --out <file.aof> and at least one --aof <file> or --rdb <file>");
+            return 2;
+        }
+        let ir = resp_rdb.resp_import_run(aof_paths, rdb_path, out_path, report_path);
+        if ir.is_err() {
+            println("ysbased resp-import: " + string(ir.unwrap_err()));
+            return 1;
+        }
+        let rep = ir.unwrap();
+        println("YSBASE_RESP_IMPORT_OK keys=" + string(rep["keys"]) + " commands=" + string(rep["commands"]) + " skipped=" + string(rep["skipped"]) + " out_bytes=" + string(rep["out_bytes"]));
+        return 0;
     }
     if cmd == "backup" {
         let data_dir = "";

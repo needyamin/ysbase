@@ -96,6 +96,10 @@ public fn backup_full(data_dir: string, backup_dir: string, backup_id: string, k
         "active_seg_ids", seg_ids,
         "key_version", keyring.active_version(),
         "ts_ms", platform.unix_time_ms(),
+        "backup_format_version", 2,
+        "data_format", int(mstate["data_format"]),
+        "required_features", int(mstate["required_features"]),
+        "engine_version", "0.1.0-phase8",
         "files", files
     );
     let _wm = platform.write_atomic(backup_manifest_path(backup_dir, backup_id), json_write(bman));
@@ -182,6 +186,10 @@ public fn backup_incremental(data_dir: string, backup_dir: string, backup_id: st
         "new_segs_copied", new_segs_copied,
         "key_version", keyring.active_version(),
         "ts_ms", platform.unix_time_ms(),
+        "backup_format_version", 2,
+        "data_format", int(mstate["data_format"]),
+        "required_features", int(mstate["required_features"]),
+        "engine_version", "0.1.0-phase8",
         "files", files
     );
     let _wm = platform.write_atomic(backup_manifest_path(backup_dir, backup_id), json_write(bman));

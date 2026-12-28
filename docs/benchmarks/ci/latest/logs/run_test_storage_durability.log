@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_storage_durability.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.25
+
+--- stdout ---
+STORAGE_DURABILITY_TESTS_OK
+
+--- stderr ---
+

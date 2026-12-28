@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe build C:\Users\needyamin\OneDrive\Desktop\YSBASE\tests\test_m5_t5.matrix --release -o C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m5_t5.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=3.76
+
+--- stdout ---
+built C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m5_t5.exe (x86_64-pc-windows-msvc 64 bit, release)
+
+--- stderr ---
+

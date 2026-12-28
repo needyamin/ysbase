@@ -1,0 +1,17 @@
+$ C:\Users\needyamin\AppData\Local\Python\pythoncore-3.15-64\python.exe tools/coverage_report.py
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=184.08
+
+--- stdout ---
+[coverage] suites 40/40 passed | src 65.94% | core 81.60%
+  storage     76.63%  threshold 62%  PASS
+  txn         71.52%  threshold 62%  PASS
+  sql         83.70%  threshold 50%  PASS
+  wire        44.76%  excluded from gate (Spid3r BUG-001: spawn-task coverage gap)
+  crypto      88.77%  threshold 78%  PASS
+  repl        83.58%  threshold 50%  PASS
+  backup      95.45%  threshold 85%  PASS
+[coverage] gate=PASS
+
+--- stderr ---
+

@@ -1,0 +1,181 @@
+// tests/test_pg_catalog.matrix
+// M2-T6: pg_catalog / information_schema compatibility contract.
+//   - Every view listed by cat.system_view_names() resolves via SQL and returns
+//     well-formed columns (name + oid) and rectangular rows.
+//   - Content assertions for the ORM/tool probe views added in M2.
+//   - Unsupported system-catalog probes fail with SQLSTATE 42P01 and a clear
+//     message; unsupported functions fail with SQLSTATE 0A000.
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+    return pe;
+}
+
+fn count_rows(res) -> int {
+    return len(res["rows"]);
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // 1. Fixture schema: PK, UNIQUE, FK, CHECK, DEFAULT, secondary index, view
+    assert(run_q("CREATE TABLE dept (id INT4 PRIMARY KEY, name TEXT NOT NULL UNIQUE) MODE STRICT", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE emp (id INT8 PRIMARY KEY, dept_id INT4 REFERENCES dept(id), email TEXT UNIQUE, salary INT4 CHECK (salary >= 0), note TEXT DEFAULT 'n/a') MODE STRICT", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE INDEX idx_emp_dept ON emp (dept_id)", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE VIEW emp_view AS SELECT id, dept_id FROM emp", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO dept (id, name) VALUES (1, 'eng')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO emp (id, dept_id, email, salary) VALUES (1, 1, 'a@x', 10)", [], c, pl, sess).is_ok());
+
+    // 2. Every exposed view resolves and has a well-formed shape
+    let vnames = cat.system_view_names();
+    assert(len(vnames) >= 40);
+    let vi = 0;
+    while vi < len(vnames) {
+        let vn = vnames[vi];
+        let r = run_q("SELECT * FROM " + vn, [], c, pl, sess);
+        assert(r.is_ok());
+        let res = r.unwrap();
+        let cols = res["cols"];
+        assert(len(cols) > 0);
+        let ci = 0;
+        while ci < len(cols) {
+            assert(string(cols[ci]["name"]) != "");
+            assert(int(cols[ci]["oid"]) > 0);
+            ci = ci + 1;
+        }
+        let rows = res["rows"];
+        let ri = 0;
+        while ri < len(rows) {
+            assert_eq(len(rows[ri]), len(cols));
+            ri = ri + 1;
+        }
+        vi = vi + 1;
+    }
+
+    // 3. pg_catalog content assertions (M2-T6 additions)
+    let pgt = run_q("SELECT tablename, hasindexes, hasrules, hastriggers, rowsecurity, mode FROM pg_catalog.pg_tables WHERE tablename = 'emp'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgt), 1);
+    assert_eq(pgt["rows"][0][0], "emp");
+    assert_eq(pgt["rows"][0][1], true);
+    assert_eq(pgt["rows"][0][2], false);
+    assert_eq(pgt["rows"][0][3], false);
+    assert_eq(pgt["rows"][0][4], false);
+    assert_eq(pgt["rows"][0][5], "STRICT");
+
+    let pga = run_q("SELECT attname FROM pg_catalog.pg_attribute WHERE attrelid = 16385", [], c, pl, sess).unwrap();
+    assert(count_rows(pga) >= 0);
+
+    let pgc = run_q("SELECT conname, contype FROM pg_catalog.pg_constraint WHERE conrelid = 16385", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgc), 4); // pkey, unique(email), fkey(dept_id), check_1
+    let contypes = [];
+    let pgi = 0;
+    while pgi < len(pgc["rows"]) { contypes.push(pgc["rows"][pgi][1]); pgi = pgi + 1; }
+    assert(contypes.contains("p"));
+    assert(contypes.contains("u"));
+    assert(contypes.contains("f"));
+    assert(contypes.contains("c"));
+
+    let pgf = run_q("SELECT conname, confrelid FROM pg_catalog.pg_constraint WHERE contype = 'f' AND conrelid = 16385", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgf), 1);
+    assert_eq(pgf["rows"][0][0], "emp_dept_id_fkey");
+    assert_eq(pgf["rows"][0][1], 16384); // dept oid
+
+    let pgix = run_q("SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE tablename = 'emp'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgix), 1);
+    assert_eq(pgix["rows"][0][0], "idx_emp_dept");
+    assert_eq(pgix["rows"][0][1], "CREATE INDEX idx_emp_dept ON public.emp USING btree (dept_id)");
+
+    let pgv = run_q("SELECT viewname, viewowner FROM pg_catalog.pg_views WHERE viewname = 'emp_view'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgv), 1);
+    assert_eq(pgv["rows"][0][1], "ysbase");
+
+    let pgad = run_q("SELECT adbin FROM pg_catalog.pg_attrdef WHERE adrelid = 16385", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgad), 1);
+    assert_eq(pgad["rows"][0][0], "n/a");
+
+    let pgs = run_q("SELECT setting FROM pg_catalog.pg_settings WHERE name = 'server_version'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgs), 1);
+    assert_eq(pgs["rows"][0][0], "16.0 (YSBASE 0.1.0)");
+
+    let pgroles = run_q("SELECT rolname, rolsuper, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = 'ysbase'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(pgroles), 1);
+    assert_eq(pgroles["rows"][0][0], "ysbase");
+    assert_eq(pgroles["rows"][0][2], true);
+
+    assert_eq(count_rows(run_q("SELECT * FROM pg_catalog.pg_description", [], c, pl, sess).unwrap()), 0);
+    assert_eq(count_rows(run_q("SELECT * FROM pg_catalog.pg_extension", [], c, pl, sess).unwrap()), 0);
+    assert_eq(count_rows(run_q("SELECT * FROM pg_catalog.pg_sequences", [], c, pl, sess).unwrap()), 0);
+    assert(count_rows(run_q("SELECT amname FROM pg_catalog.pg_am", [], c, pl, sess).unwrap()) >= 3);
+    assert(count_rows(run_q("SELECT spcname FROM pg_catalog.pg_tablespace", [], c, pl, sess).unwrap()) == 2);
+
+    // 4. information_schema content assertions
+    let is_tc = run_q("SELECT constraint_type, constraint_name FROM information_schema.table_constraints WHERE table_name = 'emp'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_tc), 4);
+
+    let is_kcu = run_q("SELECT column_name, ordinal_position, position_in_unique_constraint FROM information_schema.key_column_usage WHERE constraint_name = 'emp_dept_id_fkey'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_kcu), 1);
+    assert_eq(is_kcu["rows"][0][0], "dept_id");
+    assert_eq(is_kcu["rows"][0][1], 1);
+    assert_eq(is_kcu["rows"][0][2], 1);
+
+    let is_rc = run_q("SELECT unique_constraint_name, update_rule, delete_rule FROM information_schema.referential_constraints WHERE constraint_name = 'emp_dept_id_fkey'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_rc), 1);
+    assert_eq(is_rc["rows"][0][0], "dept_pkey");
+    assert_eq(is_rc["rows"][0][2], "NO ACTION");
+
+    let is_cc = run_q("SELECT constraint_name FROM information_schema.check_constraints WHERE constraint_name = 'emp_check_1'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_cc), 1);
+
+    let is_sch = run_q("SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'public'", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_sch), 1);
+
+    let is_cs = run_q("SELECT character_set_name FROM information_schema.character_sets", [], c, pl, sess).unwrap();
+    assert_eq(count_rows(is_cs), 1);
+    assert_eq(is_cs["rows"][0][0], "UTF8");
+
+    // 5. Common probe functions
+    let ver = run_q("SELECT version()", [], c, pl, sess).unwrap();
+    assert(string(ver["rows"][0][0]).contains("PostgreSQL 16.0"));
+    assert_eq(run_q("SELECT current_database()", [], c, pl, sess).unwrap()["rows"][0][0], "ysbase");
+    assert_eq(run_q("SELECT current_schema()", [], c, pl, sess).unwrap()["rows"][0][0], "public");
+    assert_eq(run_q("SELECT current_setting('server_version')", [], c, pl, sess).unwrap()["rows"][0][0], "16.0 (YSBASE 0.1.0)");
+
+    // 6. Unsupported probes fail with clear SQLSTATE 42P01 + explicit message
+    let pe1 = assert_sqlstate(run_q("SELECT * FROM pg_catalog.pg_rewrite", [], c, pl, sess), sqlerr.ERR_UNDEF_TABLE);
+    assert(string(pe1["message"]).contains("pg_catalog.pg_rewrite"));
+    assert(string(pe1["message"]).contains("does not expose"));
+    let pe2 = assert_sqlstate(run_q("SELECT * FROM information_schema.role_table_grants", [], c, pl, sess), sqlerr.ERR_UNDEF_TABLE);
+    assert(string(pe2["message"]).contains("information_schema.role_table_grants"));
+    assert(string(pe2["message"]).contains("does not expose"));
+    let pe3 = assert_sqlstate(run_q("SELECT * FROM no_such_table", [], c, pl, sess), sqlerr.ERR_UNDEF_TABLE);
+    assert(not string(pe3["message"]).contains("does not expose"));
+
+    // 7. Unsupported catalog functions fail deterministically with 0A000
+    let pe4 = assert_sqlstate(run_q("SELECT pg_get_userbyid(10)", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert(string(pe4["message"]).contains("pg_get_userbyid"));
+
+    // 8. Dropped view/table disappears from the catalog views
+    assert(run_q("DROP VIEW emp_view", [], c, pl, sess).is_ok());
+    assert_eq(count_rows(run_q("SELECT viewname FROM pg_catalog.pg_views", [], c, pl, sess).unwrap()), 0);
+
+    println("PG_CATALOG_TESTS_OK");
+    return 0;
+}

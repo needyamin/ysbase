@@ -737,3 +737,18 @@ public fn seal_audit_checkpoint(db_addr: string, role: string) {
     }
     return ok(map("sealed", sealed));
 }
+
+public fn check_db_reachable(db_addr: string) -> bool {
+    try {
+        let cr = platform.tcp_connect(db_addr);
+        if cr.is_ok() {
+            let conn = cr.unwrap();
+            let _cl = platform.tcp_close(conn);
+            return true;
+        }
+        return false;
+    } catch (e) {
+        let _err = e;
+        return false;
+    }
+}

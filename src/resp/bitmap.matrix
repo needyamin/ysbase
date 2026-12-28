@@ -1,0 +1,110 @@
+// src/resp/bitmap.matrix
+// Bitmap helpers (SETBIT / GETBIT / BITCOUNT / BITOP) for M3-T4.
+// Bitmaps are plain Redis strings (bytes); bit 0 is the most significant bit of
+// byte 0, matching Redis.
+
+public fn bit_get_byte(b, byte_idx: int, bit_in_byte: int) -> int {
+    if byte_idx >= len(b) { return 0; }
+    return (b.get(byte_idx) >> (7 - bit_in_byte)) & 1;
+}
+
+// Returns the previous bit value.
+public fn bit_set_byte(b, byte_idx: int, bit_in_byte: int, val: int) -> int {
+    let old = (b.get(byte_idx) >> (7 - bit_in_byte)) & 1;
+    let mask = 1 << (7 - bit_in_byte);
+    let cur = b.get(byte_idx);
+    if val == 1 {
+        b.set(byte_idx, cur | mask);
+    } else {
+        b.set(byte_idx, cur & (255 - mask));
+    }
+    return old;
+}
+
+// Returns a new bytes of length max(n, len(b)) with b copied into the front.
+public fn bitmap_grow(b, n: int) {
+    if len(b) >= n { return b; }
+    let nb = bytes(n, 0);
+    if len(b) > 0 { nb.copy_from(b, 0, 0, len(b)); }
+    return nb;
+}
+
+public fn bitmap_popcount(b) -> int {
+    let total = 0;
+    let i = 0;
+    let n = len(b);
+    while i < n {
+        let v = b.get(i);
+        while v != 0 {
+            v = v & (v - 1);
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Counts set bits in bit range [start_bit, end_bit] inclusive (already normalised).
+public fn bitmap_count_range(b, start_bit: int, end_bit: int) -> int {
+    if start_bit > end_bit { return 0; }
+    let first_byte = start_bit / 8;
+    let last_byte = end_bit / 8;
+    if first_byte >= len(b) { return 0; }
+    if last_byte >= len(b) { last_byte = len(b) - 1; }
+    let total = 0;
+    let bi = first_byte;
+    while bi <= last_byte {
+        let v = b.get(bi);
+        if bi == first_byte or bi == last_byte {
+            let lo = 0;
+            let hi = 7;
+            if bi == first_byte { lo = start_bit % 8; }
+            if bi == last_byte { hi = end_bit % 8; }
+            let bit = lo;
+            while bit <= hi {
+                total = total + ((v >> (7 - bit)) & 1);
+                bit = bit + 1;
+            }
+        } else {
+            while v != 0 {
+                v = v & (v - 1);
+                total = total + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    return total;
+}
+
+// op in "and" | "or" | "xor" | "not". `srcs` is a list of bytes (>= 1).
+public fn bitmap_op(op: string, srcs) {
+    let maxlen = 0;
+    let i = 0;
+    while i < len(srcs) {
+        if len(srcs[i]) > maxlen { maxlen = len(srcs[i]); }
+        i = i + 1;
+    }
+    if op == "not" { maxlen = len(srcs[0]); }
+    let out = bytes(maxlen, 0);
+    let k = 0;
+    while k < maxlen {
+        let acc = 0;
+        if k < len(srcs[0]) { acc = srcs[0].get(k); }
+        if op == "not" {
+            out.set(k, 255 - acc);
+        } else {
+            let j = 1;
+            while j < len(srcs) {
+                let v = 0;
+                if k < len(srcs[j]) { v = srcs[j].get(k); }
+                if op == "and" { acc = acc & v; }
+                else if op == "or" { acc = acc | v; }
+                else { acc = acc ^ v; }
+                j = j + 1;
+            }
+            out.set(k, acc);
+        }
+        k = k + 1;
+    }
+    return out;
+}

@@ -6,6 +6,21 @@ import "sql/error" as sqlerr;
 import "sql/lexer" as lexer;
 import "sql/types" as sqltypes;
 
+// M5-T5 fuzz hardening: converts an INT token to int without throwing a runtime
+// error on a non-integer or out-of-range token (returns a SQLSTATE error instead).
+fn pt_int_tok(t, code: string, what: string) {
+    if t["kind"] != "INT" {
+        return err(sqlerr.sql_err(code, what + " requires an integer"));
+    }
+    let v = 0;
+    let okv = true;
+    try { v = int(t["val"]); } catch e { okv = false; }
+    if not okv {
+        return err(sqlerr.sql_err(sqlerr.ERR_RANGE, what + " out of range"));
+    }
+    return ok(v);
+}
+
 class Parser {
     private let _toks;
     private let _pos: int;
@@ -89,6 +104,17 @@ class Parser {
         return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected identifier, got '" + t["val"] + "'"));
     }
 
+    // M4-T6: alias/identifier that preserves case when double-quoted
+    fn expect_alias(self) {
+        let t = self.peek();
+        if t["kind"] == "IDENT" or t["kind"] == "KW" {
+            let _a = self.advance();
+            if t.has("quoted") and t["quoted"] == true { return ok(string(t["val"])); }
+            return ok(string(t["val"]).lower());
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected identifier, got '" + t["val"] + "'"));
+    }
+
     fn parse_table_ref(self) {
         let first_r = self.expect_ident();
         if first_r.is_err() { return first_r; }
@@ -137,6 +163,204 @@ class Parser {
         return sqltypes.resolve_type_oid(base);
     }
 
+    // ---------------------------------------------------------- M4-T1 helpers
+
+    // ORDER BY list (shared by SELECT and window specifications).
+    fn parse_order_list(self) {
+        let orders = [];
+        while true {
+            let er = self.parse_expr();
+            if er.is_err() { return er; }
+            let desc = false;
+            if self.eat_kw("DESC") { desc = true; } else { let _a = self.eat_kw("ASC"); }
+            let nulls = "";
+            if self.eat_kw("NULLS") {
+                if self.eat_kw("FIRST") { nulls = "FIRST"; }
+                else if self.eat_kw("LAST") { nulls = "LAST"; }
+                else { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected FIRST or LAST after NULLS")); }
+            }
+            orders.push(map("expr", er.unwrap(), "desc", desc, "nulls", nulls));
+            if not self.eat_sym(",") { break; }
+        }
+        return ok(orders);
+    }
+
+    // Window frame bound: UNBOUNDED PRECEDING|FOLLOWING | CURRENT ROW | <expr> PRECEDING|FOLLOWING
+    fn parse_frame_bound(self) {
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") { return ok(map("kind", "unbounded_preceding", "n", 0)); }
+            if self.eat_kw("FOLLOWING") { return ok(map("kind", "unbounded_following", "n", 0)); }
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected PRECEDING or FOLLOWING after UNBOUNDED"));
+        }
+        if self.eat_kw("CURRENT") {
+            let _r = self.expect_kw("ROW");
+            if _r.is_err() { return _r; }
+            return ok(map("kind", "current", "n", 0));
+        }
+        let er = self.parse_expr();
+        if er.is_err() { return er; }
+        if self.eat_kw("PRECEDING") { return ok(map("kind", "preceding", "n", er.unwrap())); }
+        if self.eat_kw("FOLLOWING") { return ok(map("kind", "following", "n", er.unwrap())); }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "window frame bound requires PRECEDING or FOLLOWING"));
+    }
+
+    // Window frame: ROWS|RANGE|GROUPS [BETWEEN bound AND bound | bound]
+    fn parse_window_frame(self) {
+        let mode = "RANGE";
+        if self.eat_kw("ROWS") { mode = "ROWS"; }
+        else if self.eat_kw("RANGE") { mode = "RANGE"; }
+        else if self.eat_kw("GROUPS") { mode = "GROUPS"; }
+        let start_b = null;
+        let end_b = null;
+        if self.eat_kw("BETWEEN") {
+            let sr = self.parse_frame_bound();
+            if sr.is_err() { return sr; }
+            start_b = sr.unwrap();
+            let ak = self.expect_kw("AND");
+            if ak.is_err() { return ak; }
+            let er = self.parse_frame_bound();
+            if er.is_err() { return er; }
+            end_b = er.unwrap();
+        } else {
+            let sr2 = self.parse_frame_bound();
+            if sr2.is_err() { return sr2; }
+            start_b = sr2.unwrap();
+            end_b = map("kind", "current", "n", 0);
+        }
+        if self.eat_kw("EXCLUDE") {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "window frame EXCLUDE is not supported in YSBASE"));
+        }
+        return ok(map("mode", mode, "start", start_b, "end", end_b));
+    }
+
+    // FROM / JOIN item: table ref, (subquery) [alias], or LATERAL (subquery) [alias]
+    fn parse_from_item(self) {
+        let lateral = self.eat_kw("LATERAL");
+        if self.eat_sym("(") {
+            let sr = self.parse_select();
+            if sr.is_err() { return sr; }
+            let rp = self.expect_sym(")");
+            if rp.is_err() { return rp; }
+            let alias = "";
+            let _as = self.eat_kw("AS");
+            if self.peek()["kind"] == "IDENT" {
+                alias = self.advance()["val"].lower();
+            }
+            return ok(map(
+                "kind", "subquery", "query", sr.unwrap(), "alias", alias, "lateral", lateral,
+                "schema", "", "table", ""
+            ));
+        }
+        if lateral {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "LATERAL requires a subquery in parentheses"));
+        }
+        let ft0 = self.peek();
+        let ft1 = self.peek_at(1);
+        if (ft0["kind"] == "IDENT" or ft0["kind"] == "KW") and ft1["kind"] == "SYM" and ft1["val"] == "(" {
+            let fnm = self.advance()["val"].lower();
+            let _flp = self.advance();
+            let fargs = [];
+            while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                let far = self.parse_expr();
+                if far.is_err() { return far; }
+                fargs.push(far.unwrap());
+                if not self.eat_sym(",") { break; }
+            }
+            let frp = self.expect_sym(")");
+            if frp.is_err() { return frp; }
+            let falias = "";
+            let _fas = self.eat_kw("AS");
+            if self.peek()["kind"] == "IDENT" { falias = self.advance()["val"].lower(); }
+            return ok(map(
+                "kind", "func", "func", fnm, "args", fargs, "alias", falias,
+                "schema", "", "table", fnm, "lateral", false
+            ));
+        }
+        let tr = self.parse_table_ref();
+        if tr.is_err() { return tr; }
+        let ref_m = tr.unwrap();
+        let alias2 = "";
+        let _as2 = self.eat_kw("AS");
+        if self.peek()["kind"] == "IDENT" {
+            alias2 = self.advance()["val"].lower();
+        }
+        return ok(map(
+            "kind", "table", "schema", ref_m["schema"], "table", ref_m["table"],
+            "alias", alias2, "lateral", false
+        ));
+    }
+
+    // Column definition tail shared by CREATE TABLE and ALTER TABLE ADD COLUMN.
+    fn parse_column_constraints(self, cname: string, oid: int) {
+        let is_pk = false;
+        let is_unique = false;
+        let not_null = false;
+        let default_expr = null;
+        let check_expr = null;
+        let fk_ref = null;
+        let generated_expr = null;
+        while not self.is_sym(",") and not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+            if self.eat_kw("PRIMARY") {
+                let _k = self.expect_kw("KEY");
+                if _k.is_err() { return _k; }
+                is_pk = true;
+                not_null = true;
+            } else if self.eat_kw("UNIQUE") {
+                is_unique = true;
+            } else if self.eat_kw("NOT") {
+                let _n = self.expect_kw("NULL");
+                if _n.is_err() { return _n; }
+                not_null = true;
+            } else if self.eat_kw("NULL") {
+                not_null = false;
+            } else if self.eat_kw("DEFAULT") {
+                let dr = self.parse_unary();
+                if dr.is_err() { return dr; }
+                default_expr = dr.unwrap();
+            } else if self.eat_kw("CHECK") {
+                let _clp = self.expect_sym("(");
+                if _clp.is_err() { return _clp; }
+                let cer = self.parse_expr();
+                if cer.is_err() { return cer; }
+                let _crp = self.expect_sym(")");
+                if _crp.is_err() { return _crp; }
+                check_expr = cer.unwrap();
+            } else if self.eat_kw("REFERENCES") {
+                let rtr = self.parse_table_ref();
+                if rtr.is_err() { return rtr; }
+                let rcols = self.parse_ident_list_parens();
+                if rcols.is_err() { return rcols; }
+                fk_ref = map("ref_table", rtr.unwrap()["table"], "ref_col", rcols.unwrap()[0]);
+            } else if self.eat_kw("GENERATED") {
+                let _al = self.expect_kw("ALWAYS");
+                if _al.is_err() { return _al; }
+                let _as3 = self.expect_kw("AS");
+                if _as3.is_err() { return _as3; }
+                let _glp = self.expect_sym("(");
+                if _glp.is_err() { return _glp; }
+                let ger = self.parse_expr();
+                if ger.is_err() { return ger; }
+                let _grp = self.expect_sym(")");
+                if _grp.is_err() { return _grp; }
+                if self.eat_kw("VIRTUAL") {
+                    return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "VIRTUAL generated columns are not supported in YSBASE (use STORED)"));
+                }
+                let _st = self.eat_kw("STORED");
+                generated_expr = ger.unwrap();
+            } else if self.eat_kw("CONSTRAINT") {
+                let _cn = self.expect_ident();
+                if _cn.is_err() { return _cn; }
+            } else {
+                break;
+            }
+        }
+        return ok(map(
+            "name", cname, "oid", oid, "is_pk", is_pk, "is_unique", is_unique,
+            "not_null", not_null, "default_expr", default_expr, "check_expr", check_expr,
+            "fk_ref", fk_ref, "generated_expr", generated_expr
+        ));
+    }
+
     // ---------------------------------------------------------- expressions
 
     fn parse_expr(self) {
@@ -176,8 +400,46 @@ class Parser {
         return self.parse_cmp();
     }
 
-    fn parse_cmp(self) {
+    // M4-T3: "any other operator" precedence level (JSON/array/range/FTS ops, ||)
+    fn is_other_op(self) -> bool {
+        let t = self.peek();
+        if t["kind"] != "OP" { return false; }
+        let o = t["val"];
+        return o == "->" or o == "->>" or o == "#>" or o == "#>>" or o == "@>" or o == "<@" or o == "?" or o == "?|" or o == "?&" or o == "&&" or o == "@@" or o == "@?" or o == "-|-" or o == "<<" or o == ">>" or o == "&<" or o == "&>" or o == "||" or o == "&" or o == "|" or o == "<->" or o == "<=>" or o == "<#>" or o == "<+>";
+    }
+
+    fn parse_other(self) {
         let lr = self.parse_add();
+        if lr.is_err() { return lr; }
+        let left = lr.unwrap();
+        while self.is_other_op() {
+            let op = self.advance()["val"];
+            let rr = self.parse_add();
+            if rr.is_err() { return rr; }
+            left = map("node", "binop", "op", op, "left", left, "right", rr.unwrap());
+        }
+        return ok(left);
+    }
+
+    fn parse_cmp_rhs(self) {
+        let t0 = self.peek();
+        if t0["kind"] == "KW" and (t0["val"] == "ANY" or t0["val"] == "ALL") {
+            let t1 = self.peek_at(1);
+            if t1["kind"] == "SYM" and t1["val"] == "(" {
+                let q = self.advance()["val"];
+                let _lp = self.advance();
+                let er = self.parse_expr();
+                if er.is_err() { return er; }
+                let rp = self.expect_sym(")");
+                if rp.is_err() { return rp; }
+                return ok(map("node", "any_rhs", "quant", q, "expr", er.unwrap()));
+            }
+        }
+        return self.parse_other();
+    }
+
+    fn parse_cmp(self) {
+        let lr = self.parse_other();
         if lr.is_err() { return lr; }
         let left = lr.unwrap();
 
@@ -219,18 +481,20 @@ class Parser {
             return ok(map("node", "in_list", "expr", left, "items", items, "negated", negated));
         }
 
+        let is_ilike = false;
+        if self.peek()["kind"] == "KW" and self.peek()["val"] == "ILIKE" { is_ilike = true; }
         if self.eat_kw("LIKE") or self.eat_kw("ILIKE") {
-            let pat = self.parse_add();
+            let pat = self.parse_other();
             if pat.is_err() { return pat; }
-            return ok(map("node", "like", "expr", left, "pattern", pat.unwrap(), "negated", negated));
+            return ok(map("node", "like", "expr", left, "pattern", pat.unwrap(), "negated", negated, "ilike", is_ilike));
         }
 
         if self.eat_kw("BETWEEN") {
-            let lo = self.parse_add();
+            let lo = self.parse_other();
             if lo.is_err() { return lo; }
             let ak = self.expect_kw("AND");
             if ak.is_err() { return ak; }
-            let hi = self.parse_add();
+            let hi = self.parse_other();
             if hi.is_err() { return hi; }
             return ok(map("node", "between", "expr", left, "low", lo.unwrap(), "high", hi.unwrap(), "negated", negated));
         }
@@ -240,10 +504,14 @@ class Parser {
             let op = t["val"];
             if op == "=" or op == "!=" or op == "<>" or op == "<" or op == "<=" or op == ">" or op == ">=" {
                 let _a = self.advance();
-                let rr = self.parse_add();
+                let rr = self.parse_cmp_rhs();
                 if rr.is_err() { return rr; }
                 if op == "<>" { op = "!="; }
-                return ok(map("node", "binop", "op", op, "left", left, "right", rr.unwrap()));
+                let rhs = rr.unwrap();
+                if rhs["node"] == "any_rhs" {
+                    return ok(map("node", "any_all", "op", op, "left", left, "quant", rhs["quant"], "right", rhs["expr"]));
+                }
+                return ok(map("node", "binop", "op", op, "left", left, "right", rhs));
             }
         }
         return ok(left);
@@ -253,7 +521,7 @@ class Parser {
         let lr = self.parse_mul();
         if lr.is_err() { return lr; }
         let left = lr.unwrap();
-        while self.is_op("+") or self.is_op("-") or self.is_op("||") {
+        while self.is_op("+") or self.is_op("-") {
             let op = self.advance()["val"];
             let rr = self.parse_mul();
             if rr.is_err() { return rr; }
@@ -293,20 +561,207 @@ class Parser {
         let pr = self.parse_primary();
         if pr.is_err() { return pr; }
         let expr = pr.unwrap();
-        while self.is_op("::") {
-            let _cc = self.advance();
-            let oid_r = self.parse_type_spec();
-            if oid_r.is_err() { return oid_r; }
-            expr = map("node", "cast", "expr", expr, "oid", oid_r.unwrap());
+        while self.is_op("::") or self.is_sym("[") {
+            if self.is_sym("[") {
+                let _lb = self.advance();
+                let ir = self.parse_expr();
+                if ir.is_err() { return ir; }
+                let rb = self.expect_sym("]");
+                if rb.is_err() { return rb; }
+                expr = map("node", "subscript", "expr", expr, "index", ir.unwrap());
+            } else {
+                let _cc = self.advance();
+                let oid_r = self.parse_type_spec();
+                if oid_r.is_err() { return oid_r; }
+                expr = map("node", "cast", "expr", expr, "oid", oid_r.unwrap());
+            }
         }
         return ok(expr);
+    }
+
+    // M4-T6: SET [LOCAL] name [TO|=] value, including PostgreSQL's
+    // SET TIME ZONE { 'zone' | LOCAL | DEFAULT | INTERVAL '...' [HOUR TO MINUTE] }
+    // sent by Sequelize/libpq-compatible clients on connect.
+    // M4-T6: BEGIN [TRANSACTION] / START TRANSACTION with optional isolation
+    // level and access/deferrable modes (psycopg/SQLAlchemy, TypeORM send these).
+    fn parse_tx_begin(self) {
+        let _tr = self.eat_kw("TRANSACTION");
+        let iso = "READ COMMITTED";
+        if self.eat_kw("ISOLATION") {
+            let lv = self.expect_kw("LEVEL");
+            if lv.is_err() { return lv; }
+            if self.eat_kw("REPEATABLE") {
+                let rd = self.expect_kw("READ");
+                if rd.is_err() { return rd; }
+                iso = "REPEATABLE READ";
+            } else {
+                let p1 = self.peek();
+                if p1["kind"] == "IDENT" and p1["val"].upper() == "SERIALIZABLE" {
+                    let _sz = self.advance();
+                    iso = "SERIALIZABLE";
+                } else {
+                    let _r = self.eat_kw("READ");
+                    let _c = self.eat_kw("COMMITTED");
+                }
+            }
+        }
+        if self.eat_kw("READ") {
+            let p2 = self.peek();
+            if p2["kind"] == "IDENT" and (p2["val"].upper() == "ONLY" or p2["val"].upper() == "WRITE") {
+                let _rw = self.advance();
+            }
+        }
+        if self.eat_kw("NOT") {
+            let p3 = self.peek();
+            if p3["kind"] == "IDENT" and p3["val"].upper() == "DEFERRABLE" { let _df = self.advance(); }
+        } else {
+            let p4 = self.peek();
+            if p4["kind"] == "IDENT" and p4["val"].upper() == "DEFERRABLE" { let _df2 = self.advance(); }
+        }
+        return ok(map("stmt", "begin", "isolation", iso));
+    }
+
+    // M4-T6: TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY] [CASCADE|RESTRICT]
+    fn parse_truncate_stmt(self) {
+        let _tk = self.eat_kw("TABLE");
+        let tl = [];
+        while true {
+            let po = self.peek();
+            if po["val"].upper() == "ONLY" { let _on = self.advance(); }
+            let tr = self.parse_table_ref();
+            if tr.is_err() { return tr; }
+            tl.push(tr.unwrap()["table"]);
+            if not self.eat_sym(",") { break; }
+        }
+        let p = self.peek();
+        while p["kind"] == "IDENT" or p["kind"] == "KW" {
+            let up = p["val"].upper();
+            if up == "RESTART" or up == "CONTINUE" or up == "IDENTITY" or up == "CASCADE" or up == "RESTRICT" {
+                let _x = self.advance();
+                p = self.peek();
+            } else {
+                break;
+            }
+        }
+        return ok(map("stmt", "truncate", "tables", tl));
+    }
+
+    // M4-T6: SAVEPOINT name / RELEASE [SAVEPOINT] name (unreserved keywords)
+    fn parse_savepoint_stmt(self) {
+        let pst = self.peek();
+        if pst["kind"] != "IDENT" { return null; }
+        let w = pst["val"].lower();
+        if w == "savepoint" {
+            let _sp = self.advance();
+            let nm = self.expect_ident();
+            if nm.is_err() { return nm; }
+            return ok(map("stmt", "savepoint", "name", nm.unwrap()));
+        }
+        if w == "release" {
+            let _rl = self.advance();
+            let pr2 = self.peek();
+            if pr2["kind"] == "IDENT" and pr2["val"].lower() == "savepoint" { let _sv = self.advance(); }
+            let nm2 = self.expect_ident();
+            if nm2.is_err() { return nm2; }
+            return ok(map("stmt", "release_savepoint", "name", nm2.unwrap()));
+        }
+        // M4-T6: DEALLOCATE [PREPARE] name|ALL and DISCARD ... (driver housekeeping)
+        if w == "deallocate" {
+            let _da = self.advance();
+            let pd = self.peek();
+            if pd["val"].upper() == "PREPARE" { let _pp = self.advance(); }
+            let pd2 = self.peek();
+            if pd2["val"].upper() == "ALL" { let _all = self.advance(); return ok(map("stmt", "deallocate", "name", "all")); }
+            let nm3 = self.expect_ident();
+            if nm3.is_err() { return nm3; }
+            return ok(map("stmt", "deallocate", "name", nm3.unwrap()));
+        }
+        if w == "discard" {
+            let _dc = self.advance();
+            let pd3 = self.peek();
+            if pd3["kind"] == "IDENT" or pd3["kind"] == "KW" { let _x = self.advance(); }
+            return ok(map("stmt", "deallocate", "name", "all"));
+        }
+        return null;
+    }
+
+    // M4-T6: SHOW, including SHOW TRANSACTION ISOLATION LEVEL / SHOW TRANSACTION READ ONLY
+    fn parse_show_stmt(self) {
+        let key = self.expect_ident();
+        if key.is_err() { return key; }
+        let kname = key.unwrap();
+        if kname == "transaction" {
+            if self.eat_kw("ISOLATION") {
+                let _lv = self.expect_kw("LEVEL");
+                return ok(map("stmt", "show", "name", "transaction_isolation"));
+            }
+            let p1 = self.peek();
+            if p1["kind"] == "IDENT" and p1["val"].upper() == "READ" {
+                let _r = self.advance();
+                let p2 = self.peek();
+                if p2["kind"] == "IDENT" and p2["val"].upper() == "ONLY" {
+                    let _o = self.advance();
+                    return ok(map("stmt", "show", "name", "transaction_read_only"));
+                }
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported SHOW TRANSACTION option"));
+            }
+        }
+        if self.eat_sym(".") {
+            let k2 = self.expect_ident();
+            if k2.is_err() { return k2; }
+            kname = kname + "." + k2.unwrap();
+        }
+        return ok(map("stmt", "show", "name", kname));
+    }
+
+    fn parse_set_stmt(self) {
+        let is_local = self.eat_kw("LOCAL");
+        let key = self.expect_ident();
+        if key.is_err() { return key; }
+        let kname = key.unwrap();
+        if self.eat_sym(".") {
+            let k2 = self.expect_ident();
+            if k2.is_err() { return k2; }
+            kname = kname + "." + k2.unwrap();
+        }
+        if kname == "time" and self.eat_kw("ZONE") {
+            kname = "timezone";
+            let pv = self.peek();
+            if pv["kind"] == "IDENT" and pv["val"].upper() == "INTERVAL" {
+                let _iv = self.advance();
+                let vt_i = self.advance();
+                let h1 = self.peek();
+                if h1["kind"] == "IDENT" and h1["val"].upper() == "HOUR" {
+                    let _hh = self.advance();
+                    if self.eat_kw("TO") {
+                        let h2 = self.peek();
+                        if h2["kind"] == "IDENT" and h2["val"].upper() == "MINUTE" {
+                            let _mm = self.advance();
+                        }
+                    }
+                }
+                return ok(map("stmt", "set", "local", is_local, "name", kname, "value", vt_i["val"]));
+            }
+            let vt_z = self.advance();
+            return ok(map("stmt", "set", "local", is_local, "name", kname, "value", vt_z["val"]));
+        }
+        let _eq = self.eat_kw("TO") or self.is_op("=");
+        if self.is_op("=") { let _e = self.advance(); }
+        let vt = self.advance();
+        return ok(map("stmt", "set", "local", is_local, "name", kname, "value", vt["val"]));
     }
 
     fn parse_primary(self) {
         let t = self.peek();
         if t["kind"] == "INT" {
             let _a = self.advance();
-            return ok(map("node", "lit", "val", int(t["val"])));
+            let iv = 0;
+            let ok_i = true;
+            try { iv = int(t["val"]); } catch e { ok_i = false; }
+            if not ok_i {
+                return err(sqlerr.sql_err(sqlerr.ERR_RANGE, "integer literal out of range: " + string(t["val"])));
+            }
+            return ok(map("node", "lit", "val", iv));
         }
         if t["kind"] == "FLOAT" {
             let _a = self.advance();
@@ -318,7 +773,13 @@ class Parser {
         }
         if t["kind"] == "PARAM" {
             let _a = self.advance();
-            return ok(map("node", "param", "index", int(t["val"])));
+            let pidx = 0;
+            let ok_p = true;
+            try { pidx = int(t["val"]); } catch e { ok_p = false; }
+            if not ok_p {
+                return err(sqlerr.sql_err("42P02", "there is no parameter $" + string(t["val"])));
+            }
+            return ok(map("node", "param", "index", pidx));
         }
         if self.eat_kw("TRUE") {
             return ok(map("node", "lit", "val", true));
@@ -355,6 +816,13 @@ class Parser {
             return ok(map("node", "exists", "subquery", sr.unwrap()));
         }
         if self.eat_kw("CASE") {
+            // M4-T6: simple CASE (CASE expr WHEN val THEN ...) in addition to searched CASE
+            let case_operand = null;
+            if not self.is_kw("WHEN") {
+                let cor = self.parse_expr();
+                if cor.is_err() { return cor; }
+                case_operand = cor.unwrap();
+            }
             let whens = [];
             while self.eat_kw("WHEN") {
                 let cr = self.parse_expr();
@@ -363,7 +831,11 @@ class Parser {
                 if tk.is_err() { return tk; }
                 let tr = self.parse_expr();
                 if tr.is_err() { return tr; }
-                whens.push(map("cond", cr.unwrap(), "then", tr.unwrap()));
+                let cond_v = cr.unwrap();
+                if case_operand != null {
+                    cond_v = map("node", "binop", "op", "=", "left", case_operand, "right", cond_v);
+                }
+                whens.push(map("cond", cond_v, "then", tr.unwrap()));
             }
             let else_e = null;
             if self.eat_kw("ELSE") {
@@ -395,11 +867,22 @@ class Parser {
         }
         if t["kind"] == "IDENT" or t["kind"] == "KW" {
             let name = self.advance()["val"].lower();
+            // M4-T3: ARRAY[...] constructor
+            if name == "array" and self.is_sym("[") {
+                let _alb = self.advance();
+                let aelems = [];
+                while not self.is_sym("]") and self.peek()["kind"] != "EOF" {
+                    let aer = self.parse_expr();
+                    if aer.is_err() { return aer; }
+                    aelems.push(aer.unwrap());
+                    if not self.eat_sym(",") { break; }
+                }
+                let arb = self.expect_sym("]");
+                if arb.is_err() { return arb; }
+                return ok(map("node", "array_lit", "elems", aelems));
+            }
             // Function call
             if self.eat_sym("(") {
-                if name == "to_tsvector" or name == "to_tsquery" or name == "plainto_tsquery" {
-                    return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "full-text function '" + name + "' is not supported in YSBASE v1.0"));
-                }
                 let distinct = false;
                 if self.eat_kw("DISTINCT") {
                     distinct = true;
@@ -413,13 +896,46 @@ class Parser {
                 }
                 let rp = self.expect_sym(")");
                 if rp.is_err() { return rp; }
-                // Reject window functions OVER (...) deterministically with 0A000
-                if self.is_kw("OVER") {
-                    return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "window functions (OVER) are not supported in YSBASE v1.0"));
+                // M4-T1: window function OVER ([PARTITION BY ...] [ORDER BY ...] [frame])
+                if self.eat_kw("OVER") {
+                    let wlp = self.expect_sym("(");
+                    if wlp.is_err() { return wlp; }
+                    let pby = [];
+                    if self.eat_kw("PARTITION") {
+                        let pbk = self.expect_kw("BY");
+                        if pbk.is_err() { return pbk; }
+                        while true {
+                            let pe = self.parse_expr();
+                            if pe.is_err() { return pe; }
+                            pby.push(pe.unwrap());
+                            if not self.eat_sym(",") { break; }
+                        }
+                    }
+                    let oby = [];
+                    if self.eat_kw("ORDER") {
+                        let obk = self.expect_kw("BY");
+                        if obk.is_err() { return obk; }
+                        let orr = self.parse_order_list();
+                        if orr.is_err() { return orr; }
+                        oby = orr.unwrap();
+                    }
+                    let frame = null;
+                    if self.is_kw("ROWS") or self.is_kw("RANGE") or self.is_kw("GROUPS") {
+                        let fr = self.parse_window_frame();
+                        if fr.is_err() { return fr; }
+                        frame = fr.unwrap();
+                    }
+                    let wrp = self.expect_sym(")");
+                    if wrp.is_err() { return wrp; }
+                    let fcall = map("node", "call", "name", name, "args", fargs, "distinct", distinct);
+                    return ok(map(
+                        "node", "window", "func", fcall, "partition_by", pby,
+                        "order_by", oby, "frame", frame
+                    ));
                 }
                 return ok(map("node", "call", "name", name, "args", fargs, "distinct", distinct));
             }
-            // Qualified column (tbl.col or tbl.*)
+            // Qualified column (tbl.col or tbl.*) or schema-qualified call (pg_catalog.version())
             if self.eat_sym(".") {
                 if self.is_op("*") {
                     let _st = self.advance();
@@ -427,7 +943,26 @@ class Parser {
                 }
                 let cr = self.expect_ident();
                 if cr.is_err() { return cr; }
-                return ok(map("node", "col", "table", name, "name", cr.unwrap()));
+                let qn = cr.unwrap();
+                // schema.table.column (e.g. pg_catalog.pg_class.relname): drop the schema
+                if self.eat_sym(".") {
+                    let c3r = self.expect_ident();
+                    if c3r.is_err() { return c3r; }
+                    return ok(map("node", "col", "table", qn, "name", c3r.unwrap()));
+                }
+                if self.eat_sym("(") {
+                    let qargs = [];
+                    while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                        let qar = self.parse_expr();
+                        if qar.is_err() { return qar; }
+                        qargs.push(qar.unwrap());
+                        if not self.eat_sym(",") { break; }
+                    }
+                    let qrp = self.expect_sym(")");
+                    if qrp.is_err() { return qrp; }
+                    return ok(map("node", "call", "name", qn, "args", qargs, "distinct", false));
+                }
+                return ok(map("node", "col", "table", name, "name", qn));
             }
             return ok(map("node", "col", "table", "", "name", name));
         }
@@ -435,6 +970,51 @@ class Parser {
     }
 
     // --------------------------------------------------------- statements
+
+    // M4-T7: index column list with optional operator class per column
+    // (e.g. `(embedding vector_l2_ops)`), plus optional WITH (option = value, ...).
+    fn parse_index_cols(self) {
+        let lp = self.expect_sym("(");
+        if lp.is_err() { return lp; }
+        let cols: list<string> = [];
+        let opcs: list<string> = [];
+        while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+            let cr = self.expect_ident();
+            if cr.is_err() { return cr; }
+            cols.push(cr.unwrap());
+            let opc = "";
+            let pv = self.peek();
+            if pv["kind"] == "IDENT" {
+                let orr = self.expect_ident();
+                if orr.is_err() { return orr; }
+                opc = orr.unwrap();
+            }
+            opcs.push(opc);
+            if not self.eat_sym(",") { break; }
+        }
+        let rp = self.expect_sym(")");
+        if rp.is_err() { return rp; }
+        return ok(map("cols", cols, "opclasses", opcs));
+    }
+
+    fn parse_index_options(self) {
+        let opts = map();
+        if not self.eat_kw("WITH") { return ok(opts); }
+        let lp = self.expect_sym("(");
+        if lp.is_err() { return lp; }
+        while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+            let kr = self.expect_ident();
+            if kr.is_err() { return kr; }
+            let kname = kr.unwrap();
+            if self.is_op("=") { let _eq = self.advance(); }
+            let vt = self.advance();
+            opts.set(kname, vt["val"]);
+            if not self.eat_sym(",") { break; }
+        }
+        let rp = self.expect_sym(")");
+        if rp.is_err() { return rp; }
+        return ok(opts);
+    }
 
     fn parse_ident_list_parens(self) {
         let lp = self.expect_sym("(");
@@ -461,7 +1041,7 @@ class Parser {
             if er.is_err() { return er; }
             let alias = "";
             if self.eat_kw("AS") {
-                let ar = self.expect_ident();
+                let ar = self.expect_alias();
                 if ar.is_err() { return ar; }
                 alias = ar.unwrap();
             }
@@ -472,14 +1052,25 @@ class Parser {
     }
 
     fn parse_select(self) {
+        return self.parse_select_ex(false);
+    }
+
+    // in_union=true is used for the right operand of UNION so a trailing
+    // ORDER BY / LIMIT / OFFSET is left for the enclosing UNION node
+    // (PostgreSQL applies it to the whole UNION result).
+    fn parse_select_ex(self, in_union: bool) {
         let ctes = [];
         if self.eat_kw("WITH") {
-            if self.is_kw("RECURSIVE") {
-                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "WITH RECURSIVE is not supported in YSBASE v1.0"));
-            }
+            let is_rec = self.eat_kw("RECURSIVE");
             while true {
                 let nr = self.expect_ident();
                 if nr.is_err() { return nr; }
+                let ccols = [];
+                if self.is_sym("(") {
+                    let ccr = self.parse_ident_list_parens();
+                    if ccr.is_err() { return ccr; }
+                    ccols = ccr.unwrap();
+                }
                 let ak = self.expect_kw("AS");
                 if ak.is_err() { return ak; }
                 let lp = self.expect_sym("(");
@@ -488,7 +1079,7 @@ class Parser {
                 if sr.is_err() { return sr; }
                 let rp = self.expect_sym(")");
                 if rp.is_err() { return rp; }
-                ctes.push(map("name", nr.unwrap(), "query", sr.unwrap()));
+                ctes.push(map("name", nr.unwrap(), "cols", ccols, "query", sr.unwrap(), "recursive", is_rec));
                 if not self.eat_sym(",") { break; }
             }
         }
@@ -502,29 +1093,40 @@ class Parser {
         // UNION [ALL]
         if self.eat_kw("UNION") {
             let is_all = self.eat_kw("ALL");
-            let rr = self.parse_select();
+            let rr = self.parse_select_ex(true);
             if rr.is_err() { return rr; }
-            return ok(map("stmt", "union", "all", is_all, "left", stmt, "right", rr.unwrap(), "ctes", ctes));
+            let un = map("stmt", "union", "all", is_all, "left", stmt, "right", rr.unwrap(), "ctes", ctes, "order_by", [], "limit", null, "offset", null);
+            if in_union { return ok(un); }
+            if self.eat_kw("ORDER") {
+                let bk0 = self.expect_kw("BY");
+                if bk0.is_err() { return bk0; }
+                let orr0 = self.parse_order_list();
+                if orr0.is_err() { return orr0; }
+                un.set("order_by", orr0.unwrap());
+            }
+            if self.eat_kw("LIMIT") {
+                if not self.eat_kw("ALL") {
+                    let lr0 = self.parse_expr();
+                    if lr0.is_err() { return lr0; }
+                    un.set("limit", lr0.unwrap());
+                }
+            }
+            if self.eat_kw("OFFSET") {
+                let or0 = self.parse_expr();
+                if or0.is_err() { return or0; }
+                un.set("offset", or0.unwrap());
+            }
+            return ok(un);
         }
+        if in_union { return ok(stmt); }
 
         // ORDER BY / LIMIT / OFFSET
         if self.eat_kw("ORDER") {
             let bk = self.expect_kw("BY");
             if bk.is_err() { return bk; }
-            let orders = [];
-            while true {
-                let er = self.parse_expr();
-                if er.is_err() { return er; }
-                let desc = false;
-                if self.eat_kw("DESC") {
-                    desc = true;
-                } else {
-                    let _a = self.eat_kw("ASC");
-                }
-                orders.push(map("expr", er.unwrap(), "desc", desc));
-                if not self.eat_sym(",") { break; }
-            }
-            stmt.set("order_by", orders);
+            let orr = self.parse_order_list();
+            if orr.is_err() { return orr; }
+            stmt.set("order_by", orr.unwrap());
         }
         if self.eat_kw("LIMIT") {
             if not self.eat_kw("ALL") {
@@ -551,13 +1153,15 @@ class Parser {
             if er.is_err() { return er; }
             let alias = "";
             if self.eat_kw("AS") {
-                let ar = self.expect_ident();
+                let ar = self.expect_alias();
                 if ar.is_err() { return ar; }
                 alias = ar.unwrap();
             } else {
                 let nt = self.peek();
                 if nt["kind"] == "IDENT" {
-                    alias = self.advance()["val"].lower();
+                    let ar2 = self.expect_alias();
+                    if ar2.is_err() { return ar2; }
+                    alias = ar2.unwrap();
                 }
             }
             projs.push(map("expr", er.unwrap(), "alias", alias));
@@ -567,56 +1171,57 @@ class Parser {
         let from_tbl = null;
         let joins = [];
         if self.eat_kw("FROM") {
-            if self.eat_sym("(") {
-                let sr = self.parse_select();
-                if sr.is_err() { return sr; }
-                let rp = self.expect_sym(")");
-                if rp.is_err() { return rp; }
-                let alias = "";
-                let _as = self.eat_kw("AS");
-                if self.peek()["kind"] == "IDENT" {
-                    alias = self.advance()["val"].lower();
-                }
-                from_tbl = map("kind", "subquery", "query", sr.unwrap(), "alias", alias);
-            } else {
-                let tr = self.parse_table_ref();
-                if tr.is_err() { return tr; }
-                let ref_m = tr.unwrap();
-                let alias = "";
-                let _as = self.eat_kw("AS");
-                if self.peek()["kind"] == "IDENT" {
-                    alias = self.advance()["val"].lower();
-                }
-                from_tbl = map("kind", "table", "schema", ref_m["schema"], "table", ref_m["table"], "alias", alias);
-            }
-
-            while self.is_kw("JOIN") or self.is_kw("INNER") or self.is_kw("LEFT") or self.is_kw("CROSS") {
-                let jtype = "INNER";
-                if self.eat_kw("LEFT") {
-                    let _ou = self.eat_kw("OUTER");
-                    jtype = "LEFT";
-                } else if self.eat_kw("CROSS") {
-                    jtype = "CROSS";
+            let fr = self.parse_from_item();
+            if fr.is_err() { return fr; }
+            from_tbl = fr.unwrap();
+            while true {
+                if self.is_kw("JOIN") or self.is_kw("INNER") or self.is_kw("LEFT") or self.is_kw("RIGHT") or self.is_kw("FULL") or self.is_kw("CROSS") {
+                    let jtype = "INNER";
+                    if self.eat_kw("LEFT") {
+                        let _ou = self.eat_kw("OUTER");
+                        jtype = "LEFT";
+                    } else if self.eat_kw("FULL") {
+                        let _ou2 = self.eat_kw("OUTER");
+                        jtype = "FULL";
+                    } else if self.eat_kw("RIGHT") {
+                        let _ou3 = self.eat_kw("OUTER");
+                        jtype = "RIGHT";
+                    } else if self.eat_kw("CROSS") {
+                        jtype = "CROSS";
+                    } else {
+                        let _in = self.eat_kw("INNER");
+                    }
+                    let jk = self.expect_kw("JOIN");
+                    if jk.is_err() { return jk; }
+                    let jitem = self.parse_from_item();
+                    if jitem.is_err() { return jitem; }
+                    let ji = jitem.unwrap();
+                    let on_expr = null;
+                    let using_cols = null;
+                    if self.eat_kw("ON") {
+                        let oe = self.parse_expr();
+                        if oe.is_err() { return oe; }
+                        on_expr = oe.unwrap();
+                    } else if self.eat_kw("USING") {
+                        let ucr = self.parse_ident_list_parens();
+                        if ucr.is_err() { return ucr; }
+                        using_cols = ucr.unwrap();
+                    }
+                    ji.set("join_kind", jtype);
+                    ji.set("on", on_expr);
+                    ji.set("using_cols", using_cols);
+                    joins.push(ji);
+                } else if self.eat_sym(",") {
+                    let cj = self.parse_from_item();
+                    if cj.is_err() { return cj; }
+                    let cm = cj.unwrap();
+                    cm.set("join_kind", "CROSS");
+                    cm.set("on", null);
+                    cm.set("using_cols", null);
+                    joins.push(cm);
                 } else {
-                    let _in = self.eat_kw("INNER");
+                    break;
                 }
-                let jk = self.expect_kw("JOIN");
-                if jk.is_err() { return jk; }
-                let jref = self.parse_table_ref();
-                if jref.is_err() { return jref; }
-                let jm = jref.unwrap();
-                let jalias = "";
-                let _as2 = self.eat_kw("AS");
-                if self.peek()["kind"] == "IDENT" {
-                    jalias = self.advance()["val"].lower();
-                }
-                let on_expr = null;
-                if self.eat_kw("ON") {
-                    let oe = self.parse_expr();
-                    if oe.is_err() { return oe; }
-                    on_expr = oe.unwrap();
-                }
-                joins.push(map("kind", jtype, "schema", jm["schema"], "table", jm["table"], "alias", jalias, "on", on_expr));
             }
         }
 
@@ -627,15 +1232,130 @@ class Parser {
             where_expr = wr.unwrap();
         }
         let group_by = [];
+        let grouping_sets = [];
         if self.eat_kw("GROUP") {
             let bk = self.expect_kw("BY");
             if bk.is_err() { return bk; }
+            // items: expression | ROLLUP(...) | CUBE(...) | GROUPING SETS(...)
+            let combos = [];
             while true {
-                let gr = self.parse_expr();
-                if gr.is_err() { return gr; }
-                group_by.push(gr.unwrap());
+                if self.eat_kw("ROLLUP") {
+                    let lp = self.expect_sym("(");
+                    if lp.is_err() { return lp; }
+                    let elems = [];
+                    while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                        let gr = self.parse_expr();
+                        if gr.is_err() { return gr; }
+                        elems.push(gr.unwrap());
+                        if not self.eat_sym(",") { break; }
+                    }
+                    let rp = self.expect_sym(")");
+                    if rp.is_err() { return rp; }
+                    let alts = [];
+                    let k = len(elems);
+                    while k >= 0 {
+                        alts.push(elems.slice(0, k));
+                        k = k - 1;
+                    }
+                    combos.push(alts);
+                    let gi = 0;
+                    while gi < len(elems) { group_by.push(elems[gi]); gi = gi + 1; }
+                } else if self.eat_kw("CUBE") {
+                    let lp2 = self.expect_sym("(");
+                    if lp2.is_err() { return lp2; }
+                    let elems2 = [];
+                    while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                        let gr2 = self.parse_expr();
+                        if gr2.is_err() { return gr2; }
+                        elems2.push(gr2.unwrap());
+                        if not self.eat_sym(",") { break; }
+                    }
+                    let rp2 = self.expect_sym(")");
+                    if rp2.is_err() { return rp2; }
+                    let alts2 = [];
+                    let n2 = len(elems2);
+                    let total = 1;
+                    let bi = 0;
+                    while bi < n2 { total = total * 2; bi = bi + 1; }
+                    let mask = 0;
+                    while mask < total {
+                        let sub = [];
+                        let bi2 = 0;
+                        while bi2 < n2 {
+                            if ((mask >> bi2) & 1) == 1 { sub.push(elems2[bi2]); }
+                            bi2 = bi2 + 1;
+                        }
+                        alts2.push(sub);
+                        mask = mask + 1;
+                    }
+                    combos.push(alts2);
+                    let gi2 = 0;
+                    while gi2 < len(elems2) { group_by.push(elems2[gi2]); gi2 = gi2 + 1; }
+                } else if self.eat_kw("GROUPING") {
+                    let sk = self.expect_kw("SETS");
+                    if sk.is_err() { return sk; }
+                    let lp3 = self.expect_sym("(");
+                    if lp3.is_err() { return lp3; }
+                    let sets = [];
+                    while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                        if self.eat_sym("(") {
+                            let sub2 = [];
+                            while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                                let gr3 = self.parse_expr();
+                                if gr3.is_err() { return gr3; }
+                                sub2.push(gr3.unwrap());
+                                if not self.eat_sym(",") { break; }
+                            }
+                            let rp3 = self.expect_sym(")");
+                            if rp3.is_err() { return rp3; }
+                            sets.push(sub2);
+                        } else {
+                            let gr4 = self.parse_expr();
+                            if gr4.is_err() { return gr4; }
+                            sets.push([gr4.unwrap()]);
+                        }
+                        if not self.eat_sym(",") { break; }
+                    }
+                    let rp4 = self.expect_sym(")");
+                    if rp4.is_err() { return rp4; }
+                    combos.push(sets);
+                    let gi3 = 0;
+                    while gi3 < len(sets) {
+                        let gj = 0;
+                        while gj < len(sets[gi3]) { group_by.push(sets[gi3][gj]); gj = gj + 1; }
+                        gi3 = gi3 + 1;
+                    }
+                } else {
+                    let gr5 = self.parse_expr();
+                    if gr5.is_err() { return gr5; }
+                    combos.push([[gr5.unwrap()]]);
+                    group_by.push(gr5.unwrap());
+                }
                 if not self.eat_sym(",") { break; }
             }
+            // cartesian product across GROUP BY items
+            let acc = [[]];
+            let ci = 0;
+            while ci < len(combos) {
+                let nxt = [];
+                let ai = 0;
+                while ai < len(acc) {
+                    let bi3 = 0;
+                    while bi3 < len(combos[ci]) {
+                        let merged = [];
+                        let mi = 0;
+                        while mi < len(acc[ai]) { merged.push(acc[ai][mi]); mi = mi + 1; }
+                        let mj = 0;
+                        while mj < len(combos[ci][bi3]) { merged.push(combos[ci][bi3][mj]); mj = mj + 1; }
+                        nxt.push(merged);
+                        bi3 = bi3 + 1;
+                    }
+                    ai = ai + 1;
+                }
+                acc = nxt;
+                ci = ci + 1;
+            }
+            grouping_sets = acc;
         }
         let having = null;
         if self.eat_kw("HAVING") {
@@ -652,6 +1372,7 @@ class Parser {
             "joins", joins,
             "where", where_expr,
             "group_by", group_by,
+            "grouping_sets", grouping_sets,
             "having", having,
             "order_by", [],
             "limit", null,
@@ -719,11 +1440,13 @@ class Parser {
                 let rem_v = -1;
                 while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
                     if self.eat_kw("MODULUS") {
-                        let mt = self.advance();
-                        mod_v = int(mt["val"]);
+                        let mr = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "MODULUS");
+                        if mr.is_err() { return mr; }
+                        mod_v = mr.unwrap();
                     } else if self.eat_kw("REMAINDER") {
-                        let rt = self.advance();
-                        rem_v = int(rt["val"]);
+                        let rr = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "REMAINDER");
+                        if rr.is_err() { return rr; }
+                        rem_v = rr.unwrap();
                     } else {
                         return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected MODULUS or REMAINDER in HASH partition spec"));
                     }
@@ -745,8 +1468,9 @@ class Parser {
                     let mt2 = self.advance();
                     p_mode = mt2["val"].upper();
                 } else if self.eat_kw("TTL") {
-                    let amt_t = self.advance();
-                    let amt = int(amt_t["val"]);
+                    let amt_r = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "TTL");
+                    if amt_r.is_err() { return amt_r; }
+                    let amt = amt_r.unwrap();
                     let unit = "s";
                     let nt = self.peek();
                     if nt["kind"] == "IDENT" or nt["kind"] == "KW" {
@@ -777,16 +1501,22 @@ class Parser {
         let cols = [];
         let table_constraints = [];
         while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+            let tc_name = "";
+            if self.eat_kw("CONSTRAINT") {
+                let tcn = self.expect_ident();
+                if tcn.is_err() { return tcn; }
+                tc_name = tcn.unwrap();
+            }
             // Table-level constraints
             if self.eat_kw("PRIMARY") {
                 let _k = self.expect_kw("KEY");
                 let cr = self.parse_ident_list_parens();
                 if cr.is_err() { return cr; }
-                table_constraints.push(map("kind", "primary_key", "cols", cr.unwrap()));
+                table_constraints.push(map("kind", "primary_key", "cols", cr.unwrap(), "name", tc_name));
             } else if self.eat_kw("UNIQUE") {
                 let cr = self.parse_ident_list_parens();
                 if cr.is_err() { return cr; }
-                table_constraints.push(map("kind", "unique", "cols", cr.unwrap()));
+                table_constraints.push(map("kind", "unique", "cols", cr.unwrap(), "name", tc_name));
             } else if self.eat_kw("FOREIGN") {
                 let _k = self.expect_kw("KEY");
                 let cr = self.parse_ident_list_parens();
@@ -796,69 +1526,21 @@ class Parser {
                 if rtr.is_err() { return rtr; }
                 let rcr = self.parse_ident_list_parens();
                 if rcr.is_err() { return rcr; }
-                table_constraints.push(map("kind", "foreign_key", "cols", cr.unwrap(), "ref_table", rtr.unwrap()["table"], "ref_cols", rcr.unwrap()));
+                table_constraints.push(map("kind", "foreign_key", "cols", cr.unwrap(), "ref_table", rtr.unwrap()["table"], "ref_cols", rcr.unwrap(), "name", tc_name));
             } else if self.eat_kw("CHECK") {
                 let _clp = self.expect_sym("(");
                 let cer = self.parse_expr();
                 if cer.is_err() { return cer; }
                 let _crp = self.expect_sym(")");
-                table_constraints.push(map("kind", "check", "expr", cer.unwrap()));
+                table_constraints.push(map("kind", "check", "expr", cer.unwrap(), "name", tc_name));
             } else {
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
-                let cname = cnr.unwrap();
                 let oid_r = self.parse_type_spec();
                 if oid_r.is_err() { return oid_r; }
-                let oid = oid_r.unwrap();
-                let is_pk = false;
-                let is_unique = false;
-                let not_null = false;
-                let default_expr = null;
-                let check_expr = null;
-                let fk_ref = null;
-
-                while not self.is_sym(",") and not self.is_sym(")") and self.peek()["kind"] != "EOF" {
-                    if self.eat_kw("PRIMARY") {
-                        let _k = self.expect_kw("KEY");
-                        is_pk = true;
-                        not_null = true;
-                    } else if self.eat_kw("UNIQUE") {
-                        is_unique = true;
-                    } else if self.eat_kw("NOT") {
-                        let _n = self.expect_kw("NULL");
-                        not_null = true;
-                    } else if self.eat_kw("NULL") {
-                        not_null = false;
-                    } else if self.eat_kw("DEFAULT") {
-                        let dr = self.parse_unary();
-                        if dr.is_err() { return dr; }
-                        default_expr = dr.unwrap();
-                    } else if self.eat_kw("CHECK") {
-                        let _clp = self.expect_sym("(");
-                        let cer = self.parse_expr();
-                        if cer.is_err() { return cer; }
-                        let _crp = self.expect_sym(")");
-                        check_expr = cer.unwrap();
-                    } else if self.eat_kw("REFERENCES") {
-                        let rtr = self.parse_table_ref();
-                        if rtr.is_err() { return rtr; }
-                        let rcols = self.parse_ident_list_parens();
-                        if rcols.is_err() { return rcols; }
-                        fk_ref = map("ref_table", rtr.unwrap()["table"], "ref_col", rcols.unwrap()[0]);
-                    } else {
-                        break;
-                    }
-                }
-                cols.push(map(
-                    "name", cname,
-                    "oid", oid,
-                    "is_pk", is_pk,
-                    "is_unique", is_unique,
-                    "not_null", not_null,
-                    "default_expr", default_expr,
-                    "check_expr", check_expr,
-                    "fk_ref", fk_ref
-                ));
+                let cdr = self.parse_column_constraints(cnr.unwrap(), oid_r.unwrap());
+                if cdr.is_err() { return cdr; }
+                cols.push(cdr.unwrap());
             }
             if not self.eat_sym(",") { break; }
         }
@@ -888,16 +1570,14 @@ class Parser {
             } else if self.eat_kw("MODE") {
                 let mt = self.advance();
                 let mv = mt["val"].upper();
-                if mv != "STRICT" and mv != "TURBO" and mv != "CACHE" {
-                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "invalid table MODE '" + mv + "' (expected STRICT, TURBO, or CACHE)"));
+                if mv != "STRICT" and mv != "TURBO" and mv != "CACHE" and mv != "COLUMN" {
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "invalid table MODE '" + mv + "' (expected STRICT, TURBO, CACHE, or COLUMN)"));
                 }
                 mode = mv;
             } else if self.eat_kw("TTL") {
-                let amt_t = self.advance();
-                if amt_t["kind"] != "INT" {
-                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "TTL requires an integer duration"));
-                }
-                let amt = int(amt_t["val"]);
+                let amt_r = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "TTL");
+                if amt_r.is_err() { return amt_r; }
+                let amt = amt_r.unwrap();
                 let unit = "s";
                 let nt = self.peek();
                 if nt["kind"] == "IDENT" or nt["kind"] == "KW" {
@@ -936,23 +1616,30 @@ class Parser {
             if cr.is_err() { return cr; }
             cols = cr.unwrap();
         }
-        let vk = self.expect_kw("VALUES");
-        if vk.is_err() { return vk; }
         let values_rows = [];
-        while true {
-            let lp = self.expect_sym("(");
-            if lp.is_err() { return lp; }
-            let row = [];
-            while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
-                let er = self.parse_expr();
-                if er.is_err() { return er; }
-                row.push(er.unwrap());
+        let select_src = null;
+        if self.peek()["kind"] == "KW" and self.peek()["val"] == "SELECT" {
+            let sr0 = self.parse_select();
+            if sr0.is_err() { return sr0; }
+            select_src = sr0.unwrap();
+        } else {
+            let vk = self.expect_kw("VALUES");
+            if vk.is_err() { return vk; }
+            while true {
+                let lp = self.expect_sym("(");
+                if lp.is_err() { return lp; }
+                let row = [];
+                while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                    let er = self.parse_expr();
+                    if er.is_err() { return er; }
+                    row.push(er.unwrap());
+                    if not self.eat_sym(",") { break; }
+                }
+                let rp = self.expect_sym(")");
+                if rp.is_err() { return rp; }
+                values_rows.push(row);
                 if not self.eat_sym(",") { break; }
             }
-            let rp = self.expect_sym(")");
-            if rp.is_err() { return rp; }
-            values_rows.push(row);
-            if not self.eat_sym(",") { break; }
         }
 
         let on_conflict = null;
@@ -997,6 +1684,7 @@ class Parser {
             "table", tname,
             "cols", cols,
             "rows", values_rows,
+            "select", select_src,
             "on_conflict", on_conflict,
             "returning", ret.unwrap()
         ));
@@ -1049,6 +1737,550 @@ class Parser {
         return ok(map("stmt", "delete", "table", tname, "where", where_expr, "returning", ret.unwrap()));
     }
 
+    fn parse_call(self) {
+
+            let nr_c = self.expect_ident();
+            if nr_c.is_err() { return nr_c; }
+            let cargs = [];
+            let lp_c = self.expect_sym("(");
+            if lp_c.is_err() { return lp_c; }
+            while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                let ar_c = self.parse_expr();
+                if ar_c.is_err() { return ar_c; }
+                cargs.push(ar_c.unwrap());
+                if not self.eat_sym(",") { break; }
+            }
+            let rp_c = self.expect_sym(")");
+            if rp_c.is_err() { return rp_c; }
+            return ok(map("stmt", "call_proc", "name", nr_c.unwrap(), "args", cargs));
+            }
+
+    fn parse_create_routine_or_trigger(self, or_rep: bool) {
+        if self.eat_kw("PROCEDURE") {
+            return self.parse_create_function(true, or_rep);
+        }
+        if self.eat_kw("FUNCTION") {
+            return self.parse_create_function(false, or_rep);
+        }
+        return self.parse_create_trigger();
+    }
+
+    fn parse_view_check_option(self) {
+        if self.eat_kw("CASCADED") {
+            let _c = self.expect_kw("CHECK");
+            if _c.is_err() { return _c; }
+            let _o = self.expect_kw("OPTION");
+            if _o.is_err() { return _o; }
+            return ok("CASCADED");
+        }
+        let is_local = self.eat_kw("LOCAL");
+        let _c2 = self.expect_kw("CHECK");
+        if _c2.is_err() { return _c2; }
+        let _o2 = self.expect_kw("OPTION");
+        if _o2.is_err() { return _o2; }
+        if is_local { return ok("LOCAL"); }
+        return ok("CASCADED");
+    }
+
+    fn parse_drop_routine_or_trigger(self) {
+        if self.eat_kw("FUNCTION") or self.eat_kw("PROCEDURE") {
+
+            let is_p = self._toks[self._pos - 1]["val"] == "PROCEDURE";
+            let ie_f = false;
+            if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); if _e.is_err() { return _e; } ie_f = true; }
+            let nr_f = self.expect_ident();
+            if nr_f.is_err() { return nr_f; }
+            if self.is_sym("(") {
+                let _lp_f = self.advance();
+                while not self.is_sym(")") and self.peek()["kind"] != "EOF" { let _a_f = self.advance(); }
+                let _rp_f = self.expect_sym(")");
+                if _rp_f.is_err() { return _rp_f; }
+            }
+            let dk_f = "function";
+            if is_p { dk_f = "procedure"; }
+            return ok(map("stmt", "drop_function", "name", nr_f.unwrap(), "kind", dk_f, "if_exists", ie_f));
+        }
+        let _trg_kw = self.expect_kw("TRIGGER");
+        if _trg_kw.is_err() { return _trg_kw; }
+        let ie_t = false;
+            if self.eat_kw("IF") { let _e_t = self.expect_kw("EXISTS"); if _e_t.is_err() { return _e_t; } ie_t = true; }
+            let nr_t = self.expect_ident();
+            if nr_t.is_err() { return nr_t; }
+            let table_t = "";
+            if self.eat_kw("ON") {
+                let tr_t = self.parse_table_ref();
+                if tr_t.is_err() { return tr_t; }
+                table_t = tr_t.unwrap()["table"];
+            }
+            return ok(map("stmt", "drop_trigger", "trigger", nr_t.unwrap(), "table", table_t, "if_exists", ie_t));
+    }
+
+    // M4-T2: CREATE [OR REPLACE] FUNCTION / PROCEDURE ... LANGUAGE spid3r AS $$ body $$
+    fn parse_create_function(self, is_proc: bool, or_replace: bool) {
+        let nr = self.expect_ident();
+        if nr.is_err() { return nr; }
+        let fname = nr.unwrap();
+        let params = [];
+        if not self.is_sym("(") {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected '(' after function/procedure name"));
+        }
+        let lp = self.expect_sym("(");
+        if lp.is_err() { return lp; }
+        while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+            let pn = self.expect_ident();
+            if pn.is_err() { return pn; }
+            let po = self.parse_type_spec();
+            if po.is_err() { return po; }
+            params.push(map("name", pn.unwrap(), "oid", po.unwrap()));
+            if not self.eat_sym(",") { break; }
+        }
+        let rp = self.expect_sym(")");
+        if rp.is_err() { return rp; }
+        let ret_oid = 0;
+        if not is_proc {
+            let rk = self.expect_kw("RETURNS");
+            if rk.is_err() { return rk; }
+            let rt = self.parse_type_spec();
+            if rt.is_err() { return rt; }
+            ret_oid = rt.unwrap();
+        }
+        if self.eat_kw("LANGUAGE") {
+            let lt = self.expect_ident();
+            if lt.is_err() { return lt; }
+            let lv = lt.unwrap();
+            if lv != "spid3r" and lv != "sql" {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "language '" + lv + "' is not supported; use LANGUAGE spid3r"));
+            }
+        }
+        let _as = self.eat_kw("AS");
+        let bt = self.peek();
+        if bt["kind"] != "STR" {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "function/procedure body must be a dollar-quoted string ($$ ... $$)"));
+        }
+        let body = self.advance()["val"];
+        let kind = "function";
+        if is_proc { kind = "procedure"; }
+        return ok(map(
+            "stmt", "create_function", "name", fname, "kind", kind, "params", params,
+            "ret_oid", ret_oid, "body", body, "or_replace", or_replace
+        ));
+    }
+
+    // M4-T2: CREATE TRIGGER name BEFORE|AFTER|INSTEAD OF ev [OR ev] ON table
+    //         [FOR EACH ROW|STATEMENT] [WHEN (cond)] EXECUTE FUNCTION fn()
+    fn parse_create_trigger(self) {
+        let _tk = self.expect_kw("TRIGGER");
+        if _tk.is_err() { return _tk; }
+        let nr = self.expect_ident();
+        if nr.is_err() { return nr; }
+        let tname = nr.unwrap();
+        let timing = "";
+        if self.eat_kw("BEFORE") { timing = "BEFORE"; }
+        else if self.eat_kw("AFTER") { timing = "AFTER"; }
+        else if self.eat_kw("INSTEAD") {
+            let _of = self.expect_kw("OF");
+            if _of.is_err() { return _of; }
+            timing = "INSTEAD OF";
+        } else {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "CREATE TRIGGER requires BEFORE, AFTER, or INSTEAD OF"));
+        }
+        let events = [];
+        while true {
+            if self.eat_kw("INSERT") { events.push("INSERT"); }
+            else if self.eat_kw("UPDATE") { events.push("UPDATE"); }
+            else if self.eat_kw("DELETE") { events.push("DELETE"); }
+            else { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "CREATE TRIGGER requires INSERT, UPDATE, or DELETE event")); }
+            if not self.eat_kw("OR") { break; }
+        }
+        let _on = self.expect_kw("ON");
+        if _on.is_err() { return _on; }
+        let tr = self.parse_table_ref();
+        if tr.is_err() { return tr; }
+        let table = tr.unwrap()["table"];
+        let level = "ROW";
+        if self.eat_kw("FOR") {
+            let _each = self.expect_kw("EACH");
+            if _each.is_err() { return _each; }
+            if self.eat_kw("STATEMENT") { level = "STATEMENT"; }
+            else if self.eat_kw("ROW") { level = "ROW"; }
+            else { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected ROW or STATEMENT after FOR EACH")); }
+        }
+        let when_expr = null;
+        if self.eat_kw("WHEN") {
+            let lp = self.expect_sym("(");
+            if lp.is_err() { return lp; }
+            let wr = self.parse_expr();
+            if wr.is_err() { return wr; }
+            let rp = self.expect_sym(")");
+            if rp.is_err() { return rp; }
+            when_expr = wr.unwrap();
+        }
+        let _ex = self.expect_kw("EXECUTE");
+        if _ex.is_err() { return _ex; }
+        if not self.eat_kw("FUNCTION") {
+            let _pf = self.expect_kw("PROCEDURE");
+            if _pf.is_err() { return _pf; }
+        }
+        let fr = self.expect_ident();
+        if fr.is_err() { return fr; }
+        let _lp2 = self.expect_sym("(");
+        if _lp2.is_err() { return _lp2; }
+        let _rp2 = self.expect_sym(")");
+        if _rp2.is_err() { return _rp2; }
+        return ok(map(
+            "stmt", "create_trigger", "trigger", tname, "table", table, "timing", timing,
+            "events", events, "level", level, "when", when_expr, "func", fr.unwrap()
+        ));
+    }
+
+    // M4-T2: sandboxed Spid3r-dialect procedural body parser.
+    // Statements: let/set/assignment, if/else, while, return, raise, DML SQL.
+    public fn parse_proc_block(self) {
+        let stmts = [];
+        while true {
+            while self.eat_sym(";") {}
+            let t = self.peek();
+            if t["kind"] == "EOF" or self.is_sym("}") { break; }
+            let sr = self.parse_proc_stmt();
+            if sr.is_err() { return sr; }
+            stmts.push(sr.unwrap());
+        }
+        return ok(stmts);
+    }
+
+    fn parse_proc_stmt(self) {
+        if self.eat_kw("LET") {
+            let nr = self.expect_ident();
+            if nr.is_err() { return nr; }
+            if not self.is_op("=") { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected '=' after LET variable")); }
+            let _eq = self.advance();
+            let er = self.parse_expr();
+            if er.is_err() { return er; }
+            let _s = self.eat_sym(";");
+            return ok(map("pstmt", "assign", "target", nr.unwrap(), "expr", er.unwrap()));
+        }
+        if self.eat_kw("SET") {
+            let nr2 = self.expect_ident();
+            if nr2.is_err() { return nr2; }
+            let tgt = nr2.unwrap();
+            let tgt2 = tgt;
+            if self.eat_sym(".") {
+                let fr = self.expect_ident();
+                if fr.is_err() { return fr; }
+                tgt2 = tgt + "." + fr.unwrap();
+            }
+            if not self.is_op("=") { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected '=' in SET assignment")); }
+            let _eq2 = self.advance();
+            let er2 = self.parse_expr();
+            if er2.is_err() { return er2; }
+            let _s2 = self.eat_sym(";");
+            return ok(map("pstmt", "assign", "target", tgt2, "expr", er2.unwrap()));
+        }
+        if self.eat_kw("IF") {
+            let cond = self.parse_expr();
+            if cond.is_err() { return cond; }
+            let lb = self.expect_sym("{");
+            if lb.is_err() { return lb; }
+            let then_b = self.parse_proc_block();
+            if then_b.is_err() { return then_b; }
+            let rb = self.expect_sym("}");
+            if rb.is_err() { return rb; }
+            let else_b = [];
+            if self.eat_kw("ELSE") {
+                if self.eat_kw("IF") {
+                    let nc = self.parse_expr();
+                    if nc.is_err() { return nc; }
+                    let lb2 = self.expect_sym("{");
+                    if lb2.is_err() { return lb2; }
+                    let tb2 = self.parse_proc_block();
+                    if tb2.is_err() { return tb2; }
+                    let rb2 = self.expect_sym("}");
+                    if rb2.is_err() { return rb2; }
+                    let eb2 = [];
+                    if self.eat_kw("ELSE") {
+                        let lb3 = self.expect_sym("{");
+                        if lb3.is_err() { return lb3; }
+                        let eb3 = self.parse_proc_block();
+                        if eb3.is_err() { return eb3; }
+                        let rb3 = self.expect_sym("}");
+                        if rb3.is_err() { return rb3; }
+                        eb2 = eb3.unwrap();
+                    }
+                    else_b.push(map("pstmt", "if", "cond", nc.unwrap(), "then", tb2.unwrap(), "else", eb2));
+                } else {
+                    let lb4 = self.expect_sym("{");
+                    if lb4.is_err() { return lb4; }
+                    let eb4 = self.parse_proc_block();
+                    if eb4.is_err() { return eb4; }
+                    let rb4 = self.expect_sym("}");
+                    if rb4.is_err() { return rb4; }
+                    else_b = eb4.unwrap();
+                }
+            }
+            return ok(map("pstmt", "if", "cond", cond.unwrap(), "then", then_b.unwrap(), "else", else_b));
+        }
+        if self.eat_kw("WHILE") {
+            let wc = self.parse_expr();
+            if wc.is_err() { return wc; }
+            let wlb = self.expect_sym("{");
+            if wlb.is_err() { return wlb; }
+            let wb = self.parse_proc_block();
+            if wb.is_err() { return wb; }
+            let wrb = self.expect_sym("}");
+            if wrb.is_err() { return wrb; }
+            return ok(map("pstmt", "while", "cond", wc.unwrap(), "body", wb.unwrap()));
+        }
+        if self.eat_kw("RETURN") {
+            if self.eat_sym(";") {
+                return ok(map("pstmt", "return", "expr", null));
+            }
+            let re = self.parse_expr();
+            if re.is_err() { return re; }
+            let _rs = self.eat_sym(";");
+            return ok(map("pstmt", "return", "expr", re.unwrap()));
+        }
+        if self.eat_kw("RAISE") {
+            let sev = "EXCEPTION";
+            if self.eat_kw("NOTICE") { sev = "NOTICE"; }
+            else if self.eat_kw("EXCEPTION") { sev = "EXCEPTION"; }
+            let me = self.parse_expr();
+            if me.is_err() { return me; }
+            let _ms = self.eat_sym(";");
+            return ok(map("pstmt", "raise", "severity", sev, "expr", me.unwrap()));
+        }
+        if self.eat_kw("INSERT") {
+            let ir = self.parse_insert();
+            if ir.is_err() { return ir; }
+            let _is = self.eat_sym(";");
+            return ok(map("pstmt", "sql", "stmt", ir.unwrap()));
+        }
+        if self.eat_kw("UPDATE") {
+            let ur = self.parse_update();
+            if ur.is_err() { return ur; }
+            let _us = self.eat_sym(";");
+            return ok(map("pstmt", "sql", "stmt", ur.unwrap()));
+        }
+        if self.eat_kw("DELETE") {
+            let dr = self.parse_delete();
+            if dr.is_err() { return dr; }
+            let _ds = self.eat_sym(";");
+            return ok(map("pstmt", "sql", "stmt", dr.unwrap()));
+        }
+        let nt = self.peek();
+        if nt["kind"] == "IDENT" or nt["kind"] == "KW" {
+            let n1 = self.advance()["val"].lower();
+            if self.eat_sym(".") {
+                let fr2 = self.expect_ident();
+                if fr2.is_err() { return fr2; }
+                let tgt3 = n1 + "." + fr2.unwrap();
+                if not self.is_op("=") { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected '=' in assignment")); }
+                let _eq3 = self.advance();
+                let er3 = self.parse_expr();
+                if er3.is_err() { return er3; }
+                let _s3 = self.eat_sym(";");
+                return ok(map("pstmt", "assign", "target", tgt3, "expr", er3.unwrap()));
+            }
+            if self.is_op("=") {
+                let _eq4 = self.advance();
+                let er4 = self.parse_expr();
+                if er4.is_err() { return er4; }
+                let _s4 = self.eat_sym(";");
+                return ok(map("pstmt", "assign", "target", n1, "expr", er4.unwrap()));
+            }
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported procedure statement near '" + n1 + "'"));
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unexpected token '" + nt["val"] + "' in procedure body"));
+    }
+
+    // M4-T1: MERGE INTO target USING source ON cond WHEN [NOT] MATCHED ...
+    fn parse_merge(self) {
+        let _ik = self.expect_kw("INTO");
+        if _ik.is_err() { return _ik; }
+        let tr = self.parse_table_ref();
+        if tr.is_err() { return tr; }
+        let tname = tr.unwrap()["table"];
+        let talias = "";
+        if self.eat_kw("AS") {
+            let ar = self.expect_ident();
+            if ar.is_err() { return ar; }
+            talias = ar.unwrap();
+        } else if self.peek()["kind"] == "IDENT" {
+            talias = self.advance()["val"].lower();
+        }
+        let _uk = self.expect_kw("USING");
+        if _uk.is_err() { return _uk; }
+        let src = null;
+        if self.eat_sym("(") {
+            let sr = self.parse_select();
+            if sr.is_err() { return sr; }
+            let rp = self.expect_sym(")");
+            if rp.is_err() { return rp; }
+            let salias = "";
+            let _as = self.eat_kw("AS");
+            if self.peek()["kind"] == "IDENT" {
+                salias = self.advance()["val"].lower();
+            }
+            src = map("kind", "subquery", "query", sr.unwrap(), "alias", salias, "schema", "", "table", "");
+        } else {
+            let str2 = self.parse_table_ref();
+            if str2.is_err() { return str2; }
+            let sm = str2.unwrap();
+            let salias2 = "";
+            if self.eat_kw("AS") {
+                let ar2 = self.expect_ident();
+                if ar2.is_err() { return ar2; }
+                salias2 = ar2.unwrap();
+            } else if self.peek()["kind"] == "IDENT" {
+                salias2 = self.advance()["val"].lower();
+            }
+            src = map("kind", "table", "schema", sm["schema"], "table", sm["table"], "alias", salias2);
+        }
+        let _onk = self.expect_kw("ON");
+        if _onk.is_err() { return _onk; }
+        let onr = self.parse_expr();
+        if onr.is_err() { return onr; }
+        let whens = [];
+        while self.eat_kw("WHEN") {
+            let matched = true;
+            if self.eat_kw("MATCHED") {
+                matched = true;
+            } else if self.eat_kw("NOT") {
+                let _mk = self.expect_kw("MATCHED");
+                if _mk.is_err() { return _mk; }
+                matched = false;
+            } else {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected MATCHED or NOT MATCHED after WHEN"));
+            }
+            let wcond = null;
+            if self.eat_kw("AND") {
+                let cr = self.parse_expr();
+                if cr.is_err() { return cr; }
+                wcond = cr.unwrap();
+            }
+            let _tk = self.expect_kw("THEN");
+            if _tk.is_err() { return _tk; }
+            if self.eat_kw("UPDATE") {
+                let _sk = self.expect_kw("SET");
+                if _sk.is_err() { return _sk; }
+                let sets = [];
+                while true {
+                    let cn = self.expect_ident();
+                    if cn.is_err() { return cn; }
+                    if not self.is_op("=") {
+                        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected '=' in MERGE UPDATE SET"));
+                    }
+                    let _eq = self.advance();
+                    let ev = self.parse_expr();
+                    if ev.is_err() { return ev; }
+                    sets.push(map("col", cn.unwrap(), "expr", ev.unwrap()));
+                    if not self.eat_sym(",") { break; }
+                }
+                whens.push(map("matched", matched, "cond", wcond, "action", "update", "sets", sets, "cols", [], "values", []));
+            } else if self.eat_kw("DELETE") {
+                whens.push(map("matched", matched, "cond", wcond, "action", "delete", "sets", [], "cols", [], "values", []));
+            } else if self.eat_kw("DO") {
+                let _nk = self.expect_kw("NOTHING");
+                if _nk.is_err() { return _nk; }
+                whens.push(map("matched", matched, "cond", wcond, "action", "nothing", "sets", [], "cols", [], "values", []));
+            } else if self.eat_kw("INSERT") {
+                let icols = [];
+                if self.is_sym("(") {
+                    let icr = self.parse_ident_list_parens();
+                    if icr.is_err() { return icr; }
+                    icols = icr.unwrap();
+                }
+                let _vk = self.expect_kw("VALUES");
+                if _vk.is_err() { return _vk; }
+                let _lp = self.expect_sym("(");
+                if _lp.is_err() { return _lp; }
+                let ivals = [];
+                while not self.is_sym(")") and self.peek()["kind"] != "EOF" {
+                    let vr = self.parse_expr();
+                    if vr.is_err() { return vr; }
+                    ivals.push(vr.unwrap());
+                    if not self.eat_sym(",") { break; }
+                }
+                let _rp = self.expect_sym(")");
+                if _rp.is_err() { return _rp; }
+                whens.push(map("matched", matched, "cond", wcond, "action", "insert", "sets", [], "cols", icols, "values", ivals));
+            } else {
+                return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected UPDATE, DELETE, INSERT, or DO NOTHING after THEN in MERGE"));
+            }
+        }
+        if len(whens) == 0 {
+            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "MERGE requires at least one WHEN clause"));
+        }
+        return ok(map("stmt", "merge", "table", tname, "alias", talias, "source", src, "on", onr.unwrap(), "whens", whens));
+    }
+
+    fn parse_grant_revoke(self) {
+        let is_grant = self._toks[self._pos - 1]["val"] == "GRANT";
+        let stmt_k = "revoke";
+        if is_grant { stmt_k = "grant"; }
+        let privs = [];
+        let first_p = self.expect_ident();
+        if first_p.is_err() { return first_p; }
+        let fp_up = first_p.unwrap().upper();
+        if fp_up == "ALL" {
+            let _pv = self.eat_kw("PRIVILEGES");
+            privs.push(map("priv", "ALL", "cols", []));
+        } else {
+            let pcols = [];
+            if self.is_sym("(") {
+                let cr = self.parse_ident_list_parens();
+                if cr.is_err() { return cr; }
+                pcols = cr.unwrap();
+            }
+            privs.push(map("priv", fp_up, "cols", pcols));
+            while self.eat_sym(",") {
+                let np = self.expect_ident();
+                if np.is_err() { return np; }
+                let npcols = [];
+                if self.is_sym("(") {
+                    let cr2 = self.parse_ident_list_parens();
+                    if cr2.is_err() { return cr2; }
+                    npcols = cr2.unwrap();
+                }
+                privs.push(map("priv", np.unwrap().upper(), "cols", npcols));
+            }
+        }
+        if self.eat_kw("ON") {
+            let obj_type = "table";
+            if self.eat_kw("SCHEMA") {
+                obj_type = "schema";
+            } else {
+                let _t = self.eat_kw("TABLE");
+            }
+            let onr = self.parse_table_ref();
+            if onr.is_err() { return onr; }
+            let obj_name = onr.unwrap()["table"];
+            if is_grant { let _to = self.expect_kw("TO"); }
+            else { let _fr = self.expect_kw("FROM"); }
+            let gr = self.expect_ident();
+            if gr.is_err() { return gr; }
+            return ok(map(
+                "stmt", stmt_k,
+                "object_type", obj_type,
+                "object_name", obj_name,
+                "privs", privs,
+                "grantee", gr.unwrap()
+            ));
+        }
+        // Role membership grant: GRANT <parent_role> TO <member_role>
+        if is_grant and self.eat_kw("TO") {
+            let mr = self.expect_ident();
+            if mr.is_err() { return mr; }
+            return ok(map(
+                "stmt", "grant",
+                "object_type", "role",
+                "object_name", privs[0]["priv"].lower(),
+                "privs", [],
+                "grantee", mr.unwrap()
+            ));
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "GRANT/REVOKE requires ON <object> or TO <role>"));
+    }
+
     public fn parse_one(self) {
         if self.peek()["kind"] == "EOF" {
             return ok(null);
@@ -1060,6 +2292,12 @@ class Parser {
         }
         if self.is_kw("SELECT") or self.is_kw("WITH") {
             return self.parse_select();
+        }
+        if self.eat_kw("MERGE") {
+            return self.parse_merge();
+        }
+        if self.eat_kw("CALL") {
+            return self.parse_call();
         }
         if self.eat_kw("INSERT") {
             return self.parse_insert();
@@ -1079,11 +2317,8 @@ class Parser {
             if self.is_kw("EXTENSION") {
                 return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "CREATE EXTENSION is not supported in YSBASE v1.0"));
             }
-            if self.is_kw("FUNCTION") or self.is_kw("PROCEDURE") {
-                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "stored functions/procedures are not supported in YSBASE v1.0"));
-            }
-            if self.is_kw("TRIGGER") {
-                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "triggers are not supported in YSBASE v1.0"));
+            if self.is_kw("FUNCTION") or self.is_kw("PROCEDURE") or self.is_kw("TRIGGER") {
+                return self.parse_create_routine_or_trigger(_or_rep);
             }
             if self.eat_kw("TABLE") {
                 return self.parse_create_table();
@@ -1101,9 +2336,18 @@ class Parser {
                 let _on = self.expect_kw("ON");
                 let tr = self.parse_table_ref();
                 if tr.is_err() { return tr; }
-                let cols = self.parse_ident_list_parens();
-                if cols.is_err() { return cols; }
-                return ok(map("stmt", "create_index", "index", idx_name.unwrap(), "table", tr.unwrap()["table"], "cols", cols.unwrap(), "unique", is_unique, "if_not_exists", ine));
+                let method = "btree";
+                if self.eat_kw("USING") {
+                    let mr = self.expect_ident();
+                    if mr.is_err() { return mr; }
+                    method = mr.unwrap();
+                }
+                let cspec = self.parse_index_cols();
+                if cspec.is_err() { return cspec; }
+                let cs = cspec.unwrap();
+                let iopts = self.parse_index_options();
+                if iopts.is_err() { return iopts; }
+                return ok(map("stmt", "create_index", "index", idx_name.unwrap(), "table", tr.unwrap()["table"], "cols", cs["cols"], "opclasses", cs["opclasses"], "options", iopts.unwrap(), "unique", is_unique, "if_not_exists", ine, "method", method));
             }
             if self.eat_kw("VIEW") {
                 let tr = self.parse_table_ref();
@@ -1112,7 +2356,13 @@ class Parser {
                 if ak.is_err() { return ak; }
                 let sr = self.parse_select();
                 if sr.is_err() { return sr; }
-                return ok(map("stmt", "create_view", "view", tr.unwrap()["table"], "query", sr.unwrap(), "or_replace", _or_rep));
+                let chk = "";
+                if self.eat_kw("WITH") {
+                    let ck_r = self.parse_view_check_option();
+                    if ck_r.is_err() { return ck_r; }
+                    chk = ck_r.unwrap();
+                }
+                return ok(map("stmt", "create_view", "view", tr.unwrap()["table"], "query", sr.unwrap(), "or_replace", _or_rep, "check_option", chk));
             }
             if self.eat_kw("ROLE") {
                 let rnr = self.expect_ident();
@@ -1128,8 +2378,9 @@ class Parser {
                         password = string(pt["val"]);
                     } else if self.eat_kw("CONNECTION") {
                         let _lm = self.expect_kw("LIMIT");
-                        let lt = self.advance();
-                        conn_limit = int(lt["val"]);
+                        let lr = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "CONNECTION LIMIT");
+                        if lr.is_err() { return lr; }
+                        conn_limit = lr.unwrap();
                     } else {
                         break;
                     }
@@ -1180,74 +2431,32 @@ class Parser {
                     "check_expr", check_expr
                 ));
             }
+            // M4-T6: CREATE PUBLICATION name FOR TABLE t1, t2 | FOR ALL TABLES
+            if self.eat_kw("PUBLICATION") {
+                let pr_nr = self.expect_ident();
+                if pr_nr.is_err() { return pr_nr; }
+                let fk = self.expect_kw("FOR");
+                if fk.is_err() { return fk; }
+                let ptables = [];
+                if self.eat_kw("ALL") {
+                    let _tbs = self.expect_ident();
+                    if _tbs.is_err() { return _tbs; }
+                    ptables.push("*");
+                } else {
+                    let _tk = self.eat_kw("TABLE");
+                    while true {
+                        let tr_p = self.parse_table_ref();
+                        if tr_p.is_err() { return tr_p; }
+                        ptables.push(tr_p.unwrap()["table"]);
+                        if not self.eat_sym(",") { break; }
+                    }
+                }
+                return ok(map("stmt", "create_publication", "name", pr_nr.unwrap(), "tables", ptables));
+            }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported CREATE target '" + self.peek()["val"] + "'"));
         }
         if self.eat_kw("GRANT") or self.eat_kw("REVOKE") {
-            let is_grant = self._toks[self._pos - 1]["val"] == "GRANT";
-            let stmt_k = "revoke";
-            if is_grant { stmt_k = "grant"; }
-            let privs = [];
-            let first_p = self.expect_ident();
-            if first_p.is_err() { return first_p; }
-            let fp_up = first_p.unwrap().upper();
-            if fp_up == "ALL" {
-                let _pv = self.eat_kw("PRIVILEGES");
-                privs.push(map("priv", "ALL", "cols", []));
-            } else {
-                let pcols = [];
-                if self.is_sym("(") {
-                    let cr = self.parse_ident_list_parens();
-                    if cr.is_err() { return cr; }
-                    pcols = cr.unwrap();
-                }
-                privs.push(map("priv", fp_up, "cols", pcols));
-                while self.eat_sym(",") {
-                    let np = self.expect_ident();
-                    if np.is_err() { return np; }
-                    let npcols = [];
-                    if self.is_sym("(") {
-                        let cr2 = self.parse_ident_list_parens();
-                        if cr2.is_err() { return cr2; }
-                        npcols = cr2.unwrap();
-                    }
-                    privs.push(map("priv", np.unwrap().upper(), "cols", npcols));
-                }
-            }
-            if self.eat_kw("ON") {
-                let obj_type = "table";
-                if self.eat_kw("SCHEMA") {
-                    obj_type = "schema";
-                } else {
-                    let _t = self.eat_kw("TABLE");
-                }
-                let onr = self.parse_table_ref();
-                if onr.is_err() { return onr; }
-                let obj_name = onr.unwrap()["table"];
-                if is_grant { let _to = self.expect_kw("TO"); }
-                else { let _fr = self.expect_kw("FROM"); }
-                let gr = self.expect_ident();
-                if gr.is_err() { return gr; }
-                return ok(map(
-                    "stmt", stmt_k,
-                    "object_type", obj_type,
-                    "object_name", obj_name,
-                    "privs", privs,
-                    "grantee", gr.unwrap()
-                ));
-            }
-            // Role membership grant: GRANT <parent_role> TO <member_role>
-            if is_grant and self.eat_kw("TO") {
-                let mr = self.expect_ident();
-                if mr.is_err() { return mr; }
-                return ok(map(
-                    "stmt", "grant",
-                    "object_type", "role",
-                    "object_name", privs[0]["priv"].lower(),
-                    "privs", [],
-                    "grantee", mr.unwrap()
-                ));
-            }
-            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "GRANT/REVOKE requires ON <object> or TO <role>"));
+            return self.parse_grant_revoke();
         }
         if self.eat_kw("ALTER") {
             if self.eat_kw("ROLE") {
@@ -1266,9 +2475,10 @@ class Parser {
                         password = string(pt["val"]);
                     } else if self.eat_kw("CONNECTION") {
                         let _lm = self.expect_kw("LIMIT");
-                        let lt = self.advance();
+                        let lr = pt_int_tok(self.advance(), sqlerr.ERR_SYNTAX, "CONNECTION LIMIT");
+                        if lr.is_err() { return lr; }
                         has_limit = true;
-                        conn_limit = int(lt["val"]);
+                        conn_limit = lr.unwrap();
                     } else {
                         break;
                     }
@@ -1280,6 +2490,7 @@ class Parser {
                 ));
             }
             let _tk = self.expect_kw("TABLE");
+            if _tk.is_err() { return _tk; }
             let tr = self.parse_table_ref();
             if tr.is_err() { return tr; }
             let tname = tr.unwrap()["table"];
@@ -1310,17 +2521,90 @@ class Parser {
             }
             if self.eat_kw("ADD") {
                 let _c = self.eat_kw("COLUMN");
+                if self.is_kw("CONSTRAINT") or self.is_kw("PRIMARY") or self.is_kw("UNIQUE") or self.is_kw("CHECK") or self.is_kw("FOREIGN") {
+                    let cname = "";
+                    if self.eat_kw("CONSTRAINT") {
+                        let cn = self.expect_ident();
+                        if cn.is_err() { return cn; }
+                        cname = cn.unwrap();
+                    }
+                    if self.eat_kw("PRIMARY") {
+                        let _k = self.expect_kw("KEY");
+                        let cr = self.parse_ident_list_parens();
+                        if cr.is_err() { return cr; }
+                        return ok(map("stmt", "alter_table", "table", tname, "action", "add_constraint", "ckind", "primary_key", "cols", cr.unwrap(), "cname", cname));
+                    }
+                    if self.eat_kw("UNIQUE") {
+                        let cr2 = self.parse_ident_list_parens();
+                        if cr2.is_err() { return cr2; }
+                        return ok(map("stmt", "alter_table", "table", tname, "action", "add_constraint", "ckind", "unique", "cols", cr2.unwrap(), "cname", cname));
+                    }
+                    if self.eat_kw("CHECK") {
+                        let _lp = self.expect_sym("(");
+                        if _lp.is_err() { return _lp; }
+                        let cer = self.parse_expr();
+                        if cer.is_err() { return cer; }
+                        let _rp = self.expect_sym(")");
+                        if _rp.is_err() { return _rp; }
+                        return ok(map("stmt", "alter_table", "table", tname, "action", "add_constraint", "ckind", "check", "expr", cer.unwrap(), "cname", cname));
+                    }
+                    if self.eat_kw("FOREIGN") {
+                        let _k2 = self.expect_kw("KEY");
+                        let cr3 = self.parse_ident_list_parens();
+                        if cr3.is_err() { return cr3; }
+                        let _rf = self.expect_kw("REFERENCES");
+                        let rtr = self.parse_table_ref();
+                        if rtr.is_err() { return rtr; }
+                        let rcr = self.parse_ident_list_parens();
+                        if rcr.is_err() { return rcr; }
+                        return ok(map("stmt", "alter_table", "table", tname, "action", "add_constraint", "ckind", "foreign_key", "cols", cr3.unwrap(), "ref_table", rtr.unwrap()["table"], "ref_cols", rcr.unwrap(), "cname", cname));
+                    }
+                    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ADD CONSTRAINT kind"));
+                }
+                let c_ine = false;
+                if self.eat_kw("IF") {
+                    let _nk = self.expect_kw("NOT");
+                    if _nk.is_err() { return _nk; }
+                    let _ek = self.expect_kw("EXISTS");
+                    if _ek.is_err() { return _ek; }
+                    c_ine = true;
+                }
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
                 let oid_r = self.parse_type_spec();
                 if oid_r.is_err() { return oid_r; }
-                return ok(map("stmt", "alter_table", "table", tname, "action", "add_column", "col", cnr.unwrap(), "oid", oid_r.unwrap()));
+                let cdr = self.parse_column_constraints(cnr.unwrap(), oid_r.unwrap());
+                if cdr.is_err() { return cdr; }
+                return ok(map(
+                    "stmt", "alter_table", "table", tname, "action", "add_column",
+                    "col", cnr.unwrap(), "oid", oid_r.unwrap(), "col_def", cdr.unwrap(),
+                    "if_not_exists", c_ine
+                ));
             }
             if self.eat_kw("DROP") {
+                if self.eat_kw("CONSTRAINT") {
+                    let ie_c = false;
+                    if self.eat_kw("IF") {
+                        let _ec = self.expect_kw("EXISTS");
+                        if _ec.is_err() { return _ec; }
+                        ie_c = true;
+                    }
+                    let cnr_c = self.expect_ident();
+                    if cnr_c.is_err() { return cnr_c; }
+                    let _casc_c = self.eat_kw("CASCADE") or self.eat_kw("RESTRICT");
+                    return ok(map("stmt", "alter_table", "table", tname, "action", "drop_constraint", "cname", cnr_c.unwrap(), "if_exists", ie_c));
+                }
                 let _c = self.eat_kw("COLUMN");
+                let ie2 = false;
+                if self.eat_kw("IF") {
+                    let _e2 = self.expect_kw("EXISTS");
+                    if _e2.is_err() { return _e2; }
+                    ie2 = true;
+                }
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
-                return ok(map("stmt", "alter_table", "table", tname, "action", "drop_column", "col", cnr.unwrap()));
+                let _casc = self.eat_kw("CASCADE") or self.eat_kw("RESTRICT");
+                return ok(map("stmt", "alter_table", "table", tname, "action", "drop_column", "col", cnr.unwrap(), "if_exists", ie2));
             }
             if self.eat_kw("DETACH") {
                 let _pk = self.expect_kw("PARTITION");
@@ -1330,10 +2614,67 @@ class Parser {
                 return ok(map("stmt", "alter_table", "table", tname, "action", "detach_partition", "partition", ctr.unwrap()["table"]));
             }
             if self.eat_kw("RENAME") {
+                if self.eat_kw("COLUMN") {
+                    let oldr = self.expect_ident();
+                    if oldr.is_err() { return oldr; }
+                    let to2 = self.expect_kw("TO");
+                    if to2.is_err() { return to2; }
+                    let newr = self.expect_ident();
+                    if newr.is_err() { return newr; }
+                    return ok(map("stmt", "alter_table", "table", tname, "action", "rename_column", "old_col", oldr.unwrap(), "new_col", newr.unwrap()));
+                }
                 let _to = self.expect_kw("TO");
+                if _to.is_err() { return _to; }
                 let nn = self.expect_ident();
                 if nn.is_err() { return nn; }
                 return ok(map("stmt", "alter_table", "table", tname, "action", "rename_to", "new_name", nn.unwrap()));
+            }
+            if self.eat_kw("ALTER") {
+                let _c3 = self.eat_kw("COLUMN");
+                let colr = self.expect_ident();
+                if colr.is_err() { return colr; }
+                let colname = colr.unwrap();
+                let is_type = self.eat_kw("TYPE");
+                if not is_type {
+                    if self.eat_kw("SET") {
+                        if self.eat_kw("DATA") {
+                            let _tk2 = self.expect_kw("TYPE");
+                            if _tk2.is_err() { return _tk2; }
+                            is_type = true;
+                        } else if self.eat_kw("NOT") {
+                            let _n2 = self.expect_kw("NULL");
+                            if _n2.is_err() { return _n2; }
+                            return ok(map("stmt", "alter_table", "table", tname, "action", "set_not_null", "col", colname, "not_null", true));
+                        } else if self.eat_kw("DEFAULT") {
+                            let dr2 = self.parse_expr();
+                            if dr2.is_err() { return dr2; }
+                            return ok(map("stmt", "alter_table", "table", tname, "action", "set_default", "col", colname, "expr", dr2.unwrap()));
+                        } else {
+                            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ALTER COLUMN SET action '" + self.peek()["val"] + "'"));
+                        }
+                    } else if self.eat_kw("DROP") {
+                        if self.eat_kw("NOT") {
+                            let _n3 = self.expect_kw("NULL");
+                            if _n3.is_err() { return _n3; }
+                            return ok(map("stmt", "alter_table", "table", tname, "action", "set_not_null", "col", colname, "not_null", false));
+                        } else if self.eat_kw("DEFAULT") {
+                            return ok(map("stmt", "alter_table", "table", tname, "action", "set_default", "col", colname, "expr", null));
+                        } else {
+                            return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ALTER COLUMN DROP action '" + self.peek()["val"] + "'"));
+                        }
+                    } else {
+                        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ALTER COLUMN action '" + self.peek()["val"] + "'"));
+                    }
+                }
+                let oid_r2 = self.parse_type_spec();
+                if oid_r2.is_err() { return oid_r2; }
+                let using_e = null;
+                if self.eat_kw("USING") {
+                    let ur = self.parse_expr();
+                    if ur.is_err() { return ur; }
+                    using_e = ur.unwrap();
+                }
+                return ok(map("stmt", "alter_table", "table", tname, "action", "alter_column_type", "col", colname, "oid", oid_r2.unwrap(), "using", using_e));
             }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ALTER TABLE action '" + self.peek()["val"] + "'"));
         }
@@ -1343,6 +2684,7 @@ class Parser {
                 if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); ie = true; }
                 let tr = self.parse_table_ref();
                 if tr.is_err() { return tr; }
+                let _casc_dt = self.eat_kw("CASCADE") or self.eat_kw("RESTRICT");
                 return ok(map("stmt", "drop_table", "table", tr.unwrap()["table"], "if_exists", ie));
             }
             if self.eat_kw("INDEX") {
@@ -1357,7 +2699,11 @@ class Parser {
                 if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); ie = true; }
                 let tr = self.parse_table_ref();
                 if tr.is_err() { return tr; }
+                let _casc_dv = self.eat_kw("CASCADE") or self.eat_kw("RESTRICT");
                 return ok(map("stmt", "drop_view", "view", tr.unwrap()["table"], "if_exists", ie));
+            }
+            if self.is_kw("FUNCTION") or self.is_kw("PROCEDURE") or self.is_kw("TRIGGER") {
+                return self.parse_drop_routine_or_trigger();
             }
             if self.eat_kw("ROLE") {
                 let ie = false;
@@ -1376,22 +2722,21 @@ class Parser {
                 if tr.is_err() { return tr; }
                 return ok(map("stmt", "drop_policy", "policy", pnr.unwrap(), "table", tr.unwrap()["table"], "if_exists", ie));
             }
+            if self.eat_kw("PUBLICATION") {
+                let ie_pub = false;
+                if self.eat_kw("IF") {
+                    let _ep = self.expect_kw("EXISTS");
+                    if _ep.is_err() { return _ep; }
+                    ie_pub = true;
+                }
+                let pnr = self.expect_ident();
+                if pnr.is_err() { return pnr; }
+                return ok(map("stmt", "drop_publication", "name", pnr.unwrap(), "if_exists", ie_pub));
+            }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported DROP target '" + self.peek()["val"] + "'"));
         }
-        if self.eat_kw("BEGIN") {
-            let _tr = self.eat_kw("TRANSACTION");
-            let iso = "READ COMMITTED";
-            if self.eat_kw("ISOLATION") {
-                let _lv = self.expect_kw("LEVEL");
-                if self.eat_kw("REPEATABLE") {
-                    let _rd = self.expect_kw("READ");
-                    iso = "REPEATABLE READ";
-                } else {
-                    let _r = self.eat_kw("READ");
-                    let _c = self.eat_kw("COMMITTED");
-                }
-            }
-            return ok(map("stmt", "begin", "isolation", iso));
+        if self.eat_kw("BEGIN") or self.eat_kw("START") {
+            return self.parse_tx_begin();
         }
         if self.eat_kw("COMMIT") {
             let _tr = self.eat_kw("TRANSACTION");
@@ -1399,33 +2744,25 @@ class Parser {
         }
         if self.eat_kw("ROLLBACK") {
             let _tr = self.eat_kw("TRANSACTION");
+            let pw = self.peek();
+            if pw["kind"] == "IDENT" and pw["val"].lower() == "work" { let _wk = self.advance(); }
+            if self.eat_kw("TO") {
+                let ps = self.peek();
+                if ps["kind"] == "IDENT" and ps["val"].lower() == "savepoint" { let _sv = self.advance(); }
+                let nm = self.expect_ident();
+                if nm.is_err() { return nm; }
+                return ok(map("stmt", "rollback_to_savepoint", "name", nm.unwrap()));
+            }
             return ok(map("stmt", "rollback"));
         }
         if self.eat_kw("SET") {
-            let is_local = self.eat_kw("LOCAL");
-            let key = self.expect_ident();
-            if key.is_err() { return key; }
-            let kname = key.unwrap();
-            if self.eat_sym(".") {
-                let k2 = self.expect_ident();
-                if k2.is_err() { return k2; }
-                kname = kname + "." + k2.unwrap();
-            }
-            let _eq = self.eat_kw("TO") or self.is_op("=");
-            if self.is_op("=") { let _e = self.advance(); }
-            let vt = self.advance();
-            return ok(map("stmt", "set", "local", is_local, "name", kname, "value", vt["val"]));
+            return self.parse_set_stmt();
         }
         if self.eat_kw("SHOW") {
-            let key = self.expect_ident();
-            if key.is_err() { return key; }
-            let kname = key.unwrap();
-            if self.eat_sym(".") {
-                let k2 = self.expect_ident();
-                if k2.is_err() { return k2; }
-                kname = kname + "." + k2.unwrap();
-            }
-            return ok(map("stmt", "show", "name", kname));
+            return self.parse_show_stmt();
+        }
+        if self.eat_kw("TRUNCATE") {
+            return self.parse_truncate_stmt();
         }
         if self.eat_kw("COPY") {
             let tr = self.parse_table_ref();
@@ -1447,8 +2784,75 @@ class Parser {
             }
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "COPY requires FROM STDIN or TO STDOUT"));
         }
+        let sp_stmt = self.parse_savepoint_stmt();
+        if sp_stmt != null { return sp_stmt; }
         return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unexpected statement starting with '" + self.peek()["val"] + "'"));
     }
+}
+
+// Split a SQL script into top-level statements on ';', respecting quotes,
+// dollar-quoted bodies, and comments (used by multi-statement execution and dump).
+fn ps_split_statements(sql: string) -> list {
+    let b = bytes(sql);
+    let n = len(b);
+    let out = [];
+    let start = 0;
+    let i = 0;
+    while i < n {
+        let c = b[i];
+        if c == 45 and i + 1 < n and b[i + 1] == 45 {
+            while i < n and b[i] != 10 { i = i + 1; }
+            if b.slice(start, i).utf8().trim() == "" { start = i; }
+        } else if c == 47 and i + 1 < n and b[i + 1] == 42 {
+            i = i + 2;
+            while i + 1 < n and not (b[i] == 42 and b[i + 1] == 47) { i = i + 1; }
+            i = i + 2;
+            if i > n { i = n; }
+            if b.slice(start, i).utf8().trim() == "" { start = i; }
+        } else if c == 39 {
+            i = i + 1;
+            while i < n {
+                if b[i] == 39 {
+                    if i + 1 < n and b[i + 1] == 39 { i = i + 2; } else { i = i + 1; break; }
+                } else { i = i + 1; }
+            }
+        } else if c == 34 {
+            i = i + 1;
+            while i < n {
+                if b[i] == 34 {
+                    if i + 1 < n and b[i + 1] == 34 { i = i + 2; } else { i = i + 1; break; }
+                } else { i = i + 1; }
+            }
+        } else if c == 36 {
+            let j = i + 1;
+            while j < n and ((b[j] >= 48 and b[j] <= 57) or (b[j] >= 65 and b[j] <= 90) or (b[j] >= 97 and b[j] <= 122) or b[j] == 95) { j = j + 1; }
+            if j < n and b[j] == 36 {
+                let tag = b.slice(i, j + 1).utf8();
+                let k = j + 1;
+                let found = -1;
+                while k + len(tag) <= n {
+                    if b.slice(k, k + len(tag)).utf8() == tag {
+                        found = k;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if found < 0 { i = n; } else { i = found + len(tag); }
+            } else {
+                i = i + 1;
+            }
+        } else if c == 59 {
+            let piece = b.slice(start, i).utf8().trim();
+            if piece != "" { out.push(piece); }
+            start = i + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+        }
+    }
+    let tail = b.slice(start, n).utf8().trim();
+    if tail != "" { out.push(tail); }
+    return out;
 }
 
 public fn parse_sql(sql: string) {
@@ -1461,21 +2865,39 @@ public fn parse_sql(sql: string) {
     if p.peek()["kind"] != "EOF" {
         return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unexpected trailing token '" + p.peek()["val"] + "'"));
     }
-    return sr;
+    // M4-T6: keep the original DDL text for dump/restore (native equivalent of pg_dump)
+    let st = sr.unwrap();
+    if st == null { return ok(null); }
+    let kd = st["stmt"];
+    if kd == "create_table" or kd == "alter_table" or kd == "create_view" or kd == "create_index" or kd == "create_function" or kd == "create_trigger" {
+        st.set("raw_sql", sql.trim());
+    }
+    return ok(st);
 }
 
 public fn parse_sql_multi(sql: string) {
-    let tr = lexer.tokenize(sql);
-    if tr.is_err() { return tr; }
-    let p = Parser(tr.unwrap());
+    let parts = ps_split_statements(sql);
     let stmts = [];
-    while p.peek()["kind"] != "EOF" {
-        while p.eat_sym(";") {}
-        if p.peek()["kind"] == "EOF" { break; }
-        let sr = p.parse_one();
-        if sr.is_err() { return sr; }
-        stmts.push(sr.unwrap());
-        let _semi = p.eat_sym(";");
+    let i = 0;
+    while i < len(parts) {
+        let pr = parse_sql(parts[i]);
+        if pr.is_err() { return pr; }
+        let ps_ast = pr.unwrap();
+        if ps_ast != null { stmts.push(ps_ast); }
+        i = i + 1;
     }
     return ok(stmts);
+}
+
+// M4-T2: parse a sandboxed Spid3r-dialect procedure/function/trigger body.
+public fn parse_proc_body(body: string) {
+    let tr = lexer.tokenize(body);
+    if tr.is_err() { return tr; }
+    let p = Parser(tr.unwrap());
+    let br = p.parse_proc_block();
+    if br.is_err() { return br; }
+    if p.peek()["kind"] != "EOF" {
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unexpected token '" + p.peek()["val"] + "' after procedure body"));
+    }
+    return br;
 }

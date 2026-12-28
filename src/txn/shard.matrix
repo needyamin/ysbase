@@ -76,6 +76,14 @@ public class Shard {
         self._lock_mu.unlock();
     }
 
+    // Raw mutex handle. Spid3r releases mutex guards when the acquiring
+    // function/block scope ends (spid3r bugs.html OBS-003), so lock_shard()
+    // cannot keep the shard locked past its own return; internal callers
+    // acquire `lock_mutex().lock()` directly in their own frame instead.
+    public fn lock_mutex(self) {
+        return self._lock_mu;
+    }
+
     public fn _evict_one_lru(self) -> int {
         let victim = self._lru.evict_tail();
         if victim < 0 {
@@ -93,6 +101,9 @@ public class Shard {
     }
 
     public fn mvcc_get_slot(self, pk: int, tx, read_seq: int, now_ms: int) -> int {
+        // Shard lock: table/index state is shared mutable memory; concurrent
+        // staging on the same shard must not race with readers.
+        let _lk = self._lock_mu.lock();
         self._reads = self._reads + 1;
         let slot = self._pk_index.get(pk);
         let tx_id = tx.tx_id();
@@ -102,19 +113,25 @@ public class Shard {
             if mvcc.mv_is_visible(xmin, xmax, tx_id, read_seq) {
                 let exp = self._table.expire_ms(slot);
                 if exp > 0 and exp <= now_ms {
+                    self.unlock_shard();
                     return -1;
                 }
                 if self._mode == MODE_CACHE {
                     self._lru.touch(slot);
                 }
+                self.unlock_shard();
                 return slot;
             }
             slot = self._table.prev_ver(slot);
         }
+        self.unlock_shard();
         return -1;
     }
 
     public fn mvcc_stage_put(self, pk: int, int_v0: int, float_v0: float, var_u64: int, k2: int, ttl_ms: int, tx, now_ms: int) {
+        // Shard lock: alloc_slot / _pk_index.put / _lru / _ttl_wheel mutate
+        // shared per-shard state and are not individually synchronized.
+        let _lk = self._lock_mu.lock();
         let tx_id = tx.tx_id();
         let neg_tx = 0 - tx_id;
         let head = self._pk_index.get(pk);
@@ -133,15 +150,18 @@ public class Shard {
                 let h_xmax = self._table.xmax(head);
                 if h_xmin < 0 and h_xmin != neg_tx {
                     self._conflicts = self._conflicts + 1;
+                    self.unlock_shard();
                     return err("write_conflict");
                 }
                 if h_xmax < 0 and h_xmax != neg_tx {
                     self._conflicts = self._conflicts + 1;
+                    self.unlock_shard();
                     return err("write_conflict");
                 }
                 if tx.isolation() == mvcc.ISO_REPEATABLE_READ {
                     if h_xmin > tx.start_seq() or h_xmax > tx.start_seq() {
                         self._conflicts = self._conflicts + 1;
+                        self.unlock_shard();
                         return err("serialization_failure");
                     }
                 }
@@ -158,6 +178,7 @@ public class Shard {
                 new_slot = self._table.alloc_slot(pk, neg_tx);
             }
             if new_slot < 0 {
+                self.unlock_shard();
                 return err("shard_slot_cap");
             }
         }
@@ -166,6 +187,7 @@ public class Shard {
         self._table.set_float(new_slot, 0, float_v0);
         if not self._table.set_var_u64(new_slot, 0, var_u64) {
             self._table.free_slot(new_slot);
+            self.unlock_shard();
             return err("slab_oom");
         }
         self._table.set_prev_ver(new_slot, head);
@@ -185,6 +207,7 @@ public class Shard {
             }
             self._ttl_wheel.cancel(new_slot);
             self._table.free_slot(new_slot);
+            self.unlock_shard();
             return put_res;
         }
         if self._mode == MODE_CACHE {
@@ -201,29 +224,35 @@ public class Shard {
             "tx_id", tx_id
         );
         tx.add_write_op(op_rec);
+        self.unlock_shard();
         return ok(op_rec);
     }
 
     public fn mvcc_stage_delete(self, pk: int, tx, now_ms: int) {
+        let _lk = self._lock_mu.lock();
         let tx_id = tx.tx_id();
         let neg_tx = 0 - tx_id;
         let head = self._pk_index.get(pk);
         if head < 0 {
+            self.unlock_shard();
             return err("not_found");
         }
         let h_exp = self._table.expire_ms(head);
         if h_exp > 0 and h_exp <= now_ms {
+            self.unlock_shard();
             return err("not_found");
         }
         let h_xmin = self._table.xmin(head);
         let h_xmax = self._table.xmax(head);
         if (h_xmin < 0 and h_xmin != neg_tx) or (h_xmax < 0 and h_xmax != neg_tx) {
             self._conflicts = self._conflicts + 1;
+            self.unlock_shard();
             return err("write_conflict");
         }
         if tx.isolation() == mvcc.ISO_REPEATABLE_READ {
             if h_xmin > tx.start_seq() or h_xmax > tx.start_seq() {
                 self._conflicts = self._conflicts + 1;
+                self.unlock_shard();
                 return err("serialization_failure");
             }
         }
@@ -239,6 +268,7 @@ public class Shard {
             "tx_id", tx_id
         );
         tx.add_write_op(op_rec);
+        self.unlock_shard();
         return ok(op_rec);
     }
 
@@ -452,7 +482,7 @@ public class Shard {
     }
 
     public fn atomic_incr(self, pk: int, delta: int, ttl_ms: int, now_ms: int, cseq: int) -> int {
-        self.lock_shard();
+        let _lk = self._lock_mu.lock();
         let slot = self._pk_index.get(pk);
         if slot >= 0 {
             let exp = self._table.expire_ms(slot);
@@ -495,7 +525,7 @@ public class Shard {
     }
 
     public fn atomic_cas(self, pk: int, expected: int, new_val: int, now_ms: int, cseq: int) -> bool {
-        self.lock_shard();
+        let _lk = self._lock_mu.lock();
         let slot = self._pk_index.get(pk);
         if slot < 0 {
             self.unlock_shard();
@@ -561,6 +591,10 @@ public class ShardedEngine {
         return self.route_key(pk);
     }
 
+    public fn shard_mutex(self, sid: int) {
+        return self._shards[sid].lock_mutex();
+    }
+
     public fn begin(self, isolation: int) {
         return self._mvcc.begin(isolation);
     }
@@ -572,7 +606,10 @@ public class ShardedEngine {
         while i < len(ops) {
             let op_rec = ops[i];
             let sh = self._shards[op_rec["shard_id"]];
+            let lkm = sh.lock_mutex();
+            let _lk = lkm.lock();
             sh.apply_commit_op(op_rec, cseq);
+            lkm.unlock();
             i = i + 1;
         }
         tx.set_state(mvcc.TX_COMMITTED);
@@ -586,7 +623,10 @@ public class ShardedEngine {
         while i >= 0 {
             let op_rec = ops[i];
             let sh = self._shards[op_rec["shard_id"]];
+            let lkm = sh.lock_mutex();
+            let _lk = lkm.lock();
             sh.apply_rollback_op(op_rec);
+            lkm.unlock();
             i = i - 1;
         }
         tx.set_state(mvcc.TX_ABORTED);

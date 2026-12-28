@@ -1,0 +1,6 @@
+# RFC 9116 security.txt for YSBASE (owner: replace example contact & PGP URL before public release)
+Contact: mailto:security@ysbase.example
+Expires: 2027-12-28T23:59:59.000Z
+Preferred-Languages: en
+Policy: https://ysbase.example/SECURITY.md
+Canonical: https://ysbase.example/.well-known/security.txt

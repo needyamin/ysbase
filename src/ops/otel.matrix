@@ -1,0 +1,80 @@
+// src/ops/otel.matrix
+// OpenTelemetry W3C TraceContext spans + OTLP/JSON metrics & trace exporter (M7-T2).
+// Extends scrape-only Prometheus metrics with WAL, checkpoint, page-cache,
+// RLS, and lock contention metrics plus distributed trace spans.
+
+import "platform/mod" as platform;
+
+public fn make_trace_context(trace_id_hex: string, parent_span_id: string) {
+    let tid = trace_id_hex.trim().lower();
+    if len(tid) != 32 {
+        tid = sha256("trace:" + string(platform.unix_time_ms()) + ":" + string(platform.mono_ms())).slice(0, 32);
+    }
+    let sid = sha256("span:" + tid + ":" + string(platform.mono_ms())).slice(0, 16);
+    let hdr = "00-" + tid + "-" + sid + "-01";
+    return map("trace_id", tid, "span_id", sid, "parent_span_id", parent_span_id, "traceparent", hdr);
+}
+
+public fn span_finish(ctx, op_name: string, start_mono_ms: int, status_code: string, attrs) {
+    let end_ms = platform.mono_ms();
+    let dur_ms = end_ms - start_mono_ms;
+    if dur_ms < 0 { dur_ms = 0; }
+    let now_ns = string(platform.unix_time_ms() * 1000000);
+    return map(
+        "traceId", string(ctx["trace_id"]),
+        "spanId", string(ctx["span_id"]),
+        "parentSpanId", string(ctx["parent_span_id"]),
+        "name", op_name,
+        "durationMs", dur_ms,
+        "endTimeUnixNano", now_ns,
+        "status", map("code", status_code),
+        "attributes", attrs
+    );
+}
+
+public fn otlp_metrics_payload(service_name: string, snap) {
+    let now_ns = string(platform.unix_time_ms() * 1000000);
+    let metrics = [
+        map("name", "ysbase.wal.records.total", "type", "counter", "value", snap["wal_records"], "timeUnixNano", now_ns),
+        map("name", "ysbase.wal.bytes.total", "type", "counter", "value", snap["wal_bytes"], "timeUnixNano", now_ns),
+        map("name", "ysbase.checkpoint.duration_ms", "type", "gauge", "value", snap["checkpoint_ms"], "timeUnixNano", now_ns),
+        map("name", "ysbase.page_cache.hit_ratio", "type", "gauge", "value", snap["page_cache_hit_ratio"], "timeUnixNano", now_ns),
+        map("name", "ysbase.rls.evaluations.total", "type", "counter", "value", snap["rls_evals"], "timeUnixNano", now_ns),
+        map("name", "ysbase.rls.denials.total", "type", "counter", "value", snap["rls_denies"], "timeUnixNano", now_ns),
+        map("name", "ysbase.lock.waits.total", "type", "counter", "value", snap["lock_waits"], "timeUnixNano", now_ns),
+        map("name", "ysbase.lock.contention_ms", "type", "gauge", "value", snap["lock_wait_ms"], "timeUnixNano", now_ns)
+    ];
+    return map(
+        "resourceMetrics", [
+            map(
+                "resource", map("service.name", service_name),
+                "scopeMetrics", [map("scope", map("name", "ysbase.ops"), "metrics", metrics)]
+            )
+        ]
+    );
+}
+
+public fn format_extended_prometheus(snap) -> string {
+    let lines = [
+        "# HELP ysbase_checkpoint_duration_ms Last checkpoint duration in ms",
+        "# TYPE ysbase_checkpoint_duration_ms gauge",
+        "ysbase_checkpoint_duration_ms " + string(snap["checkpoint_ms"]),
+        "# HELP ysbase_page_cache_hit_ratio Page cache hit ratio (0..1)",
+        "# TYPE ysbase_page_cache_hit_ratio gauge",
+        "ysbase_page_cache_hit_ratio " + string(snap["page_cache_hit_ratio"]),
+        "# HELP ysbase_rls_evaluations_total Total RLS predicate evaluations",
+        "# TYPE ysbase_rls_evaluations_total counter",
+        "ysbase_rls_evaluations_total " + string(snap["rls_evals"]),
+        "# HELP ysbase_rls_denials_total Total RLS cross-tenant denials",
+        "# TYPE ysbase_rls_denials_total counter",
+        "ysbase_rls_denials_total " + string(snap["rls_denies"]),
+        "# HELP ysbase_lock_waits_total Total transaction/shard lock waits",
+        "# TYPE ysbase_lock_waits_total counter",
+        "ysbase_lock_waits_total " + string(snap["lock_waits"]),
+        "# HELP ysbase_lock_wait_ms Cumulative lock wait time in ms",
+        "# TYPE ysbase_lock_wait_ms counter",
+        "ysbase_lock_wait_ms " + string(snap["lock_wait_ms"]),
+        ""
+    ];
+    return lines.join("\n");
+}

@@ -1,0 +1,29 @@
+{
+  "schema": "ysbase.m5_t7_gate/1",
+  "gate": "M5-T7",
+  "generated_at_utc": "2026-12-28T16:14:24Z",
+  "verdict": "OK",
+  "ok": true,
+  "checks": [
+    {
+      "name": "aot_test_m5_t7",
+      "pass": true,
+      "detail": "M5_T7_GROUP_OK key_rotation | M5_T7_TESTS_OK"
+    },
+    {
+      "name": "gameday_evidence",
+      "pass": true,
+      "detail": "restores=5/5 corruption=9/9 receiver=13/13 max_rpo_lost=0 max_cli_rto_ms=68.43"
+    },
+    {
+      "name": "post_drill_report",
+      "pass": true,
+      "detail": "present"
+    }
+  ],
+  "artifacts": {
+    "evidence": "docs/benchmarks/harness_m5/m5_t7_gameday.json",
+    "report": "docs/operations/BACKUP_DR_GAMEDAY_REPORT.md",
+    "aot_test": "tests/test_m5_t7.matrix"
+  }
+}

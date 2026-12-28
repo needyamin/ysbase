@@ -1,0 +1,71 @@
+// tests/test_yamos_contracts.matrix
+// Phase 8 YamOS Stage 2 adapter contract tests (runs on desktop Stage 1!):
+//   - 2 MiB HugePage SHM ring framing (YSHM magic, send/recv, wraparound, CRC32C tamper detect)
+//   - Cooperative memory-pressure & PSI escalation policy (levels 0..3)
+//   - TPM 2.0 PCR seal policy, external Merkle audit anchor, YamGraph drop mask, YamFilter rules
+
+import "platform/shm_ring" as yshm;
+import "platform/memctrl" as ymem;
+import "platform/sec_anchors" as ysec;
+
+fn main() -> int {
+    // 1. HugePage SHM ring buffer framing (send, recv, wraparound, CRC32C tamper detection)
+    let ring = yshm.shm_ring_new(128);
+    assert(ring.magic() == yshm.SHM_IPC_MAGIC, "bad YSHM magic");
+    let s1 = ring.send(bytes("SELECT 1"));
+    assert(s1.is_ok() and s1.unwrap() == 1, "shm send 1 failed");
+    let s2 = ring.send(bytes("SELECT 2"));
+    assert(s2.is_ok() and s2.unwrap() == 2, "shm send 2 failed");
+    assert(ring.count() == 2, "expected 2 queued frames");
+
+    let r1 = ring.recv();
+    assert(r1.is_ok() and r1.unwrap().utf8() == "SELECT 1", "shm recv 1 mismatch");
+    let r2 = ring.recv();
+    assert(r2.is_ok() and r2.unwrap().utf8() == "SELECT 2", "shm recv 2 mismatch");
+    let r_empty = ring.recv();
+    assert(r_empty.is_ok() and r_empty.unwrap() == null, "expected null on empty ring");
+
+    // Wraparound test (fill beyond tail capacity so head wraps back to 0)
+    let w = 0;
+    while w < 6 {
+        let p = bytes("msg_" + string(w) + "_abcdefgh");
+        let sr = ring.send(p);
+        assert(sr.is_ok(), "wrap send failed");
+        let rr = ring.recv();
+        assert(rr.is_ok() and rr.unwrap().utf8() == "msg_" + string(w) + "_abcdefgh", "wrap recv mismatch");
+        w = w + 1;
+    }
+
+    // Tamper 1 byte in SHM payload -> MUST fail CRC32C check!
+    let _ts = ring.send(bytes("SECURE_FRAME"));
+    let rb = ring.raw_buf();
+    let cur_tail = rb.read_u32_le(12);
+    let byte_off = yshm.SHM_HDR_SIZE + cur_tail + yshm.SHM_FRAME_HDR;
+    rb.set(byte_off, rb.get(byte_off) ^ 1);
+    let bad = ring.recv();
+    assert(bad.is_err() and string(bad.unwrap_err()).contains("CRC32C"), "expected CRC32C tamper error");
+
+    // 2. Cooperative memory-pressure & PSI policy
+    let a0 = ymem.memctrl_action_for_level(ymem.PRESSURE_NORMAL, 0, 0);
+    assert(int(a0["shrink_pct"]) == 0 and not a0["force_gc"], "normal should not shrink");
+    let a1 = ymem.memctrl_action_for_level(ymem.PRESSURE_WARN, 0, 0);
+    assert(int(a1["shrink_pct"]) == 25 and a1["sweep_ttl"] and not a1["force_gc"], "warn should shrink 25%");
+    let a2 = ymem.memctrl_action_for_level(ymem.PRESSURE_NORMAL, 15000, 0);
+    assert(int(a2["effective_level"]) == ymem.PRESSURE_HIGH and int(a2["shrink_pct"]) == 50 and a2["force_gc"], "PSI 15ms should escalate to HIGH");
+    let a3 = ymem.memctrl_action_for_level(ymem.PRESSURE_NORMAL, 60000, 30000);
+    assert(int(a3["effective_level"]) == ymem.PRESSURE_CRITICAL and int(a3["shrink_pct"]) == 75 and a3["madvise_drop"] and a3["psi_io_stall"], "PSI 60ms should escalate to CRITICAL + madvise");
+
+    // 3. YamOS Stage 2 security anchor policies
+    let tp = ysec.tpm_seal_policy(0, 3);
+    assert(int(tp["pcr_mask"]) == ysec.TPM_PCR_BOOT_MASK and not tp["fallback_allowed"], "bad TPM policy");
+    let anc = ysec.audit_anchor_entry(7, "deadbeef", 420);
+    assert(anc["category"] == "ysbase.merkle" and string(anc["payload"]).contains("deadbeef"), "bad audit anchor");
+    let dmask = ysec.yamgraph_minimal_drop_mask();
+    assert((dmask & ysec.CAP_RAW_IO) != 0 and (dmask & ysec.CAP_SYS_ADMIN) != 0 and (dmask & ysec.CAP_NET_RAW) != 0, "bad cap drop mask");
+    let yfw = ysec.yamfilter_default_rules(5432, 10000, 500);
+    assert(len(yfw) == 3 and yfw[0]["action"] == "allow" and int(yfw[0]["dst_port"]) == 5432, "bad yamfilter rules");
+    assert(yfw[1]["action"] == "deny" and yfw[2]["action"] == "deny", "console/metrics must be denied off-loopback");
+
+    println("PHASE8_YAMOS_CONTRACTS_OK");
+    return 0;
+}

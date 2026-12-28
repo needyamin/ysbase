@@ -245,6 +245,7 @@ public fn wal_scan(path: string, strict_verify: bool) {
             "last_lsn", 0,
             "last_commit_seq", 0,
             "truncated_tail", false,
+            "io_error", false,
             "errors", []
         ));
     }
@@ -268,6 +269,7 @@ public fn wal_scan(path: string, strict_verify: bool) {
     let last_lsn = 0;
     let last_cseq = 0;
     let truncated = false;
+    let io_error = false;
 
     while off < fsize {
         if fsize - off < WAL_HDR_SIZE {
@@ -278,7 +280,16 @@ public fn wal_scan(path: string, strict_verify: bool) {
             break;
         }
         let hr = platform.file_pread(fd, off, hdr_buf, 0, WAL_HDR_SIZE);
-        if hr.is_err() or hr.unwrap() != WAL_HDR_SIZE {
+        if hr.is_err() {
+            // Read I/O error is NOT a torn tail: fail closed so recovery never
+            // truncates committed records after a transient read failure.
+            io_error = true;
+            if strict_verify {
+                errs.push("wal_header_read_error at off=" + string(off) + ": " + string(hr.unwrap_err()));
+            }
+            break;
+        }
+        if hr.unwrap() != WAL_HDR_SIZE {
             truncated = true;
             if strict_verify {
                 errs.push("wal_header_read_error at off=" + string(off));
@@ -317,7 +328,14 @@ public fn wal_scan(path: string, strict_verify: bool) {
             rbuf = platform.alloc_iobuf(total);
         }
         let rr = platform.file_pread(fd, off, rbuf, 0, total);
-        if rr.is_err() or rr.unwrap() != total {
+        if rr.is_err() {
+            io_error = true;
+            if strict_verify {
+                errs.push("wal_record_read_error at off=" + string(off) + ": " + string(rr.unwrap_err()));
+            }
+            break;
+        }
+        if rr.unwrap() != total {
             truncated = true;
             if strict_verify {
                 errs.push("wal_record_read_error at off=" + string(off));
@@ -377,6 +395,7 @@ public fn wal_scan(path: string, strict_verify: bool) {
         "last_lsn", last_lsn,
         "last_commit_seq", last_cseq,
         "truncated_tail", truncated,
+        "io_error", io_error,
         "errors", errs
     ));
 }

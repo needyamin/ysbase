@@ -1,0 +1,79 @@
+{
+  "schema": "ysbase.m5_t1_gate/1",
+  "gate": "M5-T1",
+  "generated_at_utc": "2026-12-28T16:22:52Z",
+  "criteria": [
+    "Deterministic simulation harness: virtual clock, virtual disk with programmable faults, seeded scheduler, replayable failure traces",
+    "Crash-point sweep over every disk op in power-loss and kill modes passes with 0 lost/corrupt acked rows",
+    "Fault matrix passes with the expected outcome per fault kind",
+    "Seeded 2PC bank workload conserves balance under RC/RR with crash aborts and is digest-deterministic",
+    "Replication failover: zero split-brain writes, fencing holds, RPO 0 on promoted standby, rebuild parity",
+    "Archived trace and snapshot digests reproduce on replay",
+    "AOT test suite tests/test_m5_t1.matrix passes"
+  ],
+  "overall": "PASS",
+  "checks": [
+    {
+      "name": "sim_report",
+      "pass": true,
+      "detail": "overall=PASS groups=6/6 crash_sweep=194/194 (expected=194) faults=16/16 txn=12/12 repl=5/5 replay=8/8 determinism_checks=17 failures=0"
+    },
+    {
+      "name": "aot_test_m5_t1",
+      "pass": true,
+      "detail": "rc=0 exe=test_m5_t1.exe output=M5_T1_TESTS_OK"
+    }
+  ],
+  "details": {
+    "sim_report": {
+      "generated_at_utc": "2026-12-28T10:26:14Z",
+      "duration_s": 6.52,
+      "summary": {
+        "groups_ok": 6,
+        "groups_total": 6,
+        "crash_sweep_runs": 194,
+        "crash_sweep_passed": 194,
+        "fault_cases_passed": 16,
+        "fault_cases_total": 16,
+        "txn_cases_passed": 12,
+        "txn_cases_total": 12,
+        "repl_cases_passed": 5,
+        "repl_cases_total": 5,
+        "replay_checks_passed": 8,
+        "replay_checks_total": 8,
+        "determinism_duplicate_checks": 17
+      },
+      "baseline_trace": {
+        "ok": true,
+        "ops_used": 23,
+        "trace_events": 74,
+        "trace_digest": 3297788576,
+        "snapshot_digest": 2833392932,
+        "fault_targets": {
+          "manifest_pwrite": 4,
+          "manifest_fsync": 6,
+          "wal_pwrite_first": 12,
+          "wal_pwrite_mid": 18,
+          "wal_pwrite_last": 21,
+          "wal_fsync_first": 14,
+          "truncate": 3,
+          "manifest_pread": 25,
+          "wal_pread_hdr": 30,
+          "wal_pread_rec": 31
+        }
+      },
+      "failures": []
+    },
+    "aot_test_m5_t1": {
+      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_m5_t1.exe",
+      "rc": 0,
+      "output_tail": "M5_T1_TESTS_OK"
+    }
+  },
+  "artifacts": {
+    "sim_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m5/m5_t1_sim.json",
+    "crash_sweep": "docs/benchmarks/harness_m5/m5_t1_crash_sweep.jsonl",
+    "traces": "docs/benchmarks/harness_m5/traces/",
+    "aot_test": "tests/test_m5_t1.matrix"
+  }
+}

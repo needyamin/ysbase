@@ -1,0 +1,2577 @@
+{
+  "schema": "ysbase.coverage/1",
+  "generated_at_utc": "2026-12-28T17:12:37Z",
+  "spid3r_version": "1.7.5",
+  "method": "spid3r run --engine vm --coverage tests/test_*.matrix (native line coverage); per-file max across suites, aggregated per src/<module>",
+  "suites": [
+    {
+      "suite": "tests/test_copy_recovery.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.13,
+      "tail": "COPY_RECOVERY_OK"
+    },
+    {
+      "suite": "tests/test_copy_stream.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 18.14,
+      "tail": "COPY_STREAM_OK"
+    },
+    {
+      "suite": "tests/test_m5_t1.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 10.56,
+      "tail": "M5_T1_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t2.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 6.17,
+      "tail": "M5_T2_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t3.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.18,
+      "tail": "M5_T3_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t4.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 7.66,
+      "tail": "M5_T4_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t5.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 4.95,
+      "tail": "M5_T5_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t6.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.13,
+      "tail": "M5_T6_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m5_t7.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.9,
+      "tail": "M5_T7_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m6_security.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.25,
+      "tail": "M6_SECURITY_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m7_ops.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.4,
+      "tail": "M7_OPS_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_m8_platform.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.16,
+      "tail": "M8_PLATFORM_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_memtier_and_indexes.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.6,
+      "tail": "MEMTIER_AND_INDEXES_OK"
+    },
+    {
+      "suite": "tests/test_mux.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.22,
+      "tail": "MUX_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_mvcc_and_shards.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.27,
+      "tail": "MVCC_AND_SHARDS_OK"
+    },
+    {
+      "suite": "tests/test_pg_catalog.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.87,
+      "tail": "PG_CATALOG_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_pgwire_db_driver.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.32,
+      "tail": "warning: pg_connect: sslmode='disable' with a password sends credentials in cleartext; use sslmode=require or provide ca_cert"
+    },
+    {
+      "suite": "tests/test_phase5_crypto_audit.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.17,
+      "tail": "PHASE5_CRYPTO_AUDIT_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_phase5_security_rls.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 2.22,
+      "tail": "PHASE5_SECURITY_RLS_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_phase6_backup_pitr.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.6,
+      "tail": "PHASE6_BACKUP_PITR_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_phase6_ha_failover.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.52,
+      "tail": "PHASE6_HA_FAILOVER_TESTS_OK rto_ms=5"
+    },
+    {
+      "suite": "tests/test_phase7_fuzz.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 9.34,
+      "tail": "PHASE7_FUZZ_OK pgwire=2000 sql=2000 plan=21 wal=2000 page=2000 bloom=2000 errors_handled=1965 seeds=12"
+    },
+    {
+      "suite": "tests/test_phase7_partition_ops.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 4.99,
+      "tail": "PHASE7_PARTITION_OPS_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_phase8_yamos_contracts.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.06,
+      "tail": "PHASE8_YAMOS_CONTRACTS_OK"
+    },
+    {
+      "suite": "tests/test_platform_host.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.09,
+      "tail": "PLATFORM_HOST_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_resp_protocol.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.65,
+      "tail": "RESP_PROTOCOL_OK"
+    },
+    {
+      "suite": "tests/test_resp_server.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 9.95,
+      "tail": "RESP_SERVER_OK"
+    },
+    {
+      "suite": "tests/test_robin_hood.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.12,
+      "tail": "ROBIN_HOOD_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_engine.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.79,
+      "tail": "SQL_ENGINE_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 5.25,
+      "tail": "SQL_M4_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_g2.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 2.22,
+      "tail": "SQL_M4_G2_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t2.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 4.54,
+      "tail": "SQL_M4_T2_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t3.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.55,
+      "tail": "SQL_M4_T3_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t4.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 10.24,
+      "tail": "SQL_M4_T4_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t5.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 48.88,
+      "tail": "SQL_M4_T5_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t6.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 3.54,
+      "tail": "SQL_M4_T6_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_m4_t7.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 2.2,
+      "tail": "SQL_M4_T7_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_parser_surface.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.73,
+      "tail": "SQL_PARSER_SURFACE_OK"
+    },
+    {
+      "suite": "tests/test_storage_durability.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.48,
+      "tail": "STORAGE_DURABILITY_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_storage_verify.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 16.76,
+      "tail": "STORAGE_VERIFY_TESTS_OK"
+    }
+  ],
+  "suites_passed": 40,
+  "suites_total": 40,
+  "modules": {
+    "other": {
+      "module": "other",
+      "files": 3,
+      "covered": 182,
+      "total": 1965,
+      "pct": 9.26,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "audit": {
+      "module": "audit",
+      "files": 2,
+      "covered": 396,
+      "total": 445,
+      "pct": 88.99,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "auth": {
+      "module": "auth",
+      "files": 4,
+      "covered": 466,
+      "total": 705,
+      "pct": 66.1,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "backup": {
+      "module": "backup",
+      "files": 3,
+      "covered": 420,
+      "total": 440,
+      "pct": 95.45,
+      "threshold_pct": 85.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "catalog": {
+      "module": "catalog",
+      "files": 2,
+      "covered": 1566,
+      "total": 2769,
+      "pct": 56.55,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "cluster": {
+      "module": "cluster",
+      "files": 2,
+      "covered": 70,
+      "total": 72,
+      "pct": 97.22,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "crypto": {
+      "module": "crypto",
+      "files": 4,
+      "covered": 332,
+      "total": 374,
+      "pct": 88.77,
+      "threshold_pct": 78.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "exec": {
+      "module": "exec",
+      "files": 4,
+      "covered": 2492,
+      "total": 5690,
+      "pct": 43.8,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "fastpath": {
+      "module": "fastpath",
+      "files": 1,
+      "covered": 115,
+      "total": 239,
+      "pct": 48.12,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "index": {
+      "module": "index",
+      "files": 5,
+      "covered": 934,
+      "total": 999,
+      "pct": 93.49,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "memtier": {
+      "module": "memtier",
+      "files": 3,
+      "covered": 365,
+      "total": 440,
+      "pct": 82.95,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "ops": {
+      "module": "ops",
+      "files": 7,
+      "covered": 1617,
+      "total": 1836,
+      "pct": 88.07,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "plan": {
+      "module": "plan",
+      "files": 1,
+      "covered": 108,
+      "total": 146,
+      "pct": 73.97,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "platform": {
+      "module": "platform",
+      "files": 7,
+      "covered": 1038,
+      "total": 1372,
+      "pct": 75.66,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "repl": {
+      "module": "repl",
+      "files": 4,
+      "covered": 509,
+      "total": 609,
+      "pct": 83.58,
+      "threshold_pct": 50.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "resp": {
+      "module": "resp",
+      "files": 12,
+      "covered": 2112,
+      "total": 5319,
+      "pct": 39.71,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "sim": {
+      "module": "sim",
+      "files": 8,
+      "covered": 2617,
+      "total": 2819,
+      "pct": 92.83,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    },
+    "sql": {
+      "module": "sql",
+      "files": 10,
+      "covered": 4497,
+      "total": 5373,
+      "pct": 83.7,
+      "threshold_pct": 50.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "storage": {
+      "module": "storage",
+      "files": 9,
+      "covered": 2308,
+      "total": 3012,
+      "pct": 76.63,
+      "threshold_pct": 62.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "txn": {
+      "module": "txn",
+      "files": 3,
+      "covered": 442,
+      "total": 618,
+      "pct": 71.52,
+      "threshold_pct": 62.0,
+      "core": true,
+      "excluded_from_gate": false,
+      "threshold_met": true
+    },
+    "wire": {
+      "module": "wire",
+      "files": 2,
+      "covered": 974,
+      "total": 2176,
+      "pct": 44.76,
+      "threshold_pct": 60.0,
+      "core": true,
+      "excluded_from_gate": true,
+      "exclusion_reason": "Spid3r BUG-001 (spid3r/bugs.html): --coverage does not record lines executed in spawned tasks; wire server/protocol are exercised by live driver/E2E tests (7 checks PASS)",
+      "threshold_met": null
+    },
+    "tests": {
+      "module": "tests",
+      "files": 40,
+      "covered": 7576,
+      "total": 7614,
+      "pct": 99.5,
+      "threshold_pct": null,
+      "threshold_met": null,
+      "core": false
+    }
+  },
+  "files": [
+    {
+      "path": "src/audit/chain.matrix",
+      "kind": "audit",
+      "covered": 275,
+      "total": 317,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/auth/rbac.matrix",
+      "kind": "auth",
+      "covered": 146,
+      "total": 328,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/auth/scram.matrix",
+      "kind": "auth",
+      "covered": 179,
+      "total": 202,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/auth/tls.matrix",
+      "kind": "auth",
+      "covered": 33,
+      "total": 50,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix"
+      ]
+    },
+    {
+      "path": "src/catalog/catalog.matrix",
+      "kind": "catalog",
+      "covered": 1445,
+      "total": 2613,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/catalog/partition.matrix",
+      "kind": "catalog",
+      "covered": 121,
+      "total": 156,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/batch.matrix",
+      "kind": "exec",
+      "covered": 124,
+      "total": 177,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/budget.matrix",
+      "kind": "exec",
+      "covered": 24,
+      "total": 31,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/executor.matrix",
+      "kind": "exec",
+      "covered": 2269,
+      "total": 5403,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/spill.matrix",
+      "kind": "exec",
+      "covered": 75,
+      "total": 79,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/fastpath/compiler.matrix",
+      "kind": "fastpath",
+      "covered": 115,
+      "total": 239,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/index/btree.matrix",
+      "kind": "index",
+      "covered": 351,
+      "total": 374,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/index/gin.matrix",
+      "kind": "index",
+      "covered": 38,
+      "total": 49,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/index/hash.matrix",
+      "kind": "index",
+      "covered": 129,
+      "total": 141,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/index/vector.matrix",
+      "kind": "index",
+      "covered": 409,
+      "total": 427,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/cache.matrix",
+      "kind": "memtier",
+      "covered": 140,
+      "total": 172,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/admission.matrix",
+      "kind": "ops",
+      "covered": 71,
+      "total": 88,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/metrics.matrix",
+      "kind": "ops",
+      "covered": 73,
+      "total": 173,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase7_partition_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/plan/planner.matrix",
+      "kind": "plan",
+      "covered": 108,
+      "total": 146,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/host.matrix",
+      "kind": "platform",
+      "covered": 205,
+      "total": 283,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase8_yamos_contracts.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/mod.matrix",
+      "kind": "platform",
+      "covered": 125,
+      "total": 171,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase8_yamos_contracts.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/sim.matrix",
+      "kind": "platform",
+      "covered": 549,
+      "total": 750,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase8_yamos_contracts.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/arrays.matrix",
+      "kind": "sql",
+      "covered": 291,
+      "total": 326,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/error.matrix",
+      "kind": "sql",
+      "covered": 26,
+      "total": 26,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/fts.matrix",
+      "kind": "sql",
+      "covered": 424,
+      "total": 435,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/geo.matrix",
+      "kind": "sql",
+      "covered": 122,
+      "total": 139,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/jsonpath.matrix",
+      "kind": "sql",
+      "covered": 860,
+      "total": 1042,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/lexer.matrix",
+      "kind": "sql",
+      "covered": 172,
+      "total": 204,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/parser.matrix",
+      "kind": "sql",
+      "covered": 1885,
+      "total": 2224,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/ranges.matrix",
+      "kind": "sql",
+      "covered": 358,
+      "total": 403,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/types.matrix",
+      "kind": "sql",
+      "covered": 195,
+      "total": 384,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/vector.matrix",
+      "kind": "sql",
+      "covered": 164,
+      "total": 190,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix",
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/columnar.matrix",
+      "kind": "storage",
+      "covered": 266,
+      "total": 297,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase5_security_rls.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_m4.matrix",
+        "tests/test_sql_m4_g2.matrix",
+        "tests/test_sql_m4_t2.matrix",
+        "tests/test_sql_m4_t3.matrix",
+        "tests/test_sql_m4_t4.matrix",
+        "tests/test_sql_m4_t5.matrix",
+        "tests/test_sql_m4_t6.matrix",
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/sql_wal.matrix",
+      "kind": "storage",
+      "covered": 8,
+      "total": 184,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix"
+      ]
+    },
+    {
+      "path": "src/wire/protocol.matrix",
+      "kind": "wire",
+      "covered": 309,
+      "total": 550,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase7_fuzz.matrix"
+      ]
+    },
+    {
+      "path": "src/wire/server.matrix",
+      "kind": "wire",
+      "covered": 665,
+      "total": 1626,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix"
+      ]
+    },
+    {
+      "path": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\stdlib\\http.matrix",
+      "kind": "other",
+      "covered": 41,
+      "total": 975,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase7_partition_ops.matrix"
+      ]
+    },
+    {
+      "path": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\stdlib\\web.matrix",
+      "kind": "other",
+      "covered": 32,
+      "total": 613,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase7_partition_ops.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_copy_recovery.matrix",
+      "kind": "tests",
+      "covered": 161,
+      "total": 163,
+      "suites": [
+        "tests/test_copy_recovery.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_copy_stream.matrix",
+      "kind": "tests",
+      "covered": 143,
+      "total": 145,
+      "suites": [
+        "tests/test_copy_stream.matrix"
+      ]
+    },
+    {
+      "path": "src/index/mod.matrix",
+      "kind": "index",
+      "covered": 7,
+      "total": 8,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/mod.matrix",
+      "kind": "memtier",
+      "covered": 11,
+      "total": 14,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/table.matrix",
+      "kind": "memtier",
+      "covered": 214,
+      "total": 254,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/failover.matrix",
+      "kind": "repl",
+      "covered": 71,
+      "total": 88,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/fencing.matrix",
+      "kind": "repl",
+      "covered": 38,
+      "total": 77,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_phase6_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/harness.matrix",
+      "kind": "sim",
+      "covered": 582,
+      "total": 643,
+      "suites": [
+        "tests/test_m5_t1.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/rng.matrix",
+      "kind": "sim",
+      "covered": 15,
+      "total": 18,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/sched.matrix",
+      "kind": "sim",
+      "covered": 28,
+      "total": 30,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/bloom.matrix",
+      "kind": "storage",
+      "covered": 146,
+      "total": 185,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/engine.matrix",
+      "kind": "storage",
+      "covered": 407,
+      "total": 654,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/format.matrix",
+      "kind": "storage",
+      "covered": 402,
+      "total": 412,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/manifest.matrix",
+      "kind": "storage",
+      "covered": 369,
+      "total": 400,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/segment.matrix",
+      "kind": "storage",
+      "covered": 363,
+      "total": 434,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/verify.matrix",
+      "kind": "storage",
+      "covered": 144,
+      "total": 174,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/wal.matrix",
+      "kind": "storage",
+      "covered": 203,
+      "total": 272,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t5.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_phase7_fuzz.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/coordinator.matrix",
+      "kind": "txn",
+      "covered": 112,
+      "total": 119,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_mvcc_and_shards.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/mvcc.matrix",
+      "kind": "txn",
+      "covered": 66,
+      "total": 75,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/shard.matrix",
+      "kind": "txn",
+      "covered": 264,
+      "total": 424,
+      "suites": [
+        "tests/test_m5_t1.matrix",
+        "tests/test_m5_t2.matrix",
+        "tests/test_m5_t3.matrix",
+        "tests/test_m5_t4.matrix",
+        "tests/test_m5_t6.matrix",
+        "tests/test_m5_t7.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase6_backup_pitr.matrix",
+        "tests/test_phase6_ha_failover.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t1.matrix",
+      "kind": "tests",
+      "covered": 259,
+      "total": 262,
+      "suites": [
+        "tests/test_m5_t1.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/elle.matrix",
+      "kind": "sim",
+      "covered": 237,
+      "total": 244,
+      "suites": [
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/history.matrix",
+      "kind": "sim",
+      "covered": 76,
+      "total": 76,
+      "suites": [
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/jepsen.matrix",
+      "kind": "sim",
+      "covered": 1119,
+      "total": 1218,
+      "suites": [
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/lin.matrix",
+      "kind": "sim",
+      "covered": 124,
+      "total": 126,
+      "suites": [
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t2.matrix",
+      "kind": "tests",
+      "covered": 305,
+      "total": 305,
+      "suites": [
+        "tests/test_m5_t2.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/memctrl.matrix",
+      "kind": "platform",
+      "covered": 33,
+      "total": 33,
+      "suites": [
+        "tests/test_m5_t3.matrix",
+        "tests/test_phase8_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/chaos.matrix",
+      "kind": "sim",
+      "covered": 436,
+      "total": 464,
+      "suites": [
+        "tests/test_m5_t3.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t3.matrix",
+      "kind": "tests",
+      "covered": 186,
+      "total": 186,
+      "suites": [
+        "tests/test_m5_t3.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/soak.matrix",
+      "kind": "ops",
+      "covered": 530,
+      "total": 571,
+      "suites": [
+        "tests/test_m5_t4.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t4.matrix",
+      "kind": "tests",
+      "covered": 288,
+      "total": 288,
+      "suites": [
+        "tests/test_m5_t4.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/fuzz.matrix",
+      "kind": "ops",
+      "covered": 651,
+      "total": 696,
+      "suites": [
+        "tests/test_m5_t5.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/protocol.matrix",
+      "kind": "resp",
+      "covered": 356,
+      "total": 626,
+      "suites": [
+        "tests/test_m5_t5.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t5.matrix",
+      "kind": "tests",
+      "covered": 477,
+      "total": 481,
+      "suites": [
+        "tests/test_m5_t5.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t6.matrix",
+      "kind": "tests",
+      "covered": 470,
+      "total": 473,
+      "suites": [
+        "tests/test_m5_t6.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/backup.matrix",
+      "kind": "backup",
+      "covered": 199,
+      "total": 204,
+      "suites": [
+        "tests/test_m5_t7.matrix",
+        "tests/test_phase6_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/pitr.matrix",
+      "kind": "backup",
+      "covered": 141,
+      "total": 153,
+      "suites": [
+        "tests/test_m5_t7.matrix",
+        "tests/test_phase6_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/keystore.matrix",
+      "kind": "crypto",
+      "covered": 60,
+      "total": 82,
+      "suites": [
+        "tests/test_m5_t7.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase6_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/page_enc.matrix",
+      "kind": "crypto",
+      "covered": 119,
+      "total": 130,
+      "suites": [
+        "tests/test_m5_t7.matrix",
+        "tests/test_m6_security.matrix",
+        "tests/test_m7_ops.matrix",
+        "tests/test_phase5_crypto_audit.matrix",
+        "tests/test_phase6_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m5_t7.matrix",
+      "kind": "tests",
+      "covered": 203,
+      "total": 204,
+      "suites": [
+        "tests/test_m5_t7.matrix"
+      ]
+    },
+    {
+      "path": "src/audit/siem.matrix",
+      "kind": "audit",
+      "covered": 121,
+      "total": 128,
+      "suites": [
+        "tests/test_m6_security.matrix",
+        "tests/test_m8_platform.matrix"
+      ]
+    },
+    {
+      "path": "src/auth/mtls.matrix",
+      "kind": "auth",
+      "covered": 108,
+      "total": 125,
+      "suites": [
+        "tests/test_m6_security.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/envelope.matrix",
+      "kind": "crypto",
+      "covered": 83,
+      "total": 86,
+      "suites": [
+        "tests/test_m6_security.matrix",
+        "tests/test_phase5_crypto_audit.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/kms.matrix",
+      "kind": "crypto",
+      "covered": 70,
+      "total": 76,
+      "suites": [
+        "tests/test_m6_security.matrix",
+        "tests/test_m8_platform.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/sec_anchors.matrix",
+      "kind": "platform",
+      "covered": 26,
+      "total": 26,
+      "suites": [
+        "tests/test_m6_security.matrix",
+        "tests/test_m8_platform.matrix",
+        "tests/test_phase8_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m6_security.matrix",
+      "kind": "tests",
+      "covered": 199,
+      "total": 199,
+      "suites": [
+        "tests/test_m6_security.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/objstore.matrix",
+      "kind": "backup",
+      "covered": 80,
+      "total": 83,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/mod.matrix",
+      "kind": "cluster",
+      "covered": 2,
+      "total": 2,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/router.matrix",
+      "kind": "cluster",
+      "covered": 68,
+      "total": 70,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/otel.matrix",
+      "kind": "ops",
+      "covered": 60,
+      "total": 60,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/throttle.matrix",
+      "kind": "ops",
+      "covered": 48,
+      "total": 49,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/quorum.matrix",
+      "kind": "repl",
+      "covered": 95,
+      "total": 98,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m7_ops.matrix",
+      "kind": "tests",
+      "covered": 157,
+      "total": 157,
+      "suites": [
+        "tests/test_m7_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/iouring_adapter.matrix",
+      "kind": "platform",
+      "covered": 34,
+      "total": 36,
+      "suites": [
+        "tests/test_m8_platform.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/shm_ring.matrix",
+      "kind": "platform",
+      "covered": 66,
+      "total": 73,
+      "suites": [
+        "tests/test_m8_platform.matrix",
+        "tests/test_phase8_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_m8_platform.matrix",
+      "kind": "tests",
+      "covered": 73,
+      "total": 73,
+      "suites": [
+        "tests/test_m8_platform.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_memtier_and_indexes.matrix",
+      "kind": "tests",
+      "covered": 151,
+      "total": 151,
+      "suites": [
+        "tests/test_memtier_and_indexes.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/mux.matrix",
+      "kind": "ops",
+      "covered": 184,
+      "total": 199,
+      "suites": [
+        "tests/test_mux.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_mux.matrix",
+      "kind": "tests",
+      "covered": 201,
+      "total": 204,
+      "suites": [
+        "tests/test_mux.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_mvcc_and_shards.matrix",
+      "kind": "tests",
+      "covered": 158,
+      "total": 159,
+      "suites": [
+        "tests/test_mvcc_and_shards.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_pg_catalog.matrix",
+      "kind": "tests",
+      "covered": 131,
+      "total": 131,
+      "suites": [
+        "tests/test_pg_catalog.matrix"
+      ]
+    },
+    {
+      "path": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\stdlib\\db.matrix",
+      "kind": "other",
+      "covered": 109,
+      "total": 377,
+      "suites": [
+        "tests/test_pgwire_db_driver.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_pgwire_db_driver.matrix",
+      "kind": "tests",
+      "covered": 35,
+      "total": 35,
+      "suites": [
+        "tests/test_pgwire_db_driver.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase5_crypto_audit.matrix",
+      "kind": "tests",
+      "covered": 135,
+      "total": 136,
+      "suites": [
+        "tests/test_phase5_crypto_audit.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase5_security_rls.matrix",
+      "kind": "tests",
+      "covered": 143,
+      "total": 143,
+      "suites": [
+        "tests/test_phase5_security_rls.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase6_backup_pitr.matrix",
+      "kind": "tests",
+      "covered": 112,
+      "total": 112,
+      "suites": [
+        "tests/test_phase6_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/stream.matrix",
+      "kind": "repl",
+      "covered": 305,
+      "total": 346,
+      "suites": [
+        "tests/test_phase6_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase6_ha_failover.matrix",
+      "kind": "tests",
+      "covered": 119,
+      "total": 123,
+      "suites": [
+        "tests/test_phase6_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase7_fuzz.matrix",
+      "kind": "tests",
+      "covered": 148,
+      "total": 153,
+      "suites": [
+        "tests/test_phase7_fuzz.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase7_partition_ops.matrix",
+      "kind": "tests",
+      "covered": 123,
+      "total": 125,
+      "suites": [
+        "tests/test_phase7_partition_ops.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase8_yamos_contracts.matrix",
+      "kind": "tests",
+      "covered": 51,
+      "total": 51,
+      "suites": [
+        "tests/test_phase8_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_platform_host.matrix",
+      "kind": "tests",
+      "covered": 152,
+      "total": 152,
+      "suites": [
+        "tests/test_platform_host.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/acl.matrix",
+      "kind": "resp",
+      "covered": 51,
+      "total": 76,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/aof.matrix",
+      "kind": "resp",
+      "covered": 178,
+      "total": 206,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/bitmap.matrix",
+      "kind": "resp",
+      "covered": 73,
+      "total": 76,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/client.matrix",
+      "kind": "resp",
+      "covered": 46,
+      "total": 58,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/cmd_adv.matrix",
+      "kind": "resp",
+      "covered": 24,
+      "total": 431,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/commands.matrix",
+      "kind": "resp",
+      "covered": 551,
+      "total": 2551,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/geo.matrix",
+      "kind": "resp",
+      "covered": 77,
+      "total": 85,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/hll.matrix",
+      "kind": "resp",
+      "covered": 75,
+      "total": 76,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/script.matrix",
+      "kind": "resp",
+      "covered": 146,
+      "total": 161,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/server.matrix",
+      "kind": "resp",
+      "covered": 354,
+      "total": 746,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/store.matrix",
+      "kind": "resp",
+      "covered": 181,
+      "total": 227,
+      "suites": [
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_resp_protocol.matrix",
+      "kind": "tests",
+      "covered": 263,
+      "total": 263,
+      "suites": [
+        "tests/test_resp_protocol.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_resp_server.matrix",
+      "kind": "tests",
+      "covered": 301,
+      "total": 301,
+      "suites": [
+        "tests/test_resp_server.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_robin_hood.matrix",
+      "kind": "tests",
+      "covered": 114,
+      "total": 117,
+      "suites": [
+        "tests/test_robin_hood.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_engine.matrix",
+      "kind": "tests",
+      "covered": 104,
+      "total": 104,
+      "suites": [
+        "tests/test_sql_engine.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4.matrix",
+      "kind": "tests",
+      "covered": 200,
+      "total": 200,
+      "suites": [
+        "tests/test_sql_m4.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_g2.matrix",
+      "kind": "tests",
+      "covered": 101,
+      "total": 101,
+      "suites": [
+        "tests/test_sql_m4_g2.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t2.matrix",
+      "kind": "tests",
+      "covered": 254,
+      "total": 254,
+      "suites": [
+        "tests/test_sql_m4_t2.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t3.matrix",
+      "kind": "tests",
+      "covered": 327,
+      "total": 327,
+      "suites": [
+        "tests/test_sql_m4_t3.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t4.matrix",
+      "kind": "tests",
+      "covered": 204,
+      "total": 204,
+      "suites": [
+        "tests/test_sql_m4_t4.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t5.matrix",
+      "kind": "tests",
+      "covered": 232,
+      "total": 234,
+      "suites": [
+        "tests/test_sql_m4_t5.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t6.matrix",
+      "kind": "tests",
+      "covered": 170,
+      "total": 170,
+      "suites": [
+        "tests/test_sql_m4_t6.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_m4_t7.matrix",
+      "kind": "tests",
+      "covered": 210,
+      "total": 210,
+      "suites": [
+        "tests/test_sql_m4_t7.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_parser_surface.matrix",
+      "kind": "tests",
+      "covered": 231,
+      "total": 231,
+      "suites": [
+        "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_storage_durability.matrix",
+      "kind": "tests",
+      "covered": 171,
+      "total": 172,
+      "suites": [
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_storage_verify.matrix",
+      "kind": "tests",
+      "covered": 114,
+      "total": 115,
+      "suites": [
+        "tests/test_storage_verify.matrix"
+      ]
+    }
+  ],
+  "summary": {
+    "src_covered": 23378,
+    "src_total": 35453,
+    "src_pct": 65.94,
+    "core_covered": 8508,
+    "core_total": 10426,
+    "core_pct": 81.6,
+    "core_thresholds_met": 6,
+    "core_thresholds_total": 6,
+    "excluded_from_gate": [
+      "wire"
+    ]
+  },
+  "gate": {
+    "verdict": "PASS",
+    "failed_suites": [],
+    "failed_modules": [],
+    "coverage_files_parsed": 136
+  }
+}

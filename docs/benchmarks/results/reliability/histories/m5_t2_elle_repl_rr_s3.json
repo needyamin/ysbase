@@ -1,0 +1,293 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "elle_repl_rr_s3",
+  "scenario": "elle_repl",
+  "group": "elle_repl_rr",
+  "topology": "repl",
+  "model": "elle",
+  "iso": "RR",
+  "seed": 3,
+  "spec": {
+    "name": "elle_repl",
+    "seed": 3,
+    "iso": "RR",
+    "procs": 3,
+    "txns_per": 5,
+    "failover_step": 17,
+    "promote_delay": 3
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "si_ok (no G0/G1a/G1b/G1c/G-single/non-repeatable)"
+  },
+  "check": {
+    "ok": true,
+    "si_ok": true,
+    "serializable_ok": true,
+    "txs": 12,
+    "committed": 7,
+    "aborted": 5,
+    "edges": 54,
+    "g0": 0,
+    "g1a": 0,
+    "g1b": 0,
+    "g1c": 0,
+    "g_single": 0,
+    "g2_item": 0,
+    "non_repeatable": 0,
+    "anomalies": []
+  },
+  "stats": {
+    "steps": 44,
+    "procs": 3,
+    "txns_per": 5,
+    "committed": 7,
+    "aborted": 5,
+    "refused": 3,
+    "failover_step": 17,
+    "promote_delay": 3,
+    "failed_over": true,
+    "promoted": true,
+    "failover_aborted": 2,
+    "shipped": 3,
+    "repl_errors": 0,
+    "fenced_old_primary_probe": true,
+    "split_brain_writes": 0,
+    "new_epoch": 2,
+    "rpo_lost": 0,
+    "rpo_order_ok": true,
+    "expected_items": 6,
+    "actual_items": 6
+  },
+  "history_sha256": "957562715fc022db7ebf65ec8bd4b8613ee5105b48830e2e73641868335d7ac5",
+  "history": {
+    "kind": "elle",
+    "iso": "RR",
+    "seed": 3,
+    "initial": 0,
+    "events": [],
+    "txs": [
+      {
+        "tx": 1,
+        "proc": 2,
+        "iso": "RR",
+        "appends": [
+          16,
+          17
+        ],
+        "has_read": true,
+        "read": [],
+        "committed": true,
+        "start": 1,
+        "end": 4
+      },
+      {
+        "tx": 3,
+        "proc": 1,
+        "iso": "RR",
+        "appends": [],
+        "has_read": true,
+        "read": [],
+        "committed": true,
+        "start": 3,
+        "end": 5
+      },
+      {
+        "tx": 2,
+        "proc": 0,
+        "iso": "RR",
+        "appends": [
+          32
+        ],
+        "has_read": true,
+        "read": [],
+        "committed": false,
+        "start": 2,
+        "end": 6,
+        "read1": [],
+        "read2": []
+      },
+      {
+        "tx": 5,
+        "proc": 1,
+        "iso": "RR",
+        "appends": [],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": true,
+        "start": 8,
+        "end": 10
+      },
+      {
+        "tx": 4,
+        "proc": 0,
+        "iso": "RR",
+        "appends": [
+          64
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": false,
+        "start": 7,
+        "end": 11
+      },
+      {
+        "tx": 6,
+        "proc": 2,
+        "iso": "RR",
+        "appends": [
+          96
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": false,
+        "start": 9,
+        "end": 12
+      },
+      {
+        "tx": 8,
+        "proc": 0,
+        "iso": "RR",
+        "appends": [
+          128
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": true,
+        "start": 14,
+        "end": 16,
+        "read1": [
+          16,
+          17
+        ],
+        "read2": [
+          16,
+          17
+        ]
+      },
+      {
+        "tx": 9,
+        "proc": 1,
+        "iso": "RR",
+        "appends": [
+          144
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": false,
+        "start": 15,
+        "end": 17
+      },
+      {
+        "tx": 10,
+        "proc": 1,
+        "iso": "RR",
+        "appends": [
+          160
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          128
+        ],
+        "committed": true,
+        "start": 18,
+        "end": 19
+      },
+      {
+        "tx": 7,
+        "proc": 2,
+        "iso": "RR",
+        "appends": [
+          112,
+          113
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17
+        ],
+        "committed": false,
+        "start": 13,
+        "end": 21
+      },
+      {
+        "tx": 11,
+        "proc": 0,
+        "iso": "RR",
+        "appends": [],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          128,
+          160
+        ],
+        "committed": true,
+        "start": 20,
+        "end": 22,
+        "read1": [
+          16,
+          17,
+          128,
+          160
+        ],
+        "read2": [
+          16,
+          17,
+          128,
+          160
+        ]
+      },
+      {
+        "tx": 12,
+        "proc": 0,
+        "iso": "RR",
+        "appends": [
+          192,
+          193
+        ],
+        "has_read": true,
+        "read": [
+          16,
+          17,
+          128,
+          160
+        ],
+        "committed": true,
+        "start": 23,
+        "end": 24,
+        "read1": [
+          16,
+          17,
+          128,
+          160
+        ],
+        "read2": [
+          16,
+          17,
+          128,
+          160
+        ]
+      }
+    ],
+    "seq": 24,
+    "next_op": 1
+  }
+}

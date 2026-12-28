@@ -1,0 +1,529 @@
+// src/resp/cmd_adv.matrix
+// Advanced-type command handlers for the RESP3 service (M3-T4):
+//   HyperLogLog: PFADD / PFCOUNT / PFMERGE
+//   Geo:         GEOADD / GEOSEARCH / GEOPOS / GEODIST
+//   Bitmaps:     SETBIT / GETBIT / BITCOUNT / BITOP
+// Returns true when the command name was handled.
+
+import "resp/protocol" as rp;
+import "resp/store" as store;
+import "resp/hll" as hll;
+import "resp/geo" as geo;
+import "resp/bitmap" as bmp;
+
+fn adv_arity(c, name: string) {
+    c.w().w_error("ERR wrong number of arguments for '" + name.lower() + "' command");
+}
+
+fn adv_wrongtype(c) {
+    c.w().w_error("WRONGTYPE Operation against a key holding the wrong kind of value");
+}
+
+fn adv_hll_invalid(c) {
+    c.w().w_error("WRONGTYPE Key is not a valid HyperLogLog string value.");
+}
+
+public fn resp_exec_adv(srv, c, args, name: string, now: int, props) -> bool {
+    let w = c.w();
+    let st = srv.store();
+    let argc = len(args);
+
+    // ------------------------------------------------------------------ HLL
+    if name == "PFADD" {
+        if argc < 2 { adv_arity(c, name); return true; }
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { adv_hll_invalid(c); return true; }
+        let raw = null;
+        let created = false;
+        if lt["e"] == null {
+            raw = hll.hll_new();
+            st.put_string(args[1], raw, 0);
+            created = true;
+        } else {
+            raw = lt["e"]["v"];
+            if not hll.hll_valid(raw) { adv_hll_invalid(c); return true; }
+        }
+        let changed = created;
+        let i = 2;
+        while i < argc {
+            if hll.hll_add_raw(raw, args[i]) { changed = true; }
+            i = i + 1;
+        }
+        if changed {
+            if not created { st.register(args[1], lt["e"]); }
+            props.push([bytes("SET"), args[1], raw]);
+            w.w_int(1);
+        } else {
+            w.w_int(0);
+        }
+        return true;
+    }
+
+    if name == "PFCOUNT" {
+        if argc < 2 { adv_arity(c, name); return true; }
+        let raws = [];
+        let i = 1;
+        while i < argc {
+            let lt = st.lookup_typed(args[i], now, store.RT_STRING);
+            if lt["wrong"] { adv_hll_invalid(c); return true; }
+            if lt["e"] != null {
+                let raw = lt["e"]["v"];
+                if not hll.hll_valid(raw) { adv_hll_invalid(c); return true; }
+                raws.push(raw);
+            }
+            i = i + 1;
+        }
+        if len(raws) == 0 {
+            w.w_int(0);
+        } else if len(raws) == 1 {
+            w.w_int(hll.hll_estimate(raws[0]));
+        } else {
+            w.w_int(hll.hll_estimate(hll.hll_merge_raws(raws)));
+        }
+        return true;
+    }
+
+    if name == "PFMERGE" {
+        if argc < 2 { adv_arity(c, name); return true; }
+        let raws = [];
+        let lt_d = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt_d["wrong"] { adv_hll_invalid(c); return true; }
+        if lt_d["e"] != null {
+            let rd = lt_d["e"]["v"];
+            if not hll.hll_valid(rd) { adv_hll_invalid(c); return true; }
+            raws.push(rd);
+        }
+        let i = 2;
+        while i < argc {
+            let lt = st.lookup_typed(args[i], now, store.RT_STRING);
+            if lt["wrong"] { adv_hll_invalid(c); return true; }
+            if lt["e"] != null {
+                let raw = lt["e"]["v"];
+                if not hll.hll_valid(raw) { adv_hll_invalid(c); return true; }
+                raws.push(raw);
+            }
+            i = i + 1;
+        }
+        let merged = hll.hll_merge_raws(raws);
+        st.put_string(args[1], merged, 0);
+        props.push([bytes("SET"), args[1], merged]);
+        w.w_ok();
+        return true;
+    }
+
+    // ------------------------------------------------------------------ Geo
+    if name == "GEOADD" {
+        if argc < 5 { adv_arity(c, name); return true; }
+        let nx = false;
+        let xx = false;
+        let ch = false;
+        let idx = 2;
+        while idx < argc {
+            let opt = "";
+            try { opt = args[idx].utf8().upper(); } catch _e { opt = ""; }
+            if opt == "NX" { nx = true; idx = idx + 1; }
+            else if opt == "XX" { xx = true; idx = idx + 1; }
+            else if opt == "CH" { ch = true; idx = idx + 1; }
+            else { break; }
+        }
+        if nx and xx { w.w_error("ERR XX and NX options at the same time are not compatible"); return true; }
+        let rem = argc - idx;
+        if rem < 3 or rem % 3 != 0 { adv_arity(c, name); return true; }
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        let zm = null;
+        let existed = lt["e"] != null;
+        if existed {
+            zm = lt["e"]["v"];
+        } else {
+            if xx { w.w_int(0); return true; }
+            zm = map();
+        }
+        let added = 0;
+        let changed = 0;
+        let prop = [bytes("ZADD"), args[1]];
+        let i = idx;
+        while i + 2 < argc {
+            let pf = rp.rp_parse_float_bytes(args[i]);
+            let lf = rp.rp_parse_float_bytes(args[i + 1]);
+            if not pf["ok"] or not lf["ok"] {
+                w.w_error("ERR value is not a valid float");
+                return true;
+            }
+            let enc = geo.geo_encode(pf["val"], lf["val"]);
+            if not enc["ok"] {
+                w.w_error("ERR invalid longitude,latitude pair " + rp.rp_format_double(pf["val"]) + "," + rp.rp_format_double(lf["val"]));
+                return true;
+            }
+            let score = float(enc["score"]);
+            let member = args[i + 2];
+            let mhex = member.to_hex();
+            let has = zm.has(mhex);
+            if nx and has { i = i + 3; continue; }
+            if xx and not has { i = i + 3; continue; }
+            if not has {
+                added = added + 1;
+                changed = changed + 1;
+                zm.set(mhex, map("h", mhex, "m", member, "s", score));
+                prop.push(bytes(rp.rp_format_double(score)));
+                prop.push(member);
+            } else {
+                let old = zm[mhex]["s"];
+                if old != score {
+                    changed = changed + 1;
+                    zm[mhex].set("s", score);
+                    prop.push(bytes(rp.rp_format_double(score)));
+                    prop.push(member);
+                }
+            }
+            i = i + 3;
+        }
+        if not existed {
+            if added == 0 {
+                w.w_int(0);
+                return true;
+            }
+            st.put_new(args[1], store.RT_ZSET, zm);
+        } else if changed > 0 {
+            st.register(args[1], lt["e"]);
+        }
+        if len(prop) > 2 { props.push(prop); }
+        if ch { w.w_int(changed); } else { w.w_int(added); }
+        return true;
+    }
+
+    if name == "GEOSEARCH" {
+        if argc < 7 { adv_arity(c, name); return true; }
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        let zm = null;
+        if lt["e"] != null { zm = lt["e"]["v"]; }
+        let clon = 0.0;
+        let clat = 0.0;
+        let have_center = false;
+        let shape = "";
+        let radius_m = 0.0;
+        let half_w_m = 0.0;
+        let half_h_m = 0.0;
+        let unit_m = 1.0;
+        let unit_s = "m";
+        let desc = false;
+        let have_count = false;
+        let count = 0;
+        let withcoord = false;
+        let withdist = false;
+        let withhash = false;
+        let i = 2;
+        while i < argc {
+            let opt = "";
+            try { opt = args[i].utf8().upper(); } catch _e { opt = ""; }
+            if opt == "FROMMEMBER" {
+                if i + 1 >= argc { w.w_error("ERR syntax error"); return true; }
+                let mhex = args[i + 1].to_hex();
+                if zm == null or not zm.has(mhex) {
+                    w.w_error("ERR could not decode requested zset member");
+                    return true;
+                }
+                let pos = geo.geo_decode(int(zm[mhex]["s"]));
+                clon = pos[0];
+                clat = pos[1];
+                have_center = true;
+                i = i + 2;
+            } else if opt == "FROMLONLAT" {
+                if i + 2 >= argc { w.w_error("ERR syntax error"); return true; }
+                let pf1 = rp.rp_parse_float_bytes(args[i + 1]);
+                let pf2 = rp.rp_parse_float_bytes(args[i + 2]);
+                if not pf1["ok"] or not pf2["ok"] { w.w_error("ERR value is not a valid float"); return true; }
+                if pf1["val"] < -180.0 or pf1["val"] > 180.0 or pf2["val"] < -85.05112878 or pf2["val"] > 85.05112878 {
+                    w.w_error("ERR invalid longitude,latitude pair " + rp.rp_format_double(pf1["val"]) + "," + rp.rp_format_double(pf2["val"]));
+                    return true;
+                }
+                clon = pf1["val"];
+                clat = pf2["val"];
+                have_center = true;
+                i = i + 3;
+            } else if opt == "BYRADIUS" {
+                if i + 2 >= argc { w.w_error("ERR syntax error"); return true; }
+                let pf = rp.rp_parse_float_bytes(args[i + 1]);
+                if not pf["ok"] { w.w_error("ERR value is not a valid float"); return true; }
+                let um = 0.0;
+                try { um = geo.geo_unit_meters(args[i + 2].utf8()); } catch _e { um = -1.0; }
+                if um < 0.0 { w.w_error("ERR unsupported unit provided. please use M, KM, FT, MI"); return true; }
+                if pf["val"] < 0.0 { w.w_error("ERR radius cannot be negative"); return true; }
+                radius_m = pf["val"] * um;
+                unit_m = um;
+                try { unit_s = args[i + 2].utf8().lower(); } catch _e { unit_s = "m"; }
+                shape = "radius";
+                i = i + 3;
+            } else if opt == "BYBOX" {
+                if i + 3 >= argc { w.w_error("ERR syntax error"); return true; }
+                let pf1 = rp.rp_parse_float_bytes(args[i + 1]);
+                let pf2 = rp.rp_parse_float_bytes(args[i + 2]);
+                if not pf1["ok"] or not pf2["ok"] { w.w_error("ERR value is not a valid float"); return true; }
+                let um = 0.0;
+                try { um = geo.geo_unit_meters(args[i + 3].utf8()); } catch _e { um = -1.0; }
+                if um < 0.0 { w.w_error("ERR unsupported unit provided. please use M, KM, FT, MI"); return true; }
+                if pf1["val"] < 0.0 or pf2["val"] < 0.0 { w.w_error("ERR height or width cannot be negative"); return true; }
+                half_w_m = pf1["val"] * um / 2.0;
+                half_h_m = pf2["val"] * um / 2.0;
+                unit_m = um;
+                try { unit_s = args[i + 3].utf8().lower(); } catch _e { unit_s = "m"; }
+                shape = "box";
+                i = i + 4;
+            } else if opt == "ASC" { desc = false; i = i + 1; }
+            else if opt == "DESC" { desc = true; i = i + 1; }
+            else if opt == "COUNT" {
+                if i + 1 >= argc { w.w_error("ERR syntax error"); return true; }
+                let pi = rp.rp_parse_int_bytes(args[i + 1]);
+                if not pi["ok"] or pi["val"] <= 0 { w.w_error("ERR COUNT must be > 0"); return true; }
+                count = pi["val"];
+                have_count = true;
+                i = i + 2;
+                if i < argc {
+                    let nx = "";
+                    try { nx = args[i].utf8().upper(); } catch _e { nx = ""; }
+                    if nx == "ANY" { i = i + 1; }
+                }
+            } else if opt == "WITHCOORD" { withcoord = true; i = i + 1; }
+            else if opt == "WITHDIST" { withdist = true; i = i + 1; }
+            else if opt == "WITHHASH" { withhash = true; i = i + 1; }
+            else { w.w_error("ERR syntax error"); return true; }
+        }
+        if not have_center or shape == "" {
+            w.w_error("ERR syntax error");
+            return true;
+        }
+        if zm == null {
+            w.w_array_header(0);
+            return true;
+        }
+        let cands = geo.geo_candidates(zm, clon, clat);
+        let kept = [];
+        let ci = 0;
+        while ci < len(cands) {
+            let cand = cands[ci];
+            let ok_shape = false;
+            if shape == "radius" {
+                if cand["dist"] <= radius_m { ok_shape = true; }
+            } else {
+                let dy = geo.geo_distance_m(clon, clat, clon, cand["lat"]);
+                let dx = geo.geo_distance_m(clon, clat, cand["lon"], clat);
+                if dy <= half_h_m and dx <= half_w_m { ok_shape = true; }
+            }
+            if ok_shape { kept.push(cand); }
+            ci = ci + 1;
+        }
+        kept = kept.sorted_by(fn(a, b) {
+            if a["dist"] < b["dist"] { return -1; }
+            if a["dist"] > b["dist"] { return 1; }
+            if a["m"].to_hex() < b["m"].to_hex() { return -1; }
+            if a["m"].to_hex() > b["m"].to_hex() { return 1; }
+            return 0;
+        });
+        if desc {
+            let rev = [];
+            let ri = len(kept) - 1;
+            while ri >= 0 {
+                rev.push(kept[ri]);
+                ri = ri - 1;
+            }
+            kept = rev;
+        }
+        if have_count and len(kept) > count {
+            kept = kept.slice(0, count);
+        }
+        let with_any = withcoord or withdist or withhash;
+        w.w_array_header(len(kept));
+        let oi = 0;
+        while oi < len(kept) {
+            let it = kept[oi];
+            if not with_any {
+                w.w_bulk(it["m"]);
+            } else {
+                let nfields = 1;
+                if withdist { nfields = nfields + 1; }
+                if withhash { nfields = nfields + 1; }
+                if withcoord { nfields = nfields + 1; }
+                w.w_array_header(nfields);
+                w.w_bulk(it["m"]);
+                if withdist { w.w_bulk_str("{:.4}".format(it["dist"] / unit_m)); }
+                if withhash { w.w_int(int(it["s"])); }
+                if withcoord {
+                    w.w_array_header(2);
+                    w.w_bulk_str(rp.rp_format_double(it["lon"]));
+                    w.w_bulk_str(rp.rp_format_double(it["lat"]));
+                }
+            }
+            oi = oi + 1;
+        }
+        return true;
+    }
+
+    if name == "GEOPOS" {
+        if argc < 3 { adv_arity(c, name); return true; }
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        w.w_array_header(argc - 2);
+        let i = 2;
+        while i < argc {
+            let mhex = args[i].to_hex();
+            if lt["e"] == null or not lt["e"]["v"].has(mhex) {
+                w.w_null_array();
+            } else {
+                let pos = geo.geo_decode(int(lt["e"]["v"][mhex]["s"]));
+                w.w_array_header(2);
+                w.w_bulk_str(rp.rp_format_double(pos[0]));
+                w.w_bulk_str(rp.rp_format_double(pos[1]));
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    if name == "GEODIST" {
+        if argc < 4 or argc > 5 { adv_arity(c, name); return true; }
+        let um = 1.0;
+        if argc == 5 {
+            try { um = geo.geo_unit_meters(args[4].utf8()); } catch _e { um = -1.0; }
+            if um < 0.0 { w.w_error("ERR unsupported unit provided. please use M, KM, FT, MI"); return true; }
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_ZSET);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        if lt["e"] == null { w.w_null(); return true; }
+        let zm = lt["e"]["v"];
+        let h1 = args[2].to_hex();
+        let h2 = args[3].to_hex();
+        if not zm.has(h1) or not zm.has(h2) { w.w_null(); return true; }
+        let p1 = geo.geo_decode(int(zm[h1]["s"]));
+        let p2 = geo.geo_decode(int(zm[h2]["s"]));
+        let d = geo.geo_distance_m(p1[0], p1[1], p2[0], p2[1]);
+        w.w_bulk_str("{:.4}".format(d / um));
+        return true;
+    }
+
+    // --------------------------------------------------------------- Bitmaps
+    if name == "SETBIT" {
+        if argc != 4 { adv_arity(c, name); return true; }
+        let oi = rp.rp_parse_int_bytes(args[2]);
+        if not oi["ok"] or oi["val"] < 0 or oi["val"] > 4294967295 {
+            w.w_error("ERR bit offset is not an integer or out of range");
+            return true;
+        }
+        let bi = rp.rp_parse_int_bytes(args[3]);
+        if not bi["ok"] or (bi["val"] != 0 and bi["val"] != 1) {
+            w.w_error("ERR bit is not an integer or out of range");
+            return true;
+        }
+        let off = oi["val"];
+        let byte_idx = int(off / 8);
+        if byte_idx + 1 > 16777216 {
+            w.w_error("ERR bit offset is not an integer or out of range");
+            return true;
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        let cur = bytes("");
+        let existed = lt["e"] != null;
+        if existed { cur = lt["e"]["v"]; }
+        let nb = bmp.bitmap_grow(cur, byte_idx + 1);
+        let old = bmp.bit_set_byte(nb, byte_idx, off % 8, bi["val"]);
+        if existed {
+            lt["e"].set("v", nb);
+            st.register(args[1], lt["e"]);
+        } else {
+            st.put_string(args[1], nb, 0);
+        }
+        w.w_int(old);
+        props.push([bytes("SETBIT"), args[1], bytes(string(off)), bytes(string(bi["val"]))]);
+        return true;
+    }
+
+    if name == "GETBIT" {
+        if argc != 3 { adv_arity(c, name); return true; }
+        let oi = rp.rp_parse_int_bytes(args[2]);
+        if not oi["ok"] or oi["val"] < 0 or oi["val"] > 4294967295 {
+            w.w_error("ERR bit offset is not an integer or out of range");
+            return true;
+        }
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        if lt["e"] == null { w.w_int(0); return true; }
+        let off = oi["val"];
+        w.w_int(bmp.bit_get_byte(lt["e"]["v"], int(off / 8), off % 8));
+        return true;
+    }
+
+    if name == "BITCOUNT" {
+        if argc != 2 and argc != 4 and argc != 5 { adv_arity(c, name); return true; }
+        let lt = st.lookup_typed(args[1], now, store.RT_STRING);
+        if lt["wrong"] { adv_wrongtype(c); return true; }
+        if lt["e"] == null { w.w_int(0); return true; }
+        let b = lt["e"]["v"];
+        let nbytes = len(b);
+        let nbits = nbytes * 8;
+        if argc == 2 {
+            w.w_int(bmp.bitmap_popcount(b));
+            return true;
+        }
+        let si = rp.rp_parse_int_bytes(args[2]);
+        let ei = rp.rp_parse_int_bytes(args[3]);
+        if not si["ok"] or not ei["ok"] { w.w_error("ERR value is not an integer or out of range"); return true; }
+        let unit = "byte";
+        if argc == 5 {
+            try { unit = args[4].utf8().lower(); } catch _e { unit = ""; }
+            if unit != "byte" and unit != "bit" { w.w_error("ERR syntax error"); return true; }
+        }
+        let s = si["val"];
+        let e = ei["val"];
+        let sb = 0;
+        let eb = 0;
+        if unit == "byte" {
+            if s < 0 { s = nbytes + s; }
+            if e < 0 { e = nbytes + e; }
+            if s < 0 { s = 0; }
+            if e >= nbytes { e = nbytes - 1; }
+            if s > e or s >= nbytes or e < 0 { w.w_int(0); return true; }
+            sb = s * 8;
+            eb = e * 8 + 7;
+        } else {
+            if s < 0 { s = nbits + s; }
+            if e < 0 { e = nbits + e; }
+            if s < 0 { s = 0; }
+            if e >= nbits { e = nbits - 1; }
+            if s > e or s >= nbits or e < 0 { w.w_int(0); return true; }
+            sb = s;
+            eb = e;
+        }
+        w.w_int(bmp.bitmap_count_range(b, sb, eb));
+        return true;
+    }
+
+    if name == "BITOP" {
+        if argc < 4 { adv_arity(c, name); return true; }
+        let op = "";
+        try { op = args[1].utf8().lower(); } catch _e { op = ""; }
+        if op != "and" and op != "or" and op != "xor" and op != "not" {
+            w.w_error("ERR syntax error");
+            return true;
+        }
+        if op == "not" and argc != 4 {
+            w.w_error("ERR BITOP NOT must be called with a single source key.");
+            return true;
+        }
+        let srcs = [];
+        let i = 3;
+        while i < argc {
+            let lt = st.lookup_typed(args[i], now, store.RT_STRING);
+            if lt["wrong"] { adv_wrongtype(c); return true; }
+            if lt["e"] == null { srcs.push(bytes("")); } else { srcs.push(lt["e"]["v"]); }
+            i = i + 1;
+        }
+        let res = bmp.bitmap_op(op, srcs);
+        st.put_string(args[2], res, 0);
+        props.push([bytes("SET"), args[2], res]);
+        w.w_int(len(res));
+        return true;
+    }
+
+    return false;
+}

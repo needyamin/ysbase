@@ -1,0 +1,38 @@
+{
+  "schema": "ysbase.m7_gate/1",
+  "gate": "M7",
+  "generated_at_utc": "2026-12-28T17:50:10Z",
+  "local_engineering_verdict": "OK",
+  "external_pending": [
+    "M7-G1: live 3-node Kubernetes cluster deploy/scale/upgrade/restore (<30 min)",
+    "M7-G2: 30-day 99.95% availability fault-injection run & error-budget report"
+  ],
+  "ok": true,
+  "checks": [
+    {
+      "name": "aot_test_m7_ops",
+      "pass": true,
+      "detail": "M7_GROUP_OK cluster_prototype | M7_OPS_TESTS_OK"
+    },
+    {
+      "name": "deploy_and_docs",
+      "pass": true,
+      "detail": "15/15 files, grafana_panels_ok=True"
+    },
+    {
+      "name": "b4_tpcc_derived_bench",
+      "pass": true,
+      "detail": "verified"
+    },
+    {
+      "name": "capacity_calc_cli",
+      "pass": true,
+      "detail": "rc=0"
+    },
+    {
+      "name": "six_industry_refs",
+      "pass": true,
+      "detail": "6/6 industries present"
+    }
+  ]
+}

@@ -1,0 +1,389 @@
+// src/resp/store.matrix
+// In-memory keyspace for YSBASE's Redis-class service (M3).
+//   - Binary-safe: keys, fields, members and values are `bytes`.
+//   - The keyspace map is keyed by the lowercase hex encoding of the key bytes
+//     (injective, so binary keys round-trip exactly) and every entry keeps the
+//     original key bytes for SCAN/KEYS output.
+//   - Per-key absolute expiry in unix milliseconds with lazy expiry on every
+//     access plus an active expiry cycle driven by the server.
+//   - Per-key version counters for WATCH / EXEC optimistic locking.
+// Callers (RespServer) serialise access with the server store mutex.
+
+import "platform/mod" as platform;
+
+public let RT_STRING = "string";
+public let RT_HASH = "hash";
+public let RT_LIST = "list";
+public let RT_SET = "set";
+public let RT_ZSET = "zset";
+public let RT_STREAM = "stream";
+
+// ------------------------------------------------------------------ glob match
+
+// Redis-style glob over bytes: * ? [abc] [^a] [a-z] \x
+public fn rp_glob_match(pat, s) -> bool {
+    let pn = len(pat);
+    let sn = len(s);
+    let pi = 0;
+    let si = 0;
+    let star_p = -1;
+    let star_s = 0;
+    while si < sn {
+        let advanced = false;
+        if pi < pn {
+            let pc = pat.get(pi);
+            if pc == 42 {
+                star_p = pi;
+                star_s = si;
+                pi = pi + 1;
+                continue;
+            }
+            if pc == 63 {
+                pi = pi + 1;
+                si = si + 1;
+                continue;
+            }
+            if pc == 91 {
+                let j = pi + 1;
+                let neg = false;
+                if j < pn and pat.get(j) == 94 {
+                    neg = true;
+                    j = j + 1;
+                }
+                let matched = false;
+                let first = true;
+                let c = s.get(si);
+                while j < pn and (pat.get(j) != 93 or first) {
+                    first = false;
+                    if pat.get(j) == 92 and j + 1 < pn { j = j + 1; }
+                    if j + 2 < pn and pat.get(j + 1) == 45 and pat.get(j + 2) != 93 {
+                        let lo = pat.get(j);
+                        let hi = pat.get(j + 2);
+                        if c >= lo and c <= hi { matched = true; }
+                        j = j + 3;
+                    } else {
+                        if c == pat.get(j) { matched = true; }
+                        j = j + 1;
+                    }
+                }
+                if j < pn and pat.get(j) == 93 { j = j + 1; }
+                if matched != neg {
+                    pi = j;
+                    si = si + 1;
+                    continue;
+                }
+            } else {
+                if pc == 92 and pi + 1 < pn {
+                    pi = pi + 1;
+                    pc = pat.get(pi);
+                }
+                if pc == s.get(si) {
+                    pi = pi + 1;
+                    si = si + 1;
+                    continue;
+                }
+            }
+        }
+        if star_p >= 0 {
+            pi = star_p + 1;
+            star_s = star_s + 1;
+            si = star_s;
+            continue;
+        }
+        return false;
+    }
+    while pi < pn and pat.get(pi) == 42 { pi = pi + 1; }
+    return pi == pn;
+}
+
+// Inclusive range normalisation for LRANGE/ZRANGE-style commands.
+// Returns [start, stop_exclusive] clamped; start >= stop_exclusive means empty.
+public fn rp_norm_range(n: int, start_in: int, stop_in: int) {
+    let s = start_in;
+    let e = stop_in;
+    if s < 0 { s = n + s; }
+    if e < 0 { e = n + e; }
+    if s < 0 { s = 0; }
+    if e >= n { e = n - 1; }
+    if s > e or s >= n { return [0, 0]; }
+    return [s, e + 1];
+}
+
+// --------------------------------------------------------------- sorted-set view
+
+// Returns a new list of map("h", hex, "m", member_bytes, "s", score) ordered by
+// (score ASC, member bytes ASC). Hex order equals byte order, so the tie-break
+// on "h" is byte-exact.
+public fn rp_zset_sorted(zm) {
+    let items = [];
+    for h in zm.keys() {
+        let it = zm[h];
+        items.push(map("h", h, "m", it["m"], "s", it["s"]));
+    }
+    return items.sorted_by(fn(a, b) {
+        if a["s"] < b["s"] { return -1; }
+        if a["s"] > b["s"] { return 1; }
+        if a["h"] < b["h"] { return -1; }
+        if a["h"] > b["h"] { return 1; }
+        return 0;
+    });
+}
+
+// ------------------------------------------------------------------- RespStore
+
+public class RespStore {
+    private let _keys;        // map key_hex -> entry
+    private let _exp;         // map key_hex -> true (keys carrying a TTL)
+    private let _ver;         // map key_hex -> int version
+    private let _ver_seq: int;
+    private let _expired_total: int;
+
+    fn new() {
+        self._keys = map();
+        self._exp = map();
+        self._ver = map();
+        self._ver_seq = 0;
+        self._expired_total = 0;
+    }
+
+    public fn now_ms(self) -> int {
+        return platform.unix_time_ms();
+    }
+
+    // ---- versions (WATCH) ----
+
+    fn _bump(self, hex: string) {
+        self._ver_seq = self._ver_seq + 1;
+        self._ver.set(hex, self._ver_seq);
+    }
+
+    public fn version_hex(self, hex: string) -> int {
+        if self._ver.has(hex) { return self._ver[hex]; }
+        return 0;
+    }
+
+    public fn version(self, kb) -> int {
+        return self.version_hex(kb.to_hex());
+    }
+
+    // ---- lookup with lazy expiry ----
+
+    fn _drop(self, hex: string) {
+        if self._keys.has(hex) { self._keys.remove(hex); }
+        if self._exp.has(hex) { self._exp.remove(hex); }
+        self._bump(hex);
+    }
+
+    public fn get_hex(self, hex: string, now: int) {
+        if not self._keys.has(hex) { return null; }
+        let e = self._keys[hex];
+        let exp = e["exp"];
+        if exp > 0 and exp <= now {
+            self._drop(hex);
+            self._expired_total = self._expired_total + 1;
+            return null;
+        }
+        return e;
+    }
+
+    public fn lookup(self, kb, now: int) {
+        return self.get_hex(kb.to_hex(), now);
+    }
+
+    // Returns map("e": entry|null, "wrong": bool) for a typed command.
+    public fn lookup_typed(self, kb, now: int, t: string) {
+        let e = self.lookup(kb, now);
+        if e == null { return map("e", null, "wrong", false); }
+        if e["t"] != t { return map("e", null, "wrong", true); }
+        return map("e", e, "wrong", false);
+    }
+
+    // ---- registration / mutation bookkeeping ----
+
+    public fn register(self, kb, e) {
+        let hex = kb.to_hex();
+        self._keys.set(hex, e);
+        if e["exp"] > 0 { self._exp.set(hex, true); } else if self._exp.has(hex) { self._exp.remove(hex); }
+        self._bump(hex);
+    }
+
+    public fn new_entry(self, kb, t: string, v) {
+        return map("k", kb, "t", t, "v", v, "exp", 0, "ver", 0);
+    }
+
+    public fn put_string(self, kb, vb, exp_ms: int) {
+        let e = self.new_entry(kb, RT_STRING, vb);
+        e.set("exp", exp_ms);
+        self.register(kb, e);
+        return e;
+    }
+
+    public fn put_new(self, kb, t: string, v) {
+        let e = self.new_entry(kb, t, v);
+        self.register(kb, e);
+        return e;
+    }
+
+    // Delete a key. Returns true when a live key was removed.
+    public fn del_key(self, kb, now: int) -> bool {
+        let hex = kb.to_hex();
+        if self.get_hex(hex, now) == null { return false; }
+        self._drop(hex);
+        return true;
+    }
+
+    // ---- expiry ----
+
+    public fn set_expire(self, kb, exp_abs_ms: int, now: int) -> bool {
+        let hex = kb.to_hex();
+        let e = self.get_hex(hex, now);
+        if e == null { return false; }
+        if exp_abs_ms <= now {
+            self._drop(hex);
+            self._expired_total = self._expired_total + 1;
+            return true;
+        }
+        e.set("exp", exp_abs_ms);
+        self._exp.set(hex, true);
+        self._bump(hex);
+        return true;
+    }
+
+    public fn persist(self, kb, now: int) -> bool {
+        let hex = kb.to_hex();
+        let e = self.get_hex(hex, now);
+        if e == null { return false; }
+        if e["exp"] == 0 { return false; }
+        e.set("exp", 0);
+        if self._exp.has(hex) { self._exp.remove(hex); }
+        self._bump(hex);
+        return true;
+    }
+
+    // -2 missing, -1 no TTL, else remaining milliseconds
+    public fn ttl_ms(self, kb, now: int) -> int {
+        let e = self.lookup(kb, now);
+        if e == null { return -2; }
+        let exp = e["exp"];
+        if exp == 0 { return -1; }
+        let rem = exp - now;
+        if rem < 0 { rem = 0; }
+        return rem;
+    }
+
+    public fn expire_abs_ms(self, kb, now: int) -> int {
+        let e = self.lookup(kb, now);
+        if e == null { return -2; }
+        let exp = e["exp"];
+        if exp == 0 { return -1; }
+        return exp;
+    }
+
+    public fn type_of(self, kb, now: int) -> string {
+        let e = self.lookup(kb, now);
+        if e == null { return "none"; }
+        return e["t"];
+    }
+
+    // Active expiry cycle: drop up to `limit` expired keys. Returns count dropped.
+    public fn expire_cycle(self, now: int, limit: int) -> int {
+        if len(self._exp) == 0 { return 0; }
+        let due = [];
+        for hex in self._exp.keys() {
+            if len(due) >= limit { break; }
+            if self._keys.has(hex) {
+                let e = self._keys[hex];
+                let exp = e["exp"];
+                if exp > 0 and exp <= now { due.push(hex); }
+            } else if self._exp.has(hex) {
+                self._exp.remove(hex);
+            }
+        }
+        let n = 0;
+        let i = 0;
+        while i < len(due) {
+            let hex = due[i];
+            if self._keys.has(hex) {
+                self._drop(hex);
+                self._expired_total = self._expired_total + 1;
+                n = n + 1;
+            }
+            i = i + 1;
+        }
+        return n;
+    }
+
+    // ---- keyspace-wide ----
+
+    public fn live_hex_keys(self, now: int) {
+        let out = [];
+        for hex in self._keys.keys() {
+            if self.get_hex(hex, now) != null { out.push(hex); }
+        }
+        return out;
+    }
+
+    public fn dbsize(self, now: int) -> int {
+        return len(self.live_hex_keys(now));
+    }
+
+    public fn flush(self) {
+        for hex in self._keys.keys() {
+            self._bump(hex);
+        }
+        self._keys.clear();
+        self._exp.clear();
+    }
+
+    // Cursor-based SCAN over the sorted live key set. Returns map("cursor", next,
+    // "keys", list<bytes>). cursor 0 starts a full iteration.
+    public fn scan(self, cursor: int, count: int, pattern: string, now: int) {
+        let live = self.live_hex_keys(now).sorted();
+        let i = cursor;
+        if i < 0 or i > len(live) { i = 0; }
+        let step = count;
+        if step <= 0 { step = 10; }
+        let matched = [];
+        let scanned = 0;
+        let pat = null;
+        if pattern != "" and pattern != "*" {
+            pat = bytes(pattern);
+        }
+        while i < len(live) and scanned < step {
+            let hex = live[i];
+            let e = self.get_hex(hex, now);
+            if e != null {
+                if pat == null or rp_glob_match(pat, e["k"]) {
+                    matched.push(e["k"]);
+                }
+            }
+            scanned = scanned + 1;
+            i = i + 1;
+        }
+        let next = 0;
+        if i < len(live) { next = i; }
+        return map("cursor", next, "keys", matched);
+    }
+
+    public fn random_key(self, now: int) {
+        let live = self.live_hex_keys(now);
+        if len(live) == 0 { return null; }
+        let idx = platform.csprng_int(0, len(live) - 1);
+        let e = self.get_hex(live[idx], now);
+        if e == null { return null; }
+        return e["k"];
+    }
+
+    public fn stats(self) {
+        return map(
+            "keys", len(self._keys),
+            "expires", len(self._exp),
+            "expired_total", self._expired_total,
+            "version_seq", self._ver_seq
+        );
+    }
+}
+
+public fn resp_store_new() {
+    return RespStore();
+}

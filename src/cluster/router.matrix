@@ -1,0 +1,99 @@
+// src/cluster/router.matrix
+// Cluster Scale-Out Prototype (M7-T8):
+//   - Partition ownership map across failure domains (AZs)
+//   - Rebalancing planner minimizing partition movement
+//   - Distributed 2PC prepare/commit/abort coordinator extension
+
+public fn build_partition_map(num_partitions: int, nodes) {
+    let out = [];
+    let n = len(nodes);
+    if n == 0 or num_partitions <= 0 {
+        return out;
+    }
+    let p = 0;
+    while p < num_partitions {
+        let pri_idx = p % n;
+        let pri = nodes[pri_idx];
+        let pri_az = string(pri["az"]);
+        // Pick replica in a DISTINCT failure domain when possible
+        let rep = null;
+        let off = 1;
+        while off < n {
+            let cand = nodes[(pri_idx + off) % n];
+            if string(cand["az"]) != pri_az {
+                rep = cand;
+                break;
+            }
+            off = off + 1;
+        }
+        if rep == null and n > 1 {
+            rep = nodes[(pri_idx + 1) % n];
+        }
+        let rep_id = "";
+        let rep_az = "";
+        if rep != null {
+            rep_id = string(rep["id"]);
+            rep_az = string(rep["az"]);
+        }
+        out.push(map(
+            "partition_id", p,
+            "primary", string(pri["id"]),
+            "primary_az", pri_az,
+            "replica", rep_id,
+            "replica_az", rep_az
+        ));
+        p = p + 1;
+    }
+    return out;
+}
+
+public fn plan_rebalance(old_map, new_nodes) {
+    let num_p = len(old_map);
+    let new_map = build_partition_map(num_p, new_nodes);
+    let moves = [];
+    let i = 0;
+    while i < num_p {
+        let o = old_map[i];
+        let nw = new_map[i];
+        if string(o["primary"]) != string(nw["primary"]) {
+            moves.push(map(
+                "partition_id", int(o["partition_id"]),
+                "from", string(o["primary"]),
+                "to", string(nw["primary"]),
+                "kind", "primary_transfer"
+            ));
+        }
+        i = i + 1;
+    }
+    return map("partitions", num_p, "moves_count", len(moves), "moves", moves, "new_map", new_map);
+}
+
+// Distributed 2PC coordinator: all participating shards MUST vote PREPARE_OK
+// before COMMIT; any single VOTE_ABORT forces global ABORT across all shards.
+public fn distributed_2pc_execute(txn_id: string, participants, prepare_fn, commit_fn, abort_fn) {
+    let prepared = [];
+    let i = 0;
+    while i < len(participants) {
+        let shard_id = string(participants[i]);
+        let vr = prepare_fn(txn_id, shard_id);
+        if vr.is_err() or not bool(vr.unwrap()) {
+            // Abort every previously prepared participant
+            let j = 0;
+            while j < len(prepared) {
+                let _ab = abort_fn(txn_id, prepared[j]);
+                j = j + 1;
+            }
+            return map("decision", "ABORT", "txn_id", txn_id, "failed_shard", shard_id, "prepared_count", len(prepared));
+        }
+        prepared.push(shard_id);
+        i = i + 1;
+    }
+    let committed = 0;
+    let k = 0;
+    while k < len(prepared) {
+        let cr = commit_fn(txn_id, prepared[k]);
+        if cr.is_ok() { committed = committed + 1; }
+        k = k + 1;
+    }
+    return map("decision", "COMMIT", "txn_id", txn_id, "committed_shards", committed, "total_shards", len(participants));
+}

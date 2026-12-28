@@ -1,0 +1,50 @@
+{
+  "schema": "ysbase.sql_corpus.known_diffs/1",
+  "reference": "PostgreSQL 16.16 (for pg16-baseline cases)",
+  "entries": [
+    {
+      "id": "expr_cast_float_to_int",
+      "area": "expressions",
+      "kind": "intentional",
+      "severity": "P3",
+      "summary": "CAST(approximate numeric AS integer) truncates toward zero; PostgreSQL rounds to nearest",
+      "postgres": {
+        "ok": true,
+        "rows": [
+          [
+            4,
+            -4
+          ]
+        ]
+      },
+      "ysbase": {
+        "ok": true,
+        "rows": [
+          [
+            3,
+            -3
+          ]
+        ]
+      },
+      "reason": "YSBASE coerces float8 to integer by truncation in types.coerce_value; documented implementation-defined cast rounding. Tracked as a P3 divergence.",
+      "ref": "docs/SQL_COMPATIBILITY_MATRIX.md"
+    },
+    {
+      "id": "err_unknown_function",
+      "area": "errors",
+      "kind": "error_code_policy",
+      "severity": "P3",
+      "summary": "Unknown / unsupported functions return 0A000 (unsupported) instead of PostgreSQL 42883 (undefined_function)",
+      "postgres": {
+        "ok": false,
+        "code": "42883"
+      },
+      "ysbase": {
+        "ok": false,
+        "code": "0A000"
+      },
+      "reason": "YSBASE deliberately reports functions outside the supported subset with 0A000 (SQL_COMPATIBILITY_MATRIX section 3); callers that branch on 42883 see a deterministic 0A000 instead.",
+      "ref": "docs/SQL_COMPATIBILITY_MATRIX.md"
+    }
+  ]
+}

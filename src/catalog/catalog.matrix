@@ -6,6 +6,11 @@
 import "platform/mod" as platform;
 import "index/hash" as hidx;
 import "index/btree" as bidx;
+import "index/gin" as gidx;
+import "index/vector" as vidx;
+import "sql/vector" as vecmod;
+import "sql/fts" as fts;
+import "storage/columnar" as colmod;
 import "memtier/cache" as cache;
 import "sql/error" as sqlerr;
 import "sql/types" as sqltypes;
@@ -16,6 +21,7 @@ import "catalog/partition" as part_mod;
 public let TMODE_STRICT = "STRICT";
 public let TMODE_TURBO = "TURBO";
 public let TMODE_CACHE = "CACHE";
+public let TMODE_COLUMN = "COLUMN";
 
 public class TableStore {
     private let _name: string;
@@ -36,6 +42,7 @@ public class TableStore {
     private let _unique_cols;
     private let _fks;
     private let _checks;
+    private let _con_names;
     private let _indexes;
     private let _lru;
     private let _ttl_wheel;
@@ -48,6 +55,12 @@ public class TableStore {
     private let _partitions;
     private let _parent_table: string;
     private let _part_data_file: string;
+    private let _col_segments;
+    private let _col_dirty: bool;
+    private let _col_sig: string;
+    private let _col_raw: int;
+    private let _col_comp: int;
+    private let _col_stats;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -62,6 +75,7 @@ public class TableStore {
         let ucols = [];
         let fks = [];
         let checks = [];
+        let con_names = map();
 
         let i = 0;
         while i < len(cols) {
@@ -108,6 +122,23 @@ public class TableStore {
             } else if tk == "check" {
                 checks.push(tc["expr"]);
             }
+            if tc.has("name") and tc["name"] != "" {
+                let cm = map("kind", tk);
+                if tk == "check" {
+                    cm.set("expr", tc["expr"]);
+                } else if tk == "unique" or tk == "primary_key" {
+                    cm.set("cols", tc["cols"]);
+                    if len(tc["cols"]) > 0 { cm.set("col", tc["cols"][0]); }
+                } else if tk == "foreign_key" {
+                    let fcols = tc["cols"];
+                    let rcols = tc["ref_cols"];
+                    cm.set("cols", fcols);
+                    if len(fcols) > 0 { cm.set("col", fcols[0]); }
+                    cm.set("ref_table", tc["ref_table"]);
+                    if len(rcols) > 0 { cm.set("ref_col", rcols[0]); }
+                }
+                con_names.set(tc["name"], cm);
+            }
             i = i + 1;
         }
 
@@ -124,6 +155,7 @@ public class TableStore {
         self._unique_cols = ucols;
         self._fks = fks;
         self._checks = checks;
+        self._con_names = con_names;
         self._indexes = map();
         self._cache_max_rows = 65536;
         self._lru = cache.lru_list_new(self._cache_max_rows, self._cache_max_rows);
@@ -136,6 +168,122 @@ public class TableStore {
         self._partitions = [];
         self._parent_table = "";
         self._part_data_file = "";
+        self._col_segments = [];
+        self._col_dirty = false;
+        self._col_sig = "";
+        self._col_raw = 0;
+        self._col_comp = 0;
+        self._col_stats = map("rebuilds", 0, "build_ms", 0, "scanned", 0, "pruned", 0, "decoded", 0, "materialized", 0, "rle_cols", 0, "plain_cols", 0);
+    }
+
+    // ---- M4-T5: columnar table mode (MODE COLUMN) ----
+    public fn is_columnar(self) -> bool { return self._mode == TMODE_COLUMN; }
+
+    fn _col_signature(self) -> string {
+        let parts = [];
+        let i = 0;
+        while i < len(self._cols) {
+            parts.push(string(self._cols[i]["name"]) + ":" + string(self._cols[i]["oid"]));
+            i = i + 1;
+        }
+        return parts.join(",");
+    }
+
+    // Rebuild compressed columnar segments from live rows when dirty (or first use).
+    public fn columnar_sync(self, now_ms: int) {
+        if self._mode != TMODE_COLUMN { return ok(map("rebuilt", false)); }
+        let sig = self._col_signature();
+        if not self._col_dirty and len(self._col_segments) > 0 and self._col_sig == sig {
+            return ok(map("rebuilt", false));
+        }
+        let t0 = platform.mono_ms();
+        let live = [];
+        let s = 0;
+        while s < len(self._rows) {
+            if self._row_alive[s] == 1 and not self.is_expired_at(s, now_ms) {
+                live.push(self._rows[s]);
+            }
+            s = s + 1;
+        }
+        let segs = [];
+        let total_raw = 0;
+        let total_comp = 0;
+        let rle_cols = 0;
+        let plain_cols = 0;
+        let i = 0;
+        let seg_rows = colmod.COL_SEG_ROWS;
+        while i < len(live) {
+            let cnt = seg_rows;
+            if i + cnt > len(live) { cnt = len(live) - i; }
+            let br = colmod.col_segment_build(self._cols, live, i, i + cnt);
+            if br.is_err() { return br; }
+            let seg = br.unwrap();
+            segs.push(seg);
+            total_raw = total_raw + int(seg["raw_bytes"]);
+            total_comp = total_comp + int(seg["comp_bytes"]);
+            let sc_i = 0;
+            while sc_i < len(seg["cols"]) {
+                if seg["cols"][sc_i]["enc"] == "rle" { rle_cols = rle_cols + 1; }
+                else { plain_cols = plain_cols + 1; }
+                sc_i = sc_i + 1;
+            }
+            i = i + cnt;
+        }
+        self._col_stats.set("rle_cols", rle_cols);
+        self._col_stats.set("plain_cols", plain_cols);
+        self._col_segments = segs;
+        self._col_dirty = false;
+        self._col_sig = sig;
+        self._col_raw = total_raw;
+        self._col_comp = total_comp;
+        self._col_stats.set("rebuilds", int(self._col_stats["rebuilds"]) + 1);
+        self._col_stats.set("build_ms", int(self._col_stats["build_ms"]) + (platform.mono_ms() - t0));
+        return ok(map("rebuilt", true));
+    }
+
+    public fn col_segments(self) { return self._col_segments; }
+
+    public fn columnar_note(self, scanned: int, pruned: int, decoded: int, materialized: int) {
+        self._col_stats.set("scanned", int(self._col_stats["scanned"]) + scanned);
+        self._col_stats.set("pruned", int(self._col_stats["pruned"]) + pruned);
+        self._col_stats.set("decoded", int(self._col_stats["decoded"]) + decoded);
+        self._col_stats.set("materialized", int(self._col_stats["materialized"]) + materialized);
+    }
+
+    public fn columnar_reset_scan_stats(self) {
+        self._col_stats.set("scanned", 0);
+        self._col_stats.set("pruned", 0);
+        self._col_stats.set("decoded", 0);
+        self._col_stats.set("materialized", 0);
+    }
+
+    public fn columnar_stats(self) {
+        let segs = self._col_segments;
+        let rows = 0;
+        let si = 0;
+        while si < len(segs) {
+            rows = rows + int(segs[si]["n"]);
+            si = si + 1;
+        }
+        let ratio = 0.0;
+        if self._col_raw > 0 { ratio = float(self._col_comp) / float(self._col_raw); }
+        return map(
+            "mode", self._mode,
+            "segments", len(segs),
+            "rows", rows,
+            "raw_bytes", self._col_raw,
+            "comp_bytes", self._col_comp,
+            "ratio", ratio,
+            "dirty", self._col_dirty,
+            "rebuilds", int(self._col_stats["rebuilds"]),
+            "build_ms", int(self._col_stats["build_ms"]),
+            "scanned", int(self._col_stats["scanned"]),
+            "pruned", int(self._col_stats["pruned"]),
+            "decoded", int(self._col_stats["decoded"]),
+            "materialized", int(self._col_stats["materialized"]),
+            "rle_cols", int(self._col_stats["rle_cols"]),
+            "plain_cols", int(self._col_stats["plain_cols"])
+        );
     }
 
     public fn is_partitioned(self) -> bool { return self._part_strategy != ""; }
@@ -228,9 +376,39 @@ public class TableStore {
     public fn row_capacity(self) -> int { return len(self._rows); }
     public fn is_alive(self, slot: int) -> bool { return slot >= 0 and slot < len(self._row_alive) and self._row_alive[slot] == 1; }
     public fn row_at(self, slot: int) { return self._rows[slot]; }
-    public fn fks(self) { return self._fks; }
-    public fn checks(self) { return self._checks; }
+    public fn fks(self) {
+        let out = [];
+        let i = 0;
+        while i < len(self._fks) { out.push(self._fks[i]); i = i + 1; }
+        for k in self._con_names.keys() {
+            let c = self._con_names[k];
+            if c["kind"] == "foreign_key" {
+                out.push(map("col", c["col"], "ref_table", c["ref_table"], "ref_col", c["ref_col"]));
+            }
+        }
+        return out;
+    }
+    public fn checks(self) {
+        let out = [];
+        let i = 0;
+        while i < len(self._checks) { out.push(self._checks[i]); i = i + 1; }
+        for k in self._con_names.keys() {
+            let c = self._con_names[k];
+            if c["kind"] == "check" { out.push(c["expr"]); }
+        }
+        return out;
+    }
+    public fn con_names(self) { return self._con_names; }
     public fn indexes(self) { return self._indexes; }
+    // Rebuild the per-table index map without `idx_name` (never leaves null entries).
+    public fn remove_index(self, idx_name: string) {
+        let ni = map();
+        for k in self._indexes.keys() {
+            if k != idx_name { ni.set(k, self._indexes[k]); }
+        }
+        self._indexes = ni;
+    }
+    public fn unique_cols(self) { return self._unique_cols; }
 
     public fn is_expired_at(self, slot: int, now_ms: int) -> bool {
         let exp = self._row_expire_ms[slot];
@@ -280,22 +458,213 @@ public class TableStore {
     }
 
     public fn add_column(self, cname: string, oid: int) {
+        return self.add_column_full(cname, oid, null, false, null, false, null, null, null);
+    }
+
+    // M4-T1 wider ALTER TABLE: add a column with full attributes; existing rows
+    // receive fill_val (evaluated DEFAULT or null; generated columns are filled
+    // per row by the executor afterwards).
+    public fn add_column_full(self, cname: string, oid: int, default_expr, not_null: bool, check_expr, is_unique: bool, fk_ref, generated_expr, fill_val) {
         if self._col_idx.has(cname) {
             return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "column '" + cname + "' already exists"));
         }
         let idx = len(self._cols);
         self._cols.push(map(
-            "name", cname, "oid", oid, "is_pk", false, "is_unique", false,
-            "not_null", false, "default_expr", null, "check_expr", null, "fk_ref", null
+            "name", cname, "oid", oid, "is_pk", false, "is_unique", is_unique,
+            "not_null", not_null, "default_expr", default_expr, "check_expr", check_expr,
+            "fk_ref", fk_ref, "generated_expr", generated_expr
         ));
         self._col_idx.set(cname, idx);
+        if is_unique { self._unique_cols.push([cname]); }
+        if check_expr != null { self._checks.push(check_expr); }
+        if fk_ref != null { self._fks.push(map("col", cname, "ref_table", fk_ref["ref_table"], "ref_col", fk_ref["ref_col"])); }
         let i = 0;
         while i < len(self._rows) {
             let r = self._rows[i];
-            r.push(null);
+            r.push(fill_val);
             i = i + 1;
         }
         return ok(idx);
+    }
+
+    public fn rename_column(self, old_c: string, new_c: string) {
+        if not self._col_idx.has(old_c) {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + old_c + "' does not exist"));
+        }
+        if self._col_idx.has(new_c) {
+            return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "column '" + new_c + "' already exists"));
+        }
+        let idx = self._col_idx[old_c];
+        self._cols[idx].set("name", new_c);
+        self._col_idx.remove(old_c);
+        self._col_idx.set(new_c, idx);
+        let i = 0;
+        while i < len(self._fks) {
+            if self._fks[i]["col"] == old_c { self._fks[i].set("col", new_c); }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(self._unique_cols) {
+            let uc = self._unique_cols[i];
+            let j = 0;
+            while j < len(uc) {
+                if uc[j] == old_c { uc[j] = new_c; }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+        for k in self._con_names.keys() {
+            let c = self._con_names[k];
+            if c.has("col") and c["col"] == old_c { c.set("col", new_c); }
+            if c.has("cols") {
+                let cs = c["cols"];
+                let j2 = 0;
+                while j2 < len(cs) {
+                    if cs[j2] == old_c { cs[j2] = new_c; }
+                    j2 = j2 + 1;
+                }
+            }
+        }
+        return ok(true);
+    }
+
+    public fn set_col_not_null(self, cname: string, flag: bool) {
+        let ci = self.col_idx_of(cname);
+        if ci < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cname + "' does not exist")); }
+        self._cols[ci].set("not_null", flag);
+        return ok(true);
+    }
+
+    public fn set_col_default(self, cname: string, def_expr) {
+        let ci = self.col_idx_of(cname);
+        if ci < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cname + "' does not exist")); }
+        self._cols[ci].set("default_expr", def_expr);
+        return ok(true);
+    }
+
+    public fn alter_column_type(self, cname: string, new_oid: int) {
+        let ci = self.col_idx_of(cname);
+        if ci < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cname + "' does not exist")); }
+        let converted = [];
+        let i = 0;
+        while i < len(self._rows) {
+            let r = self._rows[i];
+            let nr = [];
+            let j = 0;
+            while j < len(r) {
+                if j == ci {
+                    let cv = sqltypes.coerce_value(r[j], new_oid);
+                    if cv.is_err() { return cv; }
+                    nr.push(cv.unwrap());
+                } else {
+                    nr.push(r[j]);
+                }
+                j = j + 1;
+            }
+            converted.push(nr);
+            i = i + 1;
+        }
+        self._rows = converted;
+        self._cols[ci].set("oid", new_oid);
+        if ci == self._pk_col_idx {
+            self._pk_is_int = sqltypes.is_int_oid(new_oid);
+            self._pk_hash = hidx.hash_index_new(256, 262144);
+            self._pk_str_map = map();
+            let s2 = 0;
+            while s2 < len(self._rows) {
+                if self._row_alive[s2] == 1 and self._rows[s2][ci] != null {
+                    if self._pk_is_int { let _p = self._pk_hash.put_raw(int(self._rows[s2][ci]), s2); }
+                    else { self._pk_str_map.set(string(self._rows[s2][ci]), s2); }
+                }
+                s2 = s2 + 1;
+            }
+        }
+        return ok(true);
+    }
+
+    public fn add_constraint(self, ckind: string, cname: string, cols, expr, ref_table: string, ref_col: string) {
+        let nm = cname;
+        if nm == "" { nm = self._name + "_" + ckind + "_" + string(len(self._con_names)); }
+        if self._con_names.has(nm) {
+            return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "constraint '" + nm + "' already exists on '" + self._name + "'"));
+        }
+        if ckind == "primary_key" {
+            if self._pk_col_idx >= 0 {
+                return err(sqlerr.sql_err("42P16", "multiple primary keys for table '" + self._name + "' are not allowed"));
+            }
+            if len(cols) != 1 {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "composite primary keys are not supported in YSBASE"));
+            }
+            let ci = self.col_idx_of(cols[0]);
+            if ci < 0 { return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cols[0] + "' does not exist")); }
+            self._pk_col_idx = ci;
+            self._pk_is_int = sqltypes.is_int_oid(self._cols[ci]["oid"]);
+            self._cols[ci].set("is_pk", true);
+            self._cols[ci].set("not_null", true);
+            self._con_names.set(nm, map("kind", "primary_key", "col", cols[0], "cols", [cols[0]]));
+            return ok(nm);
+        }
+        if ckind == "unique" {
+            let ci2 = 0;
+            while ci2 < len(cols) {
+                if self.col_idx_of(cols[ci2]) < 0 {
+                    return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cols[ci2] + "' does not exist"));
+                }
+                ci2 = ci2 + 1;
+            }
+            self._unique_cols.push(cols);
+            self._con_names.set(nm, map("kind", "unique", "cols", cols));
+            return ok(nm);
+        }
+        if ckind == "check" {
+            self._con_names.set(nm, map("kind", "check", "expr", expr));
+            return ok(nm);
+        }
+        if ckind == "foreign_key" {
+            if len(cols) != 1 or ref_col == "" {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "composite foreign keys are not supported in YSBASE"));
+            }
+            if self.col_idx_of(cols[0]) < 0 {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cols[0] + "' does not exist"));
+            }
+            self._con_names.set(nm, map("kind", "foreign_key", "col", cols[0], "cols", cols, "ref_table", ref_table, "ref_col", ref_col));
+            return ok(nm);
+        }
+        return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unknown constraint kind '" + ckind + "'"));
+    }
+
+    public fn drop_constraint(self, cname: string, if_exists: bool) {
+        if not self._con_names.has(cname) {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "constraint '" + cname + "' does not exist on '" + self._name + "'"));
+        }
+        let c = self._con_names[cname];
+        let kind = c["kind"];
+        if kind == "primary_key" {
+            let ci = self.col_idx_of(c["col"]);
+            if ci >= 0 { self._cols[ci].set("is_pk", false); }
+            self._pk_col_idx = -1;
+            self._pk_is_int = false;
+        } else if kind == "unique" {
+            let ccols = c["cols"];
+            let out = [];
+            let i = 0;
+            while i < len(self._unique_cols) {
+                let same = len(self._unique_cols[i]) == len(ccols);
+                if same {
+                    let j = 0;
+                    while j < len(ccols) {
+                        if self._unique_cols[i][j] != ccols[j] { same = false; break; }
+                        j = j + 1;
+                    }
+                }
+                if not same { out.push(self._unique_cols[i]); }
+                i = i + 1;
+            }
+            self._unique_cols = out;
+        }
+        self._con_names.remove(cname);
+        return ok(true);
     }
 
     public fn drop_column(self, cname: string) {
@@ -337,7 +706,7 @@ public class TableStore {
         return ok(true);
     }
 
-    public fn create_index(self, idx_name: string, col_names, is_unique: bool) {
+    public fn create_index(self, idx_name: string, col_names, is_unique: bool, method: string, opclasses, options) {
         let cidxs: list<int> = [];
         let i = 0;
         while i < len(col_names) {
@@ -347,6 +716,40 @@ public class TableStore {
             }
             cidxs.push(ci);
             i = i + 1;
+        }
+        // M4-T7: native vector indexes (IVFFlat / HNSW) on a single vector column
+        if method == "ivfflat" or method == "hnsw" {
+            let vr = self._create_vector_index(idx_name, cidxs, method, opclasses, options);
+            if vr.is_err() { return vr; }
+            return ok(true);
+        }
+        // M4-T3: GIN inverted index on a tsvector column
+        if method == "gin" {
+            if len(cidxs) != 1 {
+                return err(sqlerr.sql_err("42704", "access method \"gin\" supports exactly one column"));
+            }
+            let coid = self._cols[cidxs[0]]["oid"];
+            if coid != sqltypes.OID_TSVECTOR {
+                return err(sqlerr.sql_err("42704", "data type " + sqltypes.type_name_from_oid(coid) + " has no default operator class for access method \"gin\""));
+            }
+            let gm = gidx.gin_new();
+            let s0 = 0;
+            while s0 < len(self._rows) {
+                if self._row_alive[s0] == 1 {
+                    let tv = self._rows[s0][cidxs[0]];
+                    if tv != null { gidx.gin_add(gm, fts.tsvector_lexemes(tv), s0); }
+                }
+                s0 = s0 + 1;
+            }
+            self._indexes.set(idx_name, map(
+                "name", idx_name, "table", self._name, "col_names", col_names,
+                "col_idxs", cidxs, "unique", false, "method", "gin", "gin", gm,
+                "btree", null, "key_map", map()
+            ));
+            return ok(true);
+        }
+        if method != "btree" and method != "hash" {
+            return err(sqlerr.sql_err("42704", "access method \"" + method + "\" does not exist"));
         }
         let bt = null;
         if len(cidxs) <= 2 and sqltypes.is_int_oid(self._cols[cidxs[0]]["oid"]) {
@@ -388,10 +791,92 @@ public class TableStore {
             "col_names", col_names,
             "col_idxs", cidxs,
             "unique", is_unique,
+            "method", "btree",
+            "gin", null,
             "btree", bt,
             "key_map", key_map
         ));
         return ok(true);
+    }
+
+    // M4-T7: build an IVFFlat or HNSW vector index over the live rows.
+    fn _create_vector_index(self, idx_name: string, cidxs, method: string, opclasses, options) {
+        if len(cidxs) != 1 {
+            return err(sqlerr.sql_err("42704", "access method \"" + method + "\" supports exactly one column"));
+        }
+        let ci = cidxs[0];
+        let coid = int(self._cols[ci]["oid"]);
+        if coid != sqltypes.OID_VECTOR {
+            return err(sqlerr.sql_err("42804", "column \"" + string(self._cols[ci]["name"]) + "\" has type " + sqltypes.type_name_from_oid(coid) + ", but " + method + " only supports vector"));
+        }
+        let metric = "l2";
+        if len(opclasses) > 0 and string(opclasses[0]) != "" {
+            let mr = vecmod.vec_metric_of_opclass_strict(string(opclasses[0]));
+            if mr.is_err() { return mr; }
+            metric = mr.unwrap();
+        }
+        let entries = [];
+        let dim = 0;
+        let s = 0;
+        while s < len(self._rows) {
+            if self._row_alive[s] == 1 {
+                let v = self._rows[s][ci];
+                if v != null {
+                    let vp = vecmod.vec_parse(v);
+                    if vp.is_err() { return vp; }
+                    let pl = vp.unwrap();
+                    if dim == 0 { dim = len(pl); }
+                    entries.push([s, vecmod.vec_text(pl)]);
+                }
+            }
+            s = s + 1;
+        }
+        let vobj = null;
+        if method == "ivfflat" {
+            let lists = 10;
+            if options.has("lists") { lists = int(options["lists"]); }
+            if lists < 1 { lists = 1; }
+            let ivf = vidx.ivf_new(dim, lists, metric);
+            vidx.ivf_train(ivf, entries);
+            vobj = ivf;
+        } else {
+            let m = 16;
+            if options.has("m") { m = int(options["m"]); }
+            let efc = 64;
+            if options.has("ef_construction") { efc = int(options["ef_construction"]); }
+            let hn = vidx.hnsw_new(dim, m, efc, metric);
+            let ei = 0;
+            while ei < len(entries) {
+                vidx.hnsw_add(hn, int(entries[ei][0]), string(entries[ei][1]));
+                ei = ei + 1;
+            }
+            vobj = hn;
+        }
+        self._indexes.set(idx_name, map(
+            "name", idx_name,
+            "table", self._name,
+            "col_names", self._cols_names_of(cidxs),
+            "col_idxs", cidxs,
+            "unique", false,
+            "method", method,
+            "opclass", metric,
+            "metric", metric,
+            "vindex", vobj,
+            "gin", null,
+            "btree", null,
+            "key_map", map()
+        ));
+        return ok(true);
+    }
+
+    fn _cols_names_of(self, cidxs) {
+        let out = [];
+        let i = 0;
+        while i < len(cidxs) {
+            out.push(self._cols[cidxs[i]]["name"]);
+            i = i + 1;
+        }
+        return out;
     }
 
     fn _make_idx_key(self, row, cidxs) -> string {
@@ -407,6 +892,47 @@ public class TableStore {
             i = i + 1;
         }
         return parts.join("|");
+    }
+
+    // M4-T7: kNN candidate slots from a vector index matching column + operator.
+    public fn vector_search_slots(self, cname: string, op: string, qvec_text: string, k: int, probes: int, ef: int) {
+        let ci = self.col_idx_of(cname);
+        if ci < 0 { return ok(map("found", false, "slots", [], "index", "")); }
+        let want = vecmod.vec_metric_of_op(op);
+        for kk in self._indexes.keys() {
+            let idx = self._indexes[kk];
+            if idx.has("method") and (idx["method"] == "ivfflat" or idx["method"] == "hnsw") {
+                if int(idx["col_idxs"][0]) == ci and string(idx["metric"]) == want {
+                    let res = [];
+                    if idx["method"] == "ivfflat" { res = vidx.ivf_search(idx["vindex"], qvec_text, k, probes); }
+                    else { res = vidx.hnsw_search(idx["vindex"], qvec_text, k, ef); }
+                    let slots = [];
+                    let i = 0;
+                    while i < len(res) {
+                        slots.push(int(res[i]["slot"]));
+                        i = i + 1;
+                    }
+                    return ok(map("found", true, "slots", slots, "index", string(idx["name"])));
+                }
+            }
+        }
+        return ok(map("found", false, "slots", [], "index", ""));
+    }
+
+    // M4-T3: inverted-index lookup for WHERE col @@ const_tsquery.
+    public fn gin_search_slots(self, cname: string, qtext: string) {
+        let ci = self.col_idx_of(cname);
+        if ci < 0 { return ok(map("found", false, "usable", false, "slots", [])); }
+        for k in self._indexes.keys() {
+            let idx = self._indexes[k];
+            if idx.has("method") and idx["method"] == "gin" and idx["col_idxs"][0] == ci {
+                let cr = fts.index_candidates(idx["gin"], qtext);
+                if cr.is_err() { return cr; }
+                let cm = cr.unwrap();
+                return ok(map("found", true, "usable", cm["usable"], "slots", cm["slots"]));
+            }
+        }
+        return ok(map("found", false, "usable", false, "slots", []));
     }
 
     public fn find_secondary_index_for_col(self, cname: string) {
@@ -461,6 +987,47 @@ public class TableStore {
             }
             ui = ui + 1;
         }
+        // Secondary UNIQUE indexes (CREATE UNIQUE INDEX ...) must reject
+        // duplicates on INSERT/UPDATE just like column UNIQUE constraints.
+        if len(self._indexes) > 0 {
+            for ik in self._indexes.keys() {
+                let idx = self._indexes[ik];
+                let is_uq = false;
+                if idx.has("unique") { is_uq = idx["unique"]; }
+                if not is_uq { continue; }
+                let icidxs = idx["col_idxs"];
+                let has_n = false;
+                let ci2 = 0;
+                while ci2 < len(icidxs) {
+                    if row[icidxs[ci2]] == null { has_n = true; }
+                    ci2 = ci2 + 1;
+                }
+                if has_n { continue; }
+                let bt = idx["btree"];
+                if bt != null {
+                    let k1 = int(row[icidxs[0]]);
+                    let k2v = 0;
+                    if len(icidxs) == 2 { k2v = int(row[icidxs[1]]); }
+                    let hit = bt.get(k1, k2v);
+                    if hit >= 0 and hit != ignore_slot {
+                        return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates unique index '" + string(idx["name"]) + "'"));
+                    }
+                } else {
+                    let km = idx["key_map"];
+                    let sk = self._make_idx_key(row, icidxs);
+                    if km.has(sk) {
+                        let hslots = km[sk];
+                        let sj = 0;
+                        while sj < len(hslots) {
+                            if int(hslots[sj]) != ignore_slot {
+                                return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key value violates unique index '" + string(idx["name"]) + "'"));
+                            }
+                            sj = sj + 1;
+                        }
+                    }
+                }
+            }
+        }
         return ok(true);
     }
 
@@ -486,6 +1053,19 @@ public class TableStore {
         for k in self._indexes.keys() {
             let idx = self._indexes[k];
             let cidxs = idx["col_idxs"];
+            if idx.has("method") and idx["method"] == "gin" {
+                let tv = row[cidxs[0]];
+                if tv != null { gidx.gin_add(idx["gin"], fts.tsvector_lexemes(tv), slot); }
+                continue;
+            }
+            if idx.has("method") and (idx["method"] == "ivfflat" or idx["method"] == "hnsw") {
+                let vv = row[cidxs[0]];
+                if vv != null {
+                    if idx["method"] == "ivfflat" { let _a = vidx.ivf_add(idx["vindex"], slot, string(vv)); }
+                    else { let _a2 = vidx.hnsw_add(idx["vindex"], slot, string(vv)); }
+                }
+                continue;
+            }
             let bt = idx["btree"];
             if bt != null {
                 let k1 = int(row[cidxs[0]]);
@@ -509,6 +1089,16 @@ public class TableStore {
         for k in self._indexes.keys() {
             let idx = self._indexes[k];
             let cidxs = idx["col_idxs"];
+            if idx.has("method") and idx["method"] == "gin" {
+                let tv = row[cidxs[0]];
+                if tv != null { gidx.gin_remove(idx["gin"], fts.tsvector_lexemes(tv), slot); }
+                continue;
+            }
+            if idx.has("method") and (idx["method"] == "ivfflat" or idx["method"] == "hnsw") {
+                if idx["method"] == "ivfflat" { let _r = vidx.ivf_remove(idx["vindex"], slot); }
+                else { let _r2 = vidx.hnsw_remove(idx["vindex"], slot); }
+                continue;
+            }
             let bt = idx["btree"];
             if bt != null {
                 let k1 = int(row[cidxs[0]]);
@@ -562,6 +1152,7 @@ public class TableStore {
             }
         }
         self._index_insert_row(slot, row);
+        if self._mode == TMODE_COLUMN { self._col_dirty = true; }
         if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
             self._lru.touch(slot);
         }
@@ -595,6 +1186,7 @@ public class TableStore {
                 self._ttl_wheel.schedule(slot, exp, now_ms);
             }
         }
+        if self._mode == TMODE_COLUMN { self._col_dirty = true; }
         if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
             self._lru.touch(slot);
         }
@@ -607,6 +1199,7 @@ public class TableStore {
         if self._ttl_ms > 0 {
             self._row_expire_ms[slot] = now_ms + self._ttl_ms;
         }
+        if self._mode == TMODE_COLUMN { self._col_dirty = true; }
         if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
             self._lru.touch(slot);
         }
@@ -633,6 +1226,17 @@ public class TableStore {
         self._row_expire_ms[slot] = 0;
         self._free_slots.push(slot);
         self._live_count = self._live_count - 1;
+        if self._mode == TMODE_COLUMN { self._col_dirty = true; }
+    }
+
+    // M4-T6: remove all live rows (TRUNCATE)
+    public fn truncate_rows(self) {
+        let ti = 0;
+        while ti < len(self._row_alive) {
+            if self._row_alive[ti] == 1 { self.delete_slot(ti); }
+            ti = ti + 1;
+        }
+        if self._mode == TMODE_COLUMN { self._col_dirty = true; }
     }
 
     public fn sweep_expired(self, now_ms: int) -> int {
@@ -656,8 +1260,20 @@ public class Catalog {
     private let _telemetry;
     private let _rbac;
     private let _audit;
+    private let _functions;
+    private let _triggers;
+    private let _trigger_order;
+    private let _proc_depth: int;
+    private let _ddl;
+    private let _pubs;
+    private let _cdc_log;
+    private let _cdc_lsn: int;
 
     fn new() {
+        self._ddl = map();
+        self._pubs = map();
+        self._cdc_log = [];
+        self._cdc_lsn = 0;
         self._tables = map();
         self._views = map();
         self._indexes = map();
@@ -666,7 +1282,297 @@ public class Catalog {
         self._telemetry = null;
         self._rbac = rbac_mod.rbac_registry_new();
         self._audit = null;
+        self._functions = map();
+        self._triggers = map();
+        self._trigger_order = [];
+        self._proc_depth = 0;
     }
+
+    // M4-T2: procedure/function/trigger recursion depth (shared by nested calls)
+    public fn proc_depth(self) -> int { return self._proc_depth; }
+    public fn inc_proc_depth(self) { self._proc_depth = self._proc_depth + 1; }
+    public fn dec_proc_depth(self) { if self._proc_depth > 0 { self._proc_depth = self._proc_depth - 1; } }
+
+    // M4-T6: ordered DDL registry for dump/restore (native pg_dump equivalent).
+    public fn record_ddl(self, kind: string, name: string, sql) {
+        if sql == null { return; }
+        let s = string(sql).trim();
+        if s == "" { return; }
+        let key = kind + ":" + name.lower();
+        if self._ddl.has(key) {
+            let lst = self._ddl[key];
+            lst.push(s);
+        } else {
+            self._ddl.set(key, [s]);
+        }
+    }
+
+    public fn record_ddl_rename(self, old_name: string, new_name: string, sql) {
+        let oldk = "table:" + old_name.lower();
+        let newk = "table:" + new_name.lower();
+        let lst = [];
+        if self._ddl.has(oldk) {
+            let src = self._ddl[oldk];
+            let i = 0;
+            while i < len(src) {
+                lst.push(src[i]);
+                i = i + 1;
+            }
+            let nm = map();
+            for k in self._ddl.keys() {
+                if k != oldk { nm.set(k, self._ddl[k]); }
+            }
+            self._ddl = nm;
+        }
+        if sql != null and string(sql).trim() != "" { lst.push(string(sql).trim()); }
+        self._ddl.set(newk, lst);
+    }
+
+    public fn drop_ddl(self, kind: string, name: string) {
+        let key = kind + ":" + name.lower();
+        if self._ddl.has(key) { self._ddl.remove(key); }
+    }
+
+    // M4-T6: logical replication / CDC (publications + committed change log).
+    public fn create_publication(self, pname: string, tables) {
+        let lc = pname.lower();
+        if self._pubs.has(lc) {
+            return err(sqlerr.sql_err("42710", "publication \"" + pname + "\" already exists"));
+        }
+        let all = false;
+        let tl = [];
+        let i = 0;
+        while i < len(tables) {
+            let tn = string(tables[i]);
+            if tn == "*" {
+                all = true;
+            } else {
+                let lt = tn.lower();
+                if not self._tables.has(lt) {
+                    return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation \"" + tn + "\" does not exist"));
+                }
+                tl.push(lt);
+            }
+            i = i + 1;
+        }
+        self._pubs.set(lc, map("name", lc, "tables", tl, "all", all));
+        self.bump_schema();
+        return ok(true);
+    }
+
+    public fn drop_publication(self, pname: string, if_exists: bool) {
+        let lc = pname.lower();
+        if not self._pubs.has(lc) {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "publication \"" + pname + "\" does not exist"));
+        }
+        self._pubs.remove(lc);
+        self.bump_schema();
+        return ok(true);
+    }
+
+    public fn get_publication(self, pname: string) {
+        let lc = pname.lower();
+        if self._pubs.has(lc) { return self._pubs[lc]; }
+        return null;
+    }
+
+    public fn publications(self) { return self._pubs; }
+
+    public fn cdc_published(self, table: string) -> bool {
+        let lt = table.lower();
+        for k in self._pubs.keys() {
+            let p = self._pubs[k];
+            if p["all"] == true { return true; }
+            let ts = p["tables"];
+            let i = 0;
+            while i < len(ts) {
+                if ts[i] == lt { return true; }
+                i = i + 1;
+            }
+        }
+        return false;
+    }
+
+    public fn cdc_append(self, records) {
+        let out = [];
+        let i = 0;
+        while i < len(records) {
+            let rec = records[i];
+            self._cdc_lsn = self._cdc_lsn + 1;
+            rec.set("lsn", self._cdc_lsn);
+            self._cdc_log.push(rec);
+            out.push(rec);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public fn cdc_changes(self, pname: string, since_lsn: int) {
+        let lc = pname.lower();
+        if not self._pubs.has(lc) {
+            return err(sqlerr.sql_err("42704", "publication \"" + pname + "\" does not exist"));
+        }
+        let p = self._pubs[lc];
+        let rows = [];
+        let i = 0;
+        while i < len(self._cdc_log) {
+            let rec = self._cdc_log[i];
+            if int(rec["lsn"]) > since_lsn {
+                let include = (p["all"] == true);
+                if not include {
+                    let ts = p["tables"];
+                    let j = 0;
+                    while j < len(ts) {
+                        if ts[j] == rec["tbl"] {
+                            include = true;
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                }
+                if include { rows.push(rec); }
+            }
+            i = i + 1;
+        }
+        return ok(rows);
+    }
+
+    public fn cdc_max_lsn(self) -> int { return self._cdc_lsn; }
+
+    public fn ddl_entries(self, kind: string) {
+        let out = [];
+        for k in self._ddl.keys() {
+            let parts = k.split(":");
+            if len(parts) > 0 and parts[0] == kind {
+                let stmts = self._ddl[k];
+                let i = 0;
+                while i < len(stmts) {
+                    out.push(stmts[i]);
+                    i = i + 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    // M4-T2: sandboxed Spid3r-dialect functions / procedures
+    public fn create_function(self, fname: string, kind: string, params, ret_oid: int, body: string, body_ast, or_replace: bool) {
+        let lc = fname.lower();
+        if self._functions.has(lc) and not or_replace {
+            return err(sqlerr.sql_err("42723", kind + " '" + fname + "' already exists"));
+        }
+        self._functions.set(lc, map(
+            "name", lc, "kind", kind, "params", params, "ret_oid", ret_oid,
+            "body", body, "body_ast", body_ast
+        ));
+        self.bump_schema();
+        return ok(true);
+    }
+
+    public fn drop_function(self, fname: string, kind: string, if_exists: bool) {
+        let lc = fname.lower();
+        if not self._functions.has(lc) {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42883", kind + " '" + fname + "' does not exist"));
+        }
+        let f = self._functions[lc];
+        if f["kind"] != kind {
+            return err(sqlerr.sql_err("42883", kind + " '" + fname + "' does not exist"));
+        }
+        self._functions.remove(lc);
+        self.drop_ddl("function", lc);
+        self.bump_schema();
+        return ok(true);
+    }
+
+    public fn get_function(self, fname: string) {
+        let lc = fname.lower();
+        if self._functions.has(lc) { return self._functions[lc]; }
+        return null;
+    }
+
+    public fn functions(self) { return self._functions; }
+
+    // M4-T2: row/statement triggers (BEFORE / AFTER / INSTEAD OF)
+    public fn create_trigger(self, tname: string, table: string, timing: string, events, level: string, when_expr, func: string) {
+        let lc = tname.lower();
+        if self._triggers.has(lc) {
+            return err(sqlerr.sql_err("42710", "trigger '" + tname + "' for relation '" + table.lower() + "' already exists"));
+        }
+        self._triggers.set(lc, map(
+            "name", lc, "table", table.lower(), "timing", timing, "events", events,
+            "level", level, "when", when_expr, "func", func.lower()
+        ));
+        self._trigger_order.push(lc);
+        self.bump_schema();
+        return ok(true);
+    }
+
+    public fn drop_trigger(self, tname: string, table: string, if_exists: bool) {
+        let lc = tname.lower();
+        if not self._triggers.has(lc) {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "trigger '" + tname + "' does not exist"));
+        }
+        if table != "" and self._triggers[lc]["table"] != table.lower() {
+            if if_exists { return ok(false); }
+            return err(sqlerr.sql_err("42704", "trigger '" + tname + "' for table '" + table + "' does not exist"));
+        }
+        self._triggers.remove(lc);
+        let out = [];
+        let i = 0;
+        while i < len(self._trigger_order) {
+            if self._trigger_order[i] != lc { out.push(self._trigger_order[i]); }
+            i = i + 1;
+        }
+        self._trigger_order = out;
+        self.drop_ddl("trigger", lc);
+        self.bump_schema();
+        return ok(true);
+    }
+
+    // Ordered triggers on a table for one event and timing.
+    public fn triggers_for(self, table: string, event: string, timing: string) {
+        let out = [];
+        let tl = table.lower();
+        let i = 0;
+        while i < len(self._trigger_order) {
+            let tr = self._triggers[self._trigger_order[i]];
+            if tr["table"] == tl and tr["timing"] == timing {
+                let evs = tr["events"];
+                let j = 0;
+                while j < len(evs) {
+                    if evs[j] == event { out.push(tr); break; }
+                    j = j + 1;
+                }
+            }
+            i = i + 1;
+        }
+        // PG16 fires same-event triggers in alphabetical order by trigger name.
+        let sorted = [];
+        let si = 0;
+        while si < len(out) {
+            let cur = out[si];
+            let pos = len(sorted);
+            let k = 0;
+            while k < len(sorted) {
+                if cur["name"] < sorted[k]["name"] { pos = k; break; }
+                k = k + 1;
+            }
+            sorted.push(cur);
+            let m = len(sorted) - 1;
+            while m > pos {
+                sorted[m] = sorted[m - 1];
+                m = m - 1;
+            }
+            sorted[pos] = cur;
+            si = si + 1;
+        }
+        return sorted;
+    }
+
+    public fn triggers(self) { return self._triggers; }
 
     public fn rbac(self) { return self._rbac; }
     public fn audit(self) { return self._audit; }
@@ -720,11 +1626,24 @@ public class Catalog {
 
     public fn create_table(self, name: string, mode: string, ttl_ms: int, cols, constraints, if_not_exists: bool) {
         let lc = name.lower();
+        if mode == TMODE_COLUMN and ttl_ms > 0 {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "TTL is not supported with MODE COLUMN"));
+        }
         if self._tables.has(lc) {
             if if_not_exists {
                 return ok(self._tables[lc]);
             }
             return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "relation '" + name + "' already exists"));
+        }
+        let seen_cols = map();
+        let sci = 0;
+        while sci < len(cols) {
+            let cn = string(cols[sci]["name"]).lower();
+            if seen_cols.has(cn) {
+                return err(sqlerr.sql_err("42701", "column \"" + cn + "\" specified more than once"));
+            }
+            seen_cols.set(cn, true);
+            sci = sci + 1;
         }
         let oid = self._next_oid;
         self._next_oid = self._next_oid + 1;
@@ -776,9 +1695,21 @@ public class Catalog {
         self._tables = nt;
         let ni = map();
         for k in self._indexes.keys() {
-            if not drop_set.has(self._indexes[k]) { ni.set(k, self._indexes[k]); }
+            if not drop_set.has(self._indexes[k]) {
+                ni.set(k, self._indexes[k]);
+            } else {
+                self.drop_ddl("index", k);
+            }
         }
         self._indexes = ni;
+        for tk in self._triggers.keys() {
+            if drop_set.has(self._triggers[tk]["table"]) {
+                self.drop_ddl("trigger", tk);
+            }
+        }
+        for dk in drop_set.keys() {
+            self.drop_ddl("table", dk);
+        }
         self.bump_schema();
         return ok(true);
     }
@@ -786,6 +1717,9 @@ public class Catalog {
     public fn create_partition(self, child_name: string, parent_name: string, bound, mode: string, ttl_ms: int, if_not_exists: bool) {
         let clc = child_name.lower();
         let plc = parent_name.lower();
+        if mode == TMODE_COLUMN {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "PARTITION BY is not supported with MODE COLUMN"));
+        }
         if self._tables.has(clc) {
             if if_not_exists { return ok(self._tables[clc]); }
             return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "relation '" + child_name + "' already exists"));
@@ -894,11 +1828,33 @@ public class Catalog {
         }
         nt.set(n, tbl);
         self._tables = nt;
+        // M4-T6: keep dependent objects attached to the renamed relation
+        for ik in self._indexes.keys() {
+            if string(self._indexes[ik]) == o { self._indexes.set(ik, n); }
+        }
+        for tk in self._triggers.keys() {
+            let tr = self._triggers[tk];
+            if tr != null and string(tr["table"]) == o { tr["table"] = n; }
+        }
+        // Rewrite raw DDL of dependent objects (indexes/views/triggers) so a
+        // later dump emits definitions against the new table name.
+        for dk in self._ddl.keys() {
+            if not dk.starts_with("table:") {
+                let dlst = self._ddl[dk];
+                let dnew = [];
+                let di = 0;
+                while di < len(dlst) {
+                    dnew.push(ddl_rewrite_ident(string(dlst[di]), o, n));
+                    di = di + 1;
+                }
+                self._ddl.set(dk, dnew);
+            }
+        }
         self.bump_schema();
         return ok(true);
     }
 
-    public fn create_index(self, idx_name: string, table_name: string, cols, is_unique: bool, if_not_exists: bool) {
+    public fn create_index(self, idx_name: string, table_name: string, cols, is_unique: bool, if_not_exists: bool, method: string, opclasses, options) {
         let ilc = idx_name.lower();
         if self._indexes.has(ilc) {
             if if_not_exists { return ok(false); }
@@ -908,7 +1864,7 @@ public class Catalog {
         if tbl == null {
             return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + table_name + "' does not exist"));
         }
-        let r = tbl.create_index(ilc, cols, is_unique);
+        let r = tbl.create_index(ilc, cols, is_unique, method, opclasses, options);
         if r.is_err() { return r; }
         self._indexes.set(ilc, tbl.name());
         self.bump_schema();
@@ -924,30 +1880,25 @@ public class Catalog {
         let tname = self._indexes[ilc];
         let tbl = self.get_table(tname);
         if tbl != null {
-            let old_idx = tbl.indexes();
-            let ni = map();
-            for k in old_idx.keys() {
-                if k != ilc { ni.set(k, old_idx[k]); }
-            }
-            // Clear by rebuild
-            for k in old_idx.keys() {
-                if k == ilc { old_idx.set(k, null); }
-            }
+            tbl.remove_index(ilc);
         }
         let gi = map();
         for k in self._indexes.keys() {
             if k != ilc { gi.set(k, self._indexes[k]); }
         }
         self._indexes = gi;
+        self.drop_ddl("index", ilc);
         self.bump_schema();
         return ok(true);
     }
 
-    public fn create_view(self, vname: string, query, or_replace: bool) {
+    public fn create_view(self, vname: string, query, or_replace: bool, check_option: string) {
         let lc = vname.lower();
         if self._views.has(lc) and not or_replace {
             return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "view '" + vname + "' already exists"));
         }
+        query.set("view_name", lc);
+        query.set("check_option", check_option);
         self._views.set(lc, query);
         self.bump_schema();
         return ok(true);
@@ -964,9 +1915,522 @@ public class Catalog {
             if k != lc { nv.set(k, self._views[k]); }
         }
         self._views = nv;
+        self.drop_ddl("view", lc);
         self.bump_schema();
         return ok(true);
     }
+
+    // M4-T6: default btree operator class OID per column type (pg_opclass view)
+    fn sys_opclass_oid(self, col_oid: int) -> int {
+        if col_oid == 16 { return 3122; }
+        if col_oid == 21 { return 3123; }
+        if col_oid == 23 { return 1978; }
+        if col_oid == 20 { return 3125; }
+        if col_oid == 700 { return 3128; }
+        if col_oid == 701 { return 3129; }
+        if col_oid == 1700 { return 3127; }
+        return 3126;
+    }
+
+    // M4-T6: synthetic index catalog rows for ORM introspection (pg_index/pg_class):
+    // primary key, unique constraints and explicit indexes, each with a stable OID.
+    public fn sys_table_indexes(self, t) {
+        let out = [];
+        let base = t.oid() * 100;
+        let pkci = t.pk_col_idx();
+        if pkci >= 0 {
+            out.push(map("oid", base + 1, "name", t.name() + "_pkey", "unique", true, "primary", true, "attnums", [pkci + 1], "method", "btree"));
+        }
+        let ucols = t.unique_cols();
+        let ui = 0;
+        while ui < len(ucols) {
+            let uc = ucols[ui];
+            let atts = [];
+            let uname = t.name();
+            let uj = 0;
+            while uj < len(uc) {
+                let ci = t.col_idx_of(string(uc[uj]));
+                if ci >= 0 { atts.push(ci + 1); }
+                uname = uname + "_" + string(uc[uj]);
+                uj = uj + 1;
+            }
+            // the primary key already implies its own unique index
+            if not (len(atts) == 1 and len(uc) == 1 and int(atts[0]) == pkci + 1) {
+                out.push(map("oid", base + 10 + ui, "name", uname + "_key", "unique", true, "primary", false, "attnums", atts, "method", "btree"));
+            }
+            ui = ui + 1;
+        }
+        let idxs = t.indexes();
+        let j = 0;
+        for ik in idxs.keys() {
+            let ix = idxs[ik];
+            let atts2 = [];
+            let cidxs = ix["col_idxs"];
+            let k = 0;
+            while k < len(cidxs) {
+                atts2.push(int(cidxs[k]) + 1);
+                k = k + 1;
+            }
+            let meth = string(ix["method"]);
+            if meth == "gin" { meth = "gin"; }
+            out.push(map("oid", base + 20 + j, "name", string(ix["name"]), "unique", ix["unique"], "primary", false, "attnums", atts2, "method", meth));
+            j = j + 1;
+        }
+        return out;
+    }
+
+    // M4-T6: pg_get_indexdef() text for an index OID (ORM introspection)
+    public fn indexdef_by_oid(self, idx_oid: int) -> string {
+        for tk in self._tables.keys() {
+            let t = self._tables[tk];
+            let ixs = self.sys_table_indexes(t);
+            let ii = 0;
+            while ii < len(ixs) {
+                let ix = ixs[ii];
+                if int(ix["oid"]) == idx_oid {
+                    let tcols = t.cols();
+                    let cnames = [];
+                    let atts = ix["attnums"];
+                    let ai = 0;
+                    while ai < len(atts) {
+                        let cpos = int(atts[ai]) - 1;
+                        if cpos >= 0 and cpos < len(tcols) { cnames.push(string(tcols[cpos]["name"])); }
+                        ai = ai + 1;
+                    }
+                    let uniq = "";
+                    if ix["unique"] == true { uniq = "UNIQUE "; }
+                    let meth = string(ix["method"]);
+                    if meth == "" { meth = "btree"; }
+                    return "CREATE " + uniq + "INDEX " + string(ix["name"]) + " ON " + t.name() + " USING " + meth + " (" + cnames.join(", ") + ")";
+                }
+                ii = ii + 1;
+            }
+        }
+        return "";
+    }
+
+    fn sys_view_pg_class(self, full: string) {
+            // M4-T6: relispartition/relhassubclass/relrowsecurity/reloptions added for ORM introspection
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "relname", "oid", sqltypes.OID_NAME),
+                map("name", "relnamespace", "oid", sqltypes.OID_INT4),
+                map("name", "relkind", "oid", sqltypes.OID_TEXT),
+                map("name", "relispartition", "oid", sqltypes.OID_BOOL),
+                map("name", "relhassubclass", "oid", sqltypes.OID_BOOL),
+                map("name", "relrowsecurity", "oid", sqltypes.OID_BOOL),
+                map("name", "reloptions", "oid", sqltypes.OID_TEXT),
+                map("name", "relam", "oid", sqltypes.OID_INT4),
+                map("name", "reltype", "oid", sqltypes.OID_INT4),
+                map("name", "reloftype", "oid", sqltypes.OID_INT4),
+                map("name", "relowner", "oid", sqltypes.OID_INT4),
+                map("name", "relhasindex", "oid", sqltypes.OID_BOOL),
+                map("name", "relpersistence", "oid", sqltypes.OID_TEXT),
+                map("name", "relnatts", "oid", sqltypes.OID_INT2),
+                map("name", "relchecks", "oid", sqltypes.OID_INT2),
+                map("name", "relhasrules", "oid", sqltypes.OID_BOOL),
+                map("name", "relhastriggers", "oid", sqltypes.OID_BOOL),
+                map("name", "relforcerowsecurity", "oid", sqltypes.OID_BOOL),
+                map("name", "relispopulated", "oid", sqltypes.OID_BOOL),
+                map("name", "relreplident", "oid", sqltypes.OID_TEXT),
+                map("name", "reltoastrelid", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let kind = "r";
+                if t.is_partitioned() { kind = "p"; }
+                let is_part = false;
+                if t.parent_table() != "" { is_part = true; }
+                let nidx = len(t.indexes().keys());
+                let has_idx = nidx > 0;
+                rows.push([t.oid(), t.name(), 2200, kind, is_part, false, t.rls_enabled(), null, 0, t.oid(), 0, 10, has_idx, "p", len(t.cols()), 0, false, false, false, true, "d", 0]);
+            }
+            let vkeys = self._views.keys();
+            let vi = 0;
+            while vi < len(vkeys) {
+                rows.push([20000 + vi, vkeys[vi], 2200, "v", false, false, false, null, 0, 20000 + vi, 0, 10, false, "p", 0, 0, false, false, false, true, "d", 0]);
+                vi = vi + 1;
+            }
+            // index relations (relkind 'i') so pg_index joins resolve
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let ixs = self.sys_table_indexes(t);
+                let ii = 0;
+                while ii < len(ixs) {
+                    let ix = ixs[ii];
+                    let am = 403;
+                    if string(ix["method"]) == "hash" { am = 405; }
+                    else if string(ix["method"]) == "gin" { am = 783; }
+                    else if string(ix["method"]) == "ivfflat" { am = 16390; }
+                    else if string(ix["method"]) == "hnsw" { am = 16391; }
+                    rows.push([ix["oid"], ix["name"], 2200, "i", false, false, false, null, am, ix["oid"], 0, 10, false, "p", len(ix["attnums"]), 0, false, false, false, true, "d", 0]);
+                    ii = ii + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_attribute(self, full: string) {
+            // M4-T6: full PostgreSQL pg_attribute shape for ORM introspection
+            let cols = [
+                map("name", "attrelid", "oid", sqltypes.OID_INT4),
+                map("name", "attname", "oid", sqltypes.OID_NAME),
+                map("name", "atttypid", "oid", sqltypes.OID_INT4),
+                map("name", "attnum", "oid", sqltypes.OID_INT2),
+                map("name", "attnotnull", "oid", sqltypes.OID_BOOL),
+                map("name", "atttypmod", "oid", sqltypes.OID_INT4),
+                map("name", "attlen", "oid", sqltypes.OID_INT2),
+                map("name", "attalign", "oid", sqltypes.OID_TEXT),
+                map("name", "attstorage", "oid", sqltypes.OID_TEXT),
+                map("name", "attstattarget", "oid", sqltypes.OID_INT4),
+                map("name", "attcollation", "oid", sqltypes.OID_INT4),
+                map("name", "attidentity", "oid", sqltypes.OID_TEXT),
+                map("name", "attgenerated", "oid", sqltypes.OID_TEXT),
+                map("name", "attisdropped", "oid", sqltypes.OID_BOOL),
+                map("name", "attislocal", "oid", sqltypes.OID_BOOL),
+                map("name", "attinhcount", "oid", sqltypes.OID_INT4),
+                map("name", "attndims", "oid", sqltypes.OID_INT4),
+                map("name", "atthasdef", "oid", sqltypes.OID_BOOL),
+                map("name", "attbyval", "oid", sqltypes.OID_BOOL),
+                map("name", "attoptions", "oid", sqltypes.OID_TEXT),
+                map("name", "attfdwoptions", "oid", sqltypes.OID_TEXT),
+                map("name", "attmissingval", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    let coid = int(c["oid"]);
+                    let alen = -1;
+                    let aalign = "i";
+                    let abyval = false;
+                    if coid == 16 { alen = 1; aalign = "c"; abyval = true; }
+                    else if coid == 21 { alen = 2; aalign = "s"; abyval = true; }
+                    else if coid == 23 or coid == 700 { alen = 4; aalign = "i"; abyval = true; }
+                    else if coid == 20 or coid == 701 { alen = 8; aalign = "d"; abyval = true; }
+                    let agen = "";
+                    if c["generated_expr"] != null { agen = "s"; }
+                    let ahdef = c["default_expr"] != null;
+                    rows.push([t.oid(), c["name"], c["oid"], ci + 1, c["not_null"], -1, alen, aalign, "p", -1, 0, "", agen, false, true, 0, 0, ahdef, abyval, null, null, null]);
+                    ci = ci + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_type(self, full: string) {
+            // M4-T6: typtype/typarray added for Sequelize's dynamic OID refresh
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "typname", "oid", sqltypes.OID_NAME),
+                map("name", "typtype", "oid", sqltypes.OID_TEXT),
+                map("name", "typarray", "oid", sqltypes.OID_INT4),
+                map("name", "typdelim", "oid", sqltypes.OID_TEXT),
+                map("name", "typnamespace", "oid", sqltypes.OID_INT4),
+                map("name", "typelem", "oid", sqltypes.OID_INT4),
+                map("name", "typbasetype", "oid", sqltypes.OID_INT4),
+                map("name", "typrelid", "oid", sqltypes.OID_INT4),
+                map("name", "typinput", "oid", sqltypes.OID_TEXT),
+                map("name", "typnotnull", "oid", sqltypes.OID_BOOL),
+                map("name", "typowner", "oid", sqltypes.OID_INT4),
+                map("name", "typlen", "oid", sqltypes.OID_INT2),
+                map("name", "typbyval", "oid", sqltypes.OID_BOOL),
+                map("name", "typcategory", "oid", sqltypes.OID_TEXT),
+                map("name", "typispreferred", "oid", sqltypes.OID_BOOL),
+                map("name", "typisdefined", "oid", sqltypes.OID_BOOL),
+                map("name", "typoutput", "oid", sqltypes.OID_TEXT),
+                map("name", "typreceive", "oid", sqltypes.OID_TEXT),
+                map("name", "typsend", "oid", sqltypes.OID_TEXT),
+                map("name", "typmodin", "oid", sqltypes.OID_TEXT),
+                map("name", "typmodout", "oid", sqltypes.OID_TEXT),
+                map("name", "typanalyze", "oid", sqltypes.OID_TEXT),
+                map("name", "typalign", "oid", sqltypes.OID_TEXT),
+                map("name", "typstorage", "oid", sqltypes.OID_TEXT),
+                map("name", "typtypmod", "oid", sqltypes.OID_INT4),
+                map("name", "typndims", "oid", sqltypes.OID_INT4),
+                map("name", "typcollation", "oid", sqltypes.OID_INT4),
+                map("name", "typdefaultbin", "oid", sqltypes.OID_TEXT),
+                map("name", "typdefault", "oid", sqltypes.OID_TEXT),
+                map("name", "typacl", "oid", sqltypes.OID_TEXT)
+            ];
+            let base_rows = [
+                [16, "bool", "b", 1000, ",", 11, 0, 0, 0, "boolin"], [17, "bytea", "b", 1001, ",", 11, 0, 0, 0, "byteain"], [20, "int8", "b", 1016, ",", 11, 0, 0, 0, "int8in"], [21, "int2", "b", 1005, ",", 11, 0, 0, 0, "int2in"], [23, "int4", "b", 1007, ",", 11, 0, 0, 0, "int4in"],
+                [25, "text", "b", 1009, ",", 11, 0, 0, 0, "textin"], [701, "float8", "b", 1022, ",", 11, 0, 0, 0, "float8in"], [1043, "varchar", "b", 1015, ",", 11, 0, 0, 0, "varcharin"], [1082, "date", "b", 1182, ",", 11, 0, 0, 0, "date_in"],
+                [1083, "time", "b", 1183, ",", 11, 0, 0, 0, "time_in"], [1114, "timestamp", "b", 1115, ",", 11, 0, 0, 0, "timestamp_in"], [1184, "timestamptz", "b", 1185, ",", 11, 0, 0, 0, "timestamptz_in"],
+                [1700, "numeric", "b", 1231, ",", 11, 0, 0, 0, "numeric_in"], [2950, "uuid", "b", 2951, ",", 11, 0, 0, 0, "uuid_in"], [3802, "jsonb", "b", 3807, ",", 11, 0, 0, 0, "jsonb_in"],
+                [3614, "tsvector", "b", 3643, ",", 11, 0, 0, 0, "tsvectorin"], [3615, "tsquery", "b", 3645, ",", 11, 0, 0, 0, "tsqueryin"], [3904, "int4range", "b", 3905, ",", 11, 0, 0, 0, "range_in"],
+                [3906, "numrange", "b", 3907, ",", 11, 0, 0, 0, "range_in"], [3926, "int8range", "b", 3927, ",", 11, 0, 0, 0, "range_in"],
+                [600, "point", "b", 0, ",", 11, 0, 0, 0, "point_in"], [603, "box", "b", 0, ",", 11, 0, 0, 0, "box_in"],
+                [16385, "vector", "b", 0, ",", 11, 0, 0, 0, "vector_in"]
+            ];
+            let rows = [];
+            let bi = 0;
+            while bi < len(base_rows) {
+                let br = base_rows[bi];
+                let tn = string(br[1]);
+                let cat = "S";
+                if tn == "bool" { cat = "B"; }
+                else if tn == "int2" or tn == "int4" or tn == "int8" or tn == "float8" or tn == "numeric" { cat = "N"; }
+                else if tn == "bytea" { cat = "U"; }
+                else if tn == "date" or tn == "time" or tn == "timestamp" or tn == "timestamptz" { cat = "D"; }
+                else if tn == "tsvector" or tn == "tsquery" { cat = "U"; }
+                else if tn == "int4range" or tn == "int8range" or tn == "numrange" { cat = "R"; }
+                else if tn == "point" or tn == "box" { cat = "G"; }
+                else if tn == "vector" { cat = "U"; }
+                let nlen = -1;
+                if tn == "bool" { nlen = 1; }
+                else if tn == "int2" { nlen = 2; }
+                else if tn == "int4" or tn == "float4" or tn == "date" { nlen = 4; }
+                else if tn == "int8" or tn == "float8" or tn == "time" or tn == "timestamp" or tn == "timestamptz" { nlen = 8; }
+                let ext = [false, 10, nlen, false, cat, false, true, tn + "out", "-", "-", "-", "-", "-", "i", "p", -1, 0, 0, null, null, null];
+                let row = [];
+                let k = 0;
+                while k < len(br) { row.push(br[k]); k = k + 1; }
+                let e2 = 0;
+                while e2 < len(ext) { row.push(ext[e2]); e2 = e2 + 1; }
+                rows.push(row);
+                bi = bi + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_ys_constraints(self, full: string) {
+            let cols = [
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_type", "oid", sqltypes.OID_TEXT),
+                map("name", "detail", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["is_pk"] {
+                        rows.push([t.name(), "PRIMARY KEY", c["name"]]);
+                    }
+                    if c["is_unique"] and not c["is_pk"] {
+                        rows.push([t.name(), "UNIQUE", c["name"]]);
+                    }
+                    if c["not_null"] and not c["is_pk"] {
+                        rows.push([t.name(), "NOT NULL", c["name"]]);
+                    }
+                    ci = ci + 1;
+                }
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    rows.push([t.name(), "FOREIGN KEY", fk["col"] + " -> " + fk["ref_table"] + "(" + fk["ref_col"] + ")"]);
+                    fi = fi + 1;
+                }
+                let chks = t.checks();
+                let hi = 0;
+                while hi < len(chks) {
+                    rows.push([t.name(), "CHECK", "expression constraint #" + string(hi + 1)]);
+                    hi = hi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_info_columns(self, full: string) {
+            // M4-T6: PostgreSQL-shaped information_schema.columns for ORM introspection
+            let cols = [
+                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "column_name", "oid", sqltypes.OID_TEXT),
+                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT),
+                map("name", "is_nullable", "oid", sqltypes.OID_TEXT),
+                map("name", "numeric_precision", "oid", sqltypes.OID_INT4),
+                map("name", "numeric_scale", "oid", sqltypes.OID_INT4),
+                map("name", "numeric_precision_radix", "oid", sqltypes.OID_INT4),
+                map("name", "datetime_precision", "oid", sqltypes.OID_INT4),
+                map("name", "udt_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "udt_name", "oid", sqltypes.OID_TEXT),
+                map("name", "is_identity", "oid", sqltypes.OID_TEXT),
+                map("name", "character_maximum_length", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    let nul = "YES";
+                    if c["not_null"] { nul = "NO"; }
+                    let coid = int(c["oid"]);
+                    let stdt = "text";
+                    if coid == 16 { stdt = "boolean"; }
+                    else if coid == 17 { stdt = "bytea"; }
+                    else if coid == 20 { stdt = "bigint"; }
+                    else if coid == 21 { stdt = "smallint"; }
+                    else if coid == 23 { stdt = "integer"; }
+                    else if coid == 25 { stdt = "text"; }
+                    else if coid == 700 { stdt = "real"; }
+                    else if coid == 701 { stdt = "double precision"; }
+                    else if coid == 1043 { stdt = "character varying"; }
+                    else if coid == 1082 { stdt = "date"; }
+                    else if coid == 1083 { stdt = "time without time zone"; }
+                    else if coid == 1114 { stdt = "timestamp without time zone"; }
+                    else if coid == 1184 { stdt = "timestamp with time zone"; }
+                    else if coid == 1700 { stdt = "numeric"; }
+                    else if coid == 2950 { stdt = "uuid"; }
+                    else if coid == 3802 { stdt = "jsonb"; }
+                    else if coid == 3614 { stdt = "tsvector"; }
+                    else if coid == 3615 { stdt = "tsquery"; }
+                    let nprec = null;
+                    let nscale = null;
+                    let nradix = null;
+                    if coid == 21 { nprec = 16; nscale = 0; nradix = 2; }
+                    else if coid == 23 { nprec = 32; nscale = 0; nradix = 2; }
+                    else if coid == 20 { nprec = 64; nscale = 0; nradix = 2; }
+                    else if coid == 701 { nprec = 53; nscale = 0; nradix = 2; }
+                    else if coid == 700 { nprec = 24; nscale = 0; nradix = 2; }
+                    let dtprec = null;
+                    if coid == 1083 or coid == 1114 or coid == 1184 { dtprec = 6; }
+                    rows.push(["public", t.name(), c["name"], ci + 1, stdt, nul, nprec, nscale, nradix, dtprec, "pg_catalog", sqltypes.type_name_from_oid(coid), "NO", null]);
+                    ci = ci + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_ys_columns(self, full: string) {
+            let cols = [
+                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "column_name", "oid", sqltypes.OID_TEXT),
+                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT),
+                map("name", "is_nullable", "oid", sqltypes.OID_TEXT),
+                map("name", "is_pk", "oid", sqltypes.OID_BOOL),
+                map("name", "is_unique", "oid", sqltypes.OID_BOOL),
+                map("name", "default_expr", "oid", sqltypes.OID_TEXT),
+                map("name", "is_generated", "oid", sqltypes.OID_BOOL)
+            ];
+            let rows = [];
+            for k in self._tables.keys() {
+                let t = self._tables[k];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    let nul = "YES";
+                    if c["not_null"] { nul = "NO"; }
+                    let def_s = "";
+                    if c["default_expr"] != null {
+                        let dex = c["default_expr"];
+                        if dex["node"] == "lit" and dex["val"] != null { def_s = string(dex["val"]); }
+                        else if dex["node"] == "call" { def_s = string(dex["name"]) + "()"; }
+                    }
+                    let gen_f = false;
+                    if c.has("generated_expr") and c["generated_expr"] != null { gen_f = true; }
+                    rows.push(["public", t.name(), c["name"], ci + 1, sqltypes.type_name_from_oid(c["oid"]), nul, c["is_pk"], c["is_unique"], def_s, gen_f]);
+                    ci = ci + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_attrdef(self, full: string) {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "adrelid", "oid", sqltypes.OID_INT4),
+                map("name", "adnum", "oid", sqltypes.OID_INT2),
+                map("name", "adbin", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["default_expr"] != null {
+                        let dex = c["default_expr"];
+                        let def_s = "";
+                        if dex["node"] == "lit" and dex["val"] != null { def_s = string(dex["val"]); }
+                        else if dex["node"] == "call" { def_s = string(dex["name"]) + "()"; }
+                        if def_s != "" {
+                            rows.push([t.oid() * 100 + ci + 1, t.oid(), ci + 1, def_s]);
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_constraint(self, full: string) {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "conname", "oid", sqltypes.OID_NAME),
+                map("name", "connamespace", "oid", sqltypes.OID_INT4),
+                map("name", "contype", "oid", sqltypes.OID_TEXT),
+                map("name", "conrelid", "oid", sqltypes.OID_INT4),
+                map("name", "confrelid", "oid", sqltypes.OID_INT4),
+                map("name", "conkey", "oid", sqltypes.OID_TEXT),
+                map("name", "confkey", "oid", sqltypes.OID_TEXT),
+                map("name", "convalidated", "oid", sqltypes.OID_BOOL),
+                map("name", "conindid", "oid", sqltypes.OID_INT4),
+                map("name", "condeferrable", "oid", sqltypes.OID_BOOL),
+                map("name", "condeferred", "oid", sqltypes.OID_BOOL)
+            ];
+            let rows = [];
+            let cseq = 30000;
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["is_pk"] {
+                        cseq = cseq + 1;
+                        rows.push([cseq, t.name() + "_pkey", 2200, "p", t.oid(), 0, c["name"], "", true, t.oid() * 100 + 1, false, false]);
+                    }
+                    if c["is_unique"] and not c["is_pk"] {
+                        cseq = cseq + 1;
+                        let uci = 0;
+                        let ucl = t.unique_cols();
+                        let ui_k = 0;
+                        while ui_k < len(ucl) {
+                            if len(ucl[ui_k]) == 1 and string(ucl[ui_k][0]) == string(c["name"]) { uci = ui_k; }
+                            ui_k = ui_k + 1;
+                        }
+                        rows.push([cseq, t.name() + "_" + c["name"] + "_key", 2200, "u", t.oid(), 0, c["name"], "", true, t.oid() * 100 + 10 + uci, false, false]);
+                    }
+                    ci = ci + 1;
+                }
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    let ref_oid = 0;
+                    let rt = self.get_table(string(fk["ref_table"]));
+                    if rt != null { ref_oid = rt.oid(); }
+                    cseq = cseq + 1;
+                    rows.push([cseq, t.name() + "_" + fk["col"] + "_fkey", 2200, "f", t.oid(), ref_oid, fk["col"], fk["ref_col"], true, 0, false, false]);
+                    fi = fi + 1;
+                }
+                let chks = t.checks();
+                let hi = 0;
+                while hi < len(chks) {
+                    cseq = cseq + 1;
+                    rows.push([cseq, t.name() + "_check_" + string(hi + 1), 2200, "c", t.oid(), 0, "", "", true, 0, false, false]);
+                    hi = hi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+    }
+
 
     // System introspection views: pg_catalog.*, information_schema.*, ys_*
     public fn query_system_table(self, schema_name: string, table_name: string) {
@@ -980,13 +2444,29 @@ public class Catalog {
                 map("name", "schemaname", "oid", sqltypes.OID_TEXT),
                 map("name", "tablename", "oid", sqltypes.OID_TEXT),
                 map("name", "tableowner", "oid", sqltypes.OID_TEXT),
+                map("name", "tablespace", "oid", sqltypes.OID_TEXT),
+                map("name", "hasindexes", "oid", sqltypes.OID_BOOL),
+                map("name", "hasrules", "oid", sqltypes.OID_BOOL),
+                map("name", "hastriggers", "oid", sqltypes.OID_BOOL),
+                map("name", "rowsecurity", "oid", sqltypes.OID_BOOL),
                 map("name", "mode", "oid", sqltypes.OID_TEXT),
                 map("name", "ttl_ms", "oid", sqltypes.OID_INT8)
             ];
             let rows = [];
             for k in self._tables.keys() {
                 let t = self._tables[k];
-                rows.push(["public", t.name(), "ysbase", t.mode(), t.ttl_ms()]);
+                let has_idx = false;
+                let idxs = t.indexes();
+                for ik in idxs.keys() {
+                    if idxs[ik] != null { has_idx = true; }
+                }
+                let has_trg = false;
+                let ti_ht = 0;
+                while ti_ht < len(self._trigger_order) {
+                    if self._triggers[self._trigger_order[ti_ht]]["table"] == t.name() { has_trg = true; break; }
+                    ti_ht = ti_ht + 1;
+                }
+                rows.push(["public", t.name(), "ysbase", null, has_idx, false, has_trg, t.rls_enabled(), t.mode(), t.ttl_ms()]);
             }
             return ok(map("cols", cols, "rows", rows));
         }
@@ -1046,76 +2526,67 @@ public class Catalog {
             return ok(map("cols", cols, "rows", rows));
         }
         if full == "pg_catalog.pg_class" or full == "pg_class" {
-            let cols = [
-                map("name", "oid", "oid", sqltypes.OID_INT4),
-                map("name", "relname", "oid", sqltypes.OID_TEXT),
-                map("name", "relnamespace", "oid", sqltypes.OID_INT4),
-                map("name", "relkind", "oid", sqltypes.OID_TEXT)
-            ];
-            let rows = [];
-            for k in self._tables.keys() {
-                let t = self._tables[k];
-                rows.push([t.oid(), t.name(), 2200, "r"]);
-            }
-            for vk in self._views.keys() {
-                rows.push([20000, vk, 2200, "v"]);
-            }
-            return ok(map("cols", cols, "rows", rows));
+            return self.sys_view_pg_class(full);
         }
         if full == "pg_catalog.pg_namespace" or full == "pg_namespace" {
-            let cols = [map("name", "oid", "oid", sqltypes.OID_INT4), map("name", "nspname", "oid", sqltypes.OID_TEXT)];
+            let cols = [map("name", "oid", "oid", sqltypes.OID_INT4), map("name", "nspname", "oid", sqltypes.OID_NAME)];
             return ok(map("cols", cols, "rows", [[11, "pg_catalog"], [2200, "public"], [13000, "information_schema"]]));
         }
         if full == "pg_catalog.pg_attribute" or full == "pg_attribute" {
-            let cols = [
-                map("name", "attrelid", "oid", sqltypes.OID_INT4),
-                map("name", "attname", "oid", sqltypes.OID_TEXT),
-                map("name", "atttypid", "oid", sqltypes.OID_INT4),
-                map("name", "attnum", "oid", sqltypes.OID_INT2),
-                map("name", "attnotnull", "oid", sqltypes.OID_BOOL)
-            ];
-            let rows = [];
-            for k in self._tables.keys() {
-                let t = self._tables[k];
-                let tcols = t.cols();
-                let ci = 0;
-                while ci < len(tcols) {
-                    let c = tcols[ci];
-                    rows.push([t.oid(), c["name"], c["oid"], ci + 1, c["not_null"]]);
-                    ci = ci + 1;
-                }
-            }
-            return ok(map("cols", cols, "rows", rows));
+            return self.sys_view_pg_attribute(full);
         }
         if full == "pg_catalog.pg_type" or full == "pg_type" {
-            let cols = [map("name", "oid", "oid", sqltypes.OID_INT4), map("name", "typname", "oid", sqltypes.OID_TEXT)];
-            let rows = [
-                [16, "bool"], [17, "bytea"], [20, "int8"], [21, "int2"], [23, "int4"],
-                [25, "text"], [701, "float8"], [1043, "varchar"], [1082, "date"],
-                [1083, "time"], [1114, "timestamp"], [1184, "timestamptz"],
-                [1700, "numeric"], [2950, "uuid"], [3802, "jsonb"]
+            return self.sys_view_pg_type(full);
+        }
+        if full == "pg_catalog.pg_range" or full == "pg_range" {
+            let cols = [
+                map("name", "rngtypid", "oid", sqltypes.OID_INT4),
+                map("name", "rngsubtype", "oid", sqltypes.OID_INT4),
+                map("name", "rngtyparray", "oid", sqltypes.OID_INT4)
             ];
-            return ok(map("cols", cols, "rows", rows));
+            return ok(map("cols", cols, "rows", []));
         }
         if full == "pg_catalog.pg_database" or full == "pg_database" {
             let cols = [map("name", "datname", "oid", sqltypes.OID_TEXT)];
             return ok(map("cols", cols, "rows", [["ysbase"], ["postgres"]]));
         }
         if full == "pg_catalog.pg_index" or full == "pg_index" {
+            // M4-T6: PostgreSQL pg_index shape for ORM introspection (empty rows)
             let cols = [
-                map("name", "indexname", "oid", sqltypes.OID_TEXT),
-                map("name", "tablename", "oid", sqltypes.OID_TEXT),
-                map("name", "indisunique", "oid", sqltypes.OID_BOOL)
+                map("name", "indrelid", "oid", sqltypes.OID_INT4),
+                map("name", "indexrelid", "oid", sqltypes.OID_INT4),
+                map("name", "indisunique", "oid", sqltypes.OID_BOOL),
+                map("name", "indisprimary", "oid", sqltypes.OID_BOOL),
+                map("name", "indkey", "oid", sqltypes.OID_TEXT),
+                map("name", "indclass", "oid", sqltypes.OID_TEXT),
+                map("name", "indoption", "oid", sqltypes.OID_TEXT),
+                map("name", "indpred", "oid", sqltypes.OID_TEXT),
+                map("name", "indisexclusion", "oid", sqltypes.OID_BOOL)
             ];
             let rows = [];
             for tk in self._tables.keys() {
                 let t = self._tables[tk];
-                let idxs = t.indexes();
-                for ik in idxs.keys() {
-                    let ix = idxs[ik];
-                    if ix != null {
-                        rows.push([ix["name"], t.name(), ix["unique"]]);
+                let ixs = self.sys_table_indexes(t);
+                let ii = 0;
+                while ii < len(ixs) {
+                    let ix = ixs[ii];
+                    let atts = ix["attnums"];
+                    let keys = [];
+                    let classes = [];
+                    let zeros = [];
+                    let tcols_i = t.cols();
+                    let ki = 0;
+                    while ki < len(atts) {
+                        keys.push(string(atts[ki]));
+                        let co_i = 25;
+                        let cpos = int(atts[ki]) - 1;
+                        if cpos >= 0 and cpos < len(tcols_i) { co_i = int(tcols_i[cpos]["oid"]); }
+                        classes.push(string(self.sys_opclass_oid(co_i)));
+                        zeros.push("0");
+                        ki = ki + 1;
                     }
+                    rows.push([t.oid(), ix["oid"], ix["unique"], ix["primary"], keys.join(" "), "{" + classes.join(",") + "}", "{" + zeros.join(",") + "}", null, false]);
+                    ii = ii + 1;
                 }
             }
             return ok(map("cols", cols, "rows", rows));
@@ -1141,44 +2612,7 @@ public class Catalog {
             return ok(map("cols", cols, "rows", rows));
         }
         if full == "ys_constraints" {
-            let cols = [
-                map("name", "table_name", "oid", sqltypes.OID_TEXT),
-                map("name", "constraint_type", "oid", sqltypes.OID_TEXT),
-                map("name", "detail", "oid", sqltypes.OID_TEXT)
-            ];
-            let rows = [];
-            for tk in self._tables.keys() {
-                let t = self._tables[tk];
-                let tcols = t.cols();
-                let ci = 0;
-                while ci < len(tcols) {
-                    let c = tcols[ci];
-                    if c["is_pk"] {
-                        rows.push([t.name(), "PRIMARY KEY", c["name"]]);
-                    }
-                    if c["is_unique"] and not c["is_pk"] {
-                        rows.push([t.name(), "UNIQUE", c["name"]]);
-                    }
-                    if c["not_null"] and not c["is_pk"] {
-                        rows.push([t.name(), "NOT NULL", c["name"]]);
-                    }
-                    ci = ci + 1;
-                }
-                let fks = t.fks();
-                let fi = 0;
-                while fi < len(fks) {
-                    let fk = fks[fi];
-                    rows.push([t.name(), "FOREIGN KEY", fk["col"] + " -> " + fk["ref_table"] + "(" + fk["ref_col"] + ")"]);
-                    fi = fi + 1;
-                }
-                let chks = t.checks();
-                let hi = 0;
-                while hi < len(chks) {
-                    rows.push([t.name(), "CHECK", "expression constraint #" + string(hi + 1)]);
-                    hi = hi + 1;
-                }
-            }
-            return ok(map("cols", cols, "rows", rows));
+            return self.sys_view_ys_constraints(full);
         }
         if full == "information_schema.tables" {
             let cols = [
@@ -1196,61 +2630,10 @@ public class Catalog {
             return ok(map("cols", cols, "rows", rows));
         }
         if full == "information_schema.columns" {
-            let cols = [
-                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
-                map("name", "table_name", "oid", sqltypes.OID_TEXT),
-                map("name", "column_name", "oid", sqltypes.OID_TEXT),
-                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
-                map("name", "data_type", "oid", sqltypes.OID_TEXT),
-                map("name", "is_nullable", "oid", sqltypes.OID_TEXT)
-            ];
-            let rows = [];
-            for k in self._tables.keys() {
-                let t = self._tables[k];
-                let tcols = t.cols();
-                let ci = 0;
-                while ci < len(tcols) {
-                    let c = tcols[ci];
-                    let nul = "YES";
-                    if c["not_null"] { nul = "NO"; }
-                    rows.push(["public", t.name(), c["name"], ci + 1, sqltypes.type_name_from_oid(c["oid"]), nul]);
-                    ci = ci + 1;
-                }
-            }
-            return ok(map("cols", cols, "rows", rows));
+            return self.sys_view_info_columns(full);
         }
         if full == "ys_columns" {
-            let cols = [
-                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
-                map("name", "table_name", "oid", sqltypes.OID_TEXT),
-                map("name", "column_name", "oid", sqltypes.OID_TEXT),
-                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
-                map("name", "data_type", "oid", sqltypes.OID_TEXT),
-                map("name", "is_nullable", "oid", sqltypes.OID_TEXT),
-                map("name", "is_pk", "oid", sqltypes.OID_BOOL),
-                map("name", "is_unique", "oid", sqltypes.OID_BOOL),
-                map("name", "default_expr", "oid", sqltypes.OID_TEXT)
-            ];
-            let rows = [];
-            for k in self._tables.keys() {
-                let t = self._tables[k];
-                let tcols = t.cols();
-                let ci = 0;
-                while ci < len(tcols) {
-                    let c = tcols[ci];
-                    let nul = "YES";
-                    if c["not_null"] { nul = "NO"; }
-                    let def_s = "";
-                    if c["default_expr"] != null {
-                        let dex = c["default_expr"];
-                        if dex["node"] == "lit" and dex["val"] != null { def_s = string(dex["val"]); }
-                        else if dex["node"] == "call" { def_s = string(dex["name"]) + "()"; }
-                    }
-                    rows.push(["public", t.name(), c["name"], ci + 1, sqltypes.type_name_from_oid(c["oid"]), nul, c["is_pk"], c["is_unique"], def_s]);
-                    ci = ci + 1;
-                }
-            }
-            return ok(map("cols", cols, "rows", rows));
+            return self.sys_view_ys_columns(full);
         }
         if full == "pg_catalog.pg_stat_activity" or full == "pg_stat_activity" or full == "ys_sessions" {
             let cols = [
@@ -1493,8 +2876,649 @@ public class Catalog {
                 vr["checkpoints_checked"], esum, self._audit.pubkey_hex()
             ]]));
         }
+        // ------------------------------------------------------------------
+        // M2-T6: expanded pg_catalog / information_schema compatibility for
+        // common ORM and tool probes. Every view below is listed in
+        // system_view_names() and covered by tests/test_pg_catalog.matrix.
+        // ------------------------------------------------------------------
+        if full == "pg_catalog.pg_description" or full == "pg_description" {
+            let cols = [
+                map("name", "objoid", "oid", sqltypes.OID_INT4),
+                map("name", "classoid", "oid", sqltypes.OID_INT4),
+                map("name", "objsubid", "oid", sqltypes.OID_INT4),
+                map("name", "description", "oid", sqltypes.OID_TEXT)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_attrdef" or full == "pg_attrdef" {
+            return self.sys_view_pg_attrdef(full);
+        }
+        if full == "pg_catalog.pg_constraint" or full == "pg_constraint" {
+            return self.sys_view_pg_constraint(full);
+        }
+        if full == "pg_catalog.pg_indexes" or full == "pg_indexes" {
+            let cols = [
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "tablename", "oid", sqltypes.OID_TEXT),
+                map("name", "indexname", "oid", sqltypes.OID_TEXT),
+                map("name", "tablespace", "oid", sqltypes.OID_TEXT),
+                map("name", "indexdef", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let idxs = t.indexes();
+                for ik in idxs.keys() {
+                    let ix = idxs[ik];
+                    if ix != null {
+                        let uq = "";
+                        if ix["unique"] { uq = "UNIQUE "; }
+                        let meth = "btree";
+                        if ix.has("method") { meth = string(ix["method"]); }
+                        let def = "CREATE " + uq + "INDEX " + string(ix["name"]) + " ON public." + t.name() + " USING " + meth + " (" + ix["col_names"].join(", ") + ")";
+                        rows.push(["public", t.name(), ix["name"], null, def]);
+                    }
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_views" or full == "pg_views" {
+            let cols = [
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "viewname", "oid", sqltypes.OID_TEXT),
+                map("name", "viewowner", "oid", sqltypes.OID_TEXT),
+                map("name", "definition", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for vk in self._views.keys() {
+                // Views are stored as parsed ASTs, not SQL text; definition is empty.
+                rows.push(["public", vk, "ysbase", ""]);
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_sequences" or full == "pg_sequences" {
+            let cols = [
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "sequencename", "oid", sqltypes.OID_TEXT),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT),
+                map("name", "start_value", "oid", sqltypes.OID_INT8),
+                map("name", "min_value", "oid", sqltypes.OID_INT8),
+                map("name", "max_value", "oid", sqltypes.OID_INT8),
+                map("name", "increment_by", "oid", sqltypes.OID_INT8),
+                map("name", "cycle", "oid", sqltypes.OID_BOOL),
+                map("name", "cache_size", "oid", sqltypes.OID_INT8),
+                map("name", "last_value", "oid", sqltypes.OID_INT8)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_roles" or full == "pg_roles" {
+            let cols = [
+                map("name", "rolname", "oid", sqltypes.OID_TEXT),
+                map("name", "rolsuper", "oid", sqltypes.OID_BOOL),
+                map("name", "rolinherit", "oid", sqltypes.OID_BOOL),
+                map("name", "rolcreaterole", "oid", sqltypes.OID_BOOL),
+                map("name", "rolcreatedb", "oid", sqltypes.OID_BOOL),
+                map("name", "rolcanlogin", "oid", sqltypes.OID_BOOL),
+                map("name", "rolconnlimit", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            let rlist = self._rbac.list_roles();
+            let i = 0;
+            while i < len(rlist) {
+                let r = rlist[i];
+                rows.push([r["rolname"], r["is_superuser"], true, r["is_owner"], r["is_owner"], r["can_login"], r["conn_limit"]]);
+                i = i + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_settings" or full == "pg_settings" {
+            let cols = [
+                map("name", "name", "oid", sqltypes.OID_TEXT),
+                map("name", "setting", "oid", sqltypes.OID_TEXT),
+                map("name", "unit", "oid", sqltypes.OID_TEXT),
+                map("name", "category", "oid", sqltypes.OID_TEXT),
+                map("name", "short_desc", "oid", sqltypes.OID_TEXT),
+                map("name", "source", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [
+                ["server_version", "16.0 (YSBASE 0.1.0)", null, "Preset Options", "YSBASE server version", "default"],
+                ["server_version_num", "160000", null, "Preset Options", "YSBASE server version as integer", "default"],
+                ["server_encoding", "UTF8", null, "Client Connection Defaults", "Server encoding", "default"],
+                ["client_encoding", "UTF8", null, "Client Connection Defaults", "Client encoding", "default"],
+                ["DateStyle", "ISO, MDY", null, "Client Connection Defaults", "Date/time display format", "default"],
+                ["TimeZone", "UTC", null, "Client Connection Defaults", "Time zone", "default"],
+                ["standard_conforming_strings", "on", null, "Version and Platform Compatibility", "Backslash escapes in strings", "default"],
+                ["integer_datetimes", "on", null, "Preset Options", "64-bit integer datetimes", "default"],
+                ["max_connections", "100", null, "Connections and Authentication", "Maximum concurrent connections", "default"],
+                ["block_size", "8192", null, "Preset Options", "Page block size", "default"],
+                ["statement_timeout", "30000", "ms", "Client Connection Defaults", "Statement timeout", "default"],
+                ["lock_timeout", "5000", "ms", "Client Connection Defaults", "Lock wait timeout", "default"],
+                ["work_mem", "4194304", "B", "Resource Usage", "Per-statement work memory budget", "default"],
+                ["transaction_isolation", "read committed", null, "Client Connection Defaults", "Current transaction isolation level", "default"],
+                ["default_transaction_isolation", "read committed", null, "Client Connection Defaults", "Default transaction isolation level", "default"]
+            ];
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_tablespace" or full == "pg_tablespace" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "spcname", "oid", sqltypes.OID_TEXT),
+                map("name", "spcowner", "oid", sqltypes.OID_INT4)
+            ];
+            return ok(map("cols", cols, "rows", [[1663, "pg_default", 10], [1664, "pg_global", 10]]));
+        }
+        if full == "pg_catalog.pg_opclass" or full == "pg_opclass" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "opcname", "oid", sqltypes.OID_NAME),
+                map("name", "opcdefault", "oid", sqltypes.OID_BOOL)
+            ];
+            let rows = [
+                [3122, "bool_ops", true],
+                [3123, "int2_ops", true],
+                [1978, "int4_ops", true],
+                [3125, "int8_ops", true],
+                [3128, "float4_ops", true],
+                [3129, "float8_ops", true],
+                [3127, "numeric_ops", true],
+                [3126, "text_ops", true]
+            ];
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_language" or full == "pg_language" {
+            // M4-T6: languages for ORM introspection (Prisma queries pg_language for functions)
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "lanname", "oid", sqltypes.OID_TEXT),
+                map("name", "lanowner", "oid", sqltypes.OID_INT4),
+                map("name", "lanispl", "oid", sqltypes.OID_BOOL),
+                map("name", "lanpltrusted", "oid", sqltypes.OID_BOOL),
+                map("name", "lanplcallfoid", "oid", sqltypes.OID_INT4),
+                map("name", "laninline", "oid", sqltypes.OID_INT4),
+                map("name", "lanvalidator", "oid", sqltypes.OID_INT4),
+                map("name", "lanacl", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [
+                [12, "internal", 10, false, false, 0, 0, 2246, null],
+                [13, "c", 10, false, false, 0, 0, 2247, null],
+                [14, "sql", 10, false, true, 0, 0, 2248, null],
+                [13575, "plpgsql", 10, true, true, 0, 0, 2249, null]
+            ];
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_am" or full == "pg_am" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "amname", "oid", sqltypes.OID_NAME),
+                map("name", "amtype", "oid", sqltypes.OID_TEXT)
+            ];
+            return ok(map("cols", cols, "rows", [[2, "heap", "t"], [403, "btree", "i"], [405, "hash", "i"], [783, "gin", "i"], [16390, "ivfflat", "i"], [16391, "hnsw", "i"]]));
+        }
+        if full == "pg_catalog.pg_inherits" or full == "pg_inherits" {
+            let cols = [
+                map("name", "inhrelid", "oid", sqltypes.OID_INT4),
+                map("name", "inhparent", "oid", sqltypes.OID_INT4),
+                map("name", "inhseqno", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                if t.is_partitioned() {
+                    let plist = t.partitions();
+                    let pi = 0;
+                    while pi < len(plist) {
+                        let child = self.get_table(string(plist[pi]["name"]));
+                        if child != null {
+                            rows.push([child.oid(), t.oid(), pi + 1]);
+                        }
+                        pi = pi + 1;
+                    }
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_locks" or full == "pg_locks" {
+            let cols = [
+                map("name", "locktype", "oid", sqltypes.OID_TEXT),
+                map("name", "database", "oid", sqltypes.OID_INT4),
+                map("name", "relation", "oid", sqltypes.OID_INT4),
+                map("name", "mode", "oid", sqltypes.OID_TEXT),
+                map("name", "granted", "oid", sqltypes.OID_BOOL),
+                map("name", "pid", "oid", sqltypes.OID_INT4)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_stat_user_tables" or full == "pg_stat_user_tables" {
+            let cols = [
+                map("name", "relid", "oid", sqltypes.OID_INT4),
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "relname", "oid", sqltypes.OID_TEXT),
+                map("name", "seq_scan", "oid", sqltypes.OID_INT8),
+                map("name", "seq_tup_read", "oid", sqltypes.OID_INT8),
+                map("name", "idx_scan", "oid", sqltypes.OID_INT8),
+                map("name", "n_live_tup", "oid", sqltypes.OID_INT8),
+                map("name", "n_dead_tup", "oid", sqltypes.OID_INT8)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                rows.push([t.oid(), "public", t.name(), 0, 0, 0, t.live_count(), 0]);
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_proc" or full == "pg_proc" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "proname", "oid", sqltypes.OID_TEXT),
+                map("name", "pronamespace", "oid", sqltypes.OID_INT4),
+                map("name", "prorettype", "oid", sqltypes.OID_INT4),
+                map("name", "prokind", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            let fkeys = self._functions.keys();
+            let fi_p = 0;
+            while fi_p < len(fkeys) {
+                let f = self._functions[fkeys[fi_p]];
+                let pk = "f";
+                if f["kind"] == "procedure" { pk = "p"; }
+                rows.push([17000 + fi_p, f["name"], 2200, f["ret_oid"], pk]);
+                fi_p = fi_p + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_extension" or full == "pg_extension" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "extname", "oid", sqltypes.OID_TEXT),
+                map("name", "extversion", "oid", sqltypes.OID_TEXT)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_matviews" or full == "pg_matviews" {
+            let cols = [
+                map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+                map("name", "matviewname", "oid", sqltypes.OID_TEXT),
+                map("name", "matviewowner", "oid", sqltypes.OID_TEXT),
+                map("name", "ispopulated", "oid", sqltypes.OID_BOOL)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_enum" or full == "pg_enum" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "enumtypid", "oid", sqltypes.OID_INT4),
+                map("name", "enumlabel", "oid", sqltypes.OID_TEXT),
+                map("name", "enumsortorder", "oid", sqltypes.OID_FLOAT8)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "pg_catalog.pg_trigger" or full == "pg_trigger" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "tgrelid", "oid", sqltypes.OID_INT4),
+                map("name", "tgname", "oid", sqltypes.OID_TEXT),
+                map("name", "tgenabled", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            let ti_p = 0;
+            while ti_p < len(self._trigger_order) {
+                let tr = self._triggers[self._trigger_order[ti_p]];
+                let relid = 0;
+                if self._tables.has(tr["table"]) { relid = self._tables[tr["table"]].oid(); }
+                rows.push([16000 + ti_p, relid, tr["name"], "O"]);
+                ti_p = ti_p + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "pg_catalog.pg_collation" or full == "pg_collation" {
+            let cols = [
+                map("name", "oid", "oid", sqltypes.OID_INT4),
+                map("name", "collname", "oid", sqltypes.OID_TEXT)
+            ];
+            return ok(map("cols", cols, "rows", [[100, "default"], [950, "C"], [951, "POSIX"]]));
+        }
+        if full == "information_schema.schemata" {
+            let cols = [
+                map("name", "catalog_name", "oid", sqltypes.OID_TEXT),
+                map("name", "schema_name", "oid", sqltypes.OID_TEXT),
+                map("name", "schema_owner", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [
+                ["ysbase", "public", "ysbase"],
+                ["ysbase", "pg_catalog", "ysbase"],
+                ["ysbase", "information_schema", "ysbase"]
+            ];
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.table_constraints" {
+            let cols = [
+                map("name", "constraint_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_name", "oid", sqltypes.OID_TEXT),
+                map("name", "table_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_type", "oid", sqltypes.OID_TEXT),
+                map("name", "is_deferrable", "oid", sqltypes.OID_TEXT),
+                map("name", "initially_deferred", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["is_pk"] {
+                        rows.push(["ysbase", "public", t.name() + "_pkey", "ysbase", "public", t.name(), "PRIMARY KEY", "NO", "NO"]);
+                    }
+                    if c["is_unique"] and not c["is_pk"] {
+                        rows.push(["ysbase", "public", t.name() + "_" + c["name"] + "_key", "ysbase", "public", t.name(), "UNIQUE", "NO", "NO"]);
+                    }
+                    ci = ci + 1;
+                }
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    rows.push(["ysbase", "public", t.name() + "_" + fk["col"] + "_fkey", "ysbase", "public", t.name(), "FOREIGN KEY", "NO", "NO"]);
+                    fi = fi + 1;
+                }
+                let chks = t.checks();
+                let hi = 0;
+                while hi < len(chks) {
+                    rows.push(["ysbase", "public", t.name() + "_check_" + string(hi + 1), "ysbase", "public", t.name(), "CHECK", "NO", "NO"]);
+                    hi = hi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.key_column_usage" {
+            let cols = [
+                map("name", "constraint_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_name", "oid", sqltypes.OID_TEXT),
+                map("name", "table_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "table_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "table_name", "oid", sqltypes.OID_TEXT),
+                map("name", "column_name", "oid", sqltypes.OID_TEXT),
+                map("name", "ordinal_position", "oid", sqltypes.OID_INT4),
+                map("name", "position_in_unique_constraint", "oid", sqltypes.OID_INT4)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let tcols = t.cols();
+                let ci = 0;
+                while ci < len(tcols) {
+                    let c = tcols[ci];
+                    if c["is_pk"] {
+                        rows.push(["ysbase", "public", t.name() + "_pkey", "ysbase", "public", t.name(), c["name"], 1, null]);
+                    }
+                    if c["is_unique"] and not c["is_pk"] {
+                        rows.push(["ysbase", "public", t.name() + "_" + c["name"] + "_key", "ysbase", "public", t.name(), c["name"], 1, null]);
+                    }
+                    ci = ci + 1;
+                }
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    rows.push(["ysbase", "public", t.name() + "_" + fk["col"] + "_fkey", "ysbase", "public", t.name(), fk["col"], 1, 1]);
+                    fi = fi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.referential_constraints" {
+            let cols = [
+                map("name", "constraint_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_name", "oid", sqltypes.OID_TEXT),
+                map("name", "unique_constraint_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "unique_constraint_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "unique_constraint_name", "oid", sqltypes.OID_TEXT),
+                map("name", "match_option", "oid", sqltypes.OID_TEXT),
+                map("name", "update_rule", "oid", sqltypes.OID_TEXT),
+                map("name", "delete_rule", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let fks = t.fks();
+                let fi = 0;
+                while fi < len(fks) {
+                    let fk = fks[fi];
+                    rows.push(["ysbase", "public", t.name() + "_" + fk["col"] + "_fkey", "ysbase", "public", string(fk["ref_table"]) + "_pkey", "NONE", "NO ACTION", "NO ACTION"]);
+                    fi = fi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.check_constraints" {
+            let cols = [
+                map("name", "constraint_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "constraint_name", "oid", sqltypes.OID_TEXT),
+                map("name", "check_clause", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for tk in self._tables.keys() {
+                let t = self._tables[tk];
+                let chks = t.checks();
+                let hi = 0;
+                while hi < len(chks) {
+                    rows.push(["ysbase", "public", t.name() + "_check_" + string(hi + 1), "expression constraint #" + string(hi + 1)]);
+                    hi = hi + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.sequences" {
+            let cols = [
+                map("name", "sequence_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "sequence_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "sequence_name", "oid", sqltypes.OID_TEXT),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT),
+                map("name", "start_value", "oid", sqltypes.OID_INT8),
+                map("name", "minimum_value", "oid", sqltypes.OID_INT8),
+                map("name", "maximum_value", "oid", sqltypes.OID_INT8),
+                map("name", "increment", "oid", sqltypes.OID_INT8),
+                map("name", "cycle_option", "oid", sqltypes.OID_TEXT)
+            ];
+            return ok(map("cols", cols, "rows", []));
+        }
+        if full == "information_schema.routines" {
+            let cols = [
+                map("name", "specific_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "specific_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "specific_name", "oid", sqltypes.OID_TEXT),
+                map("name", "routine_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "routine_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "routine_name", "oid", sqltypes.OID_TEXT),
+                map("name", "routine_type", "oid", sqltypes.OID_TEXT),
+                map("name", "data_type", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            let rkeys = self._functions.keys();
+            let ri_r = 0;
+            while ri_r < len(rkeys) {
+                let rf = self._functions[rkeys[ri_r]];
+                let rtype = "FUNCTION";
+                if rf["kind"] == "procedure" { rtype = "PROCEDURE"; }
+                let dt_r = null;
+                if rf["ret_oid"] > 0 { dt_r = sqltypes.type_name_from_oid(rf["ret_oid"]); }
+                rows.push(["ysbase", "public", rf["name"], "ysbase", "public", rf["name"], rtype, dt_r]);
+                ri_r = ri_r + 1;
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "information_schema.character_sets" {
+            let cols = [
+                map("name", "character_set_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "character_set_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "character_set_name", "oid", sqltypes.OID_TEXT),
+                map("name", "character_repertoire", "oid", sqltypes.OID_TEXT),
+                map("name", "form_of_use", "oid", sqltypes.OID_TEXT),
+                map("name", "default_collate_catalog", "oid", sqltypes.OID_TEXT),
+                map("name", "default_collate_schema", "oid", sqltypes.OID_TEXT),
+                map("name", "default_collate_name", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [[null, null, "UTF8", "UCS", "UTF8", null, null, null]];
+            return ok(map("cols", cols, "rows", rows));
+        }
+        if full == "ys_ddl" {
+            let cols = [
+                map("name", "obj_type", "oid", sqltypes.OID_TEXT),
+                map("name", "obj_name", "oid", sqltypes.OID_TEXT),
+                map("name", "seq", "oid", sqltypes.OID_INT4),
+                map("name", "ddl", "oid", sqltypes.OID_TEXT)
+            ];
+            let rows = [];
+            for k in self._ddl.keys() {
+                let parts = k.split(":");
+                let stmts = self._ddl[k];
+                let i = 0;
+                while i < len(stmts) {
+                    rows.push([parts[0], parts[1], i + 1, stmts[i]]);
+                    i = i + 1;
+                }
+            }
+            return ok(map("cols", cols, "rows", rows));
+        }
+        // Unknown system-catalog relation: fail with a clear SQLSTATE instead of
+        // silently falling through to user-table lookup.
+        if sc == "pg_catalog" or sc == "information_schema" {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "relation '" + full + "' does not exist (YSBASE does not expose this system catalog view)"));
+        }
         return ok(null);
     }
+}
+
+// Canonical list of every system introspection view exposed by YSBASE.
+// Kept in sync with query_system_table() and asserted by tests/test_pg_catalog.matrix.
+public fn system_view_names() {
+    return [
+        "pg_catalog.pg_tables",
+        "pg_catalog.pg_class",
+        "pg_catalog.pg_namespace",
+        "pg_catalog.pg_attribute",
+        "pg_catalog.pg_type",
+        "pg_catalog.pg_range",
+        "pg_catalog.pg_database",
+        "pg_catalog.pg_index",
+        "pg_catalog.pg_description",
+        "pg_catalog.pg_attrdef",
+        "pg_catalog.pg_constraint",
+        "pg_catalog.pg_indexes",
+        "pg_catalog.pg_views",
+        "pg_catalog.pg_sequences",
+        "pg_catalog.pg_roles",
+        "pg_catalog.pg_settings",
+        "pg_catalog.pg_tablespace",
+        "pg_catalog.pg_am",
+        "pg_catalog.pg_language",
+        "pg_catalog.pg_opclass",
+        "pg_catalog.pg_inherits",
+        "pg_catalog.pg_locks",
+        "pg_catalog.pg_stat_user_tables",
+        "pg_catalog.pg_stat_activity",
+        "pg_catalog.pg_proc",
+        "pg_catalog.pg_extension",
+        "pg_catalog.pg_matviews",
+        "pg_catalog.pg_enum",
+        "pg_catalog.pg_trigger",
+        "pg_catalog.pg_collation",
+        "information_schema.tables",
+        "information_schema.columns",
+        "information_schema.views",
+        "information_schema.schemata",
+        "information_schema.table_constraints",
+        "information_schema.key_column_usage",
+        "information_schema.referential_constraints",
+        "information_schema.check_constraints",
+        "information_schema.sequences",
+        "information_schema.routines",
+        "information_schema.character_sets",
+        "ys_partitions",
+        "ys_tables",
+        "ys_indexes",
+        "ys_constraints",
+        "ys_columns",
+        "ys_ddl",
+        "ys_sessions",
+        "ys_status",
+        "ys_roles",
+        "ys_grants",
+        "ys_rls_policies",
+        "ys_audit_checkpoints",
+        "ys_audit_status"
+    ];
+}
+
+
+// M4-T6: replace whole-word identifier occurrences of old_name with new_name
+// in a raw DDL string, skipping single-quoted, double-quoted and dollar-quoted
+// regions. Used when ALTER TABLE RENAME updates dependent object DDL.
+public fn ddl_rewrite_ident(sql_text: string, old_name: string, new_name: string) -> string {
+    let ol = old_name.lower();
+    let b = bytes(sql_text);
+    let n = len(b);
+    let parts = [];
+    let last = 0;
+    let i = 0;
+    let q = "";
+    while i < n {
+        let ch = int(b[i]);
+        if q == "'" {
+            if ch == 39 {
+                if i + 1 < n and int(b[i + 1]) == 39 {
+                    i = i + 2;
+                    continue;
+                }
+                q = "";
+            }
+            i = i + 1;
+            continue;
+        }
+        if q == "\"" {
+            if ch == 34 { q = ""; }
+            i = i + 1;
+            continue;
+        }
+        if q == "$$" {
+            if ch == 36 and i + 1 < n and int(b[i + 1]) == 36 {
+                q = "";
+                i = i + 2;
+                continue;
+            }
+            i = i + 1;
+            continue;
+        }
+        if ch == 39 { q = "'"; i = i + 1; continue; }
+        if ch == 34 { q = "\""; i = i + 1; continue; }
+        if ch == 36 and i + 1 < n and int(b[i + 1]) == 36 { q = "$$"; i = i + 2; continue; }
+        let is_id = (ch >= 48 and ch <= 57) or (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95;
+        if is_id {
+            let st = i;
+            while i < n {
+                let c2 = int(b[i]);
+                let ok_id = (c2 >= 48 and c2 <= 57) or (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or c2 == 95;
+                if not ok_id { break; }
+                i = i + 1;
+            }
+            let tok = b.slice(st, i - st).utf8();
+            if tok.lower() == ol {
+                if st > last { parts.push(b.slice(last, st - last).utf8()); }
+                parts.push(new_name);
+                last = i;
+            }
+            continue;
+        }
+        i = i + 1;
+    }
+    if last < n { parts.push(b.slice(last, n - last).utf8()); }
+    return parts.join("");
 }
 
 public fn catalog_new() {

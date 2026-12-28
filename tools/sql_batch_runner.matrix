@@ -1,0 +1,55 @@
+// tools/sql_batch_runner.matrix
+// Batch SQL runner for differential testing (M4). Reads a UTF-8 script file
+// with one SQL statement per line (blank lines and '#' comments ignored),
+// executes every statement against one fresh catalog/session, and prints one
+// JSON line per statement:
+//   {"ok":true,"tag":"...","rows":[[...]]}
+//   {"ok":false,"code":"SQLSTATE","message":"..."}
+
+import "fs";
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: sql_batch_runner <script-file>");
+        return 2;
+    }
+    let tr = read_file(argv[0]);
+    if tr.is_err() {
+        println(json_stringify(map("ok", false, "code", "IO", "message", string(tr.unwrap_err()))));
+        return 1;
+    }
+    let text = string(tr.unwrap());
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+    let lines = text.split("\n");
+    let li = 0;
+    while li < len(lines) {
+        let line = string(lines[li]).trim();
+        li = li + 1;
+        if line == "" or line.starts_with("#") { continue; }
+        let pr = parser.parse_sql(line);
+        if pr.is_err() {
+            let pe = sqlerr.parse_sql_err(string(pr.unwrap_err()));
+            println(json_stringify(map("ok", false, "code", pe["code"], "message", pe["message"])));
+            continue;
+        }
+        let b = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+        let res = exec_mod.execute_stmt(pr.unwrap(), [], c, pl, sess, b);
+        if res.is_err() {
+            let pe2 = sqlerr.parse_sql_err(string(res.unwrap_err()));
+            println(json_stringify(map("ok", false, "code", pe2["code"], "message", pe2["message"])));
+            continue;
+        }
+        let m = res.unwrap();
+        println(json_stringify(map("ok", true, "tag", m["tag"], "rows", m["rows"])));
+    }
+    return 0;
+}

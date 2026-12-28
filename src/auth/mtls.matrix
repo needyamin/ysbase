@@ -1,0 +1,209 @@
+// src/auth/mtls.matrix
+// Unified mTLS transport policy, cipher suite policy, and zero-downtime
+// certificate rotation tracker across all 5 YSBASE transports (M6-T1):
+//   pgwire | resp3 | replication | backup_receiver | metrics
+//
+// Stage-1 honesty note (Spid3r OBS-002):
+//   OS native-tls 0.2 on Stage-1 desktop hosts does not expose server-side
+//   client_ca / require_client_cert verification. Setting backend="native_tls"
+//   with require_client_cert=true fails closed rather than silently downgrading.
+//   Verified mTLS backends: "mbedtls_pal" (Stage 2 PAL) or "proxy_terminated"
+//   (verified reverse proxy passing validated client cert fingerprint header).
+
+import "platform/mod" as platform;
+import "auth/tls" as tls_mod;
+import "sql/error" as sqlerr;
+
+public let TRANSPORTS = ["pgwire", "resp3", "replication", "backup_receiver", "metrics"];
+
+public fn mtls_cipher_policy() {
+    return map(
+        "min_protocol", "tls1.3",
+        "allowed_tls13_suites", [
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_CHACHA20_POLY1305_SHA256"
+        ],
+        "banned_protocols", ["SSLv2", "SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2-non-aead"],
+        "banned_ciphers", ["NULL", "EXPORT", "RC4", "DES", "3DES", "MD5", "SHA1", "ANON", "CBC"],
+        "pfs_required", true,
+        "client_cert_required_non_loopback", true
+    );
+}
+
+public fn mtls_is_known_transport(name: string) -> bool {
+    let t = name.trim().lower();
+    let i = 0;
+    while i < len(TRANSPORTS) {
+        if TRANSPORTS[i] == t { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class MtlsTransportPolicy {
+    private let _transport: string;
+    private let _backend: string;
+    private let _require_tls: bool;
+    private let _require_client_cert: bool;
+    private let _allow_loopback_plaintext: bool;
+    private let _cert_path: string;
+    private let _client_ca_path: string;
+    private let _allowed_client_fps;
+
+    fn new(transport: string, backend: string, require_tls: bool, require_client_cert: bool, allow_loopback_plaintext: bool, cert_path: string, client_ca_path: string, allowed_client_fps) {
+        self._transport = transport.trim().lower();
+        self._backend = backend.trim().lower();
+        self._require_tls = require_tls;
+        self._require_client_cert = require_client_cert;
+        self._allow_loopback_plaintext = allow_loopback_plaintext;
+        self._cert_path = cert_path;
+        self._client_ca_path = client_ca_path;
+        self._allowed_client_fps = allowed_client_fps;
+    }
+
+    public fn transport(self) -> string { return self._transport; }
+    public fn backend(self) -> string { return self._backend; }
+    public fn require_tls(self) -> bool { return self._require_tls; }
+    public fn require_client_cert(self) -> bool { return self._require_client_cert; }
+    public fn allow_loopback_plaintext(self) -> bool { return self._allow_loopback_plaintext; }
+    public fn cert_path(self) -> string { return self._cert_path; }
+    public fn client_ca_path(self) -> string { return self._client_ca_path; }
+
+    public fn validate_config(self) {
+        if not mtls_is_known_transport(self._transport) {
+            return err("mtls_unknown_transport: " + self._transport);
+        }
+        if self._require_client_cert {
+            if self._backend == "native_tls" {
+                return err("mtls_unavailable_on_native_tls: OBS-002 — Stage-1 native-tls cannot enforce client_ca; use proxy_terminated or mbedtls_pal");
+            }
+            if self._backend != "mbedtls_pal" and self._backend != "proxy_terminated" {
+                return err("mtls_unknown_backend: " + self._backend);
+            }
+            if self._client_ca_path == "" {
+                return err("mtls_missing_client_ca: client_ca_path required when require_client_cert=true");
+            }
+        }
+        if self._require_tls and self._cert_path == "" and self._backend != "proxy_terminated" {
+            return err("mtls_missing_server_cert: cert_path required when require_tls=true");
+        }
+        return ok(true);
+    }
+
+    public fn validate_peer(self, peer_addr: string, is_tls: bool, tls_version: string, cipher: string, client_cert_verified: bool, client_cert_fp_sha256: string) {
+        let cfg = self.validate_config();
+        if cfg.is_err() {
+            return err(sqlerr.sql_err("28000", string(cfg.unwrap_err())));
+        }
+        let loop = tls_mod.is_loopback_peer(peer_addr);
+        if not is_tls {
+            if not self._require_tls and self._allow_loopback_plaintext and loop {
+                return ok(map("mode", "loopback_plaintext", "transport", self._transport));
+            }
+            return err(sqlerr.sql_err("28000", self._transport + ": TLS 1.3 transport required; plaintext rejected"));
+        }
+        if tls_version.trim().lower() != "tls1.3" and tls_version.trim().lower() != "tlsv1.3" {
+            return err(sqlerr.sql_err("28000", self._transport + ": protocol " + tls_version + " rejected (TLS 1.3 required)"));
+        }
+        let pol = mtls_cipher_policy();
+        let allowed = pol["allowed_tls13_suites"];
+        let cipher_ok = false;
+        let i = 0;
+        while i < len(allowed) {
+            if string(allowed[i]) == cipher.trim().upper() {
+                cipher_ok = true;
+            }
+            i = i + 1;
+        }
+        if not cipher_ok {
+            return err(sqlerr.sql_err("28000", self._transport + ": cipher suite rejected: " + cipher));
+        }
+        if self._require_client_cert {
+            if not client_cert_verified or client_cert_fp_sha256.trim() == "" {
+                return err(sqlerr.sql_err("28000", self._transport + ": mTLS client certificate required"));
+            }
+            if len(self._allowed_client_fps) > 0 {
+                let fp = client_cert_fp_sha256.trim().lower();
+                let matched = false;
+                let j = 0;
+                while j < len(self._allowed_client_fps) {
+                    if platform.constant_time_eq(bytes(fp), bytes(string(self._allowed_client_fps[j]).trim().lower())) {
+                        matched = true;
+                    }
+                    j = j + 1;
+                }
+                if not matched {
+                    return err(sqlerr.sql_err("28000", self._transport + ": mTLS client certificate fingerprint not allowlisted"));
+                }
+            }
+            return ok(map("mode", "mtls_tls13", "transport", self._transport, "backend", self._backend));
+        }
+        return ok(map("mode", "tls13", "transport", self._transport, "backend", self._backend));
+    }
+}
+
+public fn mtls_policy_new(transport: string, backend: string, require_tls: bool, require_client_cert: bool, allow_loopback_plaintext: bool, cert_path: string, client_ca_path: string, allowed_client_fps) {
+    return MtlsTransportPolicy(transport, backend, require_tls, require_client_cert, allow_loopback_plaintext, cert_path, client_ca_path, allowed_client_fps);
+}
+
+// Tracks atomic PKCS#12 / PEM certificate rotations on disk without downtime.
+public class CertRotator {
+    private let _cert_path: string;
+    private let _mu;
+
+    fn new(cert_path: string) {
+        self._cert_path = cert_path;
+        self._mu = mutex(map("sha256", "", "generation", 0, "rotated_at_ms", 0));
+    }
+
+    public fn reload_if_changed(self) {
+        if not platform.file_exists(self._cert_path) {
+            return err("cert_file_missing: " + self._cert_path);
+        }
+        let rr = platform.read_bytes(self._cert_path);
+        if rr.is_err() { return rr; }
+        let raw = rr.unwrap();
+        if len(raw) == 0 {
+            return err("cert_file_empty: " + self._cert_path);
+        }
+        let h = sha256(raw);
+        let st = self._mu.lock();
+        let prev = string(st["sha256"]);
+        let gen = int(st["generation"]);
+        if h == prev {
+            self._mu.unlock();
+            return ok(map("rotated", false, "generation", gen, "sha256", h));
+        }
+        let next_gen = gen + 1;
+        let now = platform.unix_time_ms();
+        st.set("sha256", h);
+        st.set("generation", next_gen);
+        st.set("rotated_at_ms", now);
+        self._mu.unlock();
+        return ok(map("rotated", true, "generation", next_gen, "sha256", h, "prev_sha256", prev, "rotated_at_ms", now));
+    }
+
+    public fn current_state(self) {
+        let st = self._mu.lock();
+        let out = map("cert_path", self._cert_path, "sha256", string(st["sha256"]), "generation", int(st["generation"]), "rotated_at_ms", int(st["rotated_at_ms"]));
+        self._mu.unlock();
+        return out;
+    }
+}
+
+public fn cert_rotator_new(cert_path: string) {
+    return CertRotator(cert_path);
+}
+
+// Returns the default mTLS policy matrix covering all 5 transports.
+public fn mtls_default_matrix(backend: string, cert_path: string, client_ca_path: string) {
+    let out = [];
+    let i = 0;
+    while i < len(TRANSPORTS) {
+        let t = TRANSPORTS[i];
+        out.push(mtls_policy_new(t, backend, true, true, false, cert_path, client_ca_path, []));
+        i = i + 1;
+    }
+    return out;
+}

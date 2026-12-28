@@ -1,0 +1,18 @@
+{
+  "title": "YSBASE Operations & 99.95% SLO Dashboard",
+  "uid": "ysbase-ops-slo",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "tags": ["ysbase", "database", "slo"],
+  "panels": [
+    { "id": 1, "type": "stat", "title": "Active Connections", "targets": [{ "expr": "ysbase_active_connections" }], "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 } },
+    { "id": 2, "type": "stat", "title": "Active Queries", "targets": [{ "expr": "ysbase_active_queries" }], "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 } },
+    { "id": 3, "type": "gauge", "title": "Disk Utilization % (70/85)", "targets": [{ "expr": "ysbase_disk_utilization_pct" }], "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 } },
+    { "id": 4, "type": "gauge", "title": "WAL Utilization % (70/85)", "targets": [{ "expr": "ysbase_wal_utilization_pct" }], "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 } },
+    { "id": 5, "type": "timeseries", "title": "Throughput (SQL vs FastPath ops/s)", "targets": [{ "expr": "rate(ysbase_sql_execs_total[1m])", "legendFormat": "SQL" }, { "expr": "rate(ysbase_fastpath_execs_total[1m])", "legendFormat": "FastPath" }], "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 } },
+    { "id": 6, "type": "timeseries", "title": "Admission Shedding Rate", "targets": [{ "expr": "rate(ysbase_shed_conn_cap_total[1m])", "legendFormat": "conn_cap" }, { "expr": "rate(ysbase_shed_queue_depth_total[1m])", "legendFormat": "queue" }, { "expr": "rate(ysbase_shed_tenant_qps_total[1m])", "legendFormat": "tenant_qps" }, { "expr": "rate(ysbase_shed_tenant_mem_total[1m])", "legendFormat": "tenant_mem" }], "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 } },
+    { "id": 7, "type": "timeseries", "title": "WAL Bytes/s & Checkpoint Duration (ms)", "targets": [{ "expr": "rate(ysbase_wal_bytes_total[1m])", "legendFormat": "wal_bytes/s" }, { "expr": "ysbase_checkpoint_duration_ms", "legendFormat": "ckpt_ms" }], "gridPos": { "x": 0, "y": 11, "w": 12, "h": 7 } },
+    { "id": 8, "type": "timeseries", "title": "Page Cache Hit Ratio & RLS Denials/s", "targets": [{ "expr": "ysbase_page_cache_hit_ratio", "legendFormat": "cache_hit_ratio" }, { "expr": "rate(ysbase_rls_denials_total[1m])", "legendFormat": "rls_denies/s" }], "gridPos": { "x": 12, "y": 11, "w": 12, "h": 7 } }
+  ]
+}

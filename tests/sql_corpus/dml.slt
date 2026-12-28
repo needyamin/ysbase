@@ -1,0 +1,137 @@
+# area: dml
+# baseline: pg16
+# description: INSERT/UPDATE/DELETE, RETURNING, defaults, INSERT ... SELECT, ON CONFLICT, TRUNCATE
+
+statement ok
+CREATE TABLE t (id INT PRIMARY KEY, name TEXT, qty INT, note TEXT DEFAULT 'n/a')
+
+# case: dml_insert_multi
+statement ok
+INSERT INTO t (id, name, qty) VALUES (1, 'a', 10), (2, 'b', 20)
+
+# case: dml_select_after_insert
+query ITIT
+SELECT id, name, qty, note FROM t ORDER BY id
+----
+1	a	10	n/a
+2	b	20	n/a
+
+# case: dml_update_where
+statement ok
+UPDATE t SET qty = qty + 5 WHERE id = 1
+
+# case: dml_select_after_update
+query II
+SELECT id, qty FROM t ORDER BY id
+----
+1	15
+2	20
+
+# case: dml_returning_update
+query II
+UPDATE t SET qty = qty * 2 WHERE id = 2 RETURNING id, qty
+----
+2	40
+
+# case: dml_delete_where
+statement ok
+DELETE FROM t WHERE id = 2
+
+# case: dml_count_after_delete
+query I
+SELECT COUNT(*) FROM t
+----
+1
+
+# case: dml_insert_select
+statement ok
+INSERT INTO t (id, name, qty) SELECT id + 10, name, qty FROM t
+
+# case: dml_select_after_insert_select
+query ITI
+SELECT id, name, qty FROM t ORDER BY id
+----
+1	a	15
+11	a	15
+
+# case: dml_returning_insert
+query IT
+INSERT INTO t (id, name, qty) VALUES (3, 'c', 30) RETURNING id, name
+----
+3	c
+
+# case: dml_on_conflict_do_nothing
+statement ok
+INSERT INTO t (id, name, qty) VALUES (11, 'dup', 0) ON CONFLICT DO NOTHING
+
+# case: dml_on_conflict_nothing_kept_row
+query TI
+SELECT name, qty FROM t WHERE id = 11
+----
+a	15
+
+# case: dml_on_conflict_do_update
+statement ok
+INSERT INTO t (id, name, qty) VALUES (11, 'a2', 0) ON CONFLICT (id) DO UPDATE SET name = 'upd', qty = t.qty + 1
+
+# case: dml_on_conflict_update_row
+query TI
+SELECT name, qty FROM t WHERE id = 11
+----
+upd	16
+
+# case: dml_returning_delete
+query I
+DELETE FROM t WHERE id = 11 RETURNING id
+----
+11
+
+# case: dml_update_no_match
+statement ok
+UPDATE t SET qty = 0 WHERE id = 999
+
+# case: dml_delete_no_match
+statement ok
+DELETE FROM t WHERE id = 999
+
+# case: dml_count_before_truncate
+query I
+SELECT COUNT(*) FROM t
+----
+2
+
+# case: dml_truncate
+statement ok
+TRUNCATE TABLE t
+
+# case: dml_count_after_truncate
+query I
+SELECT COUNT(*) FROM t
+----
+0
+
+statement ok
+CREATE TABLE d (id INT PRIMARY KEY, v INT DEFAULT 7, s TEXT DEFAULT 'x')
+
+# case: dml_default_on_omitted_column
+statement ok
+INSERT INTO d (id) VALUES (1)
+
+# case: dml_default_values
+query IIT
+SELECT id, v, s FROM d
+----
+1	7	x
+
+# case: dml_typed_literal_insert
+statement ok
+CREATE TABLE tl (id INT PRIMARY KEY, d DATE, ts TIMESTAMP, b BOOL, n NUMERIC)
+
+statement ok
+INSERT INTO tl VALUES (1, '2024-01-02'::date, '2024-01-02 03:04:05'::timestamp, true, 12.5)
+
+# case: dml_typed_literal_select
+query ITTBR
+SELECT id, d, ts, b, n FROM tl
+----
+1	2024-01-02	2024-01-02 03:04:05	true	12.5

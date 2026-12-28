@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\AppData\Local\Python\pythoncore-3.15-64\python.exe tools/check_platform_boundary.py
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.38
+
+--- stdout ---
+Platform boundary check PASSED (169 files scanned outside src/platform/, 0 violations)
+
+--- stderr ---
+

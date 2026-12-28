@@ -1,0 +1,221 @@
+{
+  "schema": "ysbase.m5_t5_gate/1",
+  "gate": "M5-T5",
+  "generated_at_utc": "2026-12-28T16:22:38Z",
+  "criteria": [
+    "AOT test suite tests/test_m5_t5.matrix passes",
+    "Corpus integrity: index.json + per-entry size/sha256 + manifest digest for all 6 targets",
+    "Stage smoke: 6 targets (sql, wal, page, bloom, pgwire, resp), 0 runtime faults, 0 crashes, 0 hangs, 0 replay signature diffs, 0 loopback pair failures after retry, RSS bounded (drift <= 10% or <= 8 MiB absolute; peak - baseline <= 16 MiB), iterations > 0",
+    "Stage 24h: one contiguous run >= 86,400 s covering all 6 targets with the same gates (release requirement)"
+  ],
+  "verdict": "PENDING",
+  "ok": false,
+  "checks": [
+    {
+      "name": "aot_test_m5_t5",
+      "pass": true,
+      "detail": "M5_T5_GROUP_OK minifuzz | M5_T5_TESTS_OK"
+    },
+    {
+      "name": "corpus_integrity",
+      "pass": true,
+      "detail": "entries=sql:479,wal:364,page:450,bloom:480,pgwire:480,resp:480"
+    },
+    {
+      "name": "stage_smoke",
+      "pass": true,
+      "detail": "iters=14533885 faults=0 replay_diff=0 pair_fail=0 pair_waits=134 crashes=0 hangs=0 failed=[]"
+    },
+    {
+      "name": "stage_24h",
+      "pass": false,
+      "detail": "present=False duration_s=None contiguous=None iters=None failed=['evidence missing']"
+    }
+  ],
+  "corpus": {
+    "present": true,
+    "ok": true,
+    "problems": [],
+    "targets": {
+      "sql": {
+        "entries": 479,
+        "bytes": 18629,
+        "bad": 0,
+        "manifest_sha256": "aff308fbde42f94d03cd59f53440ab659f692a532964b72a7c779343af169926",
+        "digest_ok": true
+      },
+      "wal": {
+        "entries": 364,
+        "bytes": 103689,
+        "bad": 0,
+        "manifest_sha256": "fac54592eba96fa9361646be9f0871af5b1f041499808b9b89370e087383e06d",
+        "digest_ok": true
+      },
+      "page": {
+        "entries": 450,
+        "bytes": 1268052,
+        "bad": 0,
+        "manifest_sha256": "3eeff05a0bfd28d23d8f2c75d9cad257db529ec2b5f06ffdd1d3fae05ab5f275",
+        "digest_ok": true
+      },
+      "bloom": {
+        "entries": 480,
+        "bytes": 22817,
+        "bad": 0,
+        "manifest_sha256": "1fd1d39b6ca01a47ab376e457c337b38091593a800fadfeeb2a1cec1b84f9b3e",
+        "digest_ok": true
+      },
+      "pgwire": {
+        "entries": 480,
+        "bytes": 24034,
+        "bad": 0,
+        "manifest_sha256": "4627f2ff9f0c3ce2b50a050752f76204123f0bb5004ffd08efcf4f07d3365924",
+        "digest_ok": true
+      },
+      "resp": {
+        "entries": 480,
+        "bytes": 14736,
+        "bad": 0,
+        "manifest_sha256": "d4f7f5eccd0782b363e53166d1ace667e7ebbe1f30b82c6520f21ccf8c075040",
+        "digest_ok": true
+      }
+    }
+  },
+  "smoke": {
+    "stage": "smoke",
+    "present": true,
+    "required_s": 0,
+    "ok": true,
+    "failed": [],
+    "duration_s": 543.75,
+    "contiguous": true,
+    "iterations": 14533885,
+    "runtime_faults": 0,
+    "replay_sig_diff": 0,
+    "pair_failures": 0,
+    "pair_waits": 134,
+    "crashes": 0,
+    "hangs": 0,
+    "corpus_entries_added": 844,
+    "ops_per_s": 26909.41,
+    "targets": {
+      "sql": {
+        "iterations": 3750165,
+        "ops_per_s": 6943.3,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 497,
+        "corpus_replayed": 359,
+        "corpus_added": 160,
+        "rss": {
+          "baseline_kib": 31516.0,
+          "final_kib": 32004.0,
+          "peak_kib": 32096.0,
+          "drift_pct": 1.548,
+          "abs_delta_kib": 488.0
+        }
+      },
+      "wal": {
+        "iterations": 154604,
+        "ops_per_s": 285.58,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 367,
+        "corpus_replayed": 323,
+        "corpus_added": 44,
+        "rss": {
+          "baseline_kib": 15032.0,
+          "final_kib": 15400.0,
+          "peak_kib": 15744.0,
+          "drift_pct": 2.448,
+          "abs_delta_kib": 368.0
+        }
+      },
+      "page": {
+        "iterations": 155005,
+        "ops_per_s": 286.35,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 452,
+        "corpus_replayed": 293,
+        "corpus_added": 160,
+        "rss": {
+          "baseline_kib": 22686.0,
+          "final_kib": 25016.0,
+          "peak_kib": 25688.0,
+          "drift_pct": 10.271,
+          "abs_delta_kib": 2330.0
+        }
+      },
+      "bloom": {
+        "iterations": 10367666,
+        "ops_per_s": 19198.03,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 483,
+        "corpus_replayed": 323,
+        "corpus_added": 160,
+        "rss": {
+          "baseline_kib": 14848.0,
+          "final_kib": 15044.0,
+          "peak_kib": 15220.0,
+          "drift_pct": 1.32,
+          "abs_delta_kib": 196.0
+        }
+      },
+      "pgwire": {
+        "iterations": 55500,
+        "ops_per_s": 102.25,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 481,
+        "corpus_replayed": 330,
+        "corpus_added": 160,
+        "rss": {
+          "baseline_kib": 15552.0,
+          "final_kib": 15872.0,
+          "peak_kib": 17956.0,
+          "drift_pct": 2.058,
+          "abs_delta_kib": 320.0
+        }
+      },
+      "resp": {
+        "iterations": 50945,
+        "ops_per_s": 93.9,
+        "runtime_faults": 0,
+        "replay_sig_diff": 0,
+        "pair_failures": 0,
+        "signatures_seen": 484,
+        "corpus_replayed": 332,
+        "corpus_added": 160,
+        "rss": {
+          "baseline_kib": 19068.0,
+          "final_kib": 24164.0,
+          "peak_kib": 24212.0,
+          "drift_pct": 26.725,
+          "abs_delta_kib": 5096.0
+        }
+      }
+    }
+  },
+  "release_24h": {
+    "stage": "24h",
+    "present": false,
+    "required_s": 86400,
+    "ok": false,
+    "failed": [
+      "evidence missing"
+    ]
+  },
+  "artifacts": {
+    "stage_smoke": "docs/benchmarks/harness_m5/fuzz/smoke.json",
+    "stage_24h": "docs/benchmarks/harness_m5/fuzz/24h.json",
+    "corpus": "docs/benchmarks/harness_m5/fuzz/corpus/",
+    "aot_test": "tests/test_m5_t5.matrix"
+  }
+}

@@ -1,0 +1,124 @@
+{
+  "schema": "ysbase.m5_g2_gate/1",
+  "gate": "M5-G2",
+  "generated_at_utc": "2026-12-28T16:13:56Z",
+  "failover_mode": "operator_assisted (explicit promote_standby; silent auto-failover intentionally disabled)",
+  "criteria": [
+    "Jepsen/Elle reports pass 100% of checked histories (66/66 + 13/13 negative controls)",
+    "Archived histories SHA-256 integrity verified (66/66)",
+    "Real-TCP network partition failover drill: RPO 0, zero split-brain writes, 57P03 fencing, RTO <= 5 min",
+    "Live HA failover drill (Primary + Sync Standby + Async Replica): RPO 0, zero split-brain, rebuild checksum match, RTO <= 5 min"
+  ],
+  "verdict": "OK",
+  "ok": true,
+  "checks": [
+    {
+      "name": "jepsen_elle_histories",
+      "pass": true,
+      "detail": "histories=66/66 lin=38 elle=28 neg=13/13 replicated=26 split_brain=0 rpo_lost=0 sim_rto_ms=26..50"
+    },
+    {
+      "name": "archived_histories_sha256",
+      "pass": true,
+      "detail": "verified=66/66 bad=0"
+    },
+    {
+      "name": "chaos_tcp_failover",
+      "pass": true,
+      "detail": "mode=operator_assisted rpo_lost=0 split_brain=0 new_epoch=2 rto_ms=4 (limit<=300000ms) verify_ok=True"
+    },
+    {
+      "name": "live_ha_failover_drill",
+      "pass": true,
+      "detail": "mode=operator_assisted rc=0 rto_ms=3 (<=300000ms operator limit; <=30000ms=True) exe=test_phase6_ha_failover.exe"
+    }
+  ],
+  "details": {
+    "jepsen_elle": {
+      "summary": {
+        "groups_ok": 9,
+        "groups_total": 9,
+        "histories_total": 66,
+        "histories_passed": 66,
+        "linearizability_histories": 38,
+        "elle_histories": 28,
+        "failover_histories": 26,
+        "determinism_checks": 66,
+        "determinism_passed": 66,
+        "archive_files": 66,
+        "archive_verified": 66,
+        "negative_controls_total": 13,
+        "negative_controls_passed": 13
+      },
+      "failover": {
+        "histories": 26,
+        "split_brain_writes": 0,
+        "rpo_lost": 0,
+        "fenced_after_promote_all": true,
+        "new_epoch_all_2": true,
+        "promo_ok_all": true,
+        "rto_ms_min": 26,
+        "rto_ms_max": 50,
+        "rto_ms_values": [
+          34,
+          34,
+          34,
+          30,
+          30,
+          30,
+          34,
+          30,
+          26,
+          34,
+          50,
+          50,
+          26,
+          34
+        ],
+        "refused": 49,
+        "failover_aborted": 22,
+        "shipped": 86,
+        "buffered": 0
+      }
+    },
+    "archived_histories": {
+      "count": 66,
+      "bad": 0
+    },
+    "chaos_tcp_failover": {
+      "connected": true,
+      "baseline_puts_ok": 5,
+      "baseline_equal": true,
+      "baseline_rows": 5,
+      "in_doubt_refused": true,
+      "in_doubt_wait_ms": 1503,
+      "in_doubt_wall_s": 1.51,
+      "fenced_refused": true,
+      "promo_ok": true,
+      "new_epoch": 2,
+      "rto_ms": 4,
+      "new_primary_ok": true,
+      "new_writes_ok": 2,
+      "new_rows_readable": 2,
+      "rpo_lost": 0,
+      "stale_refused": true,
+      "split_brain_writes": 0,
+      "verify_pri_ok": true,
+      "verify_syn_ok": true,
+      "verify_ok": true
+    },
+    "live_ha_failover_drill": {
+      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_phase6_ha_failover.exe",
+      "rc": 0,
+      "rto_ms": 3,
+      "within_30s": true,
+      "within_5min": true
+    }
+  },
+  "artifacts": {
+    "jepsen_report": "docs/benchmarks/harness_m5/m5_t2_jepsen.json",
+    "chaos_report": "docs/benchmarks/harness_m5/m5_t3_chaos.json",
+    "histories_index": "docs/benchmarks/harness_m5/histories/index.json",
+    "ha_test": "tests/test_phase6_ha_failover.matrix"
+  }
+}

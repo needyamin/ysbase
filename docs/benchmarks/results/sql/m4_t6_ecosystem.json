@@ -1,0 +1,54 @@
+{
+  "dump_restore": {
+    "ok": true,
+    "dump_a": "DUMP_OK tables=5 rows=13 ddl_tables=7 ddl_indexes=1 ddl_views=1 ddl_functions=2 ddl_triggers=1",
+    "dump1_sha256": "db49767d35195fbddda2cae513ffb3f598c16cbdc16012ef5fb1d24846e0cbe7",
+    "restore_b": "RESTORE_OK statements=21",
+    "tables": {
+      "audit": {
+        "rows": 1,
+        "checksum_equal": true
+      },
+      "cust": {
+        "rows": 4,
+        "checksum_equal": true
+      },
+      "docs": {
+        "rows": 2,
+        "checksum_equal": true
+      },
+      "orders": {
+        "rows": 3,
+        "checksum_equal": true
+      },
+      "sales": {
+        "rows": 3,
+        "checksum_equal": true
+      }
+    },
+    "all_checksums_equal": true,
+    "dump_text_equal_after_restore": true,
+    "probe_queries_equal": true,
+    "trigger_restored": true,
+    "psql_restore_checksums_equal": true,
+    "psql_restore_detail": "psql restored dump; checksums equal"
+  },
+  "cdc_replication": {
+    "ok": true,
+    "source_changes_phase1": 11,
+    "source_max_lsn_phase1": 11,
+    "apply_phase1": "CDC_APPLY_OK changes=11 last_lsn=11",
+    "checkpoint_lsn_phase1": 11,
+    "phase1_rows_equal": true,
+    "phase1_accounts_rows": 4,
+    "phase1_ledger_rows": 3,
+    "unpublished_not_replicated": true,
+    "rolled_back_absent": true,
+    "apply_phase2": "CDC_APPLY_OK changes=0 last_lsn=11",
+    "phase2_no_changes": true,
+    "apply_phase3": "CDC_APPLY_OK changes=3 last_lsn=14",
+    "phase3_incremental": true,
+    "phase3_rows_equal": true,
+    "checkpoint_lsn_final": 14
+  }
+}

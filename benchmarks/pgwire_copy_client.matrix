@@ -1,0 +1,306 @@
+// benchmarks/pgwire_copy_client.matrix
+// Native pgwire v3 COPY throughput client for M2-T3. The SAME client binary is
+// used against YSBASE and PostgreSQL 16.
+//
+// Usage:
+//   pgwire_copy_client.exe <host:port> <user> <database> <in|out> <rows> <chunk_rows> <id_base>
+//
+//   in  : COPY bench_copy (id, v) FROM STDIN; streams <rows> TSV lines
+//         ("<id>\tval_<id>\n") in CopyData chunks of <chunk_rows> lines, then CopyDone.
+//   out : COPY bench_copy TO STDOUT; reads all CopyData until CopyDone.
+// Output:
+//   COPY_RESULT mode=<in|out> rows=<rows> bytes=<wire payload bytes> elapsed_ms=<ms>
+//               rows_per_s=<rate> mb_per_s=<MiB/s> cmd=<CommandComplete tag> errors=<n>
+
+import "platform/mod" as platform;
+
+fn cc_put_cstr(buf, off: int, s: string) -> int {
+    let b = bytes(s);
+    let n = len(b);
+    if n > 0 { buf.copy_from(b, 0, off, n); }
+    buf.set(off + n, 0);
+    return off + n + 1;
+}
+
+fn cc_write_all(conn: int, buf, n: int) -> bool {
+    let sent = 0;
+    while sent < n {
+        let r = platform.tcp_write_from(conn, buf, sent, n - sent);
+        if r.is_err() { return false; }
+        let c = r.unwrap();
+        if c <= 0 { return false; }
+        sent = sent + c;
+    }
+    return true;
+}
+
+public class CopyBenchClient {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rcap: int;
+    private let _rpos: int;
+    private let _rlen: int;
+    private let _out;
+    private let _ocap: int;
+    public let last_cmd: string;
+    public let last_err: string;
+
+    fn new(addr: string) {
+        self._conn = platform.tcp_connect(addr).unwrap();
+        let _nd = platform.tcp_set_nodelay(self._conn, true);
+        self._rcap = 65536;
+        self._rbuf = platform.alloc_iobuf(self._rcap);
+        self._rpos = 0;
+        self._rlen = 0;
+        self._ocap = 262144;
+        self._out = platform.alloc_iobuf(self._ocap);
+        self.last_cmd = "";
+        self.last_err = "";
+    }
+
+    public fn close(self) {
+        let _c = platform.tcp_close(self._conn);
+        return ok(true);
+    }
+
+    fn ensure(self, need: int) -> bool {
+        if self._rlen - self._rpos >= need { return true; }
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 {
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+        }
+        while self._rlen < need {
+            let r = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, self._rcap - self._rlen);
+            if r.is_err() { return false; }
+            let n = r.unwrap();
+            if n <= 0 { return false; }
+            self._rlen = self._rlen + n;
+        }
+        return true;
+    }
+
+    // Reads one typed message; returns [tag, body_len, body_start] with the body
+    // parked in the read buffer (valid until the next read).
+    fn next_msg(self) {
+        if not self.ensure(5) { return [-1, 0, 0]; }
+        let tag = self._rbuf.get(self._rpos);
+        let mlen = self._rbuf.read_u32_be(self._rpos + 1);
+        let total = 1 + mlen;
+        if self._rpos + total > self._rlen {
+            let rem = self._rlen - self._rpos;
+            if self._rpos > 0 { self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem); }
+            self._rpos = 0;
+            self._rlen = rem;
+            while self._rlen < total {
+                let r = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, self._rcap - self._rlen);
+                if r.is_err() { return [-1, 0, 0]; }
+                let n = r.unwrap();
+                if n <= 0 { return [-1, 0, 0]; }
+                self._rlen = self._rlen + n;
+            }
+        }
+        let bstart = self._rpos + 5;
+        let blen = mlen - 4;
+        self._rpos = self._rpos + total;
+        return [tag, blen, bstart];
+    }
+
+    fn body_cstr(self, bstart: int, blen: int) -> string {
+        let e = bstart;
+        let end = bstart + blen;
+        while e < end and self._rbuf.get(e) != 0 { e = e + 1; }
+        let s = "";
+        if e > bstart {
+            try { s = self._rbuf.slice(bstart, e - bstart).to_bytes().utf8(); } catch ex { s = "?"; }
+        }
+        return s;
+    }
+
+    // Reads until ReadyForQuery ('Z'). Returns false on ErrorResponse or I/O failure.
+    fn read_until_ready(self, collect_copy: bool) -> bool {
+        let ok = true;
+        while true {
+            let m = self.next_msg();
+            let tag = m[0];
+            if tag < 0 { return false; }
+            if tag == 69 {
+                ok = false;
+                let j = m[2];
+                let end = m[2] + m[1];
+                while j < end {
+                    let ft = self._rbuf.get(j);
+                    if ft == 0 { break; }
+                    let s0 = j + 1;
+                    let e0 = s0;
+                    while e0 < end and self._rbuf.get(e0) != 0 { e0 = e0 + 1; }
+                    if ft == 77 and e0 > s0 {
+                        try { self.last_err = self._rbuf.slice(s0, e0 - s0).to_bytes().utf8(); } catch ex { self.last_err = "?"; }
+                    }
+                    j = e0 + 1;
+                }
+            }
+            if tag == 67 {
+                self.last_cmd = self.body_cstr(m[2], m[1]);
+            }
+            if tag == 90 { return ok; }
+        }
+        return false;
+    }
+
+    public fn startup(self, user: string, dbname: string) -> bool {
+        let b = self._out;
+        let off = 8;
+        off = cc_put_cstr(b, off, "user");
+        off = cc_put_cstr(b, off, user);
+        off = cc_put_cstr(b, off, "database");
+        off = cc_put_cstr(b, off, dbname);
+        b.set(off, 0); off = off + 1;
+        b.write_u32_be(0, off);
+        b.write_u32_be(4, 196608);
+        if not cc_write_all(self._conn, b, off) { return false; }
+        return self.read_until_ready(false);
+    }
+
+    public fn simple(self, sql: string) -> bool {
+        let b = self._out;
+        let sb = bytes(sql);
+        let plen = len(sb) + 1;
+        b.set(0, 81); b.write_u32_be(1, 4 + plen);
+        b.copy_from(sb, 0, 5, len(sb));
+        b.set(5 + len(sb), 0);
+        if not cc_write_all(self._conn, b, 5 + plen) { return false; }
+        return self.read_until_ready(false);
+    }
+
+    // COPY bench_copy (id, v) FROM STDIN
+    public fn copy_in(self, rows: int, chunk_rows: int, id_base: int) -> int {
+        let b = self._out;
+        let sql = "COPY bench_copy (id, v) FROM STDIN";
+        let sb = bytes(sql);
+        let plen = len(sb) + 1;
+        b.set(0, 81); b.write_u32_be(1, 4 + plen);
+        b.copy_from(sb, 0, 5, len(sb));
+        b.set(5 + len(sb), 0);
+        if not cc_write_all(self._conn, b, 5 + plen) { return -1; }
+        // expect CopyInResponse ('G')
+        let m0 = self.next_msg();
+        if m0[0] != 71 { return -1; }
+        let sent_rows = 0;
+        let payload_bytes = 0;
+        let r = 0;
+        while r < rows {
+            let n = chunk_rows;
+            if r + n > rows { n = rows - r; }
+            let off = 5;
+            let i = 0;
+            while i < n {
+                let line = string(id_base + r + i) + "\tval_" + string(id_base + r + i) + "\n";
+                let lb = bytes(line);
+                b.copy_from(lb, 0, off, len(lb));
+                off = off + len(lb);
+                payload_bytes = payload_bytes + len(lb);
+                i = i + 1;
+            }
+            b.set(0, 100); // 'd' CopyData
+            b.write_u32_be(1, 4 + (off - 5));
+            if not cc_write_all(self._conn, b, off) { return -1; }
+            sent_rows = sent_rows + n;
+            r = r + n;
+        }
+        // CopyDone
+        b.set(0, 99); b.write_u32_be(1, 4);
+        if not cc_write_all(self._conn, b, 5) { return -1; }
+        if not self.read_until_ready(false) { return -1; }
+        if sent_rows != rows { return -1; }
+        return payload_bytes;
+    }
+
+    // COPY bench_copy TO STDOUT
+    public fn copy_out(self) -> int {
+        let b = self._out;
+        let sql = "COPY bench_copy TO STDOUT";
+        let sb = bytes(sql);
+        let plen = len(sb) + 1;
+        b.set(0, 81); b.write_u32_be(1, 4 + plen);
+        b.copy_from(sb, 0, 5, len(sb));
+        b.set(5 + len(sb), 0);
+        if not cc_write_all(self._conn, b, 5 + plen) { return -1; }
+        let m0 = self.next_msg();
+        if m0[0] != 72 { return -1; } // CopyOutResponse 'H'
+        let payload_bytes = 0;
+        while true {
+            let m = self.next_msg();
+            let tag = m[0];
+            if tag < 0 { return -1; }
+            if tag == 100 {
+                payload_bytes = payload_bytes + m[1];
+                continue;
+            }
+            if tag == 99 { continue; } // CopyDone 'c'
+            if tag == 67 {
+                self.last_cmd = self.body_cstr(m[2], m[1]);
+                continue;
+            }
+            if tag == 69 { self.last_err = "error"; return -1; }
+            if tag == 90 { break; }
+        }
+        return payload_bytes;
+    }
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 7 {
+        println("usage: <host:port> <user> <database> <in|out> <rows> <chunk_rows> <id_base>");
+        return 2;
+    }
+    let addr = argv[0];
+    let user = argv[1];
+    let dbname = argv[2];
+    let mode = argv[3];
+    let rows = int(argv[4]);
+    let chunk_rows = int(argv[5]);
+    let id_base = int(argv[6]);
+
+    let c = CopyBenchClient(addr);
+    if not c.startup(user, dbname) {
+        println("COPY_RESULT mode=" + mode + " rows=0 bytes=0 elapsed_ms=0 rows_per_s=0 mb_per_s=0 cmd= errors=1");
+        return 1;
+    }
+    let t0 = platform.mono_ns();
+    let bytes_out = 0;
+    if mode == "in" {
+        bytes_out = c.copy_in(rows, chunk_rows, id_base);
+    } else {
+        bytes_out = c.copy_out();
+    }
+    let t1 = platform.mono_ns();
+    let _cl = c.close();
+    let elapsed_ms = float(t1 - t0) / 1000000.0;
+    let errors = 0;
+    if bytes_out < 0 { errors = 1; bytes_out = 0; }
+    let dt = float(t1 - t0) / 1000000000.0;
+    let got_rows = 0;
+    if mode == "in" {
+        got_rows = rows;
+    } else {
+        let cparts = c.last_cmd.split(" ");
+        if len(cparts) > 1 {
+            try { got_rows = int(cparts[1]); } catch ex { got_rows = 0; }
+        }
+    }
+    let rate_rows = rows;
+    if mode == "out" { rate_rows = got_rows; }
+    let rows_s = 0.0;
+    let mb_s = 0.0;
+    if dt > 0.0 {
+        rows_s = float(rate_rows) / dt;
+        mb_s = (float(bytes_out) / 1048576.0) / dt;
+    }
+    println("COPY_RESULT mode=" + mode + " rows=" + string(got_rows) + " bytes=" + string(bytes_out)
+        + " elapsed_ms=" + string(elapsed_ms) + " rows_per_s=" + string(rows_s) + " mb_per_s=" + string(mb_s)
+        + " cmd=" + c.last_cmd + " errors=" + string(errors));
+    return 0;
+}

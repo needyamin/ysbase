@@ -1,0 +1,283 @@
+// tests/test_enterprise_security.matrix
+// M6 Enterprise Security, Privacy & Compliance AOT Suite (6 groups):
+//   1. mtls_policy: all 5 transports, TLS 1.3 cipher policy, OBS-002 fail-closed,
+//      client cert fingerprint allowlist, CertRotator zero-downtime rotation
+//   2. kms_sealing: external_kms + tpm2_pcr sealing, PCR mismatch refusal,
+//      fallback_allowed=false, AAD tamper refusal, 5-tier key hierarchy
+//   3. rotation_under_load: online KEK->DEK rotation v1->v2->v3 under write load
+//   4. crypto_shredding: per-tenant envelope + blind index + irreversible shred
+//   5. siem_and_external_anchor: zero-secret fingerprinting, RFC 5424 syslog,
+//      OTLP/JSON logs, external anchor chain + tamper-evidence drill
+//   6. audit_segment_tamper: multi-segment audit chain + Ed25519 checkpoint tamper
+
+import "platform/mod" as platform;
+import "auth/mtls" as mtls_mod;
+import "crypto/keystore" as ks_mod;
+import "crypto/kms" as kms_mod;
+import "crypto/page_enc" as pe_mod;
+import "crypto/envelope" as env_mod;
+import "audit/chain" as audit_mod;
+import "audit/siem" as siem_mod;
+
+fn m6_rm_files(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let _d = platform.file_delete(dir + "/" + string(xs[i]));
+            i = i + 1;
+        }
+    }
+}
+
+fn group_mtls_policy(base: string) {
+    let cpol = mtls_mod.mtls_cipher_policy();
+    assert_eq(string(cpol["min_protocol"]), "tls1.3");
+    assert(bool(cpol["pfs_required"]));
+    assert(len(cpol["allowed_tls13_suites"]) == 3);
+
+    // Default matrix covers all 5 transports
+    let mat = mtls_mod.mtls_default_matrix("mbedtls_pal", base + "/srv.p12", base + "/ca.pem");
+    assert_eq(len(mat), 5);
+
+    // OBS-002 fail-closed: Stage-1 native_tls MUST refuse claiming require_client_cert=true
+    let bad_nat = mtls_mod.mtls_policy_new("pgwire", "native_tls", true, true, false, base + "/srv.p12", base + "/ca.pem", []);
+    assert(bad_nat.validate_config().is_err());
+    assert(string(bad_nat.validate_config().unwrap_err()).contains("OBS-002"));
+
+    // Unknown transport fails closed
+    let bad_tr = mtls_mod.mtls_policy_new("ftp", "proxy_terminated", true, true, false, "", base + "/ca.pem", []);
+    assert(bad_tr.validate_config().is_err());
+
+    // Valid mTLS policy with fingerprint allowlist across all 5 transports
+    let good_fp = "a1b2c3d4e5f6";
+    let pol = mtls_mod.mtls_policy_new("pgwire", "proxy_terminated", true, true, false, "", base + "/ca.pem", [good_fp]);
+    assert(pol.validate_config().is_ok());
+
+    // Plaintext rejected even on loopback when require_tls=true
+    assert(pol.validate_peer("127.0.0.1:5000", false, "", "", false, "").is_err());
+    // TLS 1.2 rejected
+    assert(pol.validate_peer("10.0.0.5:5000", true, "tls1.2", "TLS_AES_256_GCM_SHA384", true, good_fp).is_err());
+    // Weak / non-allowlisted cipher rejected
+    assert(pol.validate_peer("10.0.0.5:5000", true, "tls1.3", "TLS_RSA_WITH_AES_128_CBC_SHA", true, good_fp).is_err());
+    // Missing client cert rejected
+    assert(pol.validate_peer("10.0.0.5:5000", true, "tls1.3", "TLS_AES_256_GCM_SHA384", false, "").is_err());
+    // Wrong client cert fingerprint rejected
+    assert(pol.validate_peer("10.0.0.5:5000", true, "tls1.3", "TLS_AES_256_GCM_SHA384", true, "deadbeef0000").is_err());
+    // Valid TLS 1.3 + allowlisted mTLS cert accepted
+    let okp = pol.validate_peer("10.0.0.5:5000", true, "tls1.3", "TLS_AES_256_GCM_SHA384", true, good_fp);
+    assert(okp.is_ok());
+    assert_eq(string(okp.unwrap()["mode"]), "mtls_tls13");
+
+    // Zero-downtime CertRotator detects atomic rotation, rejects missing/empty files
+    let cert_p = base + "/rot_server.p12";
+    let rot = mtls_mod.cert_rotator_new(cert_p);
+    assert(rot.reload_if_changed().is_err()); // missing
+    assert(platform.write_bytes(cert_p, bytes("")).is_ok());
+    assert(rot.reload_if_changed().is_err()); // empty
+    assert(platform.write_atomic(cert_p, "CERT_MATERIAL_V1").is_ok());
+    let r1 = rot.reload_if_changed().unwrap();
+    assert(bool(r1["rotated"]));
+    assert_eq(int(r1["generation"]), 1);
+    let r2 = rot.reload_if_changed().unwrap();
+    assert(not bool(r2["rotated"]));
+    assert_eq(int(r2["generation"]), 1);
+    assert(platform.write_atomic(cert_p, "CERT_MATERIAL_V2_ROTATED").is_ok());
+    let r3 = rot.reload_if_changed().unwrap();
+    assert(bool(r3["rotated"]));
+    assert_eq(int(r3["generation"]), 2);
+    assert(string(r3["sha256"]) != string(r1["sha256"]));
+    println("M6_GROUP_OK mtls_policy");
+}
+
+fn group_kms_sealing(base: string) {
+    let hier = kms_mod.key_hierarchy_spec();
+    assert_eq(len(hier), 5);
+
+    let wrap_key = platform.csprng_bytes(32).unwrap();
+    let other_wrap = platform.csprng_bytes(32).unwrap();
+    let kek = platform.csprng_bytes(32).unwrap();
+
+    // Unsupported provider refused
+    assert(kms_mod.kms_seal_kek("plaintext_file", "k1", 1, wrap_key, kek, 0, "").is_err());
+
+    // external_kms seal -> persist -> reload -> unseal
+    let env_k = kms_mod.kms_seal_kek("external_kms", "ysbase-prod-kek", 1, wrap_key, kek, 0, "").unwrap();
+    let epath = base + "/kms_env.json";
+    assert(kms_mod.kms_write_envelope(epath, env_k).is_ok());
+    let loaded = kms_mod.kms_load_envelope(epath).unwrap();
+    let kr = kms_mod.kms_unseal_keyring(loaded, wrap_key, "").unwrap();
+    assert_eq(kr.kek_copy().to_hex(), kek.to_hex());
+
+    // Wrong wrap key refused
+    assert(kms_mod.kms_unseal_keyring(loaded, other_wrap, "").is_err());
+
+    // AAD tamper (key_id changed) refused
+    let bad_id = map(
+        "schema", loaded["schema"], "provider", loaded["provider"],
+        "key_id", "wrong-key-id", "key_version", loaded["key_version"],
+        "pcr_mask", loaded["pcr_mask"], "fallback_allowed", false,
+        "nonce_b64", loaded["nonce_b64"], "wrapped_kek_b64", loaded["wrapped_kek_b64"]
+    );
+    assert(kms_mod.kms_unseal_keyring(bad_id, wrap_key, "").is_err());
+
+    // tpm2_pcr sealing (boot PCR mask 0,2,7 = 133; fallback_allowed=false)
+    let pcr_good = sha256("pcr0:boot|pcr2:optrom|pcr7:secureboot");
+    let pcr_bad = sha256("pcr0:boot|pcr2:tampered|pcr7:secureboot");
+    let tpm_env = kms_mod.kms_seal_kek("tpm2_pcr", "yamos-tpm-kek", 1, wrap_key, kek, 0, pcr_good).unwrap();
+    assert_eq(int(tpm_env["pcr_mask"]), 133);
+    assert(not bool(tpm_env["fallback_allowed"]));
+    let tkr = kms_mod.kms_unseal_keyring(tpm_env, wrap_key, pcr_good).unwrap();
+    assert_eq(tkr.kek_copy().to_hex(), kek.to_hex());
+    // PCR mismatch MUST fail closed
+    assert(kms_mod.kms_unseal_keyring(tpm_env, wrap_key, pcr_bad).is_err());
+    // Missing observed PCR MUST fail closed
+    assert(kms_mod.kms_unseal_keyring(tpm_env, wrap_key, "").is_err());
+    println("M6_GROUP_OK kms_sealing");
+}
+
+fn group_rotation_under_load() {
+    let kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    let blobs = [];
+    let i = 0;
+    while i < 30 {
+        if i == 10 { assert_eq(kr.rotate_key(), 2); }
+        if i == 20 { assert_eq(kr.rotate_key(), 3); }
+        let pt = bytes("sensitive-page-payload-" + string(i));
+        let enc = pe_mod.encrypt_page(kr, 100, i, pt).unwrap();
+        blobs.push(map("idx", i, "enc", enc, "pt", "sensitive-page-payload-" + string(i), "ver", pe_mod.peek_key_version(enc)));
+        i = i + 1;
+    }
+    assert_eq(int(blobs[0]["ver"]), 1);
+    assert_eq(int(blobs[10]["ver"]), 2);
+    assert_eq(int(blobs[20]["ver"]), 3);
+    // All 30 encrypted pages across v1, v2, v3 decrypt cleanly
+    let j = 0;
+    while j < len(blobs) {
+        let dec = pe_mod.decrypt_page(kr, 100, int(blobs[j]["idx"]), blobs[j]["enc"]).unwrap();
+        assert_eq(dec["plaintext"].utf8(), string(blobs[j]["pt"]));
+        j = j + 1;
+    }
+    println("M6_GROUP_OK rotation_under_load");
+}
+
+fn group_crypto_shredding() {
+    let kr = ks_mod.keyring_from_bytes(platform.csprng_bytes(32).unwrap()).unwrap();
+    let vault = env_mod.tenant_key_vault_new(kr);
+    assert(vault.provision_tenant("acme").is_ok());
+    assert(vault.provision_tenant("globex").is_ok());
+
+    let acme_ct = vault.field_encrypt("acme", "email", "alice@acme.example").unwrap();
+    let globex_ct = vault.field_encrypt("globex", "email", "bob@globex.example").unwrap();
+    let acme_bi_before = vault.blind_index("acme", "email", "alice@acme.example").unwrap();
+    assert(len(acme_bi_before) > 0);
+    assert_eq(vault.field_decrypt("acme", "email", acme_ct).unwrap(), "alice@acme.example");
+    // Cross-tenant decrypt MUST fail
+    assert(vault.field_decrypt("globex", "email", acme_ct).is_err());
+
+    // Irreversibly crypto-shred acme
+    assert(vault.crypto_shred_tenant("acme"));
+    assert(vault.field_decrypt("acme", "email", acme_ct).is_err());
+    assert(vault.blind_index("acme", "email", "alice@acme.example").is_err());
+    // Globex remains intact and readable
+    assert_eq(vault.field_decrypt("globex", "email", globex_ct).unwrap(), "bob@globex.example");
+    println("M6_GROUP_OK crypto_shredding");
+}
+
+fn group_siem_and_external_anchor(base: string) {
+    let secret_sql = "INSERT INTO users (email, ssn) VALUES ('alice@secret.io', '123-45-6789')";
+    let ev = siem_mod.make_security_event("DDL_CHANGE", "ys_admin", "acme", "req-42", secret_sql, "ok", true);
+    assert(not string(ev["detail"]).contains("alice@secret.io"));
+    assert(not string(ev["detail"]).contains("123-45-6789"));
+
+    let ev_fail = siem_mod.make_security_event("AUTHN_FAIL", "bob", "acme", "req-43", "bad\npassword\rattempt", "deny", false);
+    let sys = siem_mod.format_syslog_rfc5424("db01.local", "ysbased", ev_fail);
+    assert(sys.starts_with("<84>1 "));
+    assert(sys.contains("[ysbase@59999 "));
+    assert(not sys.contains("\n"));
+
+    let otlp = siem_mod.format_otlp_log_record("ysbased", ev);
+    assert_eq(string(otlp["severityText"]), "INFO");
+    assert_eq(len(otlp["attributes"]), 6);
+
+    // Build real audit log, seal 2 checkpoints, export to external anchor file
+    let adir = base + "/audit";
+    let anchor_file = base + "/external_anchor.jsonl";
+    let al = audit_mod.audit_log_new(adir, 2);
+    assert(al.record("ys_admin", "acme", "r1", "SELECT", secret_sql, "ok").is_ok());
+    assert(al.record("ys_admin", "acme", "r2", "DDL", "ALTER TABLE t ENABLE ROW LEVEL SECURITY", "ok").is_ok());
+    let cp1 = al.seal_checkpoint().unwrap();
+    assert(al.record("ys_admin", "acme", "r3", "AUTH", "GRANT SELECT ON t TO analyst", "ok").is_ok());
+    let cp2 = al.seal_checkpoint().unwrap();
+
+    let a1 = siem_mod.append_external_anchor(anchor_file, cp1, audit_mod.GENESIS_HASH, al.pubkey_hex()).unwrap();
+    let _a2 = siem_mod.append_external_anchor(anchor_file, cp2, string(a1["anchor_hash"]), al.pubkey_hex()).unwrap();
+
+    let vr_ok = siem_mod.verify_external_anchor_file(anchor_file, al.pubkey_hex());
+    assert(bool(vr_ok["ok"]));
+    assert_eq(int(vr_ok["anchors_checked"]), 2);
+
+    // Wrong public key MUST fail signature verification
+    let other_kp = ed25519_keypair();
+    let vr_pk = siem_mod.verify_external_anchor_file(anchor_file, other_kp["public"]);
+    assert(not bool(vr_pk["ok"]));
+
+    // 1-byte tamper in external anchor file MUST fail verification (guaranteed different nibble)
+    let raw = platform.read_bytes(anchor_file).unwrap();
+    let root1 = string(cp1["merkle_root"]);
+    let bad_nibble = "f";
+    if root1.starts_with("f") { bad_nibble = "0"; }
+    let tampered = raw.utf8().replace(root1, bad_nibble + root1.slice(1, 64));
+    assert(platform.write_bytes(anchor_file, bytes(tampered)).is_ok());
+    let vr_bad = siem_mod.verify_external_anchor_file(anchor_file, al.pubkey_hex());
+    assert(not bool(vr_bad["ok"]));
+    println("M6_GROUP_OK siem_and_external_anchor");
+}
+
+fn group_audit_segment_tamper(base: string) {
+    let adir = base + "/audit_tamper";
+    let al = audit_mod.audit_log_new(adir, 1);
+    assert(al.record("ys_admin", "t1", "q1", "INSERT", "INSERT INTO k VALUES (1, 'tok_secret_99')", "ok").is_ok());
+    let _cp1 = al.seal_checkpoint().unwrap();
+    assert(al.record("ys_admin", "t1", "q2", "SELECT", "SELECT * FROM k WHERE id = 1", "ok").is_ok());
+    let _cp2 = al.seal_checkpoint().unwrap();
+
+    let v_ok = audit_mod.verify_audit_dir(adir, al.pubkey_hex());
+    assert(bool(v_ok["ok"]));
+    assert_eq(int(v_ok["entries_checked"]), 2);
+    assert_eq(int(v_ok["checkpoints_checked"]), 2);
+
+    // Flip role in sealed segment 1 -> both hash chain & Merkle checkpoint fail
+    let s1 = adir + "/audit_seg_1.jsonl";
+    let txt = platform.read_bytes(s1).unwrap().utf8();
+    assert(not txt.contains("tok_secret_99"));
+    let bad = txt.replace("ys_admin", "evil_usr");
+    assert(platform.write_bytes(s1, bytes(bad)).is_ok());
+    let v_bad = audit_mod.verify_audit_dir(adir, al.pubkey_hex());
+    assert(not bool(v_bad["ok"]));
+    assert(len(v_bad["errors"]) >= 1);
+    println("M6_GROUP_OK audit_segment_tamper");
+}
+
+fn main() -> int {
+    let base = "bench_tmp/m6_sec_test";
+    let _m0 = platform.dir_create("bench_tmp");
+    let _m1 = platform.dir_create(base);
+    m6_rm_files(base);
+    m6_rm_files(base + "/audit");
+    m6_rm_files(base + "/audit_tamper");
+
+    group_mtls_policy(base);
+    group_kms_sealing(base);
+    group_rotation_under_load();
+    group_crypto_shredding();
+    group_siem_and_external_anchor(base);
+    group_audit_segment_tamper(base);
+
+    m6_rm_files(base + "/audit");
+    m6_rm_files(base + "/audit_tamper");
+    m6_rm_files(base);
+    println("M6_SECURITY_TESTS_OK");
+    return 0;
+}

@@ -1,0 +1,601 @@
+// src/sim/chaos.matrix
+// M5-T3 deterministic chaos scenarios for the durable StorageEngine and the
+// witness lease, running on the simulation backend (src/platform/sim.matrix):
+//   wal_put    : open + puts (no checkpoint); faults target manifest creation,
+//                WAL pwrite/fdatasync; bitrot targets wal_1.wal
+//   engine_cp  : open + puts + checkpoint + puts + checkpoint + get; faults
+//                target checkpoint segment writes, manifest writes, WAL
+//                rotate/truncate; bitrot targets a segment page or MANIFEST
+//   engine_read: puts + checkpoint + close, then reopen and get under a
+//                read_eio / bitrot fault on the segment page read
+//   lease_skew : witness lease renewal/expiry with wall-clock skew (positive
+//                and negative) while the monotonic lease clock is unchanged
+//
+// Each scenario returns raw observed fields; the expected outcome per fault
+// is declared in the M5-T3 chaos matrix (tools/reliability/chaos_runner.py) and asserted by
+// tests/test_chaos_faults.matrix.
+
+import "platform/mod" as platform;
+import "platform/sim" as sim;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+import "repl/fencing" as fence_mod;
+import "platform/memctrl" as memctrl;
+
+fn ch_get_int(m, key: string, dflt: int) -> int {
+    if m.has(key) {
+        return int(m[key]);
+    }
+    return dflt;
+}
+
+fn ch_get_str(m, key: string, dflt: string) -> string {
+    if m.has(key) {
+        return string(m[key]);
+    }
+    return dflt;
+}
+
+fn ch_get_bool(m, key: string, dflt: bool) -> bool {
+    if m.has(key) {
+        if m[key] == true {
+            return true;
+        }
+        if m[key] == false {
+            return false;
+        }
+    }
+    return dflt;
+}
+
+fn ch_apply_fault(kind: string, op: int, arg: int) {
+    if kind == "eio" {
+        sim.sim_fault_eio_at(op);
+    } else if kind == "read_eio" {
+        sim.sim_fault_read_eio_at(op);
+    } else if kind == "enospc" {
+        sim.sim_fault_enospc_at(op);
+    } else if kind == "enospc_cap" {
+        sim.sim_set_disk_cap(arg);
+    } else if kind == "short_write" {
+        sim.sim_fault_short_write_at(op, arg);
+    } else if kind == "torn_write" {
+        sim.sim_fault_torn_at(op, arg);
+    } else if kind == "slow_fsync" {
+        sim.sim_set_slow_fsync(arg);
+    }
+}
+
+fn ch_errors_contain(errors, needle: string) -> bool {
+    let i = 0;
+    while i < len(errors) {
+        if string(errors[i]).contains(needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Checks every acked pk (value = pk*100+7) in a reopened engine.
+fn ch_check_acked(e, acked) {
+    let lost = 0;
+    let corrupt = 0;
+    let i = 0;
+    while i < len(acked) {
+        let pk = int(acked[i]);
+        let g = e.get(pk, 0);
+        if g.is_ok() {
+            let row = g.unwrap();
+            if row == null {
+                lost = lost + 1;
+            } else if int(row["int_v0"]) != pk * 100 + 7 {
+                corrupt = corrupt + 1;
+            }
+        } else {
+            lost = lost + 1;
+        }
+        i = i + 1;
+    }
+    return map("lost", lost, "corrupt", corrupt);
+}
+
+// ------------------------------------------------------------ wal_put
+
+public fn ch_wal_put(spec) {
+    let seed = ch_get_int(spec, "seed", 7);
+    let kind = ch_get_str(spec, "fault_kind", "");
+    let fop = ch_get_int(spec, "fault_op", 0);
+    let farg = ch_get_int(spec, "fault_arg", 0);
+    let bitrot_path = ch_get_str(spec, "bitrot_path", "");
+    let bitrot_off = ch_get_int(spec, "bitrot_off", 0);
+    let bitrot_mask = ch_get_int(spec, "bitrot_mask", 1);
+
+    sim.sim_reset(seed, 1000000);
+    ch_apply_fault(kind, fop, farg);
+    let acked = [];
+    let open_err = "";
+    let put_err = "";
+    let last_err = "";
+    let open_res = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    if open_res.is_err() {
+        open_err = string(open_res.unwrap_err());
+    } else {
+        let e = open_res.unwrap();
+        let i = 1;
+        while i <= 4 {
+            let r = e.put(i, i * 100 + 7, 0, 0, platform.mono_ms());
+            if r.is_ok() {
+                acked.push(i);
+            } else {
+                put_err = string(r.unwrap_err());
+                last_err = put_err;
+                break;
+            }
+            i = i + 1;
+        }
+        let _cl = e.close();
+    }
+    if bitrot_path != "" {
+        sim.sim_fault_bitrot(bitrot_path, bitrot_off, bitrot_mask);
+    }
+    let crashed_flag = sim.sim_crashed();
+    sim.sim_reboot();
+    // Pre-recovery read-only integrity scan: catches bit rot / torn debris
+    // before the recovery open repairs a torn tail.
+    let vpre = verifier.verify_data_dir("chaosdb");
+    let verify_pre_ok = vpre["ok"];
+    let verify_pre_errors = vpre["errors"];
+    let verify_pre_warnings = vpre["warnings"];
+    let first_reopen_err = "";
+    let reopen_err = "";
+    let recovered_rows = -1;
+    let lost = 0;
+    let corrupt = 0;
+    let verify_ok = true;
+    let verify_errors = [];
+    let verify_warnings = [];
+    let fail_closed_retry = false;
+    let retry_put_ok = false;
+    let re = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    let re2 = re;
+    if re.is_err() {
+        first_reopen_err = string(re.unwrap_err());
+        sim.sim_clear_faults();
+        sim.sim_reboot();
+        re2 = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    }
+    if re2.is_ok() {
+        let e2 = re2.unwrap();
+        recovered_rows = e2.compute_table_checksum()["row_count"];
+        let chk = ch_check_acked(e2, acked);
+        lost = int(chk["lost"]);
+        corrupt = int(chk["corrupt"]);
+        if kind != "bitrot" {
+            let rp = e2.put(99, 9907, 0, 0, platform.mono_ms());
+            retry_put_ok = rp.is_ok();
+        }
+        let _c2 = e2.close();
+        let vr = verifier.verify_data_dir("chaosdb");
+        verify_ok = vr["ok"];
+        verify_errors = vr["errors"];
+        verify_warnings = vr["warnings"];
+    } else {
+        reopen_err = string(re2.unwrap_err());
+    }
+    fail_closed_retry = (first_reopen_err != "") and (reopen_err == "");
+    let bitrot_caught = ch_errors_contain(verify_pre_errors, "crc") or ch_errors_contain(verify_pre_errors, "corrupt") or ch_errors_contain(verify_pre_errors, "mismatch") or ch_errors_contain(verify_errors, "crc") or ch_errors_contain(verify_errors, "corrupt") or ch_errors_contain(verify_errors, "mismatch");
+    let out = map(
+        "scenario", "wal_put",
+        "seed", seed,
+        "fault_kind", kind,
+        "fault_op", fop,
+        "fault_arg", farg,
+        "acked", len(acked),
+        "open_err", open_err,
+        "put_err", put_err,
+        "last_err", last_err,
+        "first_reopen_err", first_reopen_err,
+        "reopen_err", reopen_err,
+        "fail_closed_retry", fail_closed_retry,
+        "recovered_rows", recovered_rows,
+        "lost_acked", lost,
+        "corrupt_acked", corrupt,
+        "retry_put_ok", retry_put_ok,
+        "verify_pre_ok", verify_pre_ok,
+        "verify_pre_errors", verify_pre_errors,
+        "verify_pre_warnings", verify_pre_warnings,
+        "verify_ok", verify_ok,
+        "verify_errors", verify_errors,
+        "verify_warnings", verify_warnings,
+        "bitrot_caught", bitrot_caught,
+        "crashed", crashed_flag,
+        "trace_digest", sim.sim_trace_digest(),
+        "snapshot_digest", sim.sim_snapshot_digest()
+    );
+    if ch_get_bool(spec, "trace", false) {
+        out.set("trace", sim.sim_trace_text());
+    }
+    sim.sim_shutdown();
+    return out;
+}
+
+// ------------------------------------------------------------ engine_cp
+
+public fn ch_engine_cp(spec) {
+    let seed = ch_get_int(spec, "seed", 7);
+    let kind = ch_get_str(spec, "fault_kind", "");
+    let fop = ch_get_int(spec, "fault_op", 0);
+    let farg = ch_get_int(spec, "fault_arg", 0);
+    let bitrot_path = ch_get_str(spec, "bitrot_path", "");
+    let bitrot_off = ch_get_int(spec, "bitrot_off", 0);
+    let bitrot_mask = ch_get_int(spec, "bitrot_mask", 1);
+
+    sim.sim_reset(seed, 1000000);
+    ch_apply_fault(kind, fop, farg);
+    let acked = [];
+    let open_err = "";
+    let cp1_err = "";
+    let cp2_err = "";
+    let put_err = "";
+    let get_err = "";
+    let get_val = -1;
+    let last_err = "";
+    let open_res = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    if open_res.is_err() {
+        open_err = string(open_res.unwrap_err());
+    } else {
+        let e = open_res.unwrap();
+        let i = 1;
+        while i <= 3 {
+            let r = e.put(i, i * 100 + 7, 0, 0, platform.mono_ms());
+            if r.is_ok() {
+                acked.push(i);
+            } else {
+                put_err = string(r.unwrap_err());
+                last_err = put_err;
+                break;
+            }
+            i = i + 1;
+        }
+        if put_err == "" {
+            let c1 = e.checkpoint(false);
+            if c1.is_err() {
+                cp1_err = string(c1.unwrap_err());
+                last_err = cp1_err;
+            } else {
+                i = 4;
+                while i <= 5 {
+                    let r = e.put(i, i * 100 + 7, 0, 0, platform.mono_ms());
+                    if r.is_ok() {
+                        acked.push(i);
+                    } else {
+                        put_err = string(r.unwrap_err());
+                        last_err = put_err;
+                        break;
+                    }
+                    i = i + 1;
+                }
+                if put_err == "" {
+                    let c2 = e.checkpoint(false);
+                    if c2.is_err() {
+                        cp2_err = string(c2.unwrap_err());
+                        last_err = cp2_err;
+                    }
+                }
+            }
+        }
+        let g = e.get(1, 0);
+        if g.is_ok() {
+            let row = g.unwrap();
+            if row != null {
+                get_val = int(row["int_v0"]);
+            }
+        } else {
+            get_err = string(g.unwrap_err());
+        }
+        let _cl = e.close();
+    }
+    if bitrot_path != "" {
+        sim.sim_fault_bitrot(bitrot_path, bitrot_off, bitrot_mask);
+    }
+    let crashed_flag = sim.sim_crashed();
+    sim.sim_reboot();
+    // Pre-recovery read-only integrity scan: catches bit rot / torn debris
+    // before the recovery open repairs a torn tail.
+    let vpre = verifier.verify_data_dir("chaosdb");
+    let verify_pre_ok = vpre["ok"];
+    let verify_pre_errors = vpre["errors"];
+    let verify_pre_warnings = vpre["warnings"];
+    let first_reopen_err = "";
+    let reopen_err = "";
+    let recovered_rows = -1;
+    let lost = 0;
+    let corrupt = 0;
+    let verify_ok = true;
+    let verify_errors = [];
+    let verify_warnings = [];
+    let fail_closed_retry = false;
+    let retry_put_ok = false;
+    let re = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    let re2 = re;
+    if re.is_err() {
+        first_reopen_err = string(re.unwrap_err());
+        sim.sim_clear_faults();
+        sim.sim_reboot();
+        re2 = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    }
+    if re2.is_ok() {
+        let e2 = re2.unwrap();
+        recovered_rows = e2.compute_table_checksum()["row_count"];
+        let chk = ch_check_acked(e2, acked);
+        lost = int(chk["lost"]);
+        corrupt = int(chk["corrupt"]);
+        if kind != "bitrot" {
+            let rp = e2.put(99, 9907, 0, 0, platform.mono_ms());
+            retry_put_ok = rp.is_ok();
+        }
+        let _c2 = e2.close();
+        let vr = verifier.verify_data_dir("chaosdb");
+        verify_ok = vr["ok"];
+        verify_errors = vr["errors"];
+        verify_warnings = vr["warnings"];
+    } else {
+        reopen_err = string(re2.unwrap_err());
+    }
+    fail_closed_retry = (first_reopen_err != "") and (reopen_err == "");
+    let bitrot_caught = ch_errors_contain(verify_pre_errors, "crc") or ch_errors_contain(verify_pre_errors, "corrupt") or ch_errors_contain(verify_pre_errors, "mismatch") or ch_errors_contain(verify_errors, "crc") or ch_errors_contain(verify_errors, "corrupt") or ch_errors_contain(verify_errors, "mismatch");
+    let out = map(
+        "scenario", "engine_cp",
+        "seed", seed,
+        "fault_kind", kind,
+        "fault_op", fop,
+        "fault_arg", farg,
+        "acked", len(acked),
+        "open_err", open_err,
+        "cp1_err", cp1_err,
+        "cp2_err", cp2_err,
+        "put_err", put_err,
+        "get_err", get_err,
+        "get_val", get_val,
+        "last_err", last_err,
+        "first_reopen_err", first_reopen_err,
+        "reopen_err", reopen_err,
+        "fail_closed_retry", fail_closed_retry,
+        "recovered_rows", recovered_rows,
+        "lost_acked", lost,
+        "corrupt_acked", corrupt,
+        "retry_put_ok", retry_put_ok,
+        "verify_pre_ok", verify_pre_ok,
+        "verify_pre_errors", verify_pre_errors,
+        "verify_pre_warnings", verify_pre_warnings,
+        "verify_ok", verify_ok,
+        "verify_errors", verify_errors,
+        "verify_warnings", verify_warnings,
+        "bitrot_caught", bitrot_caught,
+        "crashed", crashed_flag,
+        "trace_digest", sim.sim_trace_digest(),
+        "snapshot_digest", sim.sim_snapshot_digest()
+    );
+    if ch_get_bool(spec, "trace", false) {
+        out.set("trace", sim.sim_trace_text());
+    }
+    sim.sim_shutdown();
+    return out;
+}
+
+// ------------------------------------------------------------ engine_read
+
+public fn ch_engine_read(spec) {
+    let seed = ch_get_int(spec, "seed", 7);
+    let kind = ch_get_str(spec, "fault_kind", "");
+    let fop = ch_get_int(spec, "fault_op", 0);
+    let farg = ch_get_int(spec, "fault_arg", 0);
+    let bitrot_path = ch_get_str(spec, "bitrot_path", "");
+    let bitrot_off = ch_get_int(spec, "bitrot_off", 0);
+    let bitrot_mask = ch_get_int(spec, "bitrot_mask", 1);
+
+    sim.sim_reset(seed, 1000000);
+    let acked = [];
+    let open_err = "";
+    let setup_err = "";
+    let open_res = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    if open_res.is_err() {
+        open_err = string(open_res.unwrap_err());
+    } else {
+        let e = open_res.unwrap();
+        let i = 1;
+        while i <= 4 {
+            let r = e.put(i, i * 100 + 7, 0, 0, platform.mono_ms());
+            if r.is_ok() {
+                acked.push(i);
+            } else {
+                setup_err = string(r.unwrap_err());
+                break;
+            }
+            i = i + 1;
+        }
+        if setup_err == "" {
+            let ck = e.checkpoint(false);
+            if ck.is_err() {
+                setup_err = string(ck.unwrap_err());
+            }
+        }
+        let _cl = e.close();
+    }
+    if bitrot_path != "" {
+        sim.sim_fault_bitrot(bitrot_path, bitrot_off, bitrot_mask);
+    }
+    // Apply the read fault only now (after checkpoint/close) so it targets
+    // the segment page read during get() on the reopened engine.
+    ch_apply_fault(kind, fop, farg);
+    let vpre = verifier.verify_data_dir("chaosdb");
+    let verify_pre_ok = vpre["ok"];
+    let verify_pre_errors = vpre["errors"];
+    let verify_pre_warnings = vpre["warnings"];
+    let get1_err = "";
+    let get4_err = "";
+    let get1_val = -1;
+    let get4_val = -1;
+    let reopen_err = "";
+    let re = eng.storage_engine_open("chaosdb", shard.MODE_STRICT, 2, 64);
+    if re.is_err() {
+        reopen_err = string(re.unwrap_err());
+    } else {
+        let e2 = re.unwrap();
+        let g1 = e2.get(1, 0);
+        if g1.is_ok() {
+            let r1 = g1.unwrap();
+            if r1 != null {
+                get1_val = int(r1["int_v0"]);
+            }
+        } else {
+            get1_err = string(g1.unwrap_err());
+        }
+        let g4 = e2.get(4, 0);
+        if g4.is_ok() {
+            let r4 = g4.unwrap();
+            if r4 != null {
+                get4_val = int(r4["int_v0"]);
+            }
+        } else {
+            get4_err = string(g4.unwrap_err());
+        }
+        let _c2 = e2.close();
+    }
+    let verify_ok = true;
+    let verify_errors = [];
+    let verify_warnings = [];
+    let vr = verifier.verify_data_dir("chaosdb");
+    verify_ok = vr["ok"];
+    verify_errors = vr["errors"];
+    verify_warnings = vr["warnings"];
+    let bitrot_caught = ch_errors_contain(verify_pre_errors, "crc") or ch_errors_contain(verify_pre_errors, "corrupt") or ch_errors_contain(verify_pre_errors, "mismatch") or ch_errors_contain(verify_errors, "crc") or ch_errors_contain(verify_errors, "corrupt") or ch_errors_contain(verify_errors, "mismatch");
+    let out = map(
+        "scenario", "engine_read",
+        "seed", seed,
+        "fault_kind", kind,
+        "fault_op", fop,
+        "fault_arg", farg,
+        "acked", len(acked),
+        "open_err", open_err,
+        "setup_err", setup_err,
+        "reopen_err", reopen_err,
+        "get1_err", get1_err,
+        "get4_err", get4_err,
+        "get1_val", get1_val,
+        "get4_val", get4_val,
+        "verify_pre_ok", verify_pre_ok,
+        "verify_pre_errors", verify_pre_errors,
+        "verify_pre_warnings", verify_pre_warnings,
+        "verify_ok", verify_ok,
+        "verify_errors", verify_errors,
+        "verify_warnings", verify_warnings,
+        "bitrot_caught", bitrot_caught,
+        "trace_digest", sim.sim_trace_digest(),
+        "snapshot_digest", sim.sim_snapshot_digest()
+    );
+    if ch_get_bool(spec, "trace", false) {
+        out.set("trace", sim.sim_trace_text());
+    }
+    sim.sim_shutdown();
+    return out;
+}
+
+// ------------------------------------------------------------ lease_skew
+
+public fn ch_lease_skew(spec) {
+    let seed = ch_get_int(spec, "seed", 7);
+    let ttl = ch_get_int(spec, "ttl_ms", 1000);
+    sim.sim_reset(seed, 1000000);
+    let now0 = platform.mono_ms();
+    let witness = fence_mod.witness_lease_new("primary-1", 1, now0 + ttl);
+    let mono0 = platform.mono_ms();
+    let unix0 = platform.unix_time_ms();
+    sim.sim_set_skew_ms(30000);
+    let mono_pos = platform.mono_ms();
+    let unix_pos = platform.unix_time_ms();
+    let renew_pos = witness.acquire_or_renew("primary-1", 1, ttl, platform.mono_ms());
+    let renew_pos_ok = renew_pos.is_ok();
+    let lease_pos = witness.check_write_lease("primary-1", 1, platform.mono_ms());
+    let lease_pos_ok = lease_pos.is_ok();
+    // Advance monotonic time past the lease while wall clock is still skewed.
+    sim.sim_advance_ms(ttl + 500);
+    let expired = witness.check_write_lease("primary-1", 1, platform.mono_ms());
+    let expired_refused = expired.is_err() and string(expired.unwrap_err()).contains("57P03");
+    // Negative skew: monotonic clock unchanged, renewal succeeds again.
+    sim.sim_set_skew_ms(-30000);
+    let mono_neg = platform.mono_ms();
+    let unix_neg = platform.unix_time_ms();
+    let renew_neg = witness.acquire_or_renew("primary-1", 1, ttl, platform.mono_ms());
+    let renew_neg_ok = renew_neg.is_ok();
+    let stale_epoch = witness.check_write_lease("primary-1", 2, platform.mono_ms());
+    let stale_epoch_refused = stale_epoch.is_err() and string(stale_epoch.unwrap_err()).contains("57P03");
+    sim.sim_set_skew_ms(0);
+    let out = map(
+        "scenario", "lease_skew",
+        "seed", seed,
+        "ttl_ms", ttl,
+        "mono_delta_pos", mono_pos - mono0,
+        "wall_delta_pos", unix_pos - unix0,
+        "mono_delta_neg", mono_neg - mono_pos,
+        "wall_delta_neg", unix_neg - unix_pos,
+        "renew_pos_ok", renew_pos_ok,
+        "lease_pos_ok", lease_pos_ok,
+        "expired_refused", expired_refused,
+        "renew_neg_ok", renew_neg_ok,
+        "stale_epoch_refused", stale_epoch_refused,
+        "trace_digest", sim.sim_trace_digest(),
+        "snapshot_digest", sim.sim_snapshot_digest()
+    );
+    sim.sim_shutdown();
+    return out;
+}
+
+// ------------------------------------------------------------ memctrl
+
+public fn ch_memctrl(spec) {
+    let l0 = memctrl.memctrl_action_for_level(memctrl.PRESSURE_NORMAL, 0, 0);
+    let l1 = memctrl.memctrl_action_for_level(memctrl.PRESSURE_WARN, 0, 0);
+    let l2 = memctrl.memctrl_action_for_level(memctrl.PRESSURE_HIGH, 0, 0);
+    let l3 = memctrl.memctrl_action_for_level(memctrl.PRESSURE_CRITICAL, 0, 0);
+    let psi_mem = memctrl.memctrl_action_for_level(memctrl.PRESSURE_NORMAL, 60000, 0);
+    let psi_io = memctrl.memctrl_action_for_level(memctrl.PRESSURE_NORMAL, 0, 30000);
+    return map(
+        "scenario", "memctrl",
+        "seed", ch_get_int(spec, "seed", 7),
+        "shrink_normal", l0["shrink_pct"],
+        "shrink_warn", l1["shrink_pct"],
+        "shrink_high", l2["shrink_pct"],
+        "shrink_critical", l3["shrink_pct"],
+        "warn_sweep_ttl", l1["sweep_ttl"],
+        "high_force_gc", l2["force_gc"],
+        "critical_madvise", l3["madvise_drop"],
+        "psi_mem_level", psi_mem["effective_level"],
+        "psi_mem_shrink", psi_mem["shrink_pct"],
+        "psi_io_stall", psi_io["psi_io_stall"]
+    );
+}
+
+// ------------------------------------------------------------ dispatcher
+
+public fn chaos_run(spec) {
+    let name = ch_get_str(spec, "name", "");
+    if name == "wal_put" {
+        return ch_wal_put(spec);
+    }
+    if name == "engine_cp" {
+        return ch_engine_cp(spec);
+    }
+    if name == "engine_read" {
+        return ch_engine_read(spec);
+    }
+    if name == "lease_skew" {
+        return ch_lease_skew(spec);
+    }
+    if name == "memctrl" {
+        return ch_memctrl(spec);
+    }
+    return map("scenario", name, "ok", false, "error", "unknown chaos scenario '" + name + "'");
+}

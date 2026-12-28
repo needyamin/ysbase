@@ -1,0 +1,1 @@
+UPDATE fz_t SET a = a + 1, b = 'z' WHERE id IN (SELECT id FROM fz_t WHERE a > 0)

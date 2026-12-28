@@ -1,0 +1,1 @@
+SELECT id FROM fz_t WHERE b LIKE 'a%' AND a IN (1, 2, 3) AND NOT (id = 4)

@@ -1,0 +1,6 @@
+// src/cluster/mod.matrix
+// YSBASE Cluster Scale-Out Prototype (M7-T8, v2.x architecture RFC).
+
+public fn module_info() {
+    return map("module", "cluster", "status", "prototype-v2");
+}

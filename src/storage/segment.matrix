@@ -316,6 +316,19 @@ public class SegmentReader {
         let poff = self._page_offs[page_idx];
         let plen = self._page_lens[page_idx];
         let pflag = self._page_flags[page_idx];
+        // Validate the page length against the buffer that will receive it
+        // BEFORE reading (M5-T5 fuzz finding: a trailer with a valid CRC but a
+        // raw page length != 16 KiB overran the 16 KiB destination buffer in
+        // file_pread; an unknown flag with an oversized length did the same).
+        if pflag != PAGE_FLAG_RAW and pflag != PAGE_FLAG_DEFLATE {
+            return err("page_unknown_flag");
+        }
+        if pflag == PAGE_FLAG_RAW and plen != SEG_PAGE_SIZE {
+            return err("page_invalid_raw_size");
+        }
+        if pflag == PAGE_FLAG_DEFLATE and plen < 16 {
+            return err("page_bad_comp_header");
+        }
         let raw_buf = dst_buf;
         if pflag == PAGE_FLAG_DEFLATE {
             raw_buf = platform.alloc_iobuf(plen);
@@ -328,9 +341,6 @@ public class SegmentReader {
         }
 
         if pflag == PAGE_FLAG_RAW {
-            if plen != SEG_PAGE_SIZE {
-                return err("page_invalid_raw_size");
-            }
             if raw_buf.read_u32_le(0) != SEG_MAGIC_PAGE {
                 return err("page_bad_magic");
             }
@@ -340,12 +350,12 @@ public class SegmentReader {
                 return err("page_crc_mismatch");
             }
         } else if pflag == PAGE_FLAG_DEFLATE {
-            if plen < 16 or raw_buf.read_u32_le(0) != SEG_MAGIC_COMP {
+            if raw_buf.read_u32_le(0) != SEG_MAGIC_COMP {
                 return err("page_bad_comp_magic");
             }
             let raw_len = raw_buf.read_u32_le(4);
             let comp_len = raw_buf.read_u32_le(8);
-            if raw_len != SEG_PAGE_SIZE or 12 + comp_len + 4 != plen {
+            if raw_len != SEG_PAGE_SIZE or comp_len < 0 or 12 + comp_len + 4 != plen {
                 return err("page_bad_comp_header");
             }
             let stored_c = raw_buf.read_u32_le(12 + comp_len);
@@ -370,8 +380,14 @@ public class SegmentReader {
             if inner_stored != inner_calc {
                 return err("page_inner_crc_mismatch");
             }
-        } else {
-            return err("page_unknown_flag");
+        }
+        // Row count lives in the CRC-protected page header; reject values that
+        // cannot fit the fixed page layout before row loops index into it
+        // (M5-T5 fuzz finding: a CRC-valid page with count=0x7FFFFFFF made
+        // scan_all_rows/lookup_pk read past the 16 KiB buffer).
+        let rcount = dst_buf.read_u32_le(8);
+        if rcount < 0 or rcount > SEG_MAX_ROWS_PER_PAGE {
+            return err("page_bad_row_count");
         }
 
         if page_cache != null {
@@ -555,11 +571,22 @@ public fn segment_open(path: string) {
     let p = 0;
     while p < page_count {
         let base = p * SEG_TRAILER_ENTRY_SIZE;
-        min_pks.push(tbuf.read_i64_le(base));
-        max_pks.push(tbuf.read_i64_le(base + 8));
-        page_offs.push(tbuf.read_i64_le(base + 16));
-        page_lens.push(tbuf.read_u32_le(base + 24));
-        page_flags.push(tbuf.read_u32_le(base + 28));
+        let e_min = tbuf.read_i64_le(base);
+        let e_max = tbuf.read_i64_le(base + 8);
+        let e_off = tbuf.read_i64_le(base + 16);
+        let e_len = tbuf.read_u32_le(base + 24);
+        let e_flag = tbuf.read_u32_le(base + 28);
+        // M5-T5 fuzz finding: the trailer CRC can be valid while an entry
+        // points outside the file or carries a negative/oversized length.
+        if e_off < 0 or e_len <= 0 or e_len > SEG_MAX_SIZE or e_off + e_len > fsize {
+            let _c = platform.file_close(fd);
+            return err("segment_bounds_overflow");
+        }
+        min_pks.push(e_min);
+        max_pks.push(e_max);
+        page_offs.push(e_off);
+        page_lens.push(e_len);
+        page_flags.push(e_flag);
         p = p + 1;
     }
 

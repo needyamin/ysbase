@@ -1,0 +1,340 @@
+// tests/test_sql_procedures_triggers.matrix
+// M4-T2 procedural / trigger / updatable-view tests:
+//   - CREATE [OR REPLACE] FUNCTION / PROCEDURE in the sandboxed Spid3r dialect
+//   - LET / SET / IF-ELSE / WHILE / RETURN / RAISE NOTICE|EXCEPTION / DML
+//   - Resource budgets: 10,000-step cap, recursion depth cap, call-arg arity
+//   - BEFORE / AFTER / INSTEAD OF row triggers + BEFORE/AFTER statement triggers
+//   - NEW / OLD row access, NEW rewriting, RETURN NULL row skipping, WHEN clause
+//   - Views: automatic DML, WITH [LOCAL|CASCADED] CHECK OPTION (44000), INSTEAD OF
+//   - Catalog introspection: pg_proc, pg_trigger, pg_tables.hastriggers, routines
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- scalar functions
+    assert(run_q("CREATE FUNCTION m4_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b; $$", [], c, pl, sess).is_ok());
+    let f1 = run_q("SELECT m4_add(2, 3)", [], c, pl, sess).unwrap();
+    assert_eq(f1["rows"][0][0], 5);
+    let f2 = run_q("SELECT m4_add(1, 2) + m4_add(10, 20)", [], c, pl, sess).unwrap();
+    assert_eq(f2["rows"][0][0], 33);
+    // argument coercion from string literals + expression arguments
+    let f3 = run_q("SELECT m4_add('4', 5), m4_add(2 + 3, 6)", [], c, pl, sess).unwrap();
+    assert_eq(f3["rows"][0][0], 9);
+    assert_eq(f3["rows"][0][1], 11);
+    // arity mismatch
+    assert_sqlstate(run_q("SELECT m4_add(1)", [], c, pl, sess), "42883");
+    // duplicate without OR REPLACE
+    assert_sqlstate(run_q("CREATE FUNCTION m4_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b; $$", [], c, pl, sess), "42723");
+    // CREATE OR REPLACE swaps the body
+    assert(run_q("CREATE OR REPLACE FUNCTION m4_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b + 1; $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_add(2, 3)", [], c, pl, sess).unwrap()["rows"][0][0], 6);
+    assert(run_q("CREATE OR REPLACE FUNCTION m4_add(a INT, b INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b; $$", [], c, pl, sess).is_ok());
+
+    // LET / SET / WHILE loop
+    assert(run_q("CREATE FUNCTION m4_sum(n INT) RETURNS INT LANGUAGE spid3r AS $$ let s = 0; let i = 1; while i <= n { set s = s + i; set i = i + 1; } return s; $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_sum(100)", [], c, pl, sess).unwrap()["rows"][0][0], 5050);
+    assert_eq(run_q("SELECT m4_sum(0)", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+    // IF / ELSE / nested IF
+    assert(run_q("CREATE FUNCTION m4_sign(n INT) RETURNS TEXT LANGUAGE spid3r AS $$ if n < 0 { return 'neg'; } else { if n = 0 { return 'zero'; } else { return 'pos'; } } return 'none'; $$", [], c, pl, sess).is_ok());
+    let sg = run_q("SELECT m4_sign(-5), m4_sign(0), m4_sign(7)", [], c, pl, sess).unwrap();
+    assert_eq(sg["rows"][0][0], "neg");
+    assert_eq(sg["rows"][0][1], "zero");
+    assert_eq(sg["rows"][0][2], "pos");
+    // function calling function
+    assert(run_q("CREATE FUNCTION m4_add3(a INT, b INT, c INT) RETURNS INT LANGUAGE spid3r AS $$ return m4_add(m4_add(a, b), c); $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_add3(1, 2, 3)", [], c, pl, sess).unwrap()["rows"][0][0], 6);
+    // SQL side effects inside a function body (INSERT into a log table)
+    assert(run_q("CREATE TABLE m4_log (id INT8 PRIMARY KEY, msg TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION m4_log_add(k INT, m TEXT) RETURNS INT LANGUAGE spid3r AS $$ insert into m4_log (id, msg) values (k, m); return k; $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_log_add(7, 'seven')", [], c, pl, sess).unwrap()["rows"][0][0], 7);
+    let lg = run_q("SELECT id, msg FROM m4_log WHERE id = 7", [], c, pl, sess).unwrap();
+    assert_eq(lg["rows"][0][1], "seven");
+    // DDL-time validation: syntax error body and unsupported language
+    assert_sqlstate(run_q("CREATE FUNCTION m4_badbody(x INT) RETURNS INT LANGUAGE spid3r AS $$ this is not valid; $$", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    assert_sqlstate(run_q("CREATE FUNCTION m4_pl(x INT) RETURNS INT LANGUAGE plpgsql AS $$ return x; $$", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    // DROP FUNCTION
+    assert(run_q("DROP FUNCTION m4_add3(a INT, b INT, c INT)", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION m4_add3(a INT, b INT, c INT) RETURNS INT LANGUAGE spid3r AS $$ return a + b + c; $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_add3(1, 2, 3)", [], c, pl, sess).unwrap()["rows"][0][0], 6);
+    assert_sqlstate(run_q("DROP FUNCTION m4_missing", [], c, pl, sess), "42883");
+    assert(run_q("DROP FUNCTION IF EXISTS m4_missing", [], c, pl, sess).is_ok());
+
+    // ---------------------------------------------------------------- procedures
+    assert(run_q("CREATE TABLE m4_items (id INT8 PRIMARY KEY, name TEXT, qty INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE PROCEDURE m4_add_item(k INT, nm TEXT, q INT) LANGUAGE spid3r AS $$ insert into m4_items (id, name, qty) values (k, nm, q); $$", [], c, pl, sess).is_ok());
+    let cp = run_q("CALL m4_add_item(1, 'pen', 5)", [], c, pl, sess).unwrap();
+    assert_eq(cp["tag"], "CALL");
+    assert_eq(run_q("SELECT name, qty FROM m4_items WHERE id = 1", [], c, pl, sess).unwrap()["rows"][0][1], 5);
+    // procedure with a loop
+    assert(run_q("CREATE PROCEDURE m4_seed(n INT) LANGUAGE spid3r AS $$ let i = 1; while i <= n { insert into m4_items (id, name, qty) values (i + 100, 'bulk', i); set i = i + 1; } $$", [], c, pl, sess).is_ok());
+    assert(run_q("CALL m4_seed(3)", [], c, pl, sess).is_ok());
+    let sd = run_q("SELECT COUNT(*) FROM m4_items WHERE id > 100", [], c, pl, sess).unwrap();
+    assert_eq(sd["rows"][0][0], 3);
+    // IF + RAISE EXCEPTION aborts the call; RAISE NOTICE does not
+    assert(run_q("CREATE PROCEDURE m4_checked(k INT) LANGUAGE spid3r AS $$ if k < 0 { raise exception 'negative id not allowed'; } raise notice 'inserting'; insert into m4_items (id, name, qty) values (k, 'ok', 0); $$", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CALL m4_checked(-1)", [], c, pl, sess), "P0001");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_items WHERE id = -1", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+    assert(run_q("CALL m4_checked(50)", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT name FROM m4_items WHERE id = 50", [], c, pl, sess).unwrap()["rows"][0][0], "ok");
+    // kind mismatches
+    assert_sqlstate(run_q("CALL m4_add(1, 2)", [], c, pl, sess), "42809");
+    assert_sqlstate(run_q("SELECT m4_add_item(1, 'x', 2)", [], c, pl, sess), "42809");
+    assert_sqlstate(run_q("CALL m4_nope()", [], c, pl, sess), "42883");
+    assert_sqlstate(run_q("DROP FUNCTION m4_seed", [], c, pl, sess), "42883");
+    assert(run_q("CREATE PROCEDURE m4_temp_proc() LANGUAGE spid3r AS $$ raise notice 'tmp'; $$", [], c, pl, sess).is_ok());
+    assert(run_q("DROP PROCEDURE m4_temp_proc", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("DROP PROCEDURE m4_temp_proc", [], c, pl, sess), "42883");
+
+    // ---------------------------------------------------------------- resource budgets
+    // step budget (10,000 steps) -> 54001
+    assert(run_q("CREATE PROCEDURE m4_spin() LANGUAGE spid3r AS $$ let x = 0; while true { set x = x + 1; } $$", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CALL m4_spin()", [], c, pl, sess), "54001");
+    // recursion depth budget (16 frames) -> 54001
+    assert(run_q("CREATE FUNCTION m4_inf(n INT) RETURNS INT LANGUAGE spid3r AS $$ return m4_inf(n + 1); $$", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("SELECT m4_inf(0)", [], c, pl, sess), "54001");
+    // bounded recursion succeeds and returns to the caller cleanly
+    assert(run_q("CREATE FUNCTION m4_countdown(n INT) RETURNS INT LANGUAGE spid3r AS $$ if n <= 0 { return 0; } return 1 + m4_countdown(n - 1); $$", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT m4_countdown(10)", [], c, pl, sess).unwrap()["rows"][0][0], 10);
+
+    // ---------------------------------------------------------------- triggers
+    assert(run_q("CREATE TABLE m4_acc (id INT8 PRIMARY KEY, name TEXT, bal INT8) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE m4_audit (op TEXT, acc_id INT8, detail TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE VIEW m4_acc_view AS SELECT id, name, bal FROM m4_acc", [], c, pl, sess).is_ok());
+    // BEFORE INSERT: rewrite NEW
+    assert(run_q("CREATE FUNCTION m4_trg_norm() RETURNS INT LANGUAGE spid3r AS $$ set new.name = upper(new.name); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_norm BEFORE INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_norm()", [], c, pl, sess).is_ok());
+    // second BEFORE INSERT trigger, created later -> runs after m4_acc_norm
+    assert(run_q("CREATE FUNCTION m4_trg_suffix() RETURNS INT LANGUAGE spid3r AS $$ set new.name = new.name || '!'; return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_suffix BEFORE INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_suffix()", [], c, pl, sess).is_ok());
+    // BEFORE INSERT: veto the row by returning NULL
+    assert(run_q("CREATE FUNCTION m4_trg_no_neg() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { return null; } return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_no_neg BEFORE INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_no_neg()", [], c, pl, sess).is_ok());
+    // AFTER INSERT: audit the final row
+    assert(run_q("CREATE FUNCTION m4_trg_audit_ins() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('INS', new.id, new.name); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_audit_ins AFTER INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_audit_ins()", [], c, pl, sess).is_ok());
+    // AFTER INSERT with WHEN clause
+    assert(run_q("CREATE FUNCTION m4_trg_big() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('BIG', new.id, 'high'); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_big AFTER INSERT ON m4_acc FOR EACH ROW WHEN (new.bal > 1000) EXECUTE FUNCTION m4_trg_big()", [], c, pl, sess).is_ok());
+    // AFTER INSERT statement-level trigger
+    assert(run_q("CREATE FUNCTION m4_trg_stmt() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('STMT', 0, 'ins'); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_stmt AFTER INSERT ON m4_acc FOR EACH STATEMENT EXECUTE FUNCTION m4_trg_stmt()", [], c, pl, sess).is_ok());
+
+    // multi-row insert: row 1 and 3 inserted, row 2 vetoed by m4_trg_no_neg
+    let ins1 = run_q("INSERT INTO m4_acc VALUES (1, 'alice', 100), (2, 'bob', -5), (3, 'carol', 2000)", [], c, pl, sess).unwrap();
+    assert_eq(ins1["tag"], "INSERT 0 2");
+    let arows = run_q("SELECT id, name, bal FROM m4_acc ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(len(arows["rows"]), 2);
+    assert_eq(arows["rows"][0][1], "ALICE!");
+    assert_eq(arows["rows"][1][1], "CAROL!");
+    let aud1 = run_q("SELECT op, acc_id, detail FROM m4_audit ORDER BY op, acc_id, detail", [], c, pl, sess).unwrap();
+    assert_eq(len(aud1["rows"]), 4);
+    assert_eq(aud1["rows"][0][0], "BIG");
+    assert_eq(aud1["rows"][0][1], 3);
+    assert_eq(aud1["rows"][1][0], "INS");
+    assert_eq(aud1["rows"][1][1], 1);
+    assert_eq(aud1["rows"][1][2], "ALICE!");
+    assert_eq(aud1["rows"][2][1], 3);
+    assert_eq(aud1["rows"][2][2], "CAROL!");
+    assert_eq(aud1["rows"][3][0], "STMT");
+    // single row vetoed -> INSERT 0 0
+    let ins2 = run_q("INSERT INTO m4_acc VALUES (2, 'bob', -5)", [], c, pl, sess).unwrap();
+    assert_eq(ins2["tag"], "INSERT 0 0");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_acc WHERE id = 2", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+
+    // BEFORE UPDATE: validation with RAISE EXCEPTION, NEW rewriting
+    assert(run_q("CREATE FUNCTION m4_trg_upd_guard() RETURNS INT LANGUAGE spid3r AS $$ if new.bal < 0 { raise exception 'balance cannot be negative'; } set new.name = upper(new.name); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_upd_guard BEFORE UPDATE ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_upd_guard()", [], c, pl, sess).is_ok());
+    // AFTER UPDATE: audit old -> new
+    assert(run_q("CREATE FUNCTION m4_trg_audit_upd() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('UPD', new.id, old.name || '->' || new.name); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_audit_upd AFTER UPDATE ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_audit_upd()", [], c, pl, sess).is_ok());
+    // AFTER UPDATE statement trigger (must fire even when 0 rows match)
+    assert(run_q("CREATE FUNCTION m4_trg_stmt_upd() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('USTMT', 0, 'upd'); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_stmt_upd AFTER UPDATE ON m4_acc FOR EACH STATEMENT EXECUTE FUNCTION m4_trg_stmt_upd()", [], c, pl, sess).is_ok());
+
+    assert_sqlstate(run_q("UPDATE m4_acc SET bal = -1 WHERE id = 1", [], c, pl, sess), "P0001");
+    let chk1 = run_q("SELECT name, bal FROM m4_acc WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(chk1["rows"][0][0], "ALICE!");
+    assert_eq(chk1["rows"][0][1], 100);
+    let up1 = run_q("UPDATE m4_acc SET name = 'alicia', bal = 120 WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(up1["tag"], "UPDATE 1");
+    let chk2 = run_q("SELECT name, bal FROM m4_acc WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(chk2["rows"][0][0], "ALICIA");
+    assert_eq(chk2["rows"][0][1], 120);
+    let aud2 = run_q("SELECT detail FROM m4_audit WHERE op = 'UPD' AND acc_id = 1", [], c, pl, sess).unwrap();
+    assert_eq(aud2["rows"][0][0], "ALICE!->ALICIA");
+    // zero-row UPDATE still fires the statement trigger exactly once
+    let up0 = run_q("UPDATE m4_acc SET bal = bal WHERE id = 999", [], c, pl, sess).unwrap();
+    assert_eq(up0["tag"], "UPDATE 0");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_audit WHERE op = 'USTMT'", [], c, pl, sess).unwrap()["rows"][0][0], 2);
+
+    // BEFORE DELETE: veto by returning NULL; AFTER DELETE: audit
+    assert(run_q("CREATE FUNCTION m4_trg_no_del_vip() RETURNS INT LANGUAGE spid3r AS $$ if old.id = 1 { return null; } return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_del_guard BEFORE DELETE ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_no_del_vip()", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION m4_trg_audit_del() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('DEL', old.id, old.name); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_audit_del AFTER DELETE ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_audit_del()", [], c, pl, sess).is_ok());
+    let del0 = run_q("DELETE FROM m4_acc WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(del0["tag"], "DELETE 0");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_acc WHERE id = 1", [], c, pl, sess).unwrap()["rows"][0][0], 1);
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_audit WHERE op = 'DEL'", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+    let del1 = run_q("DELETE FROM m4_acc WHERE id = 3", [], c, pl, sess).unwrap();
+    assert_eq(del1["tag"], "DELETE 1");
+    let aud3 = run_q("SELECT detail FROM m4_audit WHERE op = 'DEL' AND acc_id = 3", [], c, pl, sess).unwrap();
+    assert_eq(aud3["rows"][0][0], "CAROL!");
+
+    // trigger recursion guard -> 54001
+    assert(run_q("CREATE TABLE m4_loop (id INT8 PRIMARY KEY) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE FUNCTION m4_trg_loop() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_loop (id) values (new.id + 1); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_loop_ins AFTER INSERT ON m4_loop FOR EACH ROW EXECUTE FUNCTION m4_trg_loop()", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_loop VALUES (1)", [], c, pl, sess), "54001");
+
+    // trigger DDL validation
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad1 BEFORE INSERT ON m4_missing FOR EACH ROW EXECUTE FUNCTION m4_trg_norm()", [], c, pl, sess), sqlerr.ERR_UNDEF_TABLE);
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad2 BEFORE INSERT ON m4_acc_view FOR EACH ROW EXECUTE FUNCTION m4_trg_norm()", [], c, pl, sess), "42809");
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad3 INSTEAD OF INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_norm()", [], c, pl, sess), "42809");
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad4 AFTER INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_missing_fn()", [], c, pl, sess), "42883");
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad5 AFTER INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_seed()", [], c, pl, sess), "42883");
+    assert_sqlstate(run_q("CREATE TRIGGER m4_acc_norm AFTER INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_norm()", [], c, pl, sess), "42710");
+    // trigger function with declared arguments -> 42P13 (PG16 parity)
+    assert(run_q("CREATE FUNCTION m4_trg_args(x INT) RETURNS INT LANGUAGE spid3r AS $$ return x; $$", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad7 AFTER INSERT ON m4_acc FOR EACH ROW EXECUTE FUNCTION m4_trg_args()", [], c, pl, sess), "42P13");
+    assert_sqlstate(run_q("DROP TRIGGER m4_acc_suffix ON m4_audit", [], c, pl, sess), "42704");
+    assert_sqlstate(run_q("DROP TRIGGER m4_nope ON m4_acc", [], c, pl, sess), "42704");
+    assert(run_q("DROP TRIGGER IF EXISTS m4_nope ON m4_acc", [], c, pl, sess).is_ok());
+    // dropping the first BEFORE INSERT trigger leaves the second one in place
+    assert(run_q("DROP TRIGGER m4_acc_norm ON m4_acc", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_acc VALUES (30, 'test', 1)", [], c, pl, sess).is_ok());
+    let a30 = run_q("SELECT name FROM m4_acc WHERE id = 30", [], c, pl, sess).unwrap();
+    assert_eq(a30["rows"][0][0], "test!");
+    assert_sqlstate(run_q("DROP TRIGGER m4_acc_norm ON m4_acc", [], c, pl, sess), "42704");
+
+    // ---------------------------------------------------------------- views: CHECK OPTION
+    assert(run_q("CREATE TABLE m4_emp (id INT8 PRIMARY KEY, name TEXT, dept TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_emp VALUES (1, 'a', 'eng'), (2, 'b', 'eng'), (3, 'c', 'sales')", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE VIEW m4_eng AS SELECT id, name, dept FROM m4_emp WHERE dept = 'eng' WITH CHECK OPTION", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_eng", [], c, pl, sess).unwrap()["rows"][0][0], 2);
+    // insert through the view: visible row ok, invisible row rejected (44000)
+    assert(run_q("INSERT INTO m4_eng (id, name, dept) VALUES (4, 'd', 'eng')", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_emp", [], c, pl, sess).unwrap()["rows"][0][0], 4);
+    assert_sqlstate(run_q("INSERT INTO m4_eng (id, name, dept) VALUES (5, 'e', 'sales')", [], c, pl, sess), "44000");
+    // NULL predicate result fails CHECK OPTION
+    assert_sqlstate(run_q("INSERT INTO m4_eng (id, name) VALUES (6, 'f')", [], c, pl, sess), "44000");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_emp", [], c, pl, sess).unwrap()["rows"][0][0], 4);
+    // update: moving a row out of the view is rejected, in-view update allowed
+    assert_sqlstate(run_q("UPDATE m4_eng SET dept = 'sales' WHERE id = 1", [], c, pl, sess), "44000");
+    assert_eq(run_q("SELECT dept FROM m4_emp WHERE id = 1", [], c, pl, sess).unwrap()["rows"][0][0], "eng");
+    let vu = run_q("UPDATE m4_eng SET name = 'aa' WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(vu["tag"], "UPDATE 1");
+    assert_eq(run_q("SELECT name FROM m4_emp WHERE id = 1", [], c, pl, sess).unwrap()["rows"][0][0], "aa");
+    // rows outside the view are untouched
+    assert_eq(run_q("UPDATE m4_eng SET name = 'x' WHERE id = 3", [], c, pl, sess).unwrap()["tag"], "UPDATE 0");
+    assert_eq(run_q("SELECT name FROM m4_emp WHERE id = 3", [], c, pl, sess).unwrap()["rows"][0][0], "c");
+    // delete only sees rows inside the view
+    assert_eq(run_q("DELETE FROM m4_eng WHERE id = 3", [], c, pl, sess).unwrap()["tag"], "DELETE 0");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_emp WHERE id = 3", [], c, pl, sess).unwrap()["rows"][0][0], 1);
+    assert_eq(run_q("DELETE FROM m4_eng WHERE id = 4", [], c, pl, sess).unwrap()["tag"], "DELETE 1");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_emp WHERE id = 4", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+    // view with reordered columns maps values by name, not position
+    assert(run_q("CREATE VIEW m4_reord AS SELECT name, id, dept FROM m4_emp WHERE dept = 'eng' WITH LOCAL CHECK OPTION", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_reord VALUES ('zed', 30, 'eng')", [], c, pl, sess).is_ok());
+    let zr = run_q("SELECT id, name, dept FROM m4_emp WHERE id = 30", [], c, pl, sess).unwrap();
+    assert_eq(zr["rows"][0][1], "zed");
+    assert_eq(zr["rows"][0][2], "eng");
+    // view without CHECK OPTION accepts rows outside its predicate
+    assert(run_q("CREATE VIEW m4_all AS SELECT id, name, dept FROM m4_emp", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_all (id, name, dept) VALUES (10, 'x', 'sales')", [], c, pl, sess).is_ok());
+    // column not exposed by the view is not insertable
+    assert(run_q("CREATE VIEW m4_eng2 AS SELECT id, name FROM m4_emp WHERE dept = 'eng' WITH CHECK OPTION", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_eng2 (id, name, dept) VALUES (11, 'y', 'eng')", [], c, pl, sess), sqlerr.ERR_UNDEF_COL);
+    // CREATE OR REPLACE VIEW / duplicate view
+    assert(run_q("CREATE OR REPLACE VIEW m4_eng AS SELECT id, name, dept FROM m4_emp WHERE dept = 'eng' WITH CHECK OPTION", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CREATE VIEW m4_eng AS SELECT id, name, dept FROM m4_emp", [], c, pl, sess), sqlerr.ERR_DUP_TABLE);
+    // non-updatable view without INSTEAD OF trigger -> 55000
+    assert(run_q("CREATE VIEW m4_bad AS SELECT a.id, b.name FROM m4_emp a JOIN m4_emp b ON a.id = b.id", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("INSERT INTO m4_bad (id, name) VALUES (99, 'x')", [], c, pl, sess), "55000");
+
+    // ---------------------------------------------------------------- INSTEAD OF triggers on views
+    assert(run_q("CREATE FUNCTION m4_trg_view_ins() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_acc (id, name, bal) values (new.id, new.name, new.bal); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_view_ins INSTEAD OF INSERT ON m4_acc_view FOR EACH ROW EXECUTE FUNCTION m4_trg_view_ins()", [], c, pl, sess).is_ok());
+    assert_sqlstate(run_q("CREATE TRIGGER m4_bad6 INSTEAD OF INSERT ON m4_acc_view FOR EACH STATEMENT EXECUTE FUNCTION m4_trg_view_ins()", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    let vi = run_q("INSERT INTO m4_acc_view (id, name, bal) VALUES (20, 'zoe', 7)", [], c, pl, sess).unwrap();
+    assert_eq(vi["tag"], "INSERT 0 1");
+    let v20 = run_q("SELECT name, bal FROM m4_acc WHERE id = 20", [], c, pl, sess).unwrap();
+    assert_eq(v20["rows"][0][0], "zoe!");
+    assert_eq(v20["rows"][0][1], 7);
+    // statement-level AFTER trigger on the view fires once per view statement
+    assert(run_q("CREATE FUNCTION m4_trg_vstmt() RETURNS INT LANGUAGE spid3r AS $$ insert into m4_audit (op, acc_id, detail) values ('VSTMT', 0, 'view'); return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_view_stmt AFTER INSERT ON m4_acc_view FOR EACH STATEMENT EXECUTE FUNCTION m4_trg_vstmt()", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO m4_acc_view (id, name, bal) VALUES (21, 'yan', 3)", [], c, pl, sess).is_ok());
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_audit WHERE op = 'VSTMT'", [], c, pl, sess).unwrap()["rows"][0][0], 1);
+    assert_eq(run_q("SELECT name FROM m4_acc WHERE id = 21", [], c, pl, sess).unwrap()["rows"][0][0], "yan!");
+    // INSTEAD OF UPDATE
+    assert(run_q("CREATE FUNCTION m4_trg_view_upd() RETURNS INT LANGUAGE spid3r AS $$ update m4_acc set name = new.name, bal = new.bal where id = old.id; return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_view_upd INSTEAD OF UPDATE ON m4_acc_view FOR EACH ROW EXECUTE FUNCTION m4_trg_view_upd()", [], c, pl, sess).is_ok());
+    let vu2 = run_q("UPDATE m4_acc_view SET name = 'zara', bal = 9 WHERE id = 20", [], c, pl, sess).unwrap();
+    assert_eq(vu2["tag"], "UPDATE 1");
+    let v20b = run_q("SELECT name, bal FROM m4_acc WHERE id = 20", [], c, pl, sess).unwrap();
+    assert_eq(v20b["rows"][0][0], "ZARA");
+    assert_eq(v20b["rows"][0][1], 9);
+    let aud_u = run_q("SELECT detail FROM m4_audit WHERE op = 'UPD' AND acc_id = 20", [], c, pl, sess).unwrap();
+    assert_eq(aud_u["rows"][0][0], "zoe!->ZARA");
+    // INSTEAD OF DELETE
+    assert(run_q("CREATE FUNCTION m4_trg_view_del() RETURNS INT LANGUAGE spid3r AS $$ delete from m4_acc where id = old.id; return 1; $$", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TRIGGER m4_acc_view_del INSTEAD OF DELETE ON m4_acc_view FOR EACH ROW EXECUTE FUNCTION m4_trg_view_del()", [], c, pl, sess).is_ok());
+    let vd = run_q("DELETE FROM m4_acc_view WHERE id = 20", [], c, pl, sess).unwrap();
+    assert_eq(vd["tag"], "DELETE 1");
+    assert_eq(run_q("SELECT COUNT(*) FROM m4_acc WHERE id = 20", [], c, pl, sess).unwrap()["rows"][0][0], 0);
+    let aud_d = run_q("SELECT detail FROM m4_audit WHERE op = 'DEL' AND acc_id = 20", [], c, pl, sess).unwrap();
+    assert_eq(aud_d["rows"][0][0], "ZARA");
+
+    // ---------------------------------------------------------------- catalog introspection
+    let pp = run_q("SELECT proname, prokind FROM pg_catalog.pg_proc WHERE proname = 'm4_add'", [], c, pl, sess).unwrap();
+    assert_eq(len(pp["rows"]), 1);
+    assert_eq(pp["rows"][0][1], "f");
+    let pp2 = run_q("SELECT proname, prokind FROM pg_catalog.pg_proc WHERE proname = 'm4_seed'", [], c, pl, sess).unwrap();
+    assert_eq(pp2["rows"][0][1], "p");
+    let pt = run_q("SELECT tgname FROM pg_catalog.pg_trigger WHERE tgname = 'm4_acc_suffix'", [], c, pl, sess).unwrap();
+    assert_eq(len(pt["rows"]), 1);
+    let pht = run_q("SELECT hastriggers FROM pg_catalog.pg_tables WHERE tablename = 'm4_acc'", [], c, pl, sess).unwrap();
+    assert_eq(pht["rows"][0][0], true);
+    let pht2 = run_q("SELECT hastriggers FROM pg_catalog.pg_tables WHERE tablename = 'm4_emp'", [], c, pl, sess).unwrap();
+    assert_eq(pht2["rows"][0][0], false);
+    let rt = run_q("SELECT routine_name, routine_type, data_type FROM information_schema.routines WHERE routine_name = 'm4_add'", [], c, pl, sess).unwrap();
+    assert_eq(rt["rows"][0][1], "FUNCTION");
+    assert_eq(rt["rows"][0][2], "int4");
+    let rt2 = run_q("SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_name = 'm4_seed'", [], c, pl, sess).unwrap();
+    assert_eq(rt2["rows"][0][1], "PROCEDURE");
+
+    // ---------------------------------------------------------------- cached AST re-execution
+    let prf = parser.parse_sql("SELECT m4_sum(10)").unwrap();
+    let b1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x1 = exec_mod.execute_stmt(prf, [], c, pl, sess, b1).unwrap();
+    let b2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x2 = exec_mod.execute_stmt(prf, [], c, pl, sess, b2).unwrap();
+    assert_eq(x1["rows"][0][0], 55);
+    assert_eq(x2["rows"][0][0], 55);
+
+    println("SQL_M4_T2_TESTS_OK");
+    return 0;
+}

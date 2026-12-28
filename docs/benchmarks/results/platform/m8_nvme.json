@@ -1,0 +1,88 @@
+{
+  "schema": "ysbase.m8_nvme_bench/1",
+  "generated_at_utc": "2026-12-28T17:00:43Z",
+  "environment": "Stage-1 host NVMe (NOT bare-metal Linux/YamOS NVMe)",
+  "hardware_manifest": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "logical_cpus": 20,
+    "python": "3.15.0"
+  },
+  "group_commit_curve": [
+    {
+      "batch": 1,
+      "commits": 100,
+      "records": 100,
+      "records_per_s": 785.0,
+      "commits_per_s": 785.0,
+      "p50_us": 1214.4,
+      "p95_us": 2071.7,
+      "p99_us": 2934.8,
+      "max_us": 2934.8
+    },
+    {
+      "batch": 4,
+      "commits": 80,
+      "records": 320,
+      "records_per_s": 3246.9,
+      "commits_per_s": 811.7,
+      "p50_us": 1213.6,
+      "p95_us": 1448.9,
+      "p99_us": 2715.1,
+      "max_us": 2715.1
+    },
+    {
+      "batch": 16,
+      "commits": 60,
+      "records": 960,
+      "records_per_s": 13593.1,
+      "commits_per_s": 849.6,
+      "p50_us": 1191.6,
+      "p95_us": 1275.3,
+      "p99_us": 1286.3,
+      "max_us": 1286.3
+    },
+    {
+      "batch": 64,
+      "commits": 40,
+      "records": 2560,
+      "records_per_s": 54981.0,
+      "commits_per_s": 859.1,
+      "p50_us": 1129.4,
+      "p95_us": 1336.1,
+      "p99_us": 1539.4,
+      "max_us": 1539.4
+    },
+    {
+      "batch": 256,
+      "commits": 30,
+      "records": 7680,
+      "records_per_s": 262391.9,
+      "commits_per_s": 1025.0,
+      "p50_us": 976.8,
+      "p95_us": 1266.3,
+      "p99_us": 1270.1,
+      "max_us": 1270.1
+    }
+  ],
+  "random_16k_reads": {
+    "pages": 1024,
+    "reads": 1000,
+    "p50_us": 6.8,
+    "p95_us": 13.3,
+    "p99_us": 26.0,
+    "max_us": 161.6
+  },
+  "cpu_pinned_core0_b64": {
+    "batch": 64,
+    "commits": 40,
+    "records": 2560,
+    "records_per_s": 55106.3,
+    "commits_per_s": 861.0,
+    "p50_us": 1128.8,
+    "p95_us": 1236.6,
+    "p99_us": 2610.6,
+    "max_us": 2610.6
+  }
+}

@@ -1,0 +1,831 @@
+// src/sim/harness.matrix
+// Deterministic simulation harness workloads for storage, transactions and
+// replication (M5-T1). Every scenario runs on the platform simulation backend
+// (src/platform/sim.matrix): virtual clock, virtual disk with programmable
+// faults, seeded scheduler and a replayable event trace. A scenario is a pure
+// function of its spec map (name + seed + params): re-running it yields the
+// same trace digest, the same virtual-disk snapshot digest and the same result.
+
+import "platform/mod" as platform;
+import "platform/sim" as sim;
+import "sim/rng" as rng_mod;
+import "sim/sched" as sched_mod;
+import "txn/shard" as shard;
+import "txn/mvcc" as mvcc;
+import "txn/coordinator" as coord;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+import "repl/fencing" as fence_mod;
+import "repl/failover" as fo_mod;
+
+// ------------------------------------------------------------ helpers
+
+fn h_get_bool(m, key: string, dflt: bool) -> bool {
+    if m.has(key) and m[key] == true {
+        return true;
+    }
+    if m.has(key) and m[key] == false {
+        return false;
+    }
+    return dflt;
+}
+
+fn h_get_int(m, key: string, dflt: int) -> int {
+    if m.has(key) {
+        return int(m[key]);
+    }
+    return dflt;
+}
+
+fn h_get_str(m, key: string, dflt: string) -> string {
+    if m.has(key) {
+        return string(m[key]);
+    }
+    return dflt;
+}
+
+// ------------------------------------------------------------ storage
+
+// Workload: open a STRICT storage engine on the virtual disk, insert `ops`
+// rows, optionally checkpoint every `ckpt_every` rows. If crash_at > 0 the
+// simulated node crashes before disk-op crash_at (mode "power" reverts to
+// durable data, "kill" keeps page cache). Then reboot, reopen and check that
+// every acknowledged STRICT row survived intact and verify_data_dir passes.
+public fn sim_scenario_storage(seed: int, crash_at: int, crash_mode: string, ops: int, ckpt_every: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    sim.sim_set_crash_mode(crash_mode);
+    if crash_at > 0 {
+        sim.sim_fault_crash_at(crash_at);
+    }
+    let acked = [];
+    let put_errs = 0;
+    let last_err = "";
+    let open_err = "";
+    let open_res = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+    if open_res.is_ok() {
+        let e = open_res.unwrap();
+        let i = 1;
+        while i <= ops {
+            let r = e.put(i, i * 100 + 7, i % 17, i * 3, platform.mono_ms());
+            if r.is_ok() {
+                acked.push(i);
+            } else {
+                put_errs = put_errs + 1;
+                last_err = string(r.unwrap_err());
+                break;
+            }
+            if ckpt_every > 0 and (i % ckpt_every) == 0 {
+                let c = e.checkpoint(false);
+                if c.is_err() {
+                    put_errs = put_errs + 1;
+                    last_err = "checkpoint:" + string(c.unwrap_err());
+                    break;
+                }
+            }
+            i = i + 1;
+        }
+    } else {
+        open_err = string(open_res.unwrap_err());
+    }
+    let crashed = sim.sim_crashed();
+    let ops_used = sim.sim_op_count();
+    sim.sim_reboot();
+    let recovered_rows = -1;
+    let lost_acked = 0;
+    let corrupt_acked = 0;
+    let reopen_err = "";
+    let verify_ok = false;
+    let verify_errors = [];
+    let re = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+    if re.is_ok() {
+        let e2 = re.unwrap();
+        recovered_rows = e2.compute_table_checksum()["row_count"];
+        let ai = 0;
+        while ai < len(acked) {
+            let pk = acked[ai];
+            let g = e2.get(pk, 0);
+            if g.is_ok() {
+                let v = g.unwrap();
+                if v == null {
+                    lost_acked = lost_acked + 1;
+                } else if v["int_v0"] != pk * 100 + 7 {
+                    corrupt_acked = corrupt_acked + 1;
+                }
+            } else {
+                lost_acked = lost_acked + 1;
+            }
+            ai = ai + 1;
+        }
+        let _cl = e2.close();
+        let vr = verifier.verify_data_dir("simdb");
+        verify_ok = vr["ok"];
+        verify_errors = vr["errors"];
+    } else {
+        reopen_err = string(re.unwrap_err());
+    }
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace_events = sim.sim_trace_len();
+    let stats = sim.sim_stats();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let ok = (reopen_err == "") and (lost_acked == 0) and (corrupt_acked == 0) and verify_ok;
+    if open_err != "" {
+        // A crash during initialization may abort open; the data dir must still reopen cleanly.
+        ok = ok and crashed and len(acked) == 0;
+    }
+    let out = map(
+        "scenario", "storage",
+        "seed", seed,
+        "ok", ok,
+        "crash_at", crash_at,
+        "crash_mode", crash_mode,
+        "ops_param", ops,
+        "checkpoint_every", ckpt_every,
+        "ops_used", ops_used,
+        "crashed", crashed,
+        "acked", len(acked),
+        "put_errors", put_errs,
+        "last_err", last_err,
+        "open_err", open_err,
+        "reopen_err", reopen_err,
+        "recovered_rows", recovered_rows,
+        "lost_acked", lost_acked,
+        "corrupt_acked", corrupt_acked,
+        "verify_ok", verify_ok,
+        "verify_errors", verify_errors,
+        "trace_events", trace_events,
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest,
+        "stats", stats
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// Programmable fault scenario on the storage engine:
+//   kind = eio | read_eio | enospc | enospc_cap | short_write | torn_write |
+//          bitrot | slow_fsync
+// fault_op is the disk-op index for op-keyed faults; fault_arg is the byte
+// count / capacity / bit offset / fsync delay depending on the kind.
+public fn sim_scenario_fault(seed: int, kind: string, fault_op: int, fault_arg: int, ops: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    if kind == "eio" {
+        sim.sim_fault_eio_at(fault_op);
+    } else if kind == "read_eio" {
+        sim.sim_fault_read_eio_at(fault_op);
+    } else if kind == "enospc" {
+        sim.sim_fault_enospc_at(fault_op);
+    } else if kind == "enospc_cap" {
+        sim.sim_set_disk_cap(fault_arg);
+    } else if kind == "short_write" {
+        sim.sim_fault_short_write_at(fault_op, fault_arg);
+    } else if kind == "torn_write" {
+        sim.sim_fault_torn_at(fault_op, fault_arg);
+    } else if kind == "slow_fsync" {
+        sim.sim_set_slow_fsync(fault_arg);
+    }
+    let acked = [];
+    let open_err = "";
+    let last_err = "";
+    let err_count = 0;
+    let open_res = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+    let clock_before = platform.mono_ms();
+    if open_res.is_ok() {
+        let e = open_res.unwrap();
+        let i = 1;
+        while i <= ops {
+            let r = e.put(i, i * 100 + 7, i % 17, i * 3, platform.mono_ms());
+            if r.is_ok() {
+                acked.push(i);
+            } else {
+                err_count = err_count + 1;
+                last_err = string(r.unwrap_err());
+                break;
+            }
+            i = i + 1;
+        }
+    } else {
+        open_err = string(open_res.unwrap_err());
+    }
+    let clock_delta = platform.mono_ms() - clock_before;
+    let crashed = sim.sim_crashed();
+    let ops_used = sim.sim_op_count();
+
+    let bitrot_caught = false;
+    let verify_ok = true;
+    let verify_errors = [];
+    let recovered_rows = -1;
+    let lost_acked = 0;
+    let corrupt_acked = 0;
+    let reopen_err = "";
+    let reopen_ok = true;
+    let first_reopen_err = "";
+    let fail_closed_retry = false;
+
+    if kind == "bitrot" {
+        sim.sim_reboot();
+        sim.sim_fault_bitrot("simdb/wal_1.wal", fault_arg, 1);
+        let vr0 = verifier.verify_data_dir("simdb");
+        verify_ok = vr0["ok"];
+        verify_errors = vr0["errors"];
+        let j = 0;
+        while j < len(verify_errors) {
+            if string(verify_errors[j]).contains("wal_crc_mismatch") {
+                bitrot_caught = true;
+            }
+            j = j + 1;
+        }
+        let re0 = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+        if re0.is_ok() {
+            let e0 = re0.unwrap();
+            recovered_rows = e0.compute_table_checksum()["row_count"];
+            let _c0 = e0.close();
+        } else {
+            reopen_ok = false;
+            reopen_err = string(re0.unwrap_err());
+        }
+    } else {
+        sim.sim_reboot();
+        let re = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+        let re2 = re;
+        if re.is_err() {
+            first_reopen_err = string(re.unwrap_err());
+            // Transient I/O fault: clear it and retry recovery. A fail-closed
+            // reopen must not have truncated or corrupted committed data.
+            sim.sim_clear_faults();
+            sim.sim_reboot();
+            re2 = eng.storage_engine_open("simdb", shard.MODE_STRICT, 2, 32);
+        }
+        if re2.is_ok() {
+            let e2 = re2.unwrap();
+            recovered_rows = e2.compute_table_checksum()["row_count"];
+            let ai = 0;
+            while ai < len(acked) {
+                let pk = acked[ai];
+                let g = e2.get(pk, 0);
+                if g.is_ok() {
+                    let v = g.unwrap();
+                    if v == null {
+                        lost_acked = lost_acked + 1;
+                    } else if v["int_v0"] != pk * 100 + 7 {
+                        corrupt_acked = corrupt_acked + 1;
+                    }
+                } else {
+                    lost_acked = lost_acked + 1;
+                }
+                ai = ai + 1;
+            }
+            let _cl = e2.close();
+            let vr = verifier.verify_data_dir("simdb");
+            verify_ok = vr["ok"];
+            verify_errors = vr["errors"];
+        } else {
+            reopen_ok = false;
+            reopen_err = string(re2.unwrap_err());
+        }
+    }
+    fail_closed_retry = (first_reopen_err != "") and reopen_ok;
+
+    let trace_digest = sim.sim_trace_digest();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace_events = sim.sim_trace_len();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+
+    let ok = reopen_ok and (lost_acked == 0) and (corrupt_acked == 0);
+    if kind == "bitrot" {
+        ok = ok and bitrot_caught and (not verify_ok) and (recovered_rows == 0);
+    } else if kind == "slow_fsync" {
+        ok = ok and (clock_delta >= ops * fault_arg) and verify_ok;
+    } else if kind == "read_eio" {
+        ok = ok and verify_ok and (first_reopen_err != "") and fail_closed_retry;
+    } else if kind == "eio" or kind == "enospc" or kind == "enospc_cap" or kind == "short_write" or kind == "torn_write" {
+        ok = ok and verify_ok and ((err_count > 0) or (open_err != ""));
+    } else {
+        ok = ok and verify_ok;
+    }
+    let out = map(
+        "scenario", "fault",
+        "seed", seed,
+        "ok", ok,
+        "fault_kind", kind,
+        "fault_op", fault_op,
+        "fault_arg", fault_arg,
+        "ops_param", ops,
+        "ops_used", ops_used,
+        "crashed", crashed,
+        "acked", len(acked),
+        "errors", err_count,
+        "last_err", last_err,
+        "open_err", open_err,
+        "reopen_ok", reopen_ok,
+        "reopen_err", reopen_err,
+        "first_reopen_err", first_reopen_err,
+        "fail_closed_retry", fail_closed_retry,
+        "recovered_rows", recovered_rows,
+        "lost_acked", lost_acked,
+        "corrupt_acked", corrupt_acked,
+        "verify_ok", verify_ok,
+        "verify_errors", verify_errors,
+        "bitrot_caught", bitrot_caught,
+        "clock_delta", clock_delta,
+        "trace_events", trace_events,
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ transactions
+
+fn h_txn_read(eng_obj, pk: int, tx, now_ms: int, n_shards: int) -> int {
+    let sid = pk % n_shards;
+    let sh = eng_obj.shard(sid);
+    let rseq = eng_obj.mvcc().effective_read_seq(tx);
+    let slot = sh.mvcc_get_slot(pk, tx, rseq, now_ms);
+    if slot < 0 {
+        return 0;
+    }
+    return sh.table().get_int(slot, 0);
+}
+
+// Seeded-scheduler 2PC bank workload: `sessions` sessions each perform
+// `txns_per` transfers between 6 accounts (2 shards, 2PC coordinator).
+// Isolation is chosen per transaction from the session RNG (RC or RR).
+// crash_step > 0 simulates a node crash at that scheduler step: every active
+// transaction is rolled back (recovery aborts in-flight txns), then work
+// resumes. Invariant: total balance is conserved (no half-applied transfer,
+// no lost update) and every account stays non-negative.
+public fn sim_scenario_txn(seed: int, sessions: int, txns_per: int, crash_step: int, fail_shard: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let n_acc = 6;
+    let n_shards = 2;
+    let now0 = platform.mono_ms();
+    let eng_obj = shard.sharded_engine_new(n_shards, shard.MODE_STRICT, 1024, 1024, 1048576, now0);
+    let co = coord.coordinator_new();
+    let a = 0;
+    while a < n_acc {
+        let tx0 = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+        let sh0 = eng_obj.shard(a % n_shards);
+        let _st0 = sh0.mvcc_stage_put(a, 100, 0.0, 0, 0, 0, tx0, platform.mono_ms());
+        let _c0 = eng_obj.commit_single_shard(tx0);
+        a = a + 1;
+    }
+    let sched = sched_mod.seeded_scheduler_new(seed + 17);
+    let by_id = map();
+    let si = 0;
+    while si < sessions {
+        let sid = "s" + string(si);
+        let sm = map(
+            "id", sid,
+            "remaining", txns_per,
+            "phase", 0,
+            "tx", null,
+            "from", 0,
+            "to", 0,
+            "bal_to", 0,
+            "rng", rng_mod.sim_rng_new(seed * 31 + si * 7 + 3)
+        );
+        by_id.set(sid, sm);
+        sched.add(sid);
+        si = si + 1;
+    }
+    let steps = 0;
+    let committed = 0;
+    let aborted = 0;
+    let skipped = 0;
+    let crashed = false;
+    let crash_aborted = 0;
+    let other_errs = 0;
+    let last_err = "";
+    while sched.ready_count() > 0 {
+        let id = sched.pick();
+        if id == "" {
+            break;
+        }
+        let sm = by_id[id];
+        if crash_step > 0 and steps + 1 == crash_step and not crashed {
+            crashed = true;
+            let ck = 0;
+            while ck < sessions {
+                let csm = by_id["s" + string(ck)];
+                if csm["tx"] != null {
+                    co.rollback(eng_obj, csm["tx"]);
+                    csm.set("tx", null);
+                    csm.set("phase", 0);
+                    csm.set("remaining", int(csm["remaining"]) - 1);
+                    aborted = aborted + 1;
+                    crash_aborted = crash_aborted + 1;
+                    if int(csm["remaining"]) <= 0 {
+                        sched.remove(string(csm["id"]));
+                    }
+                }
+                ck = ck + 1;
+            }
+            sim.sim_trace_event("crash", "step=" + string(steps + 1) + "|aborted=" + string(crash_aborted));
+            continue;
+        }
+        steps = steps + 1;
+        let phase = int(sm["phase"]);
+        let now = platform.mono_ms();
+        if phase == 0 {
+            if int(sm["remaining"]) <= 0 {
+                sched.remove(id);
+                continue;
+            }
+            let rng_s = sm["rng"];
+            let iso = mvcc.ISO_REPEATABLE_READ;
+            if rng_s.below(2) == 0 {
+                iso = mvcc.ISO_READ_COMMITTED;
+            }
+            let from_a = rng_s.below(n_acc);
+            let to_a = (from_a + 1 + rng_s.below(n_acc - 1)) % n_acc;
+            let tx = eng_obj.begin(iso);
+            let bal_from = h_txn_read(eng_obj, from_a, tx, now, n_shards);
+            if bal_from <= 0 {
+                eng_obj.rollback_single_shard(tx);
+                sm.set("remaining", int(sm["remaining"]) - 1);
+                skipped = skipped + 1;
+                sim.sim_trace_event("sched", id + "|begin|skip_empty");
+                if int(sm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+                continue;
+            }
+            let sh_from = eng_obj.shard(from_a % n_shards);
+            let pr = sh_from.mvcc_stage_put(from_a, bal_from - 1, 0.0, 0, 0, 0, tx, now);
+            if pr.is_err() {
+                co.rollback(eng_obj, tx);
+                sm.set("remaining", int(sm["remaining"]) - 1);
+                aborted = aborted + 1;
+                sim.sim_trace_event("sched", id + "|debit|abort");
+                if int(sm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+                continue;
+            }
+            let bal_to = h_txn_read(eng_obj, to_a, tx, now, n_shards);
+            sm.set("tx", tx);
+            sm.set("from", from_a);
+            sm.set("to", to_a);
+            sm.set("bal_to", bal_to);
+            sm.set("phase", 1);
+            sim.sim_trace_event("sched", id + "|debit|ok|" + string(from_a) + "->" + string(to_a) + "|iso=" + string(iso));
+        } else if phase == 1 {
+            let tx = sm["tx"];
+            let to_a = int(sm["to"]);
+            // Atomic read-modify-write: the credit statement reads the balance
+            // visible to this transaction at execution time (RC: latest committed;
+            // RR: tx snapshot, and mvcc_stage_put rejects the write with
+            // serialization_failure if the head changed after tx start).
+            let cur_to = h_txn_read(eng_obj, to_a, tx, now, n_shards);
+            let sh_to = eng_obj.shard(to_a % n_shards);
+            let pr2 = sh_to.mvcc_stage_put(to_a, cur_to + 1, 0.0, 0, 0, 0, tx, now);
+            if pr2.is_err() {
+                co.rollback(eng_obj, tx);
+                sm.set("tx", null);
+                sm.set("phase", 0);
+                sm.set("remaining", int(sm["remaining"]) - 1);
+                aborted = aborted + 1;
+                sim.sim_trace_event("sched", id + "|credit|abort");
+                if int(sm["remaining"]) <= 0 {
+                    sched.remove(id);
+                }
+                continue;
+            }
+            sm.set("phase", 2);
+            sim.sim_trace_event("sched", id + "|credit|ok");
+        } else {
+            let tx = sm["tx"];
+            let cr = co.commit(eng_obj, tx, fail_shard);
+            if cr.is_ok() {
+                committed = committed + 1;
+                sim.sim_trace_event("sched", id + "|commit|ok");
+            } else {
+                aborted = aborted + 1;
+                let em = string(cr.unwrap_err());
+                if not em.starts_with("injected_prepare_failure") and not em.starts_with("prepare_validation_failed") {
+                    other_errs = other_errs + 1;
+                    last_err = em;
+                }
+                sim.sim_trace_event("sched", id + "|commit|abort");
+            }
+            sm.set("tx", null);
+            sm.set("phase", 0);
+            sm.set("remaining", int(sm["remaining"]) - 1);
+            if int(sm["remaining"]) <= 0 {
+                sched.remove(id);
+            }
+        }
+    }
+    let tr = eng_obj.begin(mvcc.ISO_READ_COMMITTED);
+    let total = 0;
+    let negatives = 0;
+    let a2 = 0;
+    while a2 < n_acc {
+        let v = h_txn_read(eng_obj, a2, tr, platform.mono_ms(), n_shards);
+        total = total + v;
+        if v < 0 {
+            negatives = negatives + 1;
+        }
+        a2 = a2 + 1;
+    }
+    eng_obj.rollback_single_shard(tr);
+    let total_ok = total == n_acc * 100;
+    let active_tx = eng_obj.mvcc().active_count();
+    let trace_digest = sim.sim_trace_digest();
+    let trace_events = sim.sim_trace_len();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let ok = total_ok and negatives == 0 and other_errs == 0 and active_tx == 0 and (committed + aborted + skipped) == sessions * txns_per and (crash_step <= 0 or crashed);
+    let out = map(
+        "scenario", "txn",
+        "seed", seed,
+        "ok", ok,
+        "sessions", sessions,
+        "txns_per", txns_per,
+        "crash_step", crash_step,
+        "fail_shard", fail_shard,
+        "committed", committed,
+        "aborted", aborted,
+        "skipped", skipped,
+        "crash_aborted", crash_aborted,
+        "other_errs", other_errs,
+        "last_err", last_err,
+        "total", total,
+        "total_ok", total_ok,
+        "negatives", negatives,
+        "active_tx", active_tx,
+        "sched_picks", sched.picks(),
+        "sched_rng_state", sched.rng_state(),
+        "trace_events", trace_events,
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ replication
+
+// Primary + sync standby on two virtual disks. Every acknowledged STRICT write
+// is shipped to the standby through the engine replication hook while the link
+// is up. At `partition_after` the link is cut and the old primary is fenced
+// from the witness; further writes to it must fail with 57P03. The standby is
+// promoted at epoch 2 (failover drill), must contain every acknowledged row
+// (RPO 0), and the old primary is rebuilt as a standby at epoch 2.
+public fn sim_scenario_repl(seed: int, ops: int, partition_after: int, with_trace: bool) {
+    sim.sim_reset(seed, 1000000);
+    let dir_p = "simrepl/primary";
+    let dir_s = "simrepl/standby";
+    let witness = fence_mod.witness_lease_new("primary-1", 1, platform.mono_ms() + 600000);
+    let pri_r = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 32);
+    let syn_r = eng.storage_engine_open(dir_s, shard.MODE_STRICT, 2, 32);
+    if pri_r.is_err() or syn_r.is_err() {
+        let e1 = "";
+        let e2 = "";
+        if pri_r.is_err() {
+            e1 = string(pri_r.unwrap_err());
+        }
+        if syn_r.is_err() {
+            e2 = string(syn_r.unwrap_err());
+        }
+        sim.sim_shutdown();
+        return map("scenario", "repl", "seed", seed, "ok", false, "error", "open_failed: " + e1 + "|" + e2);
+    }
+    let pri = pri_r.unwrap();
+    let syn = syn_r.unwrap();
+    pri.attach_fencing("primary-1", witness);
+    syn.set_read_only(true);
+    let link = map("up", true, "shipped", 0, "buffered", 0);
+    pri.set_repl_hook(fn(rec) {
+        if link["up"] {
+            link.set("shipped", int(link["shipped"]) + 1);
+            return syn.apply_replicated_wal(
+                rec["rec_type"], rec["lsn"], rec["commit_seq"],
+                rec["pk"], rec["int_v0"], rec["k2"], rec["var_u64"],
+                platform.mono_ms()
+            );
+        }
+        link.set("buffered", int(link["buffered"]) + 1);
+        return ok(true);
+    });
+    let part_at = partition_after;
+    if part_at <= 0 {
+        part_at = ops + 1;
+    }
+    let acked = [];
+    let refused = 0;
+    let other_errs = 0;
+    let last_err = "";
+    let i = 1;
+    while i <= ops {
+        if i == part_at {
+            link.set("up", false);
+            witness.partition_node("primary-1", true);
+            sim.sim_trace_event("partition", "primary-1");
+        }
+        let r = pri.put(i, i * 7 + 1, i % 13, i * 2, platform.mono_ms());
+        if r.is_ok() {
+            acked.push(i);
+        } else {
+            let msg = string(r.unwrap_err());
+            if msg.contains("57P03") {
+                refused = refused + 1;
+            } else {
+                other_errs = other_errs + 1;
+                last_err = msg;
+            }
+        }
+        i = i + 1;
+    }
+    // Promote standby at epoch 2 through the operator failover path.
+    let promo = fo_mod.promote_standby(dir_s, 2, witness, "standby-1");
+    let promo_ok = promo.is_ok();
+    let promo_err = "";
+    let new_epoch = -1;
+    if promo_ok {
+        new_epoch = promo.unwrap()["new_epoch"];
+    } else {
+        promo_err = string(promo.unwrap_err());
+    }
+    // Un-partition the old primary: epoch fencing alone must still refuse writes.
+    witness.partition_node("primary-1", false);
+    let fenced_after_promote = false;
+    let split_brain_writes = 0;
+    let stale = pri.put(9001, 1, 0, 0, platform.mono_ms());
+    if stale.is_err() and string(stale.unwrap_err()).contains("57P03") {
+        fenced_after_promote = true;
+    } else if stale.is_ok() {
+        split_brain_writes = split_brain_writes + 1;
+    }
+    // RPO 0 check: promoted standby has every acknowledged row with exact value.
+    let lost_acked = 0;
+    let corrupt_acked = 0;
+    let standby_rows = 0;
+    let cs = syn.compute_table_checksum();
+    standby_rows = cs["row_count"];
+    let ai = 0;
+    while ai < len(acked) {
+        let pk = acked[ai];
+        let g = syn.get(pk, 0);
+        if g.is_ok() {
+            let v = g.unwrap();
+            if v == null {
+                lost_acked = lost_acked + 1;
+            } else if v["int_v0"] != pk * 7 + 1 {
+                corrupt_acked = corrupt_acked + 1;
+            }
+        } else {
+            lost_acked = lost_acked + 1;
+        }
+        ai = ai + 1;
+    }
+    // Rebuild old primary as standby at epoch 2 and reopen it.
+    let rebuild = fo_mod.rebuild_as_standby(dir_p, dir_s, 2);
+    let rebuild_ok = rebuild.is_ok();
+    let rebuild_err = "";
+    let rebuilt_rows = -1;
+    let rebuilt_epoch = -1;
+    if rebuild_ok {
+        let re3 = eng.storage_engine_open(dir_p, shard.MODE_STRICT, 2, 32);
+        if re3.is_ok() {
+            let e3 = re3.unwrap();
+            rebuilt_rows = e3.compute_table_checksum()["row_count"];
+            rebuilt_epoch = e3.fencing_epoch();
+            let _c3 = e3.close();
+        } else {
+            rebuild_err = string(re3.unwrap_err());
+        }
+    } else {
+        rebuild_err = string(rebuild.unwrap_err());
+    }
+    let _cc = pri.close();
+    let _cs = syn.close();
+    let expected_refused = ops - part_at + 1;
+    if expected_refused < 0 {
+        expected_refused = 0;
+    }
+    let trace_digest = sim.sim_trace_digest();
+    let trace_events = sim.sim_trace_len();
+    let snapshot_digest = sim.sim_snapshot_digest();
+    let trace = "";
+    if with_trace {
+        trace = sim.sim_trace_text();
+    }
+    sim.sim_shutdown();
+    let ok = promo_ok and rebuild_ok and (lost_acked == 0) and (corrupt_acked == 0) and (split_brain_writes == 0) and fenced_after_promote and (refused == expected_refused) and (other_errs == 0) and (standby_rows >= len(acked)) and (rebuilt_rows == standby_rows) and (rebuilt_epoch >= 2) and (new_epoch == 2);
+    let out = map(
+        "scenario", "repl",
+        "seed", seed,
+        "ok", ok,
+        "ops_param", ops,
+        "partition_after", partition_after,
+        "acked", len(acked),
+        "refused", refused,
+        "expected_refused", expected_refused,
+        "other_errs", other_errs,
+        "last_err", last_err,
+        "shipped", link["shipped"],
+        "buffered", link["buffered"],
+        "promo_ok", promo_ok,
+        "promo_err", promo_err,
+        "new_epoch", new_epoch,
+        "fenced_after_promote", fenced_after_promote,
+        "split_brain_writes", split_brain_writes,
+        "standby_rows", standby_rows,
+        "lost_acked", lost_acked,
+        "corrupt_acked", corrupt_acked,
+        "rebuild_ok", rebuild_ok,
+        "rebuild_err", rebuild_err,
+        "rebuilt_rows", rebuilt_rows,
+        "rebuilt_epoch", rebuilt_epoch,
+        "trace_events", trace_events,
+        "trace_digest", trace_digest,
+        "snapshot_digest", snapshot_digest
+    );
+    if with_trace {
+        out.set("trace", trace);
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ dispatcher
+
+public fn sim_run(spec) {
+    let name = string(spec["name"]);
+    let seed = int(spec["seed"]);
+    let with_trace = h_get_bool(spec, "trace", false);
+    if name == "storage" {
+        let crash_at = h_get_int(spec, "crash_at", 0);
+        let mode = h_get_str(spec, "crash_mode", "power");
+        let ops = h_get_int(spec, "ops", 5);
+        let ckpt = h_get_int(spec, "checkpoint_every", 0);
+        return sim_scenario_storage(seed, crash_at, mode, ops, ckpt, with_trace);
+    }
+    if name == "fault" {
+        let kind = h_get_str(spec, "fault_kind", "eio");
+        let fop = h_get_int(spec, "fault_op", 1);
+        let farg = h_get_int(spec, "fault_arg", 0);
+        let ops = h_get_int(spec, "ops", 5);
+        return sim_scenario_fault(seed, kind, fop, farg, ops, with_trace);
+    }
+    if name == "txn" {
+        let sessions = h_get_int(spec, "sessions", 3);
+        let txns_per = h_get_int(spec, "txns_per", 4);
+        let crash_step = h_get_int(spec, "crash_step", 0);
+        let fail_shard = h_get_int(spec, "fail_shard", -1);
+        return sim_scenario_txn(seed, sessions, txns_per, crash_step, fail_shard, with_trace);
+    }
+    if name == "repl" {
+        let ops = h_get_int(spec, "ops", 6);
+        let partition_after = h_get_int(spec, "partition_after", 3);
+        return sim_scenario_repl(seed, ops, partition_after, with_trace);
+    }
+    return map("scenario", name, "seed", seed, "ok", false, "error", "unknown scenario '" + name + "'");
+}
+
+// Replay check: run the spec once with tracing, then re-run it and confirm the
+// trace digest, snapshot digest and ok flag match the archived values. The
+// archived trace text is also reproduced byte-for-byte.
+public fn sim_replay_check(spec, archived_digest: int, archived_snapshot: int) {
+    let with_trace = map();
+    for k in spec.keys() {
+        with_trace.set(k, spec[k]);
+    }
+    with_trace.set("trace", true);
+    let first = sim_run(with_trace);
+    let second = sim_run(spec);
+    let digest_match = int(first["trace_digest"]) == archived_digest;
+    let snapshot_match = int(first["snapshot_digest"]) == archived_snapshot;
+    let deterministic = int(first["trace_digest"]) == int(second["trace_digest"]) and int(first["snapshot_digest"]) == int(second["snapshot_digest"]) and bool(first["ok"]) == bool(second["ok"]);
+    let trace_len = len(string(first["trace"]));
+    let ok = digest_match and snapshot_match and deterministic;
+    return map(
+        "ok", ok,
+        "digest_match", digest_match,
+        "snapshot_match", snapshot_match,
+        "deterministic", deterministic,
+        "trace_digest", first["trace_digest"],
+        "snapshot_digest", first["snapshot_digest"],
+        "trace_len", trace_len
+    );
+}

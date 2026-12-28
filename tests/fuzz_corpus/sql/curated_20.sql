@@ -1,0 +1,1 @@
+BEGIN; INSERT INTO fz_t (id) VALUES (99); COMMIT

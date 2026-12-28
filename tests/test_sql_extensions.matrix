@@ -1,0 +1,273 @@
+// tests/test_sql_extensions.matrix
+// M4-T7 native built-in extension strategy:
+//   - vector type, distance operators (<-> <=> <#> <+>), vector functions
+//   - IVFFlat and HNSW vector indexes: build, kNN ORDER BY ... LIMIT scan,
+//     GUCs (ivfflat.probes, hnsw.ef_search), DML maintenance, error cases
+//   - geospatial primitives: point / box types, <->, @>, <@, geodistance
+//   - CREATE EXTENSION / geometry / geography remain deterministic 0A000
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "sql/vector" as vecmod;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn ok_q(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    if r.is_err() { print("SQL_ERR: " + sql_text + " -> " + string(r.unwrap_err())); }
+    assert(r.is_ok());
+    return r;
+}
+
+fn rows_of(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r.unwrap()["rows"];
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn near(a, b, eps: float) -> bool {
+    let d = float(a) - float(b);
+    if d < 0.0 { d = 0.0 - d; }
+    return d <= eps;
+}
+
+fn mkvec(a, b, c, d) -> string {
+    return "[" + string(a) + "," + string(b) + "," + string(c) + "," + string(d) + "]";
+}
+
+// brute-force l2 top-k over rows [[id, vec_text], ...] -> list<id>
+fn brute_top(rows, qv: string, k: int, metric: string) {
+    let scored = [];
+    let i = 0;
+    while i < len(rows) {
+        let d = 0.0;
+        if metric == "cosine" {
+            d = vecmod.vec_cosine(rows[i][1], qv);
+            if d == null { d = 1.0e30; }
+        } else {
+            d = vecmod.vec_l2(rows[i][1], qv);
+        }
+        scored.push([d, int(rows[i][0])]);
+        i = i + 1;
+    }
+    // selection sort (small N)
+    let out = [];
+    let taken = map();
+    let n = 0;
+    while n < k and n < len(scored) {
+        let best_i = -1;
+        let best_d = 0.0;
+        let j = 0;
+        while j < len(scored) {
+            if not taken.has(string(j)) {
+                if best_i < 0 or float(scored[j][0]) < best_d {
+                    best_i = j;
+                    best_d = float(scored[j][0]);
+                }
+            }
+            j = j + 1;
+        }
+        taken.set(string(best_i), true);
+        out.push(int(scored[best_i][1]));
+        n = n + 1;
+    }
+    return out;
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 777);
+
+    // ------------------------------------------------------------ vector type / operators
+    let v1 = rows_of("SELECT '[1,2,3]'::vector", c, pl, sess);
+    assert_eq(v1[0][0], "[1,2,3]");
+    let v2 = rows_of("SELECT '[1, 2, 3]'::vector", c, pl, sess);
+    assert_eq(v2[0][0], "[1,2,3]");
+    let v3 = rows_of("SELECT '[1.5,-2,0.25]'::vector", c, pl, sess);
+    assert_eq(v3[0][0], "[1.5,-2,0.25]");
+    assert_sqlstate(run_q("SELECT '[1,2'::vector", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    assert_sqlstate(run_q("SELECT 'abc'::vector", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    assert_sqlstate(run_q("SELECT '[1,,2]'::vector", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+
+    let d1 = rows_of("SELECT '[1,2,3]'::vector <-> '[4,5,6]'::vector", c, pl, sess);
+    assert(near(d1[0][0], sqrt(27.0), 1e-9));
+    let d2 = rows_of("SELECT '[1,0]'::vector <=> '[0,1]'::vector", c, pl, sess);
+    assert(near(d2[0][0], 1.0, 1e-9));
+    let d3 = rows_of("SELECT '[1,0]'::vector <=> '[1,0]'::vector", c, pl, sess);
+    assert(near(d3[0][0], 0.0, 1e-9));
+    let d4 = rows_of("SELECT '[1,2]'::vector <#> '[3,4]'::vector", c, pl, sess);
+    assert(near(d4[0][0], -11.0, 1e-9));
+    let d5 = rows_of("SELECT '[1,2]'::vector <+> '[4,6]'::vector", c, pl, sess);
+    assert(near(d5[0][0], 7.0, 1e-9));
+    let d6 = rows_of("SELECT '[0,0]'::vector <=> '[1,2]'::vector", c, pl, sess);
+    assert(d6[0][0] == null);
+    let d7 = rows_of("SELECT vector_dims('[1,2,3,4]'::vector), vector_norm('[3,4]'::vector)", c, pl, sess);
+    assert_eq(d7[0][0], 4);
+    assert(near(d7[0][1], 5.0, 1e-9));
+    let d8 = rows_of("SELECT l2_distance('[1,2]'::vector, '[4,6]'::vector), cosine_distance('[1,0]'::vector, '[1,0]'::vector), inner_product('[1,2]'::vector, '[3,4]'::vector), l1_distance('[1,2]'::vector, '[4,6]'::vector)", c, pl, sess);
+    assert(near(d8[0][0], 5.0, 1e-9));
+    assert(near(d8[0][1], 0.0, 1e-9));
+    assert(near(d8[0][2], 11.0, 1e-9));
+    assert(near(d8[0][3], 7.0, 1e-9));
+    // distance operators only accept vectors / points
+    assert_sqlstate(run_q("SELECT 'abc'::text <-> 'def'::text", [], c, pl, sess), "42883");
+
+    // extension boundary: no arbitrary native extensions in v1.x
+    assert_sqlstate(run_q("CREATE EXTENSION vector", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("CREATE EXTENSION postgis", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("SELECT 'x'::geometry", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("SELECT 'x'::geography", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+
+    // ------------------------------------------------------------ geospatial primitives
+    let g1 = rows_of("SELECT '(1,2)'::point, '( 1.5 , -2 )'::point", c, pl, sess);
+    assert_eq(g1[0][0], "(1,2)");
+    assert_eq(g1[0][1], "(1.5,-2)");
+    let g2 = rows_of("SELECT '(1,2)'::point <-> '(4,6)'::point", c, pl, sess);
+    assert(near(g2[0][0], 5.0, 1e-9));
+    let g3 = rows_of("SELECT '((1,2),(3,4))'::box", c, pl, sess);
+    assert_eq(g3[0][0], "(3,4),(1,2)");
+    let g4 = rows_of("SELECT box(point(1,2), point(4,6)), point(0.5, -1)", c, pl, sess);
+    assert_eq(g4[0][0], "(4,6),(1,2)");
+    assert_eq(g4[0][1], "(0.5,-1)");
+    let g5 = rows_of("SELECT '((1,1),(5,5))'::box @> '(2,2)'::point, '(2,2)'::point <@ '((1,1),(5,5))'::box, '(6,2)'::point <@ '((1,1),(5,5))'::box", c, pl, sess);
+    assert_eq(g5[0][0], true);
+    assert_eq(g5[0][1], true);
+    assert_eq(g5[0][2], false);
+    let g6 = rows_of("SELECT '((0,0),(10,10))'::box @> '((2,2),(3,3))'::box, '((2,2),(3,3))'::box <@ '((0,0),(10,10))'::box, '((2,2),(30,3))'::box <@ '((0,0),(10,10))'::box", c, pl, sess);
+    assert_eq(g6[0][0], true);
+    assert_eq(g6[0][1], true);
+    assert_eq(g6[0][2], false);
+    let g7 = rows_of("SELECT geodistance('(0,0)'::point, '(0,1)'::point)", c, pl, sess);
+    assert(near(g7[0][0], 111226.3, 1.0));
+    let g8 = rows_of("SELECT geodistance('(0,0)'::point, '(0,0)'::point)", c, pl, sess);
+    assert(near(g8[0][0], 0.0, 1e-9));
+    assert_sqlstate(run_q("SELECT 'abc'::point", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+    assert_sqlstate(run_q("SELECT '(1,2'::box", [], c, pl, sess), sqlerr.ERR_INVALID_TEXT);
+
+    // pg_type introspection lists the native extension types
+    let pt = rows_of("SELECT typname FROM pg_type WHERE oid IN (600, 603, 16385) ORDER BY typname", c, pl, sess);
+    assert_eq(len(pt), 3);
+
+    // ------------------------------------------------------------ IVFFlat index
+    ok_q("CREATE TABLE vt (id INT8 PRIMARY KEY, grp TEXT, v vector(4))", c, pl, sess);
+    let centers = [[0.0, 0.0, 0.0, 0.0], [5.0, 0.0, 0.0, 0.0], [0.0, 5.0, 0.0, 0.0], [0.0, 0.0, 5.0, 0.0]];
+    let inserted = [];
+    let i = 0;
+    while i < 48 {
+        let ct = centers[i % 4];
+        let dx = float((i / 4) % 4) * 0.1;
+        let dy = float((i / 16) % 3) * 0.1;
+        let vt = mkvec(ct[0] + dx, ct[1] + dy, ct[2] + 0.05 * float(i % 3), ct[3]);
+        ok_q("INSERT INTO vt VALUES (" + string(i + 1) + ", 'g" + string(i % 4) + "', '" + vt + "'::vector)", c, pl, sess);
+        inserted.push([i + 1, vt]);
+        i = i + 1;
+    }
+    let qv = "[5.05,0.02,0.01,0.0]";
+    let qcos = "[0.99,0.1,0.05,0.0]";
+    let exp_l2 = brute_top(inserted, qv, 5, "l2");
+    let got_brute = rows_of("SELECT id FROM vt ORDER BY v <-> '" + qv + "'::vector LIMIT 5", c, pl, sess);
+    assert_eq(len(got_brute), 5);
+    let j = 0;
+    while j < 5 {
+        assert_eq(int(got_brute[j][0]), exp_l2[j]);
+        j = j + 1;
+    }
+    ok_q("CREATE INDEX idx_vt_ivf ON vt USING ivfflat (v vector_l2_ops) WITH (lists = 4)", c, pl, sess);
+    // probes = lists -> exact scan over all lists
+    ok_q("SET ivfflat.probes = 4", c, pl, sess);
+    let got_ivf = rows_of("SELECT id FROM vt ORDER BY v <-> '" + qv + "'::vector LIMIT 5", c, pl, sess);
+    assert_eq(len(got_ivf), 5);
+    j = 0;
+    while j < 5 {
+        assert_eq(int(got_ivf[j][0]), exp_l2[j]);
+        j = j + 1;
+    }
+    // probes = 1 -> single-list probe (approximate; top-1 in the query's own cluster)
+    ok_q("SET ivfflat.probes = 1", c, pl, sess);
+    let got_p1 = rows_of("SELECT id FROM vt ORDER BY v <-> '" + qv + "'::vector LIMIT 3", c, pl, sess);
+    assert_eq(len(got_p1), 3);
+    assert_eq(int(got_p1[0][0]), exp_l2[0]);
+    // DML maintenance on the vector index
+    let near_v = "[5.06,0.03,0.02,0.0]";
+    ok_q("INSERT INTO vt VALUES (100, 'g1', '" + near_v + "'::vector)", c, pl, sess);
+    inserted.push([100, near_v]);
+    ok_q("SET ivfflat.probes = 4", c, pl, sess);
+    let exp2 = brute_top(inserted, qv, 3, "l2");
+    let got_ins = rows_of("SELECT id FROM vt ORDER BY v <-> '" + qv + "'::vector LIMIT 3", c, pl, sess);
+    assert_eq(int(got_ins[0][0]), 100);
+    assert_eq(int(got_ins[0][0]), exp2[0]);
+    ok_q("UPDATE vt SET v = '[0.0,0.0,0.0,5.0]'::vector WHERE id = 100", c, pl, sess);
+    let got_upd = rows_of("SELECT id FROM vt ORDER BY v <-> '" + qv + "'::vector LIMIT 3", c, pl, sess);
+    j = 0;
+    while j < 3 {
+        assert(int(got_upd[j][0]) != 100);
+        j = j + 1;
+    }
+    ok_q("DELETE FROM vt WHERE id = 100", c, pl, sess);
+    let cnt_vt = rows_of("SELECT COUNT(*) FROM vt", c, pl, sess);
+    assert_eq(int(cnt_vt[0][0]), 48);
+    ok_q("DROP INDEX idx_vt_ivf", c, pl, sess);
+
+    // ------------------------------------------------------------ HNSW index (cosine)
+    ok_q("CREATE INDEX idx_vt_hnsw ON vt USING hnsw (v vector_cosine_ops) WITH (m = 8, ef_construction = 32)", c, pl, sess);
+    ok_q("SET hnsw.ef_search = 40", c, pl, sess);
+    let exp_cos = brute_top(inserted, qcos, 5, "cosine");
+    let got_hnsw = rows_of("SELECT id FROM vt ORDER BY v <=> '" + qcos + "'::vector LIMIT 5", c, pl, sess);
+    assert_eq(len(got_hnsw), 5);
+    // HNSW is approximate: require high recall (>= 4 of 5) and exact top-1
+    let hit = 0;
+    j = 0;
+    while j < 5 {
+        let g = int(got_hnsw[j][0]);
+        let m = 0;
+        while m < 5 {
+            if exp_cos[m] == g { hit = hit + 1; }
+            m = m + 1;
+        }
+        j = j + 1;
+    }
+    assert(hit >= 4);
+    assert_eq(int(got_hnsw[0][0]), exp_cos[0]);
+    // HNSW maintenance: insert closer row, then delete it
+    let near_cos = "[0.995,0.08,0.04,0.0]";
+    ok_q("INSERT INTO vt VALUES (101, 'g0', '" + near_cos + "'::vector)", c, pl, sess);
+    let got_h2 = rows_of("SELECT id FROM vt ORDER BY v <=> '" + qcos + "'::vector LIMIT 3", c, pl, sess);
+    assert_eq(int(got_h2[0][0]), 101);
+    ok_q("DELETE FROM vt WHERE id = 101", c, pl, sess);
+    let got_h3 = rows_of("SELECT id FROM vt ORDER BY v <=> '" + qcos + "'::vector LIMIT 3", c, pl, sess);
+    assert_eq(len(got_h3), 3);
+    assert(int(got_h3[0][0]) != 101);
+    ok_q("DROP INDEX idx_vt_hnsw", c, pl, sess);
+
+    // ------------------------------------------------------------ index error cases
+    ok_q("CREATE TABLE vbad (id INT8 PRIMARY KEY, x TEXT, v vector(2))", c, pl, sess);
+    assert_sqlstate(run_q("CREATE INDEX b1 ON vbad USING ivfflat (x)", [], c, pl, sess), "42804");
+    assert_sqlstate(run_q("CREATE INDEX b2 ON vbad USING hnsw (x vector_l2_ops)", [], c, pl, sess), "42804");
+    assert_sqlstate(run_q("CREATE INDEX b3 ON vbad USING ivfflat (v vector_bogus_ops)", [], c, pl, sess), "42704");
+    assert_sqlstate(run_q("CREATE INDEX b4 ON vbad USING ivfflat (v, x)", [], c, pl, sess), "42704");
+    // valid index with default opclass and default options
+    ok_q("CREATE INDEX b5 ON vbad USING ivfflat (v)", c, pl, sess);
+    ok_q("DROP INDEX b5", c, pl, sess);
+    // pg_indexes / pg_am expose the access methods
+    let ams = rows_of("SELECT amname FROM pg_am WHERE amname IN ('ivfflat', 'hnsw') ORDER BY amname", c, pl, sess);
+    assert_eq(len(ams), 2);
+
+    print("SQL_M4_T7_TESTS_OK");
+    return 0;
+}

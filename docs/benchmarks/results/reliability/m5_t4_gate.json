@@ -1,0 +1,165 @@
+{
+  "schema": "ysbase.m5_t4_gate/1",
+  "gate": "M5-T4",
+  "generated_at_utc": "2026-12-28T16:22:13Z",
+  "criteria": [
+    "Calibration: closed-loop peak P measured; ladder offered load = 2 x P",
+    "Automated gates per rung: errors/CRC/lost-STRICT/verify, RSS drift <= 1%, GC max STW pause <= 50 ms, fd/thread delta <= 2, post-checkpoint disk drift <= 1%, p99 regression <= 10%, served-throughput regression <= 10%",
+    "Ladder rungs 24h (86,400 s) -> 72h (259,200 s) -> 7d (604,800 s) -> 30d (2,592,000 s), each one contiguous worker run at 2x peak",
+    "AOT test suite tests/test_m5_t4.matrix passes"
+  ],
+  "verdict": "PENDING",
+  "ok": false,
+  "checks": [
+    {
+      "name": "calibration",
+      "pass": true,
+      "detail": "peak=906.46 ops/s offered=1812.92 ops/s (2x) p99=1968 us errors=0"
+    },
+    {
+      "name": "aot_test_m5_t4",
+      "pass": true,
+      "detail": "rc=0 exe=test_m5_t4.exe output=M5_T4_TESTS_OK"
+    }
+  ],
+  "calibration": {
+    "generated_at_utc": "2026-12-28T11:20:44Z",
+    "reference_peak_ops_s": 906.4594369254073,
+    "offered_multiplier": 2.0,
+    "offered_ops_s": 1812.9188738508146,
+    "p50_us": 1344,
+    "p99_us": 1968,
+    "p999_us": 3744,
+    "ops": 27280,
+    "errors": 0,
+    "verify_ok": true,
+    "lost_strict": 0,
+    "host": {
+      "os": "Windows-11-10.0.26300-SP0",
+      "machine": "AMD64",
+      "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+      "python": "3.13.14",
+      "logical_cpus": 20
+    }
+  },
+  "rungs": {
+    "smoke": {
+      "present": true,
+      "required_s": 240,
+      "duration_s": 240.064,
+      "contiguous": true,
+      "worker_exit": 0,
+      "verdict": "PASS",
+      "stored_verdict": "PASS",
+      "consistent": true,
+      "failed_gates": [],
+      "derived": {
+        "served_ops": 188852,
+        "shed_slots": 246239,
+        "shed_pct": 56.594827289003916,
+        "window_errors": 0,
+        "windows": 120,
+        "samples": 119,
+        "ckpts": 120
+      },
+      "gates": {
+        "rss_drift_pct": 0.6526406182911121,
+        "gc_max_stw_ms": 0.0,
+        "gc_minor": 0,
+        "gc_full": 0,
+        "fd_delta": -7.0,
+        "thread_delta": -3.0,
+        "disk_drift_pct": 0.0,
+        "p99_baseline_us": 4224.0,
+        "p99_final_us": 3360.0,
+        "p99_regression_pct": -20.454545454545457,
+        "rate_baseline": 755.4234405744776,
+        "rate_final": 788.0154140263894,
+        "throughput_regression_pct": -4.314397952375767,
+        "errors": 0,
+        "crc_errors": 0,
+        "lost_strict": 0,
+        "verify_ok": true
+      },
+      "host": {
+        "os": "Windows-11-10.0.26300-SP0",
+        "machine": "AMD64",
+        "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "python": "3.13.14",
+        "logical_cpus": 20
+      },
+      "calibration": {
+        "reference_peak_ops_s": 906.4594369254073,
+        "offered_multiplier": 2.0,
+        "offered_ops_s": 1812.9188738508146,
+        "calibrated_at_utc": "2026-12-28T11:20:44Z",
+        "calibration_path": "docs/benchmarks/harness_m5/m5_t4_calibration.json"
+      },
+      "params": {
+        "window_ms": 2000,
+        "sample_s": 2.0,
+        "ckpt_ms": 2000,
+        "keyspace": 4096,
+        "compact_bytes": 8388608
+      },
+      "summary": {
+        "ops_served": 188852,
+        "ops_shed": 246239,
+        "puts": 151092,
+        "gets": 35872,
+        "sql_checks": 1888,
+        "ckpts_done": 120,
+        "compacts_done": 119,
+        "windows": 120,
+        "samples": 119,
+        "ckpts": 120,
+        "gc_final": {
+          "minor_collections": 0,
+          "full_collections": 0,
+          "max_stw_us": 0,
+          "last_stw_us": 0,
+          "max_minor_us": 0,
+          "max_full_us": 0,
+          "live_cells": 148,
+          "tenured_cells": 0
+        }
+      }
+    },
+    "24h": {
+      "present": false,
+      "required_s": 86400
+    },
+    "72h": {
+      "present": false,
+      "required_s": 259200
+    },
+    "7d": {
+      "present": false,
+      "required_s": 604800
+    },
+    "30d": {
+      "present": false,
+      "required_s": 2592000
+    }
+  },
+  "ladder": {
+    "verdict": "PENDING",
+    "ok": false,
+    "passed": [],
+    "pending": [
+      "24h",
+      "72h",
+      "7d",
+      "30d"
+    ],
+    "failed": [],
+    "rungs_checked": 4
+  },
+  "smoke_failed": false,
+  "rung_consistency_ok": true,
+  "artifacts": {
+    "calibration": "docs/benchmarks/harness_m5/m5_t4_calibration.json",
+    "soak_dir": "docs/benchmarks/harness_m5/soak/",
+    "aot_test": "tests/test_m5_t4.matrix"
+  }
+}

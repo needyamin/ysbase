@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe build C:\Users\needyamin\OneDrive\Desktop\YSBASE\tests\test_phase6_backup_pitr.matrix --release -o C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_phase6_backup_pitr.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=1.36
+
+--- stdout ---
+built C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_phase6_backup_pitr.exe (x86_64-pc-windows-msvc 64 bit, release)
+
+--- stderr ---
+

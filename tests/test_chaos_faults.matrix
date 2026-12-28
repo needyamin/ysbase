@@ -1,0 +1,249 @@
+// tests/test_chaos_faults.matrix
+// M5-T3: chaos matrix — disk faults (ENOSPC, EIO, short write, torn page,
+// bit rot, slow fsync, read EIO, disk capacity), WAL-retention manifest
+// fallback, clock skew on the witness lease and memory-pressure policy.
+//
+// Groups:
+//   1. Disk faults on WAL / manifest create
+//   2. Disk faults on checkpoint segment / manifest / dir_fsync / compact
+//   3. Bit rot detection + lossless manifest-slot fallback (WAL retention)
+//   4. Segment read faults (read EIO, bit rot page CRC)
+//   5. Witness lease under wall-clock skew + memctrl policy
+
+import "platform/mod" as platform;
+import "platform/sim" as sim;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "sim/chaos" as chaos;
+
+fn t3_wal(spec) {
+    return chaos.chaos_run(spec);
+}
+
+fn test_wal_faults() {
+    let a = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "enospc", "fault_op", 12));
+    assert(string(a["put_err"]) != "");
+    assert_eq(int(a["acked"]), 0);
+    assert_eq(int(a["lost_acked"]), 0);
+    assert_eq(int(a["corrupt_acked"]), 0);
+    assert(bool(a["verify_ok"]));
+    assert(bool(a["retry_put_ok"]));
+    assert(not bool(a["crashed"]));
+
+    let b = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "eio", "fault_op", 14));
+    assert(string(b["put_err"]).contains("fdatasync"));
+    assert_eq(int(b["acked"]), 0);
+    assert_eq(int(b["lost_acked"]), 0);
+    assert(bool(b["verify_ok"]));
+    assert(bool(b["retry_put_ok"]));
+
+    let c = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "short_write", "fault_op", 15, "fault_arg", 7));
+    assert(string(c["put_err"]).contains("wal_short_write"));
+    assert_eq(int(c["acked"]), 1);
+    assert_eq(int(c["lost_acked"]), 0);
+    assert(bool(c["verify_ok"]));
+
+    let d = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "torn_write", "fault_op", 15, "fault_arg", 11));
+    assert(bool(d["crashed"]));
+    assert_eq(int(d["acked"]), 1);
+    assert_eq(int(d["lost_acked"]), 0);
+    assert_eq(int(d["corrupt_acked"]), 0);
+    assert(bool(d["verify_ok"]));
+
+    let e = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "enospc_cap", "fault_arg", 600));
+    assert(string(e["open_err"]) != "");
+    assert(bool(e["fail_closed_retry"]));
+    assert_eq(int(e["lost_acked"]), 0);
+    assert(bool(e["verify_ok"]));
+
+    let f = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "slow_fsync", "fault_arg", 25));
+    assert_eq(int(f["acked"]), 4);
+    assert_eq(int(f["lost_acked"]), 0);
+    assert(bool(f["verify_ok"]));
+    assert(bool(f["retry_put_ok"]));
+}
+
+fn test_checkpoint_faults() {
+    let a = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "enospc", "fault_op", 22));
+    assert(string(a["cp1_err"]) != "");
+    assert_eq(int(a["acked"]), 3);
+    assert_eq(int(a["lost_acked"]), 0);
+    assert(bool(a["verify_ok"]));
+    assert(bool(a["retry_put_ok"]));
+
+    let b = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "eio", "fault_op", 27));
+    assert(string(b["cp1_err"]).contains("fdatasync"));
+    assert_eq(int(b["lost_acked"]), 0);
+    assert(bool(b["verify_ok"]));
+
+    let c = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "short_write", "fault_op", 22, "fault_arg", 100));
+    assert(string(c["cp1_err"]) != "");
+    assert_eq(int(c["lost_acked"]), 0);
+    assert(bool(c["verify_ok"]));
+
+    let d = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "torn_write", "fault_op", 22, "fault_arg", 4096));
+    assert(bool(d["crashed"]));
+    assert(string(d["cp1_err"]) != "");
+    assert_eq(int(d["lost_acked"]), 0);
+    assert(bool(d["verify_ok"]));
+
+    // Manifest write / fsync / dir_fsync failures must fail the checkpoint
+    // cleanly and leave the WAL replayable.
+    let e = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "eio", "fault_op", 36));
+    assert(string(e["cp1_err"]) != "");
+    assert_eq(int(e["acked"]), 3);
+    assert_eq(int(e["lost_acked"]), 0);
+    assert(bool(e["verify_ok"]));
+
+    let f = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "enospc", "fault_op", 36));
+    assert(string(f["cp1_err"]) != "");
+    assert_eq(int(f["lost_acked"]), 0);
+    assert(bool(f["verify_ok"]));
+
+    let g = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "eio", "fault_op", 38));
+    assert(string(g["cp1_err"]).contains("fdatasync"));
+    assert_eq(int(g["lost_acked"]), 0);
+    assert(bool(g["verify_ok"]));
+
+    // dir_fsync failure is now surfaced by checkpoint (was silently ignored).
+    let h = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "eio", "fault_op", 34));
+    assert(string(h["cp1_err"]).contains("dir_fsync"));
+    assert_eq(int(h["acked"]), 3);
+    assert_eq(int(h["lost_acked"]), 0);
+    assert(bool(h["verify_ok"]));
+
+    let i = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "eio", "fault_op", 50));
+    assert(string(i["cp2_err"]) != "");
+    assert_eq(int(i["acked"]), 5);
+    assert_eq(int(i["lost_acked"]), 0);
+    assert(bool(i["verify_ok"]));
+
+    let j = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "enospc", "fault_op", 64));
+    assert(string(j["cp2_err"]) != "");
+    assert_eq(int(j["acked"]), 5);
+    assert_eq(int(j["lost_acked"]), 0);
+    assert(bool(j["verify_ok"]));
+}
+
+fn test_bitrot_and_manifest_fallback() {
+    // WAL bit rot: CRC mismatch stops recovery at the corrupt record, no
+    // corrupt value is served, verify (pre-recovery) fails.
+    let a = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "bitrot", "bitrot_path", "chaosdb/wal_1.wal", "bitrot_off", 16, "bitrot_mask", 1));
+    assert(bool(a["bitrot_caught"]));
+    assert(not bool(a["verify_pre_ok"]));
+    assert_eq(int(a["recovered_rows"]), 0);
+    assert_eq(int(a["lost_acked"]), 4);
+    assert_eq(int(a["corrupt_acked"]), 0);
+
+    let b = t3_wal(map("name", "wal_put", "seed", 7, "fault_kind", "bitrot", "bitrot_path", "chaosdb/wal_1.wal", "bitrot_off", 224, "bitrot_mask", 1));
+    assert(bool(b["bitrot_caught"]));
+    assert(not bool(b["verify_pre_ok"]));
+    assert_eq(int(b["recovered_rows"]), 2);
+    assert_eq(int(b["lost_acked"]), 2);
+    assert_eq(int(b["corrupt_acked"]), 0);
+
+    // Segment page bit rot: verify catches it and rows in the damaged segment
+    // are unreadable; rows in other segments still recover.
+    let c = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "bitrot", "bitrot_path", "chaosdb/seg_1.seg", "bitrot_off", 200, "bitrot_mask", 1));
+    assert(bool(c["bitrot_caught"]));
+    assert(not bool(c["verify_pre_ok"]));
+    assert(not bool(c["verify_ok"]));
+    assert_eq(int(c["recovered_rows"]), 2);
+    assert_eq(int(c["lost_acked"]), 3);
+    assert_eq(int(c["corrupt_acked"]), 0);
+
+    // Bit rot in the newest MANIFEST slot: verify warns, the alternate slot
+    // plus the retained previous WAL recover every acknowledged row losslessly.
+    let d = t3_wal(map("name", "engine_cp", "seed", 7, "fault_kind", "bitrot", "bitrot_path", "chaosdb/MANIFEST", "bitrot_off", 100, "bitrot_mask", 1));
+    assert(bool(d["verify_pre_ok"]));
+    let warns = d["verify_pre_warnings"];
+    let saw_warn = false;
+    let wi = 0;
+    while wi < len(warns) {
+        if string(warns[wi]).contains("manifest_slot_0_invalid_or_empty") {
+            saw_warn = true;
+        }
+        wi = wi + 1;
+    }
+    assert(saw_warn);
+    assert_eq(int(d["recovered_rows"]), 5);
+    assert_eq(int(d["lost_acked"]), 0);
+    assert_eq(int(d["corrupt_acked"]), 0);
+    assert(bool(d["verify_ok"]));
+
+    // Direct check of the WAL-retention invariant: after two checkpoints the
+    // previous WAL (wal_2.wal) is kept for the alternate manifest slot, while
+    // wal_1.wal is retired and the active WAL is wal_3.wal.
+    sim.sim_reset(7, 1000000);
+    let e = eng.storage_engine_open("retaindb", shard.MODE_STRICT, 2, 64).unwrap();
+    let i = 1;
+    while i <= 3 {
+        assert(e.put(i, i * 100 + 7, 0, 0, platform.mono_ms()).is_ok());
+        i = i + 1;
+    }
+    assert(e.checkpoint(false).is_ok());
+    i = 4;
+    while i <= 5 {
+        assert(e.put(i, i * 100 + 7, 0, 0, platform.mono_ms()).is_ok());
+        i = i + 1;
+    }
+    assert(e.checkpoint(false).is_ok());
+    let _cl = e.close();
+    assert(platform.file_exists("retaindb/wal_3.wal"));
+    assert(platform.file_exists("retaindb/wal_2.wal"));
+    assert(not platform.file_exists("retaindb/wal_1.wal"));
+    sim.sim_shutdown();
+}
+
+fn test_segment_read_faults() {
+    let a = t3_wal(map("name", "engine_read", "seed", 7, "fault_kind", "read_eio", "fault_op", 96));
+    assert(string(a["get1_err"]).contains("segment_page_read_failed"));
+    assert_eq(int(a["get1_val"]), -1);
+    assert_eq(int(a["get4_val"]), 407);
+    assert(bool(a["verify_ok"]));
+
+    let b = t3_wal(map("name", "engine_read", "seed", 7, "fault_kind", "bitrot", "bitrot_path", "chaosdb/seg_1.seg", "bitrot_off", 200, "bitrot_mask", 1));
+    assert(string(b["get1_err"]).contains("page_crc_mismatch"));
+    assert(string(b["get4_err"]).contains("page_crc_mismatch"));
+    assert_eq(int(b["get1_val"]), -1);
+    assert(bool(b["bitrot_caught"]));
+    assert(not bool(b["verify_pre_ok"]));
+    assert(not bool(b["verify_ok"]));
+}
+
+fn test_lease_skew_and_memctrl() {
+    let l = t3_wal(map("name", "lease_skew", "seed", 7, "ttl_ms", 1000));
+    assert(bool(l["renew_pos_ok"]));
+    assert(bool(l["lease_pos_ok"]));
+    assert(bool(l["expired_refused"]));
+    assert(bool(l["renew_neg_ok"]));
+    assert(bool(l["stale_epoch_refused"]));
+    assert_eq(int(l["mono_delta_pos"]), 0);
+    assert_eq(int(l["wall_delta_pos"]), 30000);
+    assert(int(l["wall_delta_neg"]) < 0);
+
+    let m = t3_wal(map("name", "memctrl", "seed", 7));
+    assert_eq(int(m["shrink_normal"]), 0);
+    assert_eq(int(m["shrink_warn"]), 25);
+    assert_eq(int(m["shrink_high"]), 50);
+    assert_eq(int(m["shrink_critical"]), 75);
+    assert(bool(m["warn_sweep_ttl"]));
+    assert(bool(m["high_force_gc"]));
+    assert(bool(m["critical_madvise"]));
+    assert_eq(int(m["psi_mem_level"]), 3);
+    assert_eq(int(m["psi_mem_shrink"]), 75);
+    assert(bool(m["psi_io_stall"]));
+
+    let u = t3_wal(map("name", "nope", "seed", 7));
+    assert(not bool(u["ok"]));
+}
+
+fn main() -> int {
+    test_wal_faults();
+    test_checkpoint_faults();
+    test_bitrot_and_manifest_fallback();
+    test_segment_read_faults();
+    test_lease_skew_and_memctrl();
+    println("M5_T3_TESTS_OK");
+    return 0;
+}

@@ -1,0 +1,112 @@
+# area: jsonb
+# baseline: pg16
+# description: jsonb canonical text, operators, functions and JSONPath table function
+
+# case: jsonb_canonical_object
+query T
+SELECT '{"b":1,"a":2}'::jsonb
+----
+{"a": 2, "b": 1}
+
+# case: jsonb_canonical_array
+query T
+SELECT '[1, 2, 3]'::jsonb
+----
+[1, 2, 3]
+
+# case: jsonb_arrow_operators
+query TTT
+SELECT '{"a":{"b":2}}'::jsonb -> 'a' -> 'b', '{"a":{"b":2}}'::jsonb ->> 'a', '{"a":{"b":2}}'::jsonb #>> '{a,b}'
+----
+2	{"b": 2}	2
+
+# case: jsonb_array_index
+query T
+SELECT '[10, 20, 30]'::jsonb -> 1
+----
+20
+
+# case: jsonb_typeof
+query TTTTTT
+SELECT jsonb_typeof('{"a":1}'::jsonb), jsonb_typeof('[1]'::jsonb), jsonb_typeof('1'::jsonb), jsonb_typeof('"x"'::jsonb), jsonb_typeof('true'::jsonb), jsonb_typeof('null'::jsonb)
+----
+object	array	number	string	boolean	null
+
+# case: jsonb_contains
+query BBB
+SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}'::jsonb, '{"a":1}'::jsonb @> '{"a":1,"b":2}'::jsonb, '{"a":1}'::jsonb <@ '{"a":1,"b":2}'::jsonb
+----
+true	false	true
+
+# case: jsonb_key_exists
+query BBBB
+SELECT '{"a":1,"b":2}'::jsonb ? 'a', '{"a":1}'::jsonb ? 'z', '{"a":1,"b":2}'::jsonb ?| ARRAY['z', 'b'], '{"a":1}'::jsonb ?& ARRAY['a', 'b']
+----
+true	false	true	false
+
+# case: jsonb_concat_delete
+query TT
+SELECT '{"a":1}'::jsonb || '{"b":2}'::jsonb, '{"a":1,"b":2}'::jsonb - 'a'
+----
+{"a": 1, "b": 2}	{"b": 2}
+
+# case: jsonb_build
+query TT
+SELECT jsonb_build_object('a', 1, 'b', 'x'), jsonb_build_array(1, 'x', true)
+----
+{"a": 1, "b": "x"}	[1, "x", true]
+
+# case: jsonb_extract_path
+query TT
+SELECT jsonb_extract_path('{"a":{"b":[10,20]}}'::jsonb, 'a', 'b', '1'), jsonb_extract_path_text('{"a":{"b":7}}'::jsonb, 'a', 'b')
+----
+20	7
+
+# case: jsonb_array_length
+query I
+SELECT jsonb_array_length('[1,2,3]'::jsonb)
+----
+3
+
+# case: jsonb_path_query_table
+query T
+SELECT jsonb_path_query FROM jsonb_path_query('{"a":[1,2,3]}'::jsonb, '$.a[*]') ORDER BY jsonb_path_query
+----
+1
+2
+3
+
+# case: jsonb_path_query_filter
+query T
+SELECT jsonb_path_query FROM jsonb_path_query('[{"n":1},{"n":5},{"n":3}]'::jsonb, '$[*] ? (@.n > 2)') ORDER BY jsonb_path_query
+----
+{"n": 3}
+{"n": 5}
+
+# case: jsonb_path_exists
+query BBB
+SELECT jsonb_path_exists('{"a":1}'::jsonb, '$.a'), jsonb_path_exists('{"a":1}'::jsonb, '$.b'), jsonb_path_exists('[1,2,3]'::jsonb, '$[*] ? (@ > 2)')
+----
+true	false	true
+
+# case: jsonb_path_match
+query BB
+SELECT jsonb_path_match('{"a":1}'::jsonb, '$.a == 1'), jsonb_path_match('{"a":1}'::jsonb, '$.a > 5')
+----
+true	false
+
+# case: jsonb_path_query_first
+query T
+SELECT jsonb_path_query_first('[10,20,30]'::jsonb, '$[last]')
+----
+30
+
+# case: jsonb_path_query_array
+query T
+SELECT jsonb_path_query_array('[10,20,30]'::jsonb, '$[0 to 1]')
+----
+[10, 20]
+
+# case: jsonb_invalid_text
+statement error 22P02
+SELECT 'not json'::jsonb

@@ -1,0 +1,194 @@
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 1, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 1", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 2, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 2", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 3, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 3", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 4, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "manifest_write_failed", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 5, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 5", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 6, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 6", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 7, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 7", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 8, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 8", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 9, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 9", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 10, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 10", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 11, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 12, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 13, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 14, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 15, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 16, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 17, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 18, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 19, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 20, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 21, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 22, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 23, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 24, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 25, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "power", "crash_at": 26, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 1, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 1", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 2, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 2", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 3, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 3", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 4, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "manifest_write_failed", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 5, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 5", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 6, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 6", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 7, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 7", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 8, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 8", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 9, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 9", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 10, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 10", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 11, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 12, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 13, "ok": true, "acked": 0, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 14, "ok": true, "acked": 0, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 15, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 16, "ok": true, "acked": 1, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 17, "ok": true, "acked": 1, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 18, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 19, "ok": true, "acked": 2, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 20, "ok": true, "acked": 2, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 21, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 22, "ok": true, "acked": 3, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 23, "ok": true, "acked": 3, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 24, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 25, "ok": true, "acked": 4, "recovered_rows": 5, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "wal_only", "crash_mode": "kill", "crash_at": 26, "ok": true, "acked": 4, "recovered_rows": 5, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 1, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 1", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 2, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 2", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 3, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 3", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 4, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "manifest_write_failed", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 5, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 5", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 6, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 6", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 7, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 7", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 8, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 8", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 9, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 9", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 10, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 10", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 11, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 12, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 13, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 14, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 15, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 16, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 17, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 18, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 19, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 20, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 21, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 22, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 23, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 24, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 25, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 26, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 27, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 28, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 29, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 30, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 31, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 32, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 33, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 34, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 35, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 36, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 37, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 38, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 39, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 40, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 41, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 42, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 43, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 44, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 45, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 46, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 47, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 48, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 49, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 50, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 51, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 52, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 53, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 54, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 55, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 56, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 57, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 58, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 59, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 60, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 61, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 62, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 63, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 64, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 65, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 66, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 67, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 68, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 69, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 70, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "power", "crash_at": 71, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 1, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 1", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 2, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 2", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 3, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 3", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 4, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "manifest_write_failed", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 5, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 5", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 6, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 6", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 7, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 7", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 8, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 8", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 9, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 9", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 10, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "sim: process crashed at op 10", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 11, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 12, "ok": true, "acked": 0, "recovered_rows": 0, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 13, "ok": true, "acked": 0, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 14, "ok": true, "acked": 0, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 15, "ok": true, "acked": 1, "recovered_rows": 1, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 16, "ok": true, "acked": 1, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 17, "ok": true, "acked": 1, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 18, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 19, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 20, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 21, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 22, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 23, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 24, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 25, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 26, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 27, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 28, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 29, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 30, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 31, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 32, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 33, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 34, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 35, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 36, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 37, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 38, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 39, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 40, "ok": true, "acked": 2, "recovered_rows": 2, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 41, "ok": true, "acked": 2, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 42, "ok": true, "acked": 2, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 43, "ok": true, "acked": 3, "recovered_rows": 3, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 44, "ok": true, "acked": 3, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 45, "ok": true, "acked": 3, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 46, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 47, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 48, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 49, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 50, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 51, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 52, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 53, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 54, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 55, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 56, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 57, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 58, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 59, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 60, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 61, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 62, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 63, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 64, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 65, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 66, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 67, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 68, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 69, "ok": true, "acked": 4, "recovered_rows": 4, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 70, "ok": true, "acked": 4, "recovered_rows": 5, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}
+{"workload": "checkpoint", "crash_mode": "kill", "crash_at": 71, "ok": true, "acked": 4, "recovered_rows": 5, "lost_acked": 0, "verify_ok": true, "open_err": "", "crashed": true}

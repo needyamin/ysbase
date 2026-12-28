@@ -1,0 +1,114 @@
+// src/crypto/kms.matrix
+// Pluggable KMS / HSM / TPM 2.0 master-key sealing abstraction & key hierarchy
+// registry (M6-T2).
+//
+// Providers:
+//   - "file_0600"    : local 0600 ACL-enforced 32-byte KEK file (Stage 1 default)
+//   - "external_kms" : AES-256-GCM envelope-wrapped KEK bound to provider:key_id:ver AAD
+//   - "tpm2_pcr"     : TPM 2.0 PCR-sealed envelope bound to boot PCR mask (0, 2, 7 = 133),
+//                      fallback_allowed = false (Stage 2 YamOS / TPM hardware)
+
+import "platform/mod" as platform;
+import "platform/sec_anchors" as sec_anchors;
+import "crypto/keystore" as ks_mod;
+
+public fn key_hierarchy_spec() {
+    return [
+        map("tier", 1, "name", "Root KEK", "algorithm", "AES-256 / TPM2-PCR / KMS-HSM", "rotation", "manual ceremony or KMS auto-rotate", "storage", "KMS / HSM / TPM 2.0 / 0600 file"),
+        map("tier", 2, "name", "Versioned Storage DEKs", "algorithm", "HKDF-SHA256(KEK, 'ysbase-dek-vN')", "rotation", "online zero-downtime (v1->v2->vN)", "storage", "derived in memory; key_version header on disk"),
+        map("tier", 3, "name", "Tenant Envelope DEKs", "algorithm", "CSPRNG-256 wrapped by Root KEK (AES-256-GCM)", "rotation", "per-tenant re-wrap / crypto-shred delete", "storage", "wrapped envelope in TenantKeyVault"),
+        map("tier", 4, "name", "Blind-Index Subkeys", "algorithm", "HKDF-SHA256(tenant_DEK, 'ysbase-blind-idx', field)", "rotation", "tied to tenant DEK lifecycle", "storage", "derived in memory only"),
+        map("tier", 5, "name", "Audit Checkpoint Key", "algorithm", "Ed25519 (RFC 8032)", "rotation", "explicit ceremony with old pubkey archived", "storage", "pubkey in audit_pubkey.hex; external anchor")
+    ];
+}
+
+fn kms_aad(provider: string, key_id: string, key_version: int, pcr_digest_hex: string) -> bytes {
+    return bytes("ysbase-kms|" + provider + "|" + key_id + "|" + string(key_version) + "|" + pcr_digest_hex);
+}
+
+public fn kms_seal_kek(provider: string, key_id: string, key_version: int, wrap_key, kek, pcr_mask: int, pcr_digest_hex: string) {
+    let prov = provider.trim().lower();
+    if prov != "external_kms" and prov != "tpm2_pcr" and prov != "hsm_pkcs11" {
+        return err("kms_unsupported_provider: " + prov);
+    }
+    if key_id.trim() == "" {
+        return err("kms_empty_key_id");
+    }
+    if len(wrap_key) != 32 or len(kek) != 32 {
+        return err("kms_invalid_key_length: expected 32-byte keys");
+    }
+    let mask = 0;
+    let pcr_hex = "none";
+    if prov == "tpm2_pcr" {
+        let pol = sec_anchors.tpm_seal_policy(pcr_mask, key_version);
+        mask = int(pol["pcr_mask"]);
+        if pcr_digest_hex.trim() == "" {
+            return err("tpm2_missing_pcr_digest");
+        }
+        pcr_hex = pcr_digest_hex.trim().lower();
+    }
+    let nr = platform.csprng_bytes(12);
+    if nr.is_err() { return nr; }
+    let nonce = nr.unwrap();
+    let aad = kms_aad(prov, key_id.trim(), key_version, pcr_hex);
+    let sr = platform.aead_seal(wrap_key, nonce, aad, kek);
+    if sr.is_err() { return sr; }
+    return ok(map(
+        "schema", "ysbase.kms_envelope/1",
+        "provider", prov,
+        "key_id", key_id.trim(),
+        "key_version", key_version,
+        "pcr_mask", mask,
+        "fallback_allowed", false,
+        "nonce_b64", nonce.to_base64(),
+        "wrapped_kek_b64", sr.unwrap().to_base64(),
+        "sealed_at_ms", platform.unix_time_ms()
+    ));
+}
+
+public fn kms_unseal_keyring(envelope, wrap_key, observed_pcr_digest_hex: string) {
+    if type_of(envelope) != "map" or string(envelope["schema"]) != "ysbase.kms_envelope/1" {
+        return err("kms_malformed_envelope");
+    }
+    let prov = string(envelope["provider"]).trim().lower();
+    let key_id = string(envelope["key_id"]).trim();
+    let ver = int(envelope["key_version"]);
+    if len(wrap_key) != 32 {
+        return err("kms_invalid_wrap_key_length");
+    }
+    let pcr_hex = "none";
+    if prov == "tpm2_pcr" {
+        if bool(envelope["fallback_allowed"]) == true {
+            return err("tpm2_fallback_forbidden");
+        }
+        if observed_pcr_digest_hex.trim() == "" {
+            return err("tpm2_missing_observed_pcr");
+        }
+        pcr_hex = observed_pcr_digest_hex.trim().lower();
+    }
+    let nonce = bytes().from_base64(string(envelope["nonce_b64"]));
+    let ct = bytes().from_base64(string(envelope["wrapped_kek_b64"]));
+    let aad = kms_aad(prov, key_id, ver, pcr_hex);
+    let opr = platform.aead_open(wrap_key, nonce, aad, ct);
+    if opr.is_err() {
+        if prov == "tpm2_pcr" {
+            return err("tpm2_unseal_refused: PCR mismatch, tampered envelope, or wrong wrap key");
+        }
+        return err("kms_unseal_failed: tampered envelope, AAD mismatch, or wrong wrap key");
+    }
+    return ks_mod.keyring_from_bytes(opr.unwrap());
+}
+
+public fn kms_write_envelope(path: string, envelope) {
+    return platform.write_atomic(path, json_write(envelope));
+}
+
+public fn kms_load_envelope(path: string) {
+    let rr = platform.read_bytes(path);
+    if rr.is_err() { return rr; }
+    try {
+        return ok(json_parse(rr.unwrap().utf8()));
+    } catch (e) {
+        return err("kms_invalid_envelope_json: " + string(e));
+    }
+}

@@ -1,0 +1,427 @@
+{
+  "schema": "ysbase.benchmark.harness_v2/1",
+  "run_id": "phase7-embedded-20261226T170423Z",
+  "created_at_utc": "2026-12-26T17:04:31Z",
+  "suite": "phase7_embedded_reproduction",
+  "commit": "2b4303f97605e966d697a57a036272b302d6539d",
+  "engine": {
+    "name": "ysbase",
+    "version": "0.1.0",
+    "binary": "build/bench_phase7_ysbase.exe",
+    "binary_sha256": "45aa4fd3523e49b2ee31dc3f64106dbebda80c78703aa89016fc2ddb44312050",
+    "spid3r": "1.7.5"
+  },
+  "peer": null,
+  "host": {
+    "hostname": "needyamin",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "logical_cpus": 20,
+    "ram_gb": 31.5,
+    "python": "3.13.14"
+  },
+  "workload": {
+    "name": "phase7_embedded_suite",
+    "runs": 5,
+    "warmup_s": 0,
+    "duration_note": "fixed op counts per row (see rows[].ops)"
+  },
+  "transport": "in_process",
+  "durability": [
+    "CACHE",
+    "TURBO",
+    "STRICT"
+  ],
+  "tls": "off",
+  "runs": 5,
+  "cpu_affinity": {
+    "applied": true,
+    "requested_cpu": 0,
+    "method": "SetProcessAffinityMask",
+    "note": "pinned to logical CPU 0 (P-core on hybrid CPUs)"
+  },
+  "latency_method": "binary-internal mono_ns percentiles; HdrHistogram + coordinated-omission correction is exercised by suite=co_latency_open_loop",
+  "cold_start_ms_median": 0.087,
+  "rows": [
+    {
+      "workload": "pk_get",
+      "mode": "CACHE",
+      "present": true,
+      "ops": 100000,
+      "ops_per_s_runs": [
+        1195138.7,
+        1224916.8,
+        1223087.5,
+        1199571.5,
+        1204334.6
+      ],
+      "ops_per_s_median": 1204334.6,
+      "ops_per_s_min": 1195138.7,
+      "ops_per_s_max": 1224916.8,
+      "p50_us_median": 0.4,
+      "p95_us_median": 0.5,
+      "p99_us_median": 0.6,
+      "phase7_baseline_ops_per_s": 1199549.9,
+      "delta_pct": 0.4,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": true,
+      "errors_total": 0,
+      "criterion": "no_regression_15pct_and_envelope",
+      "within_tolerance": true,
+      "model_check": {
+        "no_regression_15pct": true,
+        "baseline_within_run_envelope": true,
+        "faster_than_baseline": false
+      }
+    },
+    {
+      "workload": "incr",
+      "mode": "CACHE",
+      "present": true,
+      "ops": 100000,
+      "ops_per_s_runs": [
+        1579771.3,
+        1635221.4,
+        1614090.4,
+        1600804.2,
+        1639677.6
+      ],
+      "ops_per_s_median": 1614090.4,
+      "ops_per_s_min": 1579771.3,
+      "ops_per_s_max": 1639677.6,
+      "p50_us_median": 0.3,
+      "p95_us_median": 0.4,
+      "p99_us_median": 0.4,
+      "phase7_baseline_ops_per_s": 1628492.1,
+      "delta_pct": -0.9,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": true,
+      "errors_total": 0,
+      "criterion": "no_regression_15pct_and_envelope",
+      "within_tolerance": true,
+      "model_check": {
+        "no_regression_15pct": true,
+        "baseline_within_run_envelope": true,
+        "faster_than_baseline": false
+      }
+    },
+    {
+      "workload": "upsert",
+      "mode": "TURBO",
+      "present": true,
+      "ops": 2000,
+      "ops_per_s_runs": [
+        149099.1,
+        166021.9,
+        166716.7,
+        144472.1,
+        149327.3
+      ],
+      "ops_per_s_median": 149327.3,
+      "ops_per_s_min": 144472.1,
+      "ops_per_s_max": 166716.7,
+      "p50_us_median": 4.3,
+      "p95_us_median": 5.2,
+      "p99_us_median": 11.9,
+      "phase7_baseline_ops_per_s": 132116.1,
+      "delta_pct": 13.0,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": true,
+      "errors_total": 0,
+      "criterion": "no_regression_15pct_and_envelope",
+      "within_tolerance": true,
+      "model_check": {
+        "no_regression_15pct": true,
+        "baseline_within_run_envelope": true,
+        "faster_than_baseline": false
+      }
+    },
+    {
+      "workload": "upsert",
+      "mode": "STRICT_B1",
+      "present": true,
+      "ops": 100,
+      "ops_per_s_runs": [
+        344.0,
+        354.8,
+        346.7,
+        351.0,
+        348.5
+      ],
+      "ops_per_s_median": 348.5,
+      "ops_per_s_min": 344.0,
+      "ops_per_s_max": 354.8,
+      "p50_us_median": 2753.8,
+      "p95_us_median": 5200.5,
+      "p99_us_median": 5520.5,
+      "phase7_baseline_ops_per_s": 769.4,
+      "delta_pct": -54.7,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": false,
+      "errors_total": 0,
+      "criterion": "fsync_model",
+      "within_tolerance": true,
+      "model_check": {
+        "t1_ms": 2.8697,
+        "probe_range_ms": [
+          0.9341,
+          3.1671
+        ],
+        "in_probe_range": true
+      }
+    },
+    {
+      "workload": "upsert",
+      "mode": "STRICT_B64",
+      "present": true,
+      "ops": 2000,
+      "ops_per_s_runs": [
+        21385.5,
+        21044.4,
+        20769.5,
+        20552.6,
+        20704.4
+      ],
+      "ops_per_s_median": 20769.5,
+      "ops_per_s_min": 20552.6,
+      "ops_per_s_max": 21385.5,
+      "p50_us_median": 46.979,
+      "p95_us_median": 71.498,
+      "p99_us_median": 169.312,
+      "phase7_baseline_ops_per_s": 40880.6,
+      "delta_pct": -49.2,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": false,
+      "errors_total": 0,
+      "criterion": "fsync_model",
+      "within_tolerance": true,
+      "model_check": {
+        "predicted_ops_s": 20411.6,
+        "model_delta_pct": 1.8,
+        "within_model_15pct": true,
+        "depends_on_b1_in_range": true
+      }
+    },
+    {
+      "workload": "pk_get_cold",
+      "mode": "STRICT",
+      "present": true,
+      "ops": 2000,
+      "ops_per_s_runs": [
+        26599.1,
+        27141.1,
+        26489.2,
+        26934.0,
+        26923.9
+      ],
+      "ops_per_s_median": 26923.9,
+      "ops_per_s_min": 26489.2,
+      "ops_per_s_max": 27141.1,
+      "p50_us_median": 33.6,
+      "p95_us_median": 48.0,
+      "p99_us_median": 68.9,
+      "phase7_baseline_ops_per_s": 24948.9,
+      "delta_pct": 7.9,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": true,
+      "errors_total": 0,
+      "criterion": "no_regression_15pct_and_envelope",
+      "within_tolerance": true,
+      "model_check": {
+        "no_regression_15pct": true,
+        "baseline_within_run_envelope": true,
+        "faster_than_baseline": false
+      }
+    },
+    {
+      "workload": "partition_pruned_scan",
+      "mode": "STRICT",
+      "present": true,
+      "ops": 200,
+      "ops_per_s_runs": [
+        1966.8,
+        1961.2,
+        1985.1,
+        1937.4,
+        1771.1
+      ],
+      "ops_per_s_median": 1961.2,
+      "ops_per_s_min": 1771.1,
+      "ops_per_s_max": 1985.1,
+      "p50_us_median": 346.6,
+      "p95_us_median": 428.5,
+      "p99_us_median": 501.3,
+      "phase7_baseline_ops_per_s": 1919.2,
+      "delta_pct": 2.2,
+      "tolerance_pct": 15.0,
+      "raw_within_tolerance": true,
+      "errors_total": 0,
+      "criterion": "no_regression_15pct_and_envelope",
+      "within_tolerance": true,
+      "model_check": {
+        "no_regression_15pct": true,
+        "baseline_within_run_envelope": true,
+        "faster_than_baseline": false
+      }
+    }
+  ],
+  "gate": {
+    "name": "M0-G1a",
+    "amended": true,
+    "amendment": "2026-12-26 (owner-approved): CPU/memory-bound rows use a +/-15% reproduction check with the harness and benchmark children pinned to logical CPU 0 (removes P/E-core scheduler bimodality): median ops/s must not be >15% slower than PHASE7 and PHASE7 must lie inside the fresh run envelope (<=1.15x max run); results faster than PHASE7 by >15% are recorded as improvements, not failures. fsync-bound rows are verified by the PHASE7-calibrated fsync model because host raw fsync toggles between ~1.16 ms and ~2.9 ms and the PHASE7 absolute values were captured in the fast mode.",
+    "criterion": "CPU/memory-bound rows (pinned CPU 0): median >= 0.85 x PHASE7 AND PHASE7 <= 1.15 x max run. fsync-bound rows: STRICT_B1 per-op latency inside the observed raw-fsync probe range (0.85x..1.15x) and STRICT_B64 within +/-15% of the PHASE7-calibrated batching prediction. 0 errors, 0 timeouts.",
+    "tolerance_pct": 15.0,
+    "rows_pass": 7,
+    "rows_total": 7,
+    "failed_rows": [],
+    "timeouts": 0,
+    "nonzero_exits": 0,
+    "fsync_model": {
+      "calibration": {
+        "phase7_b1_ops_s": 769.4,
+        "phase7_b64_ops_s": 40880.6,
+        "phase7_batch_size": 64,
+        "phase7_t1_ms": 1.2997,
+        "phase7_t_batch_ms": 1.5655,
+        "phase7_batch_overhead_ms": 0.2658
+      },
+      "probe": {
+        "method": "160-byte write + os.fsync, 20 iterations x 6 trials, temp dir",
+        "trial_medians_ms": [
+          2.753,
+          2.733,
+          2.75,
+          2.754,
+          2.745,
+          2.748,
+          1.102,
+          1.207,
+          1.128,
+          1.099,
+          1.101,
+          1.101
+        ],
+        "min_ms": 1.099,
+        "max_ms": 2.754,
+        "median_ms": 1.97,
+        "bimodal": true
+      },
+      "b1_t1_ms": 2.8697,
+      "b1_probe_range_ms": [
+        0.9341,
+        3.1671
+      ],
+      "b1_in_probe_range": true,
+      "b64_predicted_ops_s": 20411.6,
+      "b64_model_delta_pct": 1.8,
+      "b64_within_model_15pct": true,
+      "verdict": "PASS"
+    },
+    "verdict": "PASS"
+  },
+  "context": {
+    "fsync_probe": {
+      "method": "160-byte write + os.fsync, 20 iterations x 6 trials, temp dir",
+      "trial_medians_ms": [
+        2.753,
+        2.733,
+        2.75,
+        2.754,
+        2.745,
+        2.748,
+        1.102,
+        1.207,
+        1.128,
+        1.099,
+        1.101,
+        1.101
+      ],
+      "min_ms": 1.099,
+      "max_ms": 2.754,
+      "median_ms": 1.97,
+      "bimodal": true
+    }
+  },
+  "per_run": [
+    {
+      "run": 1,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 1006.09,
+      "resources": {
+        "peak_rss_mb": 53.11,
+        "cpu_seconds": 0.625,
+        "io_write_mb": 1.928,
+        "io_read_mb": 31.273
+      },
+      "cold_start_ms": 0.0913,
+      "rows": 7,
+      "artifact": "docs/benchmarks/harness_v2/runs/phase7_run1.json"
+    },
+    {
+      "run": 2,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 984.38,
+      "resources": {
+        "peak_rss_mb": 53.07,
+        "cpu_seconds": 0.578,
+        "io_write_mb": 1.928,
+        "io_read_mb": 31.273
+      },
+      "cold_start_ms": 0.0872,
+      "rows": 7,
+      "artifact": "docs/benchmarks/harness_v2/runs/phase7_run2.json"
+    },
+    {
+      "run": 3,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 1001.36,
+      "resources": {
+        "peak_rss_mb": 53.12,
+        "cpu_seconds": 0.641,
+        "io_write_mb": 1.928,
+        "io_read_mb": 31.273
+      },
+      "cold_start_ms": 0.0903,
+      "rows": 7,
+      "artifact": "docs/benchmarks/harness_v2/runs/phase7_run3.json"
+    },
+    {
+      "run": 4,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 997.45,
+      "resources": {
+        "peak_rss_mb": 53.1,
+        "cpu_seconds": 0.578,
+        "io_write_mb": 1.928,
+        "io_read_mb": 31.273
+      },
+      "cold_start_ms": 0.0868,
+      "rows": 7,
+      "artifact": "docs/benchmarks/harness_v2/runs/phase7_run4.json"
+    },
+    {
+      "run": 5,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 1012.26,
+      "resources": {
+        "peak_rss_mb": 53.11,
+        "cpu_seconds": 0.609,
+        "io_write_mb": 1.928,
+        "io_read_mb": 31.273
+      },
+      "cold_start_ms": 0.0854,
+      "rows": 7,
+      "artifact": "docs/benchmarks/harness_v2/runs/phase7_run5.json"
+    }
+  ],
+  "caveats": [
+    "In-process measurements (transport=in_process). They are not a like-for-like comparison against networked PostgreSQL/Redis (masterplan F2).",
+    "STRICT_B1 / STRICT_B64 are fsync-bound; host raw fsync latency toggles between ~1.16 ms and ~2.9 ms on this machine, so their absolute ops/s is only comparable to PHASE7 in the fast mode. They are verified with the PHASE7-calibrated fsync model instead.",
+    "PHASE7 baseline values were measured earlier on the same host class; CPU-bound rows are compared as medians of >=5 fresh runs within +/-15%."
+  ]
+}

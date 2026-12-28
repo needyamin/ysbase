@@ -1,0 +1,366 @@
+// tests/test_resp_server.matrix
+// Live TCP integration suite for the M3 RESP3 server:
+//   inline + multibulk parsing, pipelining, error contract, transactions/WATCH,
+//   pub/sub fanout (RESP2 + RESP3 push), AUTH + read-only ACL, connection cap,
+//   active TTL expiry, AOF strict persistence across restart + SHUTDOWN.
+
+import "platform/mod" as platform;
+import "resp/server" as rs;
+import "resp/protocol" as rp;
+
+fn mk(parts) {
+    return rp.enc_multibulk_bytes(parts);
+}
+
+fn send_b(conn: int, b) {
+    let _w = platform.tcp_write_from(conn, b, 0, len(b));
+}
+
+fn drain(conn: int) -> string {
+    let _t = platform.tcp_set_timeout(conn, 150);
+    let out = "";
+    let buf = platform.alloc_iobuf(16384);
+    while true {
+        let r = platform.tcp_read_into(conn, buf, 0, 16384);
+        if r.is_err() { break; }
+        let n = r.unwrap();
+        if n <= 0 { break; }
+        let sl = buf.slice(0, n).to_bytes();
+        try {
+            out = out + sl.utf8();
+        } catch _e {
+            out = out + sl.to_hex();
+        }
+    }
+    return out;
+}
+
+fn start_server() {
+    let srv = rs.resp_server_new();
+    let lr = srv.listen("127.0.0.1:0");
+    assert(lr.is_ok());
+    let addr = lr.unwrap();
+    let _t = spawn fn() {
+        let _s = srv.serve_forever();
+        return 0;
+    };
+    sleep_ms(100);
+    return [srv, addr];
+}
+
+fn test_basic_pipelining_errors() {
+    let started = start_server();
+    let srv = started[0];
+    let addr = started[1];
+    let conn = platform.tcp_connect(addr).unwrap();
+    // inline command
+    send_b(conn, bytes("PING\r\n"));
+    sleep_ms(60);
+    let r1 = drain(conn);
+    assert(r1.contains("+PONG"));
+
+    // pipelined batch in a single write
+    let batch = mk([bytes("SET"), bytes("k"), bytes("v1")]);
+    let b2 = mk([bytes("GET"), bytes("k")]);
+    let b3 = mk([bytes("INCR"), bytes("ctr")]);
+    let b4 = mk([bytes("INCR"), bytes("ctr")]);
+    let all = bytes(len(batch) + len(b2) + len(b3) + len(b4) + 8);
+    let off = 0;
+    all.copy_from(batch, 0, off, len(batch)); off = off + len(batch);
+    all.copy_from(b2, 0, off, len(b2)); off = off + len(b2);
+    all.copy_from(b3, 0, off, len(b3)); off = off + len(b3);
+    all.copy_from(b4, 0, off, len(b4)); off = off + len(b4);
+    send_b(conn, all.slice(0, off));
+    sleep_ms(80);
+    let r2 = drain(conn);
+    assert(r2.contains("+OK\r\n$2\r\nv1\r\n:1\r\n:2\r\n"));
+
+    // unknown command: deterministic error naming the command
+    send_b(conn, mk([bytes("FOOBAR"), bytes("a1"), bytes("a2")]));
+    sleep_ms(60);
+    let r3 = drain(conn);
+    assert(r3.contains("unknown command 'FOOBAR'"));
+    assert(r3.contains("'a1'"));
+
+    // wrong arity
+    send_b(conn, mk([bytes("GET")]));
+    sleep_ms(60);
+    let r4 = drain(conn);
+    assert(r4.contains("wrong number of arguments for 'get' command"));
+
+    // wrong type
+    send_b(conn, mk([bytes("LPUSH"), bytes("l"), bytes("x")]));
+    sleep_ms(50);
+    let _r = drain(conn);
+    send_b(conn, mk([bytes("GET"), bytes("l")]));
+    sleep_ms(60);
+    let r5 = drain(conn);
+    assert(r5.contains("WRONGTYPE"));
+
+    // protocol error closes connection with an error
+    send_b(conn, bytes("*2\r\n$3\r\nGET\r\n$abc\r\n"));
+    sleep_ms(60);
+    let r6 = drain(conn);
+    assert(r6.contains("Protocol error"));
+    let _c = platform.tcp_close(conn);
+
+    // connection still works for a new client
+    let conn2 = platform.tcp_connect(addr).unwrap();
+    send_b(conn2, mk([bytes("GET"), bytes("k")]));
+    sleep_ms(60);
+    assert(drain(conn2).contains("v1"));
+    let _c2 = platform.tcp_close(conn2);
+    srv.stop();
+    sleep_ms(150);
+}
+
+fn test_transactions_watch() {
+    let started = start_server();
+    let srv = started[0];
+    let addr = started[1];
+    let c1 = platform.tcp_connect(addr).unwrap();
+    let c2 = platform.tcp_connect(addr).unwrap();
+    send_b(c1, mk([bytes("SET"), bytes("w"), bytes("1")]));
+    sleep_ms(60);
+    let _r = drain(c1);
+    // WATCH on c1, modify on c2 -> EXEC aborts with null array
+    send_b(c1, mk([bytes("WATCH"), bytes("w")]));
+    sleep_ms(50);
+    assert(drain(c1).contains("+OK"));
+    send_b(c2, mk([bytes("SET"), bytes("w"), bytes("2")]));
+    sleep_ms(50);
+    let _r2 = drain(c2);
+    send_b(c1, mk([bytes("MULTI")]));
+    send_b(c1, mk([bytes("SET"), bytes("w"), bytes("3")]));
+    send_b(c1, mk([bytes("EXEC")]));
+    sleep_ms(80);
+    let r3 = drain(c1);
+    assert(r3.contains("+OK\r\n+QUEUED\r\n*-1\r\n"));
+    // Without interference EXEC runs queued commands atomically
+    send_b(c1, mk([bytes("MULTI")]));
+    send_b(c1, mk([bytes("SET"), bytes("a"), bytes("1")]));
+    send_b(c1, mk([bytes("INCR"), bytes("a")]));
+    send_b(c1, mk([bytes("GET"), bytes("a")]));
+    send_b(c1, mk([bytes("EXEC")]));
+    sleep_ms(80);
+    let r4 = drain(c1);
+    assert(r4.contains("*3\r\n+OK\r\n:2\r\n$1\r\n2\r\n"));
+    // EXEC without MULTI
+    send_b(c1, mk([bytes("EXEC")]));
+    sleep_ms(60);
+    assert(drain(c1).contains("EXEC without MULTI"));
+    let _x1 = platform.tcp_close(c1);
+    let _x2 = platform.tcp_close(c2);
+    srv.stop();
+    sleep_ms(150);
+}
+
+fn test_pubsub() {
+    let started = start_server();
+    let srv = started[0];
+    let addr = started[1];
+    let sub = platform.tcp_connect(addr).unwrap();
+    let pub = platform.tcp_connect(addr).unwrap();
+    send_b(sub, mk([bytes("SUBSCRIBE"), bytes("news")]));
+    sleep_ms(70);
+    let r1 = drain(sub);
+    assert(r1.contains("subscribe"));
+    assert(r1.contains("news"));
+    // RESP2 subscribed restriction
+    send_b(sub, mk([bytes("GET"), bytes("x")]));
+    sleep_ms(60);
+    let r2 = drain(sub);
+    assert(r2.contains("only (P|S)SUBSCRIBE"));
+    // publish from second connection
+    send_b(pub, mk([bytes("PUBLISH"), bytes("news"), bytes("hello")]));
+    sleep_ms(70);
+    let r3 = drain(pub);
+    assert(r3.contains(":1"));
+    let r4 = drain(sub);
+    assert(r4.contains("message"));
+    assert(r4.contains("hello"));
+    // RESP3 push frame on a third connection
+    let sub3 = platform.tcp_connect(addr).unwrap();
+    send_b(sub3, mk([bytes("HELLO"), bytes("3")]));
+    sleep_ms(60);
+    let _h = drain(sub3);
+    send_b(sub3, mk([bytes("SUBSCRIBE"), bytes("news")]));
+    sleep_ms(70);
+    let r5 = drain(sub3);
+    assert(r5.contains(">3\r\n"));
+    send_b(pub, mk([bytes("PUBLISH"), bytes("news"), bytes("again")]));
+    sleep_ms(70);
+    let r6 = drain(sub3);
+    assert(r6.contains(">3\r\n"));
+    assert(r6.contains("again"));
+    let _x1 = platform.tcp_close(sub);
+    let _x2 = platform.tcp_close(pub);
+    let _x3 = platform.tcp_close(sub3);
+    srv.stop();
+    sleep_ms(150);
+}
+
+fn test_auth_acl_and_limits() {
+    let srv = rs.resp_server_new();
+    srv.set_auth("s3cret", "reader", "ropass");
+    srv.set_max_conns(2);
+    let addr = srv.listen("127.0.0.1:0").unwrap();
+    let _t = spawn fn() {
+        let _s = srv.serve_forever();
+        return 0;
+    };
+    sleep_ms(100);
+    let c1 = platform.tcp_connect(addr).unwrap();
+    send_b(c1, mk([bytes("PING")]));
+    sleep_ms(60);
+    assert(drain(c1).contains("NOAUTH"));
+    send_b(c1, mk([bytes("AUTH"), bytes("default"), bytes("wrong")]));
+    sleep_ms(60);
+    assert(drain(c1).contains("WRONGPASS"));
+    send_b(c1, mk([bytes("AUTH"), bytes("s3cret")]));
+    sleep_ms(60);
+    assert(drain(c1).contains("+OK"));
+    send_b(c1, mk([bytes("SET"), bytes("k"), bytes("v")]));
+    sleep_ms(60);
+    assert(drain(c1).contains("+OK"));
+    // second connection as read-only user
+    let c2 = platform.tcp_connect(addr).unwrap();
+    send_b(c2, mk([bytes("AUTH"), bytes("reader"), bytes("ropass")]));
+    sleep_ms(60);
+    assert(drain(c2).contains("+OK"));
+    send_b(c2, mk([bytes("GET"), bytes("k")]));
+    sleep_ms(60);
+    assert(drain(c2).contains("v"));
+    send_b(c2, mk([bytes("SET"), bytes("k"), bytes("x")]));
+    sleep_ms(60);
+    let r = drain(c2);
+    assert(r.contains("NOPERM"));
+    assert(r.contains("'set'"));
+    send_b(c2, mk([bytes("ACL"), bytes("WHOAMI")]));
+    sleep_ms(60);
+    assert(drain(c2).contains("reader"));
+    // third connection exceeds max_conns=2
+    let c3 = platform.tcp_connect(addr).unwrap();
+    sleep_ms(120);
+    let r3 = drain(c3);
+    assert(r3.contains("max number of clients reached"));
+    let _x1 = platform.tcp_close(c1);
+    let _x2 = platform.tcp_close(c2);
+    let _x3 = platform.tcp_close(c3);
+    srv.stop();
+    sleep_ms(150);
+}
+
+fn test_active_expiry() {
+    let started = start_server();
+    let srv = started[0];
+    let addr = started[1];
+    let conn = platform.tcp_connect(addr).unwrap();
+    send_b(conn, mk([bytes("SET"), bytes("temp"), bytes("v"), bytes("PX"), bytes("40")]));
+    sleep_ms(50);
+    let _r = drain(conn);
+    // Active cycle runs every 100 ms; after 400 ms the key is gone from the raw
+    // keyspace map without any client access to it.
+    sleep_ms(400);
+    let stats = srv.store().stats();
+    assert_eq(stats["keys"], 0);
+    assert(stats["expired_total"] >= 1);
+    send_b(conn, mk([bytes("EXISTS"), bytes("temp")]));
+    sleep_ms(60);
+    assert(drain(conn).contains(":0"));
+    let _x = platform.tcp_close(conn);
+    srv.stop();
+    sleep_ms(150);
+}
+
+fn test_aof_persistence_restart() {
+    let dir = "build/test_tmp_resp_srv";
+    let _d = platform.dir_create(dir);
+    let path = dir + "/resp.aof";
+    if platform.file_exists(path) { let _x = platform.file_delete(path); }
+
+    // Server 1: STRICT persistence
+    let srv = rs.resp_server_new();
+    let ar = srv.attach_aof(path, "strict");
+    assert(ar.is_ok());
+    let addr = srv.listen("127.0.0.1:0").unwrap();
+    let _t = spawn fn() {
+        let _s = srv.serve_forever();
+        return 0;
+    };
+    sleep_ms(100);
+    let c = platform.tcp_connect(addr).unwrap();
+    let batch = mk([bytes("SET"), bytes("pk"), bytes("pv")]);
+    let b2 = mk([bytes("RPUSH"), bytes("pl"), bytes("a"), bytes("b")]);
+    let b3 = mk([bytes("HSET"), bytes("ph"), bytes("f"), bytes("v")]);
+    let b4 = mk([bytes("SET"), bytes("pexp"), bytes("v"), bytes("PX"), bytes("60000")]);
+    let b5 = mk([bytes("MULTI")]);
+    let b6 = mk([bytes("SET"), bytes("tx1"), bytes("1")]);
+    let b7 = mk([bytes("SET"), bytes("tx2"), bytes("2")]);
+    let b8 = mk([bytes("EXEC")]);
+    let parts = [batch, b2, b3, b4, b5, b6, b7, b8];
+    let i = 0;
+    while i < len(parts) {
+        send_b(c, parts[i]);
+        i = i + 1;
+    }
+    sleep_ms(120);
+    let r = drain(c);
+    assert(r.contains("+OK"));
+    assert(r.contains("QUEUED"));
+    let _x = platform.tcp_close(c);
+    // graceful shutdown via SHUTDOWN command
+    let c2 = platform.tcp_connect(addr).unwrap();
+    send_b(c2, mk([bytes("SHUTDOWN")]));
+    sleep_ms(150);
+    let _r2 = drain(c2);
+    assert(srv.shutdown_requested());
+    let _x2 = platform.tcp_close(c2);
+    sleep_ms(400);
+
+    // Server 2: same AOF, replay
+    let srv2 = rs.resp_server_new();
+    let ar2 = srv2.attach_aof(path, "strict");
+    assert(ar2.is_ok());
+    let replayed = ar2.unwrap();
+    assert(replayed >= 6);
+    let addr2 = srv2.listen("127.0.0.1:0").unwrap();
+    let _t2 = spawn fn() {
+        let _s = srv2.serve_forever();
+        return 0;
+    };
+    sleep_ms(100);
+    let c3 = platform.tcp_connect(addr2).unwrap();
+    send_b(c3, mk([bytes("GET"), bytes("pk")]));
+    send_b(c3, mk([bytes("LRANGE"), bytes("pl"), bytes("0"), bytes("-1")]));
+    send_b(c3, mk([bytes("HGET"), bytes("ph"), bytes("f")]));
+    send_b(c3, mk([bytes("TTL"), bytes("pexp")]));
+    send_b(c3, mk([bytes("GET"), bytes("tx1")]));
+    send_b(c3, mk([bytes("GET"), bytes("tx2")]));
+    sleep_ms(100);
+    let r3 = drain(c3);
+    assert(r3.contains("$2\r\npv"));
+    assert(r3.contains("$1\r\na"));
+    assert(r3.contains("$1\r\nb"));
+    assert(r3.contains("$1\r\nv"));
+    assert(r3.contains(":59") or r3.contains(":60"));
+    assert(r3.contains("$1\r\n1"));
+    assert(r3.contains("$1\r\n2"));
+    let _x3 = platform.tcp_close(c3);
+    let st = srv2.aof_stats();
+    assert(st["mode"] == "strict");
+    assert(st["records"] >= 5);
+    let _cl = srv2.close();
+    let _del = platform.file_delete(path);
+}
+
+fn main() -> int {
+    test_basic_pipelining_errors();
+    test_transactions_watch();
+    test_pubsub();
+    test_auth_acl_and_limits();
+    test_active_expiry();
+    test_aof_persistence_restart();
+    println("RESP_SERVER_OK");
+    return 0;
+}

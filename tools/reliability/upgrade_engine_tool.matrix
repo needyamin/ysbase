@@ -1,0 +1,262 @@
+// tools/reliability/upgrade_engine_tool.matrix
+// M5-T6 upgrade fixture/verification tool. Compiles unchanged against both the
+// prior release tree (tag v0.1.0-baseline) and the current tree, so the same
+// operations can be driven by either binary (format-1 writer vs format-2 reader).
+//
+// Usage:
+//   upgrade_engine_tool make <dir> <n_rows>   create an engine data dir (puts, checkpoint, deletes, puts, checkpoint)
+//   upgrade_engine_tool dump <dir>            open + table checksum (row count + sha256)
+//   upgrade_engine_tool open <dir>            open only; prints OPEN_OK / OPEN_ERR <reason>
+//   upgrade_engine_tool put <dir> <n>         open + put n rows (pk 100000+i) + checkpoint + checksum
+//   upgrade_engine_tool promote <dir> <epoch> promote_standby (fencing epoch bump)
+//   upgrade_engine_tool fmt <dir>             manifest format via manifest_load (data_format if present, else 1)
+
+import "platform/mod" as platform;
+import "txn/shard" as shard;
+import "storage/engine" as eng_mod;
+import "storage/manifest" as mf;
+import "repl/failover" as fo_mod;
+import "repl/stream" as stream_mod;
+
+fn tool_clean_dir(dir: string) {
+    let ls = platform.list_dir(dir);
+    if ls.is_ok() {
+        let xs = ls.unwrap();
+        let i = 0;
+        while i < len(xs) {
+            let p = dir + "/" + string(xs[i]);
+            let st = platform.fs_stat(p);
+            if st.is_ok() and st.unwrap()["is_file"] == true {
+                let _d = platform.file_delete(p);
+            }
+            i = i + 1;
+        }
+    }
+}
+
+fn tool_checksum(eng) {
+    let cs = eng.compute_table_checksum();
+    return map("rows", int(cs["row_count"]), "checksum", string(cs["checksum"]));
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 2 {
+        println("usage: upgrade_engine_tool <make|dump|open|put|promote|fmt> <dir> [arg]");
+        return 2;
+    }
+    let cmd = argv[0];
+    let dir = argv[1];
+    let now = platform.mono_ms();
+
+    if cmd == "fmt" {
+        let ml = mf.manifest_load(dir);
+        if ml.is_err() {
+            println("FMT_ERR " + string(ml.unwrap_err()));
+            return 1;
+        }
+        let a = ml.unwrap()["active"];
+        let df = 1;
+        if a.has("data_format") { df = int(a["data_format"]); }
+        let mv = 1;
+        if a.has("manifest_version") { mv = int(a["manifest_version"]); }
+        let cb = "";
+        if a.has("created_by") { cb = string(a["created_by"]); }
+        let uf = 0;
+        if a.has("upgraded_from") { uf = int(a["upgraded_from"]); }
+        println("FMT_OK data_format=" + string(df) + " manifest_version=" + string(mv) + " upgraded_from=" + string(uf) + " created_by=" + cb + " gen=" + string(int(a["generation"])));
+        return 0;
+    }
+
+    if cmd == "make" {
+        let n = 300;
+        if len(argv) >= 3 { n = int(argv[2]); }
+        let _mk = platform.dir_create(dir);
+        tool_clean_dir(dir);
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println("MAKE_ERR " + string(er.unwrap_err()));
+            return 1;
+        }
+        let e = er.unwrap();
+        let i = 1;
+        let half = n / 2;
+        while i <= half {
+            let r = e.put(i, i * 7 + 3, i % 5, i * 1000003, now);
+            if r.is_err() { println("MAKE_ERR put " + string(i) + ": " + string(r.unwrap_err())); return 1; }
+            i = i + 1;
+        }
+        let cp1 = e.checkpoint(false);
+        if cp1.is_err() { println("MAKE_ERR checkpoint1: " + string(cp1.unwrap_err())); return 1; }
+        while i <= n {
+            let r = e.put(i, i * 7 + 3, i % 5, i * 1000003, now);
+            if r.is_err() { println("MAKE_ERR put " + string(i) + ": " + string(r.unwrap_err())); return 1; }
+            i = i + 1;
+        }
+        // Delete every 10th key, then add a few more and checkpoint again so the
+        // dir has segments + WAL + tombstones (both raw and hot-index paths).
+        let d = 10;
+        while d <= n {
+            let r = e.delete(d, now);
+            if r.is_err() { println("MAKE_ERR delete " + string(d) + ": " + string(r.unwrap_err())); return 1; }
+            d = d + 10;
+        }
+        let j = 1;
+        while j <= 20 {
+            let pk = n + j;
+            let r = e.put(pk, pk * 7 + 3, pk % 5, pk * 1000003, now);
+            if r.is_err() { println("MAKE_ERR put2 " + string(pk) + ": " + string(r.unwrap_err())); return 1; }
+            j = j + 1;
+        }
+        let cp2 = e.checkpoint(false);
+        if cp2.is_err() { println("MAKE_ERR checkpoint2: " + string(cp2.unwrap_err())); return 1; }
+        let cs = tool_checksum(e);
+        let ms = e.manifest_state();
+        let segs = e.active_segment_count();
+        let gen = int(ms["generation"]);
+        let _cl = e.close();
+        println("MAKE_OK rows=" + string(cs["rows"]) + " checksum=" + string(cs["checksum"]) + " gen=" + string(gen) + " segments=" + string(segs) + " n=" + string(n));
+        return 0;
+    }
+
+    if cmd == "dump" {
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println("DUMP_ERR " + string(er.unwrap_err()));
+            return 1;
+        }
+        let e = er.unwrap();
+        let cs = tool_checksum(e);
+        let gen = int(e.manifest_state()["generation"]);
+        let segs = e.active_segment_count();
+        let _cl = e.close();
+        println("DUMP_OK rows=" + string(cs["rows"]) + " checksum=" + string(cs["checksum"]) + " gen=" + string(gen) + " segments=" + string(segs));
+        return 0;
+    }
+
+    if cmd == "open" {
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println("OPEN_ERR " + string(er.unwrap_err()));
+            return 1;
+        }
+        let e = er.unwrap();
+        let _cl = e.close();
+        println("OPEN_OK");
+        return 0;
+    }
+
+    if cmd == "put" {
+        let n = 25;
+        if len(argv) >= 3 { n = int(argv[2]); }
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() {
+            println("PUT_ERR open: " + string(er.unwrap_err()));
+            return 1;
+        }
+        let e = er.unwrap();
+        let i = 1;
+        while i <= n {
+            let pk = 100000 + i;
+            let r = e.put(pk, i * 11 + 1, i % 3, i * 777, now);
+            if r.is_err() { println("PUT_ERR put: " + string(r.unwrap_err())); return 1; }
+            i = i + 1;
+        }
+        let cp = e.checkpoint(false);
+        if cp.is_err() { println("PUT_ERR checkpoint: " + string(cp.unwrap_err())); return 1; }
+        let cs = tool_checksum(e);
+        let _cl = e.close();
+        println("PUT_OK rows=" + string(cs["rows"]) + " checksum=" + string(cs["checksum"]));
+        return 0;
+    }
+
+    if cmd == "promote" {
+        let epoch = 2;
+        if len(argv) >= 3 { epoch = int(argv[2]); }
+        let pr = fo_mod.promote_standby(dir, epoch, null, "tool");
+        if pr.is_err() {
+            println("PROMOTE_ERR " + string(pr.unwrap_err()));
+            return 1;
+        }
+        println("PROMOTE_OK epoch=" + string(int(pr.unwrap()["new_epoch"])));
+        return 0;
+    }
+
+    if cmd == "repl-primary" {
+        let n = 40;
+        if len(argv) >= 3 { n = int(argv[2]); }
+        let _mk = platform.dir_create(dir);
+        tool_clean_dir(dir);
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() { println("PRIMARY_ERR open " + string(er.unwrap_err())); return 1; }
+        let e = er.unwrap();
+        let rpri = stream_mod.repl_primary_new("m5t6-tok", 1, 1500);
+        let lr = rpri.listen("127.0.0.1:0", "", "");
+        if lr.is_err() { println("PRIMARY_ERR listen " + string(lr.unwrap_err())); return 1; }
+        let addr = string(lr.unwrap());
+        e.set_repl_hook(fn(rec) {
+            return rpri.ship_record(rec);
+        });
+        let _pt = spawn fn() {
+            let _r = rpri.serve_forever();
+            return 0;
+        };
+        println("PRIMARY_LISTENING " + addr);
+        let w = 0;
+        while w < 2000 and rpri.connected_count() < 1 {
+            sleep_ms(10);
+            w = w + 1;
+        }
+        println("PRIMARY_CONNECTED " + string(rpri.connected_count()));
+        let i = 1;
+        while i <= n {
+            let r = e.put(i, i * 7 + 3, i % 5, i * 1000003, now);
+            if r.is_err() { println("PRIMARY_ERR put " + string(r.unwrap_err())); return 1; }
+            i = i + 1;
+        }
+        let cs = e.compute_table_checksum();
+        println("PRIMARY_WROTE rows=" + string(int(cs["row_count"])) + " checksum=" + string(cs["checksum"]) + " lsn=" + string(rpri.primary_lsn()));
+        let k = 0;
+        while k < 6000 {
+            sleep_ms(10);
+            k = k + 1;
+        }
+        let _cl = e.close();
+        return 0;
+    }
+
+    if cmd == "repl-standby" {
+        let addr = "";
+        if len(argv) >= 3 { addr = argv[2]; }
+        let expect = 40;
+        if len(argv) >= 4 { expect = int(argv[3]); }
+        let _mk = platform.dir_create(dir);
+        tool_clean_dir(dir);
+        let er = eng_mod.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+        if er.is_err() { println("STANDBY_ERR open " + string(er.unwrap_err())); return 1; }
+        let e = er.unwrap();
+        e.set_read_only(true);
+        let rs = stream_mod.repl_standby_new("m5t6-standby", "sync", "m5t6-tok", e);
+        let cr = rs.connect(addr);
+        if cr.is_err() { println("STANDBY_ERR connect " + string(cr.unwrap_err())); return 1; }
+        let _st = spawn fn() {
+            let _r = rs.run_loop();
+            return 0;
+        };
+        let tries = 0;
+        let rows = 0;
+        while tries < 3000 {
+            let cs = e.compute_table_checksum();
+            rows = int(cs["row_count"]);
+            if rows >= expect { break; }
+            sleep_ms(10);
+            tries = tries + 1;
+        }
+        let cs2 = e.compute_table_checksum();
+        println("STANDBY_DONE rows=" + string(int(cs2["row_count"])) + " checksum=" + string(cs2["checksum"]) + " applied_lsn=" + string(rs.last_applied_lsn()) + " tries=" + string(tries));
+        return 0;
+    }
+
+    println("unknown command " + cmd);
+    return 2;
+}

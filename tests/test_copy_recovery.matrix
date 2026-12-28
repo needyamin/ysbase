@@ -1,0 +1,227 @@
+// tests/test_copy_recovery.matrix
+// M2-T3: COPY IN / COPY OUT over raw pgwire v3 with deterministic mid-stream
+// failure recovery:
+//   - COPY IN success (TSV rows, CommandComplete "COPY n")
+//   - COPY IN mid-stream constraint failure: ErrorResponse 23505, all rows of
+//     the failed COPY rolled back (implicit transaction), stray CopyData/CopyDone
+//     dropped, next query on the same connection succeeds
+//   - client CopyFail: ErrorResponse 57014, partial rows rolled back
+//   - COPY OUT: CopyOutResponse + CopyData lines + CopyDone + "COPY n"
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "wire/protocol" as proto;
+import "wire/server" as pgwire;
+
+fn put_cstr(buf, off: int, s: string) -> int {
+    let b = bytes(s);
+    if len(b) > 0 { buf.copy_from(b, 0, off, len(b)); }
+    buf.set(off + len(b), 0);
+    return off + len(b) + 1;
+}
+
+fn send_startup(conn: int, user: string, dbname: string) {
+    let payload = platform.alloc_iobuf(256);
+    payload.write_u32_be(0, 196608);
+    let off = 4;
+    off = put_cstr(payload, off, "user");
+    off = put_cstr(payload, off, user);
+    off = put_cstr(payload, off, "database");
+    off = put_cstr(payload, off, dbname);
+    payload.set(off, 0);
+    off = off + 1;
+    payload.write_u32_be(0, off);
+    return proto.wr_write_all(conn, payload, 0, off);
+}
+
+fn send_query(conn: int, sql: string) {
+    let b = bytes(sql);
+    let p = platform.alloc_iobuf(len(b) + 1);
+    if len(b) > 0 { p.copy_from(b, 0, 0, len(b)); }
+    p.set(len(b), 0);
+    return proto.wr_send_msg(conn, 81, p, len(b) + 1);
+}
+
+fn send_copy_data(conn: int, text: string) {
+    let b = bytes(text);
+    let p = platform.alloc_iobuf(len(b));
+    if len(b) > 0 { p.copy_from(b, 0, 0, len(b)); }
+    return proto.wr_send_msg(conn, 100, p, len(b));
+}
+
+fn send_copy_done(conn: int) {
+    return proto.wr_send_empty_tag(conn, 99);
+}
+
+fn send_copy_fail(conn: int, reason: string) {
+    let b = bytes(reason);
+    let p = platform.alloc_iobuf(len(b) + 1);
+    if len(b) > 0 { p.copy_from(b, 0, 0, len(b)); }
+    p.set(len(b), 0);
+    return proto.wr_send_msg(conn, 102, p, len(b) + 1);
+}
+
+fn err_code_of(buf, blen: int) -> string {
+    let i = 0;
+    while i < blen {
+        let ft = buf.get(i);
+        if ft == 0 { break; }
+        let s = i + 1;
+        let e = s;
+        while e < blen and buf.get(e) != 0 { e = e + 1; }
+        if ft == 67 {
+            let code = "";
+            try { code = buf.slice(s, e - s).to_bytes().utf8(); } catch ex { let _e = ex; code = "?";  }
+            return code;
+        }
+        i = e + 1;
+    }
+    return "";
+}
+
+fn cstr_at(buf, blen: int) -> string {
+    let e = 0;
+    while e < blen and buf.get(e) != 0 { e = e + 1; }
+    let s = "";
+    try { s = buf.slice(0, e).to_bytes().utf8(); } catch ex { let _e = ex; s = "?";  }
+    return s;
+}
+
+// Reads messages until ReadyForQuery ('Z'); collects tags, SQLSTATEs, DataRow count,
+// CopyData text and CommandComplete tags.
+fn read_until_ready(conn: int) {
+    let tags = [];
+    let errs = [];
+    let rows = 0;
+    let copy_data = [];
+    let cmd_tags = [];
+    while true {
+        let mr = proto.wr_read_msg(conn);
+        assert(mr.is_ok());
+        let m = mr.unwrap();
+        let tag = m["tag"];
+        tags.push(tag);
+        if tag == 69 {
+            errs.push(err_code_of(m["buf"], m["len"]));
+        } else if tag == 68 {
+            rows = rows + 1;
+        } else if tag == 100 {
+            let s = "";
+            try { s = m["buf"].slice(0, m["len"]).to_bytes().utf8(); } catch ex { let _e = ex; s = "?";  }
+            copy_data.push(s);
+        } else if tag == 67 {
+            cmd_tags.push(cstr_at(m["buf"], m["len"]));
+        }
+        if tag == 90 { break; }
+    }
+    return map("tags", tags, "errs", errs, "rows", rows, "copy_data", copy_data, "cmd_tags", cmd_tags);
+}
+
+fn read_one(conn: int) {
+    let mr = proto.wr_read_msg(conn);
+    assert(mr.is_ok());
+    return mr.unwrap();
+}
+
+fn has_tag(tags, want: int) -> bool {
+    let i = 0;
+    while i < len(tags) {
+        if tags[i] == want { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn main() -> int {
+    let srv = pgwire.pg_server_new();
+    let addr = srv.listen("127.0.0.1:0").unwrap();
+    let srv_task = spawn fn() {
+        let _r = srv.serve_forever();
+        return 0;
+    };
+
+    let conn = platform.tcp_connect(addr).unwrap();
+    let _nd = platform.tcp_set_nodelay(conn, true);
+
+    // 1. Startup handshake
+    assert(send_startup(conn, "ysbase", "ysbase").is_ok());
+    let hs = read_until_ready(conn);
+    assert(has_tag(hs["tags"], 90));
+
+    // 2. Table + successful COPY IN (2 rows)
+    assert(send_query(conn, "CREATE TABLE ct (id INT8 PRIMARY KEY, v TEXT) MODE CACHE").is_ok());
+    let cr = read_until_ready(conn);
+    assert_eq(len(cr["errs"]), 0);
+
+    assert(send_query(conn, "COPY ct (id, v) FROM STDIN").is_ok());
+    let g1 = read_one(conn);
+    assert_eq(g1["tag"], 71); // CopyInResponse
+    assert(send_copy_data(conn, "1\ta\n2\tb\n").is_ok());
+    assert(send_copy_done(conn).is_ok());
+    let r1 = read_until_ready(conn);
+    assert_eq(len(r1["errs"]), 0);
+    assert_eq(len(r1["cmd_tags"]), 1);
+    assert_eq(r1["cmd_tags"][0], "COPY 2");
+
+    assert(send_query(conn, "SELECT id FROM ct").is_ok());
+    let c1 = read_until_ready(conn);
+    assert_eq(c1["rows"], 2);
+
+    // 3. Mid-stream failure: row 3 and 4 are valid, row 5 duplicates PK 2.
+    //    Trailing CopyData + CopyDone are still in flight, then a new query.
+    assert(send_query(conn, "COPY ct (id, v) FROM STDIN").is_ok());
+    let g2 = read_one(conn);
+    assert_eq(g2["tag"], 71);
+    assert(send_copy_data(conn, "3\tc\n4\td\n2\tdup\n").is_ok());
+    assert(send_copy_data(conn, "5\te\n").is_ok());
+    assert(send_copy_done(conn).is_ok());
+    assert(send_query(conn, "SELECT id FROM ct").is_ok());
+
+    let r2 = read_until_ready(conn);
+    assert_eq(len(r2["errs"]), 1);
+    assert_eq(r2["errs"][0], sqlerr.ERR_UNIQUE);
+    assert_eq(len(r2["cmd_tags"]), 0);
+
+    // Same connection continues: only the 2 rows from the first COPY exist.
+    let c2 = read_until_ready(conn);
+    assert_eq(len(c2["errs"]), 0);
+    assert_eq(c2["rows"], 2);
+
+    // 4. Client CopyFail: partial row rolled back, 57014 reported
+    assert(send_query(conn, "COPY ct (id, v) FROM STDIN").is_ok());
+    let g3 = read_one(conn);
+    assert_eq(g3["tag"], 71);
+    assert(send_copy_data(conn, "9\tx\n").is_ok());
+    assert(send_copy_fail(conn, "client abort").is_ok());
+    let r3 = read_until_ready(conn);
+    assert_eq(len(r3["errs"]), 1);
+    assert_eq(r3["errs"][0], sqlerr.ERR_CANCELED);
+
+    assert(send_query(conn, "SELECT id FROM ct").is_ok());
+    let c3 = read_until_ready(conn);
+    assert_eq(c3["rows"], 2);
+
+    // 5. COPY OUT streams both rows
+    assert(send_query(conn, "COPY ct TO STDOUT").is_ok());
+    let o1 = read_one(conn);
+    assert_eq(o1["tag"], 72); // CopyOutResponse
+    let co = read_until_ready(conn);
+    assert_eq(len(co["errs"]), 0);
+    let all = co["copy_data"].join("");
+    assert(all.contains("1\ta\n"));
+    assert(all.contains("2\tb\n"));
+    assert(not all.contains("3\tc"));
+    assert_eq(co["cmd_tags"][0], "COPY 2");
+
+    // 6. COPY OUT of a missing relation fails cleanly with 42P01
+    assert(send_query(conn, "COPY missing_tbl TO STDOUT").is_ok());
+    let o2 = read_until_ready(conn);
+    assert_eq(len(o2["errs"]), 1);
+    assert_eq(o2["errs"][0], sqlerr.ERR_UNDEF_TABLE);
+
+    let _c = platform.tcp_close(conn);
+    srv.stop();
+    let _st = srv_task.join();
+    println("COPY_RECOVERY_OK");
+    return 0;
+}

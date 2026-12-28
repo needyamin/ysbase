@@ -1,0 +1,606 @@
+// tests/test_fuzz_corpus.matrix
+// M5-T5: continuous fuzzing primitives, real-decoder targets, corpus codec.
+//
+// Groups:
+//   1. PRNG determinism/ranges, FNV-1a vectors, buckets, signature normaliser,
+//      corpus index line codec
+//   2. Mutation engines (bytes + text): determinism, bounds, splice helper
+//   3. CRC repair passes + segment hardening (trailer bounds, raw page length,
+//      CRC-valid page with bogus row count)
+//   4. Partition pruning BETWEEN regression (partition key predicate used to
+//      raise "missing key 'neg'" during planning)
+//   5. Real-decoder targets: sql, wal, page, bloom, pgwire (loopback), resp (loopback)
+//   6. Mini-fuzz determinism and fault-freedom (wal, bloom, pgwire, resp)
+
+import "platform/mod" as platform;
+import "ops/fuzz" as fz;
+import "storage/wal" as wal_mod;
+import "storage/segment" as seg_mod;
+import "storage/bloom" as bloom_mod;
+
+fn t_write(path: string, data) {
+    let r = platform.write_bytes(path, data);
+    assert(r.is_ok());
+}
+
+fn t_read(path: string) {
+    let r = platform.read_bytes(path);
+    assert(r.is_ok());
+    return r.unwrap();
+}
+
+fn t_bytes(xs) {
+    return bytes(xs);
+}
+
+fn t_slice_replace_byte(b, off: int, v: int) {
+    let xs = fz.fz_bytes_to_list(b);
+    xs[off] = v;
+    return bytes(xs);
+}
+
+fn t_hex_of_list(xs) {
+    let s = "";
+    let i = 0;
+    while i < len(xs) {
+        s = s + string(xs[i]) + ",";
+        i = i + 1;
+    }
+    return s;
+}
+
+// ------------------------------------------------------------------ 1. primitives
+
+fn test_primitives() {
+    // PRNG determinism + range
+    let a = fz.fuzz_rng_new(12345);
+    let b = fz.fuzz_rng_new(12345);
+    let c = fz.fuzz_rng_new(12346);
+    let i = 0;
+    let same = true;
+    let diff = false;
+    while i < 16 {
+        let x = a.next();
+        let y = b.next();
+        if x != y { same = false; }
+        if x != c.next() { diff = true; }
+        i = i + 1;
+    }
+    assert(same);
+    assert(diff);
+    let r = fz.fuzz_rng_new(4242);
+    let j = 0;
+    while j < 32 {
+        let v = r.below(7);
+        assert(v >= 0 and v < 7);
+        j = j + 1;
+    }
+    assert(a.chance(100));
+    assert(not a.chance(0));
+
+    // FNV-1a 32-bit reference vectors
+    assert_eq(fz.fz_fnv1a_str("abc"), "1a47e90b");
+    assert_eq(fz.fz_fnv1a_str(""), "811c9dc5");
+    assert_eq(fz.fz_fnv1a_str("hello world"), "d58b3fa7");
+    assert_eq(fz.fz_fnv1a_hex(bytes("abc")), "1a47e90b");
+    assert_eq(fz.fz_hex8(0), "00000000");
+    assert_eq(fz.fz_hex8(4294967295), "ffffffff");
+
+    // buckets
+    assert_eq(fz.fz_bucket(0), 0);
+    assert_eq(fz.fz_bucket(1), 1);
+    assert_eq(fz.fz_bucket(2), 2);
+    assert_eq(fz.fz_bucket(5), 3);
+    assert_eq(fz.fz_bucket(12), 4);
+    assert_eq(fz.fz_bucket(32), 5);
+    assert_eq(fz.fz_bucket(128), 6);
+    assert_eq(fz.fz_bucket(129), 7);
+    assert_eq(fz.fz_lenbucket(0), 0);
+    assert_eq(fz.fz_lenbucket(15), 1);
+    assert_eq(fz.fz_lenbucket(16), 2);
+    assert_eq(fz.fz_lenbucket(63), 2);
+    assert_eq(fz.fz_lenbucket(64), 3);
+    assert_eq(fz.fz_lenbucket(255), 3);
+    assert_eq(fz.fz_lenbucket(256), 4);
+    assert_eq(fz.fz_lenbucket(4095), 4);
+    assert_eq(fz.fz_lenbucket(4096), 5);
+
+    // signature normaliser: digit runs -> #, quoted spans -> '', control -> ?
+    let n1 = fz.fz_norm("SQLSTATE:42601:expected keyword FROM, got 'x' at pos 12");
+    assert_eq(n1, "SQLSTATE:#:expected keyword FROM, got '' at pos #");
+    assert_eq(fz.fz_norm("off=12345 lsn=999"), "off=# lsn=#");
+    assert_eq(fz.fz_norm("bad\tbyte\nhere"), "bad?byte?here");
+    let long_s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert(len(fz.fz_norm(long_s)) <= 72);
+
+    // corpus index line codec
+    let line = fz.fz_index_line("ab12cd34", "ok:select:x3", "deadbeef", 42, "seed:a.sql", 7, "smoke");
+    let p = fz.fz_parse_index_line(line);
+    assert(p["ok"] == true);
+    assert_eq(p["fnv"], "ab12cd34");
+    assert_eq(p["sig"], "ok:select:x3");
+    assert_eq(p["sha256"], "deadbeef");
+    assert_eq(int(p["size"]), 42);
+    assert_eq(p["origin"], "seed:a.sql");
+    assert_eq(int(p["iter"]), 7);
+    assert_eq(p["stage"], "smoke");
+    let bad = fz.fz_parse_index_line("too\tfew");
+    assert(bad["ok"] == false);
+}
+
+// ------------------------------------------------------------------ 2. mutation engines
+
+fn test_mutation() {
+    // splice helper
+    let xs = fz.fz_splice_list([1, 2, 3, 4], 1, 2, [9, 9]);
+    assert_eq(t_hex_of_list(xs), "1,9,9,4,");
+    let xs2 = fz.fz_splice_list([1, 2], 5, 1, [7]);
+    assert_eq(t_hex_of_list(xs2), "1,2,7,");
+
+    // byte mutation: deterministic, bounded, non-empty
+    let dict: list<bytes> = [bytes("SQL"), bytes([0, 255]), bytes("YSWL")];
+    let r1 = fz.fuzz_rng_new(777);
+    let r2 = fz.fuzz_rng_new(777);
+    let data = bytes("hello world, this is a seed input");
+    let i = 0;
+    while i < 60 {
+        let m1 = fz.fz_mutate_bytes(r1, data, dict, 64);
+        let m2 = fz.fz_mutate_bytes(r2, data, dict, 64);
+        assert_eq(fz.fz_fnv1a_hex(m1), fz.fz_fnv1a_hex(m2));
+        assert(len(m1) >= 1 and len(m1) <= 64);
+        i = i + 1;
+    }
+    // max_len cap applies even when the seed is larger than max_len
+    let big = bytes("0123456789012345678901234567890123456789012345678901234567890123456789");
+    let r3 = fz.fuzz_rng_new(9);
+    let m3 = fz.fz_mutate_bytes(r3, big, dict, 16);
+    assert(len(m3) >= 1 and len(m3) <= 16);
+
+    // text mutation: deterministic, bounded
+    let tokens = ["SELECT", "FROM", "WHERE", "(", ")", "'x'"];
+    let tr1 = fz.fuzz_rng_new(31337);
+    let tr2 = fz.fuzz_rng_new(31337);
+    let s0 = "SELECT id FROM fz_t WHERE id = 7";
+    let j = 0;
+    while j < 60 {
+        let q1 = fz.fz_mutate_text(tr1, s0, tokens, 200);
+        let q2 = fz.fz_mutate_text(tr2, s0, tokens, 200);
+        assert(q1 == q2);
+        assert(len(q1) <= 200);
+        j = j + 1;
+    }
+}
+
+// ------------------------------------------------------------------ 3. repair + hardening + regression
+
+fn t_make_wal(path: string) {
+    let wr = wal_mod.wal_open_writer(path, 1, 0, 1000);
+    assert(wr.is_ok());
+    let w = wr.unwrap();
+    let _a1 = w.append_put(1, 10, 100, 2, 3);
+    let _a2 = w.append_put(1, 11, 200, 4, 5);
+    let _a3 = w.append_commit(1, 1);
+    w.flush_and_sync(true);
+    w.close();
+}
+
+fn t_make_rows(n: int) {
+    let rows = [];
+    let i = 0;
+    while i < n {
+        rows.push(map("pk", i + 1, "xmin", 1, "xmax", 0, "int_v0", i * 3, "k2", i % 5, "var_u64", i * 7));
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn t_io_from_bytes(b) {
+    let n = len(b);
+    let buf = platform.alloc_iobuf(n);
+    if n > 0 { buf.copy_from(b, 0, 0, n); }
+    return buf;
+}
+
+fn test_repair_and_hardening() {
+    let _mk = platform.dir_create("bench_tmp/m5_t5_test");
+    // ---- WAL repair
+    let wpath = "bench_tmp/m5_t5_test/seed.wal";
+    t_make_wal(wpath);
+    let wb = t_read(wpath);
+    let sc0 = wal_mod.wal_scan(wpath, true).unwrap();
+    assert_eq(len(sc0["records"]), 3);
+    assert_eq(len(sc0["errors"]), 0);
+    let wrp = fz.fz_repair_wal(wb);
+    assert_eq(fz.fz_fnv1a_hex(wrp), fz.fz_fnv1a_hex(wb));
+
+    // flip one payload byte of record 1: strict scan reports wal_crc_mismatch
+    let wbad = t_slice_replace_byte(wb, 40, (wb.get(40) ^ 1) & 255);
+    let wbad_path = "bench_tmp/m5_t5_test/bad.wal";
+    t_write(wbad_path, wbad);
+    let sc1 = wal_mod.wal_scan(wbad_path, true).unwrap();
+    assert(len(sc1["errors"]) >= 1);
+    assert(string(sc1["errors"][0]).starts_with("wal_crc_mismatch"));
+    // repair restores a clean scan of all 3 records
+    let wfix = fz.fz_repair_wal(wbad);
+    let wfix_path = "bench_tmp/m5_t5_test/fix.wal";
+    t_write(wfix_path, wfix);
+    let sc2 = wal_mod.wal_scan(wfix_path, true).unwrap();
+    assert_eq(len(sc2["records"]), 3);
+    assert_eq(len(sc2["errors"]), 0);
+
+    // ---- Bloom repair
+    let bf = bloom_mod.bloom_new(32, 10);
+    let bi = 0;
+    while bi < 32 {
+        bf.add(bi * 5 + 1);
+        bi = bi + 1;
+    }
+    let bl_buf = platform.alloc_iobuf(bf.serialized_len());
+    let bl_w = bf.serialize_into(bl_buf, 0);
+    let bl = bl_buf.slice(0, bl_w).to_bytes();
+    let br0 = bloom_mod.bloom_deserialize(t_io_from_bytes(bl), 0, len(bl));
+    assert(br0.is_ok());
+    assert_eq(bloom_mod.bloom_deserialize(t_io_from_bytes(bl), 0, len(bl)).unwrap().num_hashes(), 7);
+    let blbad = t_slice_replace_byte(bl, 20, (bl.get(20) ^ 1) & 255);
+    let br1 = bloom_mod.bloom_deserialize(t_io_from_bytes(blbad), 0, len(blbad));
+    assert(br1.is_err());
+    assert_eq(string(br1.unwrap_err()), "bloom_crc_mismatch");
+    let blfix = fz.fz_repair_bloom(blbad);
+    let br2 = bloom_mod.bloom_deserialize(t_io_from_bytes(blfix), 0, len(blfix));
+    assert(br2.is_ok());
+    assert(br2.unwrap().may_contain(6));
+    assert_eq(fz.fz_fnv1a_hex(fz.fz_repair_bloom(bl)), fz.fz_fnv1a_hex(bl));
+
+    // ---- Segment repair + hardening
+    let spath = "bench_tmp/m5_t5_test/seed.seg";
+    let swr = seg_mod.segment_write(spath, 1, t_make_rows(60), false);
+    assert(swr.is_ok());
+    let sb = t_read(spath);
+    let rd0 = seg_mod.segment_open(spath).unwrap();
+    assert_eq(rd0.page_count(), 1);
+    assert_eq(rd0.row_count(), 60);
+    let scan0 = rd0.scan_all_rows().unwrap();
+    assert_eq(len(scan0), 60);
+    let _cl0 = rd0.close();
+    assert_eq(fz.fz_fnv1a_hex(fz.fz_repair_segment(sb)), fz.fz_fnv1a_hex(sb));
+
+    // flip a page data byte: page_crc_mismatch, then repair restores the scan
+    let sbad = t_slice_replace_byte(sb, 100, (sb.get(100) ^ 1) & 255);
+    let sbad_path = "bench_tmp/m5_t5_test/bad.seg";
+    t_write(sbad_path, sbad);
+    let rd1 = seg_mod.segment_open(sbad_path).unwrap();
+    let scan1 = rd1.scan_all_rows();
+    assert(scan1.is_err());
+    assert_eq(string(scan1.unwrap_err()), "page_crc_mismatch");
+    let _cl1 = rd1.close();
+    let sfix = fz.fz_repair_segment(sbad);
+    let sfix_path = "bench_tmp/m5_t5_test/fix.seg";
+    t_write(sfix_path, sfix);
+    let rd2 = seg_mod.segment_open(sfix_path).unwrap();
+    assert_eq(len(rd2.scan_all_rows().unwrap()), 60);
+    let _cl2 = rd2.close();
+
+    // (a) trailer entry points outside the file (valid trailer CRC) -> open fails closed
+    let n = len(sb);
+    let foff = n - seg_mod.SEG_FOOTER_SIZE;
+    let tb0 = t_io_from_bytes(sb);
+    let toff = tb0.read_i64_le(foff + 24);
+    tb0.write_u32_le(toff + 24, 70000);
+    let s_over = fz.fz_repair_segment(tb0.slice(0, n).to_bytes());
+    let s_over_path = "bench_tmp/m5_t5_test/over.seg";
+    t_write(s_over_path, s_over);
+    let op_over = seg_mod.segment_open(s_over_path);
+    assert(op_over.is_err());
+    assert_eq(string(op_over.unwrap_err()), "segment_bounds_overflow");
+
+    // (b) raw page length != 16 KiB but inside the file -> rejected before file_pread
+    let tb1 = t_io_from_bytes(sb);
+    tb1.write_u32_le(toff + 24, 16500);
+    let s_len = fz.fz_repair_segment(tb1.slice(0, n).to_bytes());
+    let s_len_path = "bench_tmp/m5_t5_test/len.seg";
+    t_write(s_len_path, s_len);
+    let rd3 = seg_mod.segment_open(s_len_path).unwrap();
+    let scan3 = rd3.scan_all_rows();
+    assert(scan3.is_err());
+    assert_eq(string(scan3.unwrap_err()), "page_invalid_raw_size");
+    let _cl3 = rd3.close();
+
+    // (c) CRC-valid raw page with bogus row count -> rejected before row loops
+    let tb2 = t_io_from_bytes(sb);
+    tb2.write_u32_le(8, 2147483647);
+    let s_rc = fz.fz_repair_segment(tb2.slice(0, n).to_bytes());
+    let s_rc_path = "bench_tmp/m5_t5_test/rc.seg";
+    t_write(s_rc_path, s_rc);
+    let rd4 = seg_mod.segment_open(s_rc_path).unwrap();
+    let scan4 = rd4.scan_all_rows();
+    assert(scan4.is_err());
+    assert_eq(string(scan4.unwrap_err()), "page_bad_row_count");
+    let lk4 = rd4.lookup_pk(1, 2147483647, null);
+    assert(lk4.is_err());
+    assert_eq(string(lk4.unwrap_err()), "page_bad_row_count");
+    let _cl4 = rd4.close();
+}
+
+fn test_partition_between_regression() {
+    let c = fz.fuzz_cat_new();
+    let cat = c["cat"];
+    let planner = c["planner"];
+    // regression: BETWEEN on the partition key used to raise "missing key 'neg'"
+    let r1 = fz.fuzz_exec_sql("SELECT * FROM fz_ev WHERE ts BETWEEN 10 AND 100", cat, planner);
+    assert(r1["fault"] == false);
+    assert(string(r1["sig"]).starts_with("ok:select"));
+    assert(string(r1["sig"]).contains(":p"));
+    let r2 = fz.fuzz_exec_sql("SELECT * FROM fz_ev WHERE ts NOT BETWEEN 10 AND 100", cat, planner);
+    assert(r2["fault"] == false);
+    assert(string(r2["sig"]).starts_with("ok:select"));
+    let r3 = fz.fuzz_exec_sql("SELECT t.id, e.ts FROM fz_t t JOIN fz_ev e ON t.id = e.id WHERE e.ts BETWEEN 10 AND 150", cat, planner);
+    assert(r3["fault"] == false);
+    assert(string(r3["sig"]).starts_with("ok:select"));
+}
+
+// ------------------------------------------------------------------ 4. targets
+
+fn test_targets() {
+    // ---- SQL
+    let c = fz.fuzz_cat_new();
+    let cat = c["cat"];
+    let planner = c["planner"];
+    let s1 = fz.fuzz_exec_sql("SELECT 1", cat, planner);
+    assert(s1["fault"] == false, "targets assert 1");
+    assert(string(s1["sig"]).starts_with("ok:select"), "targets assert 2");
+    let s2 = fz.fuzz_exec_sql("SELECT )", cat, planner);
+    assert(s2["fault"] == false, "targets assert 3");
+    assert(string(s2["sig"]).starts_with("parse:"), "targets assert 4");
+    let s3 = fz.fuzz_exec_sql("SELECT 'abc", cat, planner);
+    assert(s3["fault"] == false, "targets assert 5");
+    assert(string(s3["sig"]).starts_with("lex:"), "targets assert 6");
+    let s4 = fz.fuzz_exec_sql("SELECT * FROM fz_ev WHERE ts = 120", cat, planner);
+    assert(s4["fault"] == false, "targets assert 7");
+    assert(string(s4["sig"]).starts_with("ok:select"), "targets assert 8");
+    let s5 = fz.fuzz_exec_sql(")))", cat, planner);
+    assert(s5["fault"] == false, "targets assert 9");
+
+    // M5-T5 fuzz findings: malformed numeric tokens used to raise runtime errors
+    // (expected integer / int(''): not an integer) instead of SQLSTATE errors.
+    let h1 = fz.fuzz_exec_sql("CREATE TABLE p0 PARTITION OF fz_ev FOR VALUES WITH (MODULUS abc, REMAINDER 0)", cat, planner);
+    assert(h1["fault"] == false, "targets assert 10");
+    assert(string(h1["sig"]).contains("MODULUS requires an integer"), "targets assert 11");
+    let h2 = fz.fuzz_exec_sql("CREATE TABLE p0 PARTITION OF fz_ev FOR VALUES WITH (MODULUS 4, REMAINDER abc)", cat, planner);
+    assert(h2["fault"] == false, "targets assert 12");
+    assert(string(h2["sig"]).contains("REMAINDER requires an integer"), "targets assert 13");
+    let h3 = fz.fuzz_exec_sql("CREATE TABLE p0 PARTITION OF fz_ev FOR VALUES WITH (MODULUS 4, REMAINDER 0) TTL abc", cat, planner);
+    assert(h3["fault"] == false, "targets assert 14");
+    assert(string(h3["sig"]).contains("TTL requires an integer"), "targets assert 15");
+    let h4 = fz.fuzz_exec_sql("CREATE ROLE rr CONNECTION LIMIT abc", cat, planner);
+    assert(h4["fault"] == false, "targets assert 16");
+    assert(string(h4["sig"]).contains("CONNECTION LIMIT requires an integer"), "targets assert 17");
+    let h5 = fz.fuzz_exec_sql("ALTER ROLE rr CONNECTION LIMIT abc", cat, planner);
+    assert(h5["fault"] == false, "targets assert 18");
+    assert(string(h5["sig"]).contains("CONNECTION LIMIT requires an integer"), "targets assert 19");
+    let h6 = fz.fuzz_exec_sql("SELECT 999999999999999999999999", cat, planner);
+    assert(h6["fault"] == false, "targets assert 20");
+    assert(string(h6["sig"]).contains("integer literal out of range"), "targets assert 21");
+    let h7 = fz.fuzz_exec_sql("SELECT 9223372036854775808", cat, planner);
+    assert(h7["fault"] == false, "targets assert 22");
+    assert(string(h7["sig"]).contains("integer literal out of range"), "targets assert 23");
+    let h8 = fz.fuzz_exec_sql("SELECT $99999999999999999999", cat, planner);
+    assert(h8["fault"] == false, "targets assert 24");
+    assert(string(h8["sig"]).contains("there is no parameter"), "targets assert 25");
+    let h9 = fz.fuzz_exec_sql("CREATE TABLE p0 PARTITION OF fz_ev FOR VALUES WITH (MODULUS 999999999999999999999999, REMAINDER 0)", cat, planner);
+    assert(h9["fault"] == false, "targets assert 26");
+    assert(string(h9["sig"]).contains("MODULUS out of range"), "targets assert 27");
+    // M5-T5 fuzz finding: large TTL literal overflowed amount * factor at runtime
+    let h10 = fz.fuzz_exec_sql("CREATE TABLE events (id INT8 PRIMARY KEY, ts INT8) PARTITION BY RANGE (ts) MODE CACHE TTL 999999999999999999", cat, planner);
+    assert(h10["fault"] == false, "targets assert 28");
+    assert(string(h10["sig"]).contains("TTL out of range"), "targets assert 29");
+    let h11 = fz.fuzz_exec_sql("CREATE TABLE fz_ttl (id INT8) TTL 9223372036854775807 d", cat, planner);
+    assert(h11["fault"] == false, "targets assert 30");
+    assert(string(h11["sig"]).contains("TTL out of range"), "targets assert 31");
+    let h12 = fz.fuzz_exec_sql("CREATE TABLE fz_ttl2 (id INT8) TTL 9223372036854775807 ms", cat, planner);
+    assert(h12["fault"] == false, "targets assert 32");
+    assert(string(h12["sig"]).starts_with("ok:create_table"), "targets assert 33");
+
+    // ---- WAL
+    let wpath = "bench_tmp/m5_t5_test/seed.wal";
+    let w1 = fz.fuzz_exec_wal(wpath, true);
+    assert(w1["fault"] == false, "targets assert 34");
+    assert(string(w1["sig"]).starts_with("ok:s1:r3:t0:i0:e:c1:l1"), "targets assert 35");
+    let w2 = fz.fuzz_exec_wal(wpath, false);
+    assert(w2["fault"] == false, "targets assert 36");
+    assert(string(w2["sig"]).starts_with("ok:s0:r3:"), "targets assert 37");
+    let wg_path = "bench_tmp/m5_t5_test/garbage.wal";
+    t_write(wg_path, bytes("not a wal file at all, just bytes"));
+    let w3 = fz.fuzz_exec_wal(wg_path, true);
+    assert(w3["fault"] == false, "targets assert 38");
+    assert(string(w3["sig"]).starts_with("ok:s1:r0:t1:i0:e"), "targets assert 39");
+
+    // ---- 16 KiB page
+    let spath = "bench_tmp/m5_t5_test/seed.seg";
+    let p1 = fz.fuzz_exec_page(spath);
+    assert(p1["fault"] == false, "targets assert 40");
+    let ps = string(p1["sig"]);
+    assert(ps.starts_with("ok:pc1:rc6:sk6:lk"), "targets assert 41");
+    assert(ps.contains("nfffnnnnn"), "targets assert 42");
+    let pbad_path = "bench_tmp/m5_t5_test/garbage.seg";
+    t_write(pbad_path, bytes("garbage"));
+    let p2 = fz.fuzz_exec_page(pbad_path);
+    assert(p2["fault"] == false, "targets assert 43");
+    assert(string(p2["sig"]).starts_with("open:"), "targets assert 44");
+
+    // ---- Bloom
+    let bf = bloom_mod.bloom_new(32, 10);
+    let bi = 0;
+    while bi < 32 {
+        bf.add(bi * 5 + 1);
+        bi = bi + 1;
+    }
+    let bl_buf = platform.alloc_iobuf(bf.serialized_len());
+    let bl_w = bf.serialize_into(bl_buf, 0);
+    let bl = bl_buf.slice(0, bl_w).to_bytes();
+    let b1 = fz.fuzz_exec_bloom(t_io_from_bytes(bl), len(bl));
+    assert(b1["fault"] == false, "targets assert 45");
+    assert(string(b1["sig"]).starts_with("ok:k7:b"), "targets assert 46");
+    let zeros = platform.alloc_iobuf(20);
+    zeros.fill(0, 0, 20);
+    let b2 = fz.fuzz_exec_bloom(zeros, 20);
+    assert(b2["fault"] == false, "targets assert 47");
+    assert_eq(string(b2["sig"]), "err:bloom_bad_magic");
+
+    // ---- pgwire (loopback)
+    let lr_res = platform.tcp_listen("127.0.0.1:0");
+    assert(lr_res.is_ok(), "targets assert 48");
+    let lr = lr_res.unwrap();
+    let addr = platform.tcp_local_addr(lr).unwrap();
+    let qframe = bytes([81, 0, 0, 0, 13, 83, 69, 76, 69, 67, 84, 32, 49, 0]); // 'Q' "SELECT 1"
+    let g1 = fz.fuzz_exec_pgwire(qframe, lr, addr);
+    assert(g1["fault"] == false, "targets assert 49");
+    assert(string(g1["sig"]).starts_with("pw:1:Q+:1:EOF"), "targets assert 50");
+    let g2 = fz.fuzz_exec_pgwire(bytes([0, 0, 0, 0, 0]), lr, addr);
+    assert(g2["fault"] == false, "targets assert 51");
+    assert(string(g2["sig"]).contains("invalid pgwire frame length"), "targets assert 52");
+    let g3 = fz.fuzz_exec_pgwire(bytes(""), lr, addr);
+    assert(g3["fault"] == false, "targets assert 53");
+    assert_eq(string(g3["sig"]), "pw:0:::EOF");
+    let g4 = fz.fuzz_exec_pgwire(bytes([81, 0, 0, 0, 8, 65, 66]), lr, addr); // truncated body
+    assert(g4["fault"] == false, "targets assert 54");
+    assert(string(g4["sig"]).ends_with(":EOF"), "targets assert 55");
+
+    // ---- RESP (loopback)
+    let r1 = fz.fuzz_exec_resp(bytes("*1\r\n$4\r\nPING\r\n"), lr, addr);
+    assert(r1["fault"] == false, "targets assert 56");
+    assert(string(r1["sig"]).starts_with("rp:2:P1"), "targets assert 57");
+    assert(string(r1["sig"]).ends_with(":eof"), "targets assert 58");
+    let r2 = fz.fuzz_exec_resp(bytes("*x\r\n"), lr, addr);
+    assert(r2["fault"] == false, "targets assert 59");
+    assert(string(r2["sig"]).contains("invalid multibulk length"), "targets assert 60");
+    let r3 = fz.fuzz_exec_resp(bytes("*2\r\n$3\r\nSE"), lr, addr);
+    assert(r3["fault"] == false, "targets assert 61");
+    assert(string(r3["sig"]).ends_with(":eof"), "targets assert 62");
+    let r4 = fz.fuzz_exec_resp(bytes("PING\r\n"), lr, addr);
+    assert(r4["fault"] == false, "targets assert 63");
+    assert(string(r4["sig"]).starts_with("rp:2:P1"), "targets assert 64");
+    let _cl = platform.tcp_close(lr);
+}
+
+// ------------------------------------------------------------------ 5. mini-fuzz determinism
+
+fn t_mini_wal(run_seed: int) {
+    let wb = t_read("tests/fuzz_corpus/wal/seed_wal_00.wal");
+    let rng = fz.fuzz_rng_new(run_seed);
+    let dict: list<bytes> = [bytes([76, 87, 89, 83]), bytes([0, 0, 0, 0])];
+    let wpath = "bench_tmp/m5_t5_test/mini.wal";
+    let fd = platform.file_open(wpath, "w+").unwrap();
+    let sigs = "";
+    let faults = 0;
+    let i = 0;
+    while i < 120 {
+        let m = fz.fz_mutate_bytes(rng, wb, dict, 4096);
+        if rng.chance(55) { m = fz.fz_repair_wal(m); }
+        let mb = platform.alloc_iobuf(len(m));
+        if len(m) > 0 {
+            mb.copy_from(m, 0, 0, len(m));
+            let _w = platform.file_pwrite(fd, 0, mb, 0, len(m));
+        }
+        let _t = platform.file_truncate(fd, len(m));
+        let r = fz.fuzz_exec_wal(wpath, i % 2 == 0);
+        if r["fault"] == true { faults = faults + 1; }
+        sigs = sigs + string(r["sig"]) + "|";
+        i = i + 1;
+    }
+    let _c = platform.file_close(fd);
+    return map("faults", faults, "hash", fz.fz_fnv1a_str(sigs), "sigs", sigs);
+}
+
+fn t_mini_bloom(run_seed: int) {
+    let bl = t_read("tests/fuzz_corpus/bloom/seed_bloom_00.bloom");
+    let rng = fz.fuzz_rng_new(run_seed);
+    let dict: list<bytes> = [bytes([70, 66, 83, 89]), bytes([0, 0, 0, 0])];
+    let sigs = "";
+    let faults = 0;
+    let i = 0;
+    while i < 200 {
+        let m = fz.fz_mutate_bytes(rng, bl, dict, 4096);
+        if rng.chance(55) { m = fz.fz_repair_bloom(m); }
+        let r = fz.fuzz_exec_bloom(t_io_from_bytes(m), len(m));
+        if r["fault"] == true { faults = faults + 1; }
+        sigs = sigs + string(r["sig"]) + "|";
+        i = i + 1;
+    }
+    return map("faults", faults, "hash", fz.fz_fnv1a_str(sigs), "sigs", sigs);
+}
+
+fn test_minifuzz() {
+    let w1 = t_mini_wal(424242);
+    let w2 = t_mini_wal(424242);
+    assert_eq(int(w1["faults"]), 0);
+    assert_eq(w1["hash"], w2["hash"]);
+    let ws = string(w1["sigs"]);
+    assert(ws.contains("ok:s1:r3:") or ws.contains("ok:s1:r1:"));
+    assert(ws.contains("wal_crc_mismatch") or ws.contains("wal_bad_magic"));
+    assert(len(ws.split("|")) > 6);
+
+    let b1 = t_mini_bloom(9898);
+    let b2 = t_mini_bloom(9898);
+    assert_eq(int(b1["faults"]), 0);
+    assert_eq(b1["hash"], b2["hash"]);
+    let bs = string(b1["sigs"]);
+    assert(bs.contains("ok:k7:b"));
+    assert(bs.contains("err:bloom_"));
+
+    // loopback mini-fuzz: pgwire + resp
+    let lr = platform.tcp_listen("127.0.0.1:0").unwrap();
+    let addr = platform.tcp_local_addr(lr).unwrap();
+    let base_q = bytes([81, 0, 0, 0, 13, 83, 69, 76, 69, 67, 84, 32, 49, 0]);
+    let base_r = bytes("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n");
+    let rng = fz.fuzz_rng_new(555);
+    let dict: list<bytes> = [bytes([81, 0, 0, 0, 4]), bytes([0, 0, 0, 0]), bytes("*3\r\n")];
+    let gp = "";
+    let rp = "";
+    let gf = 0;
+    let rf = 0;
+    let i = 0;
+    while i < 30 {
+        let mp = fz.fz_mutate_bytes(rng, base_q, dict, 256);
+        let g = fz.fuzz_exec_pgwire(mp, lr, addr);
+        if g["fault"] == true { gf = gf + 1; }
+        gp = gp + string(g["sig"]) + "|";
+        let mr = fz.fz_mutate_bytes(rng, base_r, dict, 256);
+        let r = fz.fuzz_exec_resp(mr, lr, addr);
+        if r["fault"] == true { rf = rf + 1; }
+        rp = rp + string(r["sig"]) + "|";
+        i = i + 1;
+    }
+    let _cl = platform.tcp_close(lr);
+    assert_eq(gf, 0);
+    assert_eq(rf, 0);
+    assert(len(gp.split("|")) > 6);
+    assert(len(rp.split("|")) > 6);
+    assert(rp.contains("SET") or rp.contains("P1") or rp.contains("E"));
+}
+
+fn t_group(name: string, f) {
+    let ok = true;
+    let msg = "";
+    try {
+        f();
+    } catch e {
+        ok = false;
+        msg = string(e);
+    }
+    if not ok {
+        println("M5_T5_GROUP_FAIL " + name + ": " + msg);
+        assert(false, name + ": " + msg);
+    }
+    println("M5_T5_GROUP_OK " + name);
+}
+
+fn main() -> int {
+    t_group("primitives", fn() { test_primitives(); });
+    t_group("mutation", fn() { test_mutation(); });
+    t_group("repair_and_hardening", fn() { test_repair_and_hardening(); });
+    t_group("partition_between_regression", fn() { test_partition_between_regression(); });
+    t_group("targets", fn() { test_targets(); });
+    t_group("minifuzz", fn() { test_minifuzz(); });
+    println("M5_T5_TESTS_OK");
+    return 0;
+}

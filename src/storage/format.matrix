@@ -1,0 +1,552 @@
+// src/storage/format.matrix
+// M5-T6 on-disk format registry, version checks, in-place data-dir upgrade
+// (data format 1 -> 2) and rollback from the rollback manifest.
+// Contract: docs/operations/UPGRADE_CONTRACT.md.
+//
+//   fmt_registry()             artifact -> magic / current version / min readable / compat rule
+//   fmt_check_reader(v, max, min)   version gate (format_newer_than_supported / format_too_old)
+//   fmt_check_features(req, opt)    required feature bits must be known; unknown optional ignored
+//   fmt_backup_manifest_version(m)  backup manifest schema version (missing = 1)
+//   fmt_data_dir_info(dir)     detected format of a data dir (manifest or sql.wal-only)
+//   fmt_upgrade_data_dir(dir, rollback_dir, opts)   in-place 1 -> 2 upgrade + rollback manifest
+//   fmt_rollback_data_dir(dir, rollback_dir, force) verified rollback to the recorded snapshot
+//   fmt_verify_rollback_manifest(rollback_dir)      re-hash every snapshot file
+
+import "platform/mod" as platform;
+import "storage/manifest" as mf;
+import "storage/verify" as verifier;
+
+public let FMT_DATA_V1 = 1;
+public let FMT_DATA_V2 = 2;
+public let FMT_DATA_CURRENT = 2;
+public let FMT_DATA_MIN_READABLE = 1;
+public let FMT_MANIFEST_V1 = 1;
+public let FMT_MANIFEST_V2 = 2;
+public let FMT_MANIFEST_MAX = 2;
+public let FMT_SEGMENT_V1 = 1;
+public let FMT_WAL_RECORD_V1 = 1;
+public let FMT_SQL_WAL_RECORD_V1 = 1;
+public let FMT_BACKUP_V1 = 1;
+public let FMT_BACKUP_V2 = 2;
+public let FMT_BACKUP_MAX = 2;
+public let FMT_KNOWN_REQUIRED_FEATURES = 0;
+public let FMT_KNOWN_OPTIONAL_FEATURES = 0;
+public let FMT_ENGINE_VERSION = "0.1.0-phase8";
+public let FMT_UPGRADE_RECORD_SCHEMA = "ysbase.upgrade_record/1";
+public let FMT_ROLLBACK_MANIFEST_SCHEMA = "ysbase.rollback_manifest/1";
+public let FMT_UPGRADE_RECORD_FILE = "UPGRADE.json";
+public let FMT_ROLLBACK_MANIFEST_FILE = "ROLLBACK.json";
+
+public fn fmt_registry() {
+    return [
+        map("artifact", "manifest", "magic", "YSMF", "version", FMT_MANIFEST_V2, "min_readable", FMT_MANIFEST_V1,
+            "compat", "dual-slot CRC32C; v2 keeps v1 header offsets and adds the YSFX extension block; readers accept 1..2"),
+        map("artifact", "segment", "magic", "YSSG/YSPG/YSPC", "version", FMT_SEGMENT_V1, "min_readable", FMT_SEGMENT_V1,
+            "compat", "16 KiB pages + footer + trailer + Bloom; layout unchanged in data format 2"),
+        map("artifact", "wal_record", "magic", "YSWL", "version", FMT_WAL_RECORD_V1, "min_readable", FMT_WAL_RECORD_V1,
+            "compat", "record layout frozen in data format 2; any layout change requires a new magic"),
+        map("artifact", "sql_wal_record", "magic", "YSSQ", "version", FMT_SQL_WAL_RECORD_V1, "min_readable", FMT_SQL_WAL_RECORD_V1,
+            "compat", "record layout frozen in data format 2; sql.wal-only dirs need no upgrade"),
+        map("artifact", "backup_manifest", "magic", "JSON", "version", FMT_BACKUP_V2, "min_readable", FMT_BACKUP_V1,
+            "compat", "additive JSON keys; missing backup_format_version means 1")
+    ];
+}
+
+public fn fmt_check_reader(version: int, reader_max: int, reader_min: int) {
+    if version > reader_max {
+        return err("format_newer_than_supported:version=" + string(version) + ",max_reader=" + string(reader_max));
+    }
+    if version < reader_min {
+        return err("format_too_old:version=" + string(version) + ",min_reader=" + string(reader_min));
+    }
+    return ok(version);
+}
+
+public fn fmt_check_features(required: int, optional: int) {
+    let known_req = required & FMT_KNOWN_REQUIRED_FEATURES;
+    if (required - known_req) != 0 {
+        return err("format_unsupported_feature:required=" + string(required));
+    }
+    let known_opt = optional & FMT_KNOWN_OPTIONAL_FEATURES;
+    return ok(map("required", required, "optional", optional, "unknown_optional", optional - known_opt));
+}
+
+public fn fmt_backup_manifest_version(man) {
+    let v = FMT_BACKUP_V1;
+    if man.has("backup_format_version") {
+        v = int(man["backup_format_version"]);
+    }
+    return fmt_check_reader(v, FMT_BACKUP_MAX, FMT_BACKUP_V1);
+}
+
+fn fmt_sha256_file(path: string) {
+    let rr = platform.read_bytes(path);
+    if rr.is_err() { return rr; }
+    return ok(sha256(rr.unwrap()));
+}
+
+fn fmt_copy_file(src: string, dst: string) {
+    let rr = platform.read_bytes(src);
+    if rr.is_err() { return rr; }
+    let wr = platform.write_bytes(dst, rr.unwrap());
+    if wr.is_err() { return wr; }
+    return ok(len(rr.unwrap()));
+}
+
+// Regular files directly inside data_dir, sorted by name, excluding UPGRADE.json
+// and (optionally) one excluded directory name.
+fn fmt_data_files(data_dir: string, exclude_dir: string) {
+    let out = [];
+    let ld = platform.list_dir(data_dir);
+    if ld.is_err() { return out; }
+    let names = ld.unwrap();
+    names.sort();
+    let i = 0;
+    while i < len(names) {
+        let nm = string(names[i]);
+        let p = data_dir + "/" + nm;
+        let st = platform.fs_stat(p);
+        if st.is_ok() {
+            let m = st.unwrap();
+            if m["is_file"] == true and nm != FMT_UPGRADE_RECORD_FILE and nm != exclude_dir {
+                out.push(nm);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fmt_state_summary(st) {
+    return map(
+        "generation", int(st["generation"]),
+        "checkpoint_lsn", int(st["checkpoint_lsn"]),
+        "fencing_epoch", int(st["fencing_epoch"]),
+        "commit_seq", int(st["commit_seq"]),
+        "wal_seq", int(st["wal_seq"]),
+        "next_seg_id", int(st["next_seg_id"]),
+        "active_seg_ids", st["active_seg_ids"],
+        "manifest_version", int(st["manifest_version"]),
+        "data_format", int(st["data_format"])
+    );
+}
+
+fn fmt_state_changed(cur, pre) {
+    if int(cur["checkpoint_lsn"]) != int(pre["checkpoint_lsn"]) { return true; }
+    if int(cur["fencing_epoch"]) != int(pre["fencing_epoch"]) { return true; }
+    if int(cur["commit_seq"]) != int(pre["commit_seq"]) { return true; }
+    if int(cur["wal_seq"]) != int(pre["wal_seq"]) { return true; }
+    if int(cur["next_seg_id"]) != int(pre["next_seg_id"]) { return true; }
+    let a = cur["active_seg_ids"];
+    let b = pre["active_seg_ids"];
+    if len(a) != len(b) { return true; }
+    let i = 0;
+    while i < len(a) {
+        if int(a[i]) != int(b[i]) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public fn fmt_data_dir_info(data_dir: string) {
+    let mpath = mf.manifest_path(data_dir);
+    if platform.file_exists(mpath) {
+        let ml = mf.manifest_load(data_dir);
+        if ml.is_err() { return ml; }
+        let m = ml.unwrap();
+        let a = m["active"];
+        let df = int(a["data_format"]);
+        let status = "current";
+        if df < FMT_DATA_CURRENT { status = "upgrade_available"; }
+        return ok(map(
+            "present", true,
+            "source", "manifest",
+            "status", status,
+            "format_version", df,
+            "data_format", df,
+            "manifest_version", int(a["manifest_version"]),
+            "min_reader_format", int(a["min_reader_format"]),
+            "required_features", int(a["required_features"]),
+            "optional_features", int(a["optional_features"]),
+            "upgraded_from", int(a["upgraded_from"]),
+            "upgraded_at_ms", int(a["upgraded_at_ms"]),
+            "upgrade_id", string(a["upgrade_id"]),
+            "created_by", string(a["created_by"]),
+            "generation", int(a["generation"]),
+            "checkpoint_lsn", int(a["checkpoint_lsn"]),
+            "fencing_epoch", int(a["fencing_epoch"]),
+            "commit_seq", int(a["commit_seq"]),
+            "wal_seq", int(a["wal_seq"]),
+            "next_seg_id", int(a["next_seg_id"]),
+            "active_seg_ids", a["active_seg_ids"],
+            "slot0_ok", m["slot0_ok"],
+            "slot1_ok", m["slot1_ok"],
+            "slot0_version", m["slot0_version"],
+            "slot1_version", m["slot1_version"],
+            "slot0_err", m["slot0_err"],
+            "slot1_err", m["slot1_err"],
+            "active_slot", m["active_slot"],
+            "upgrade_record_present", platform.file_exists(data_dir + "/" + FMT_UPGRADE_RECORD_FILE),
+            "sql_wal_present", platform.file_exists(data_dir + "/sql.wal")
+        ));
+    }
+    if platform.file_exists(data_dir + "/sql.wal") {
+        return ok(map(
+            "present", true,
+            "source", "sql_wal",
+            "status", "current",
+            "format_version", FMT_DATA_V1,
+            "data_format", FMT_DATA_V1,
+            "manifest_version", 0,
+            "min_reader_format", FMT_DATA_V1,
+            "required_features", 0,
+            "optional_features", 0,
+            "upgraded_from", 0,
+            "upgraded_at_ms", 0,
+            "upgrade_id", "",
+            "created_by", "",
+            "note", "sql.wal-only data dir: record layout v1 is unchanged in data format 2; no manifest, nothing to upgrade"
+        ));
+    }
+    return err("format_no_data_dir: " + data_dir);
+}
+
+// Set the data-format-2 fields on a next-generation state built from a v1 state.
+fn fmt_mark_v2(st, upgraded_from: int, uid: string, now_ms: int) {
+    st.set("manifest_version", mf.MANIFEST_VERSION_V2);
+    st.set("data_format", mf.MANIFEST_DATA_FORMAT_V2);
+    st.set("min_reader_format", mf.MANIFEST_DATA_FORMAT_V2);
+    st.set("upgraded_from", upgraded_from);
+    st.set("upgraded_at_ms", now_ms);
+    st.set("upgrade_id", uid);
+    st.set("created_by", mf.MANIFEST_CREATED_BY);
+    return st;
+}
+
+// In-place data-dir upgrade. opts: map("dry_run", bool, "provenance", string).
+// Writes ROLLBACK.json into rollback_dir (unless rollback_dir == "", used by
+// restore where the backup itself is the rollback source), rewrites the MANIFEST
+// as format 2 in BOTH slots (so a prior-release binary refuses the dir), writes
+// UPGRADE.json, and re-verifies the dir.
+public fn fmt_upgrade_data_dir(data_dir: string, rollback_dir: string, opts) {
+    let dry_run = false;
+    let provenance = "";
+    if opts != null {
+        if opts.has("dry_run") and opts["dry_run"] == true { dry_run = true; }
+        if opts.has("provenance") { provenance = string(opts["provenance"]); }
+    }
+    let mpath = mf.manifest_path(data_dir);
+    if not platform.file_exists(mpath) {
+        return err("format_upgrade_no_manifest: " + data_dir + " (sql.wal-only data dirs have no versioned manifest; layout unchanged in data format 2)");
+    }
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() { return ml; }
+    let mres = ml.unwrap();
+    let cur = mres["active"];
+    let cur_df = int(cur["data_format"]);
+    let cur_mv = int(cur["manifest_version"]);
+    let need_convert = cur_df < FMT_DATA_CURRENT;
+    let both_v2 = (not need_convert) and int(mres["slot0_version"]) == mf.MANIFEST_VERSION_V2 and int(mres["slot1_version"]) == mf.MANIFEST_VERSION_V2;
+    if both_v2 {
+        return ok(map(
+            "result", "already_current",
+            "from_format", cur_df,
+            "to_format", FMT_DATA_CURRENT,
+            "upgrade_id", string(cur["upgrade_id"]),
+            "generation", int(cur["generation"]),
+            "changed", false
+        ));
+    }
+    if dry_run {
+        return ok(map(
+            "result", "dry_run",
+            "from_format", cur_df,
+            "to_format", FMT_DATA_CURRENT,
+            "manifest_version", cur_mv,
+            "generation", int(cur["generation"]),
+            "would_write_generations", [int(cur["generation"]) + 1, int(cur["generation"]) + 2],
+            "changed", false
+        ));
+    }
+
+    // 1. Pre-flight integrity: never upgrade a corrupt data dir.
+    let vr = verifier.verify_data_dir(data_dir);
+    if not vr["ok"] {
+        return err("upgrade refused: data dir failed verification (" + vr["errors"].join("; ") + ")");
+    }
+
+    let now_ms = platform.unix_time_ms();
+    let pre_summary = fmt_state_summary(cur);
+    // upgrade_id: deterministic from (source state, timestamp, provenance)
+    let uid = sha256(bytes(data_dir + "|" + string(int(cur["generation"])) + "|" + string(int(cur["commit_seq"])) + "|" + string(now_ms) + "|" + provenance)).slice(0, 16);
+
+    // 2. Rollback snapshot + rollback manifest (downgrade path).
+    let rb_manifest_path = "";
+    let rb_manifest_sha = "";
+    let rb_files: list<string> = [];
+    if rollback_dir != "" {
+        if platform.file_exists(rollback_dir) {
+            let ex = platform.list_dir(rollback_dir);
+            if ex.is_ok() and len(ex.unwrap()) > 0 {
+                return err("format_rollback_dir_not_empty: " + rollback_dir);
+            }
+        }
+        let mk = platform.dir_create(rollback_dir);
+        if mk.is_err() { return mk; }
+        let names = fmt_data_files(data_dir, "");
+        let rb_entries = [];
+        let i = 0;
+        while i < len(names) {
+            let nm = string(names[i]);
+            let src = data_dir + "/" + nm;
+            let dst = rollback_dir + "/" + nm;
+            let cp = fmt_copy_file(src, dst);
+            if cp.is_err() { return cp; }
+            let hr = fmt_sha256_file(dst);
+            if hr.is_err() { return hr; }
+            rb_entries.push(map("name", nm, "size", cp.unwrap(), "sha256", hr.unwrap()));
+            rb_files.push(nm);
+            i = i + 1;
+        }
+        let rb_man = map(
+            "schema", FMT_ROLLBACK_MANIFEST_SCHEMA,
+            "upgrade_id", uid,
+            "created_at_ms", now_ms,
+            "from_format", cur_df,
+            "to_format", FMT_DATA_CURRENT,
+            "engine_version", FMT_ENGINE_VERSION,
+            "source_data_dir", data_dir,
+            "state", pre_summary,
+            "files", rb_entries,
+            "rollback_command", "ysbased rollback --data-dir " + data_dir + " --rollback-dir " + rollback_dir
+        );
+        rb_manifest_path = rollback_dir + "/" + FMT_ROLLBACK_MANIFEST_FILE;
+        let rb_json = json_write(rb_man);
+        let wr = platform.write_atomic(rb_manifest_path, rb_json);
+        if wr.is_err() { return wr; }
+        let df = platform.dir_fsync(rollback_dir);
+        if df.is_err() { return df; }
+        rb_manifest_sha = sha256(bytes(rb_json));
+    }
+
+    // 3. Rewrite MANIFEST as format 2 in both slots: generation g+1 (alternate
+    // slot, crash-safe: the old v1 slot is still valid) then g+2 (overwrites the
+    // old active v1 slot). After this no v1 slot remains and prior-release
+    // binaries refuse the data dir (downgrade guard).
+    let g = int(cur["generation"]);
+    let st1 = mf.mf_next_state(cur, g + 1, int(cur["checkpoint_lsn"]), int(cur["fencing_epoch"]), int(cur["commit_seq"]), int(cur["wal_seq"]), int(cur["next_seg_id"]), cur["active_seg_ids"]);
+    if need_convert {
+        let _m1 = fmt_mark_v2(st1, cur_df, uid, now_ms);
+    }
+    let w1 = mf.manifest_write(data_dir, st1);
+    if w1.is_err() { return w1; }
+    let st2 = mf.mf_next_state(st1, g + 2, int(st1["checkpoint_lsn"]), int(st1["fencing_epoch"]), int(st1["commit_seq"]), int(st1["wal_seq"]), int(st1["next_seg_id"]), st1["active_seg_ids"]);
+    let w2 = mf.manifest_write(data_dir, st2);
+    if w2.is_err() { return w2; }
+
+    // 4. Upgrade record inside the data dir (rollback instructions + provenance).
+    let rec = map(
+        "schema", FMT_UPGRADE_RECORD_SCHEMA,
+        "upgrade_id", uid,
+        "upgraded_at_ms", now_ms,
+        "from_format", cur_df,
+        "to_format", FMT_DATA_CURRENT,
+        "from_manifest_version", cur_mv,
+        "to_manifest_version", mf.MANIFEST_VERSION_V2,
+        "engine_version", FMT_ENGINE_VERSION,
+        "created_by", mf.MANIFEST_CREATED_BY,
+        "source_data_dir", data_dir,
+        "provenance", provenance,
+        "rollback_dir", rollback_dir,
+        "rollback_manifest", rb_manifest_path,
+        "rollback_manifest_sha256", rb_manifest_sha,
+        "pre_upgrade", pre_summary,
+        "post_upgrade", fmt_state_summary(st2),
+        "converted", need_convert,
+        "notes", "in-place upgrade: both MANIFEST slots are format 2; readers < data format 2 refuse this dir; rollback via the recorded rollback manifest"
+    );
+    let rw = platform.write_atomic(data_dir + "/" + FMT_UPGRADE_RECORD_FILE, json_write(rec));
+    if rw.is_err() { return rw; }
+    let df2 = platform.dir_fsync(data_dir);
+    if df2.is_err() { return df2; }
+
+    // 5. Post-verify.
+    let vr2 = verifier.verify_data_dir(data_dir);
+    if not vr2["ok"] {
+        return err("upgrade post-verification failed: " + vr2["errors"].join("; "));
+    }
+    let result = "upgraded";
+    if not need_convert { result = "finished_incomplete_upgrade"; }
+    return ok(map(
+        "result", result,
+        "upgrade_id", uid,
+        "from_format", cur_df,
+        "to_format", FMT_DATA_CURRENT,
+        "generation", g + 2,
+        "rollback_dir", rollback_dir,
+        "rollback_manifest", rb_manifest_path,
+        "rollback_manifest_sha256", rb_manifest_sha,
+        "rollback_files", rb_files,
+        "record", rec,
+        "changed", true
+    ));
+}
+
+// Re-hash every file listed in <rollback_dir>/ROLLBACK.json.
+public fn fmt_verify_rollback_manifest(rollback_dir: string) {
+    let rm_path = rollback_dir + "/" + FMT_ROLLBACK_MANIFEST_FILE;
+    if not platform.file_exists(rm_path) {
+        return err("rollback_manifest_missing: " + rm_path);
+    }
+    let rb = platform.read_bytes(rm_path);
+    if rb.is_err() { return rb; }
+    let man = null;
+    try {
+        man = json_parse(rb.unwrap().utf8());
+    } catch e {
+        return err("rollback_manifest_bad_json: " + string(e));
+    }
+    if string(man["schema"]) != FMT_ROLLBACK_MANIFEST_SCHEMA {
+        return err("rollback_manifest_bad_schema: " + string(man["schema"]));
+    }
+    let files = man["files"];
+    let i = 0;
+    let total_bytes = 0;
+    while i < len(files) {
+        let f = files[i];
+        let nm = string(f["name"]);
+        let fp = rollback_dir + "/" + nm;
+        if not platform.file_exists(fp) {
+            return err("rollback_manifest_file_missing: " + nm);
+        }
+        let hr = fmt_sha256_file(fp);
+        if hr.is_err() { return hr; }
+        if hr.unwrap() != string(f["sha256"]) {
+            return err("rollback_manifest_tampered: " + nm);
+        }
+        let st = platform.fs_stat(fp);
+        if st.is_ok() {
+            let sm = st.unwrap();
+            if int(sm["size"]) != int(f["size"]) {
+                return err("rollback_manifest_size_mismatch: " + nm);
+            }
+        }
+        total_bytes = total_bytes + int(f["size"]);
+        i = i + 1;
+    }
+    return ok(map("ok", true, "files", len(files), "bytes", total_bytes, "manifest", man));
+}
+
+// Roll the data dir back to the snapshot recorded by the rollback manifest.
+// Refuses (unless force) when the data dir advanced since the upgrade: MANIFEST
+// state differs from the recorded pre-upgrade state or any snapshot file's
+// bytes changed / went missing.
+public fn fmt_rollback_data_dir(data_dir: string, rollback_dir: string, force: bool) {
+    let vr = fmt_verify_rollback_manifest(rollback_dir);
+    if vr.is_err() { return vr; }
+    let man = vr.unwrap()["manifest"];
+    let pre = man["state"];
+    let from_format = int(man["from_format"]);
+    let files = man["files"];
+
+    let ml = mf.manifest_load(data_dir);
+    if ml.is_err() { return ml; }
+    let cur = ml.unwrap()["active"];
+    let cur_df = int(cur["data_format"]);
+    if cur_df < from_format {
+        return err("rollback_not_upgraded: data dir is already at data format " + string(cur_df));
+    }
+    let changed = fmt_state_changed(cur, pre);
+    let reason = "";
+    if changed {
+        reason = "manifest state advanced (commit_seq " + string(int(pre["commit_seq"])) + " -> " + string(int(cur["commit_seq"])) + ", checkpoint_lsn " + string(int(pre["checkpoint_lsn"])) + " -> " + string(int(cur["checkpoint_lsn"])) + ")";
+    }
+    let i = 0;
+    while i < len(files) and not changed {
+        let f = files[i];
+        let nm = string(f["name"]);
+        // MANIFEST is rewritten by the upgrade itself (v1 -> v2 slots); its
+        // logical state is compared above via fmt_state_changed. Every other
+        // file must be byte-identical to the snapshot.
+        if nm != "MANIFEST" {
+            let cp = data_dir + "/" + nm;
+            if not platform.file_exists(cp) {
+                changed = true;
+                reason = "file missing since upgrade: " + nm;
+            } else {
+                let hr = fmt_sha256_file(cp);
+                if hr.is_err() or hr.unwrap() != string(f["sha256"]) {
+                    changed = true;
+                    reason = "file changed since upgrade: " + nm;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if changed and not force {
+        return err("rollback_refused_data_changed: " + reason + "; re-run with --force to discard post-upgrade writes");
+    }
+
+    // 1. With force, remove wal_/seg_ files that are not part of the snapshot
+    //    (artifacts created after the upgrade); everything in the snapshot is
+    //    overwritten by the snapshot bytes below.
+    let snapshot_names = map();
+    let fi = 0;
+    while fi < len(files) {
+        snapshot_names.set(string(files[fi]["name"]), 1);
+        fi = fi + 1;
+    }
+    if changed {
+        let cur_files = fmt_data_files(data_dir, "");
+        let ci = 0;
+        while ci < len(cur_files) {
+            let nm = string(cur_files[ci]);
+            let extra = (nm.starts_with("wal_") and nm.ends_with(".wal")) or (nm.starts_with("seg_") and nm.ends_with(".seg"));
+            if extra and not snapshot_names.has(nm) {
+                let _d = platform.file_delete(data_dir + "/" + nm);
+            }
+            ci = ci + 1;
+        }
+    }
+
+    // 2. Copy snapshot files back (MANIFEST last so the restored data files are
+    //    durable before the manifest that references them becomes visible).
+    let k = 0;
+    while k < len(files) {
+        let f = files[k];
+        let nm = string(f["name"]);
+        if nm != "MANIFEST" {
+            let cp = fmt_copy_file(rollback_dir + "/" + nm, data_dir + "/" + nm);
+            if cp.is_err() { return cp; }
+        }
+        k = k + 1;
+    }
+    let cp_m = fmt_copy_file(rollback_dir + "/MANIFEST", data_dir + "/MANIFEST");
+    if cp_m.is_err() { return cp_m; }
+    let _du = platform.file_delete(data_dir + "/" + FMT_UPGRADE_RECORD_FILE);
+    let df = platform.dir_fsync(data_dir);
+    if df.is_err() { return df; }
+
+    // 3. Verify the restored data dir.
+    let v2 = verifier.verify_data_dir(data_dir);
+    if not v2["ok"] {
+        return err("rollback verification failed: " + v2["errors"].join("; "));
+    }
+    let ml2 = mf.manifest_load(data_dir);
+    if ml2.is_err() { return ml2; }
+    let a2 = ml2.unwrap()["active"];
+    if int(a2["data_format"]) != from_format {
+        return err("rollback_format_mismatch: restored data_format=" + string(int(a2["data_format"])) + " expected=" + string(from_format));
+    }
+    return ok(map(
+        "result", "rolled_back",
+        "from_format", cur_df,
+        "to_format", from_format,
+        "upgrade_id", string(man["upgrade_id"]),
+        "changed", changed,
+        "forced", force,
+        "restored_files", len(files),
+        "generation", int(a2["generation"]),
+        "commit_seq", int(a2["commit_seq"])
+    ));
+}

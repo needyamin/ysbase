@@ -1,0 +1,1222 @@
+// src/platform/sim.matrix
+// Deterministic simulation backend for YSBASE (M5-T1): virtual clock, virtual
+// disk with programmable faults, durable-vs-live page-cache model, crash/reboot
+// and a replayable event trace.
+//
+// Activated only through platform/mod when sim_reset() is called; while active,
+// platform/mod routes clocks, file I/O and CSPRNG here instead of host.matrix.
+// This module is part of src/platform/ and imports nothing so platform/mod can
+// import it without a cycle.
+//
+// Disk model
+//   files: path -> map("data", bytes, "stable", bytes)
+//     data   = live contents (page cache visible to the running process)
+//     stable = durable contents (what survives a power loss)
+//   * pwrite/write/truncate update `data` and append a pending-write record.
+//   * fdatasync/fsync snapshot `data` -> `stable` and clear pending writes.
+//   * crash mode "kill": page cache survives (data kept as-is).
+//   * crash mode "power": live data is rebuilt from `stable`; pending writes
+//     are dropped, except torn-prefix entries which are re-applied partially.
+//   * create/delete/rename/dir_fsync are treated as immediately durable.
+//
+// Faults (all keyed by deterministic disk-op index, 1-based)
+//   sim_fault_crash_at(op)         crash before op executes
+//   sim_fault_torn_at(op, n)       op writes only first n bytes then crashes
+//   sim_fault_short_write_at(op,n) op writes only first n bytes, no crash
+//   sim_fault_eio_at(op)           op fails with EIO
+//   sim_fault_read_eio_at(op)      read op fails with EIO
+//   sim_fault_enospc_at(op)        op fails with ENOSPC
+//   sim_set_disk_cap(bytes)        virtual disk capacity (ENOSPC when exceeded)
+//   sim_fault_bitrot(path,off,mask) flips bits in live+stable file contents
+//   sim_set_slow_fsync(ms)         adds ms to the virtual clock per fsync
+//   sim_set_skew_ms(ms)            wall-clock skew (unix_time_*)
+
+fn _sim_list_has(xs, v: int) -> bool {
+    let i = 0;
+    while i < len(xs) {
+        if xs[i] == v {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn _sim_list_remove(xs, v: int) {
+    let out = [];
+    let i = 0;
+    while i < len(xs) {
+        if xs[i] != v {
+            out.push(xs[i]);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn _sim_fnv_step(h: int, s: string) -> int {
+    let b = bytes(s);
+    let acc = h;
+    let i = 0;
+    let n = b.len();
+    while i < n {
+        acc = ((acc ^ b.get(i)) * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn _sim_fnv_bytes(h: int, b) -> int {
+    let acc = h;
+    let i = 0;
+    let n = b.len();
+    while i < n {
+        acc = ((acc ^ b.get(i)) * 16777619) % 4294967296;
+        i = i + 1;
+    }
+    return acc;
+}
+
+class SimState {
+    private let _active;
+    private let _now_ms;
+    private let _wall_base_ms;
+    private let _skew_ms;
+    private let _io_delay_ms;
+    private let _slow_fsync_ms;
+    private let _files;
+    private let _dirs;
+    private let _fds;
+    private let _next_fd;
+    private let _ops;
+    private let _crashed;
+    private let _crash_mode;
+    private let _crash_at;
+    private let _crash_op;
+    private let _crash_count;
+    private let _eio_ops;
+    private let _read_eio_ops;
+    private let _short_ops;
+    private let _short_len;
+    private let _torn_ops;
+    private let _torn_len;
+    private let _enospc_ops;
+    private let _enospc_cap;
+    private let _bitrot;
+    private let _pending;
+    private let _trace;
+    private let _digest;
+    private let _trace_on;
+    private let _stats;
+    private let _rng;
+    private let _seed;
+
+    fn new() {
+        self._active = false;
+        self._now_ms = 0;
+        self._wall_base_ms = 1700000000000;
+        self._skew_ms = 0;
+        self._io_delay_ms = 1;
+        self._slow_fsync_ms = 0;
+        self._files = map();
+        self._dirs = map();
+        self._fds = map();
+        self._next_fd = 1;
+        self._ops = 0;
+        self._crashed = false;
+        self._crash_mode = "power";
+        self._crash_at = 0;
+        self._crash_op = 0;
+        self._crash_count = 0;
+        self._eio_ops = [];
+        self._read_eio_ops = [];
+        self._short_ops = [];
+        self._short_len = 0;
+        self._torn_ops = [];
+        self._torn_len = 0;
+        self._enospc_ops = [];
+        self._enospc_cap = 0;
+        self._bitrot = [];
+        self._pending = [];
+        self._trace = [];
+        self._digest = 2166136261;
+        self._trace_on = true;
+        self._stats = map();
+        self._rng = 1;
+        self._seed = 0;
+    }
+
+    public fn active(self) -> bool {
+        return self._active;
+    }
+
+    public fn reset(self, seed: int, base_ms: int) {
+        self._active = true;
+        self._now_ms = base_ms;
+        self._skew_ms = 0;
+        self._io_delay_ms = 1;
+        self._slow_fsync_ms = 0;
+        self._files = map();
+        self._dirs = map();
+        self._fds = map();
+        self._next_fd = 1;
+        self._ops = 0;
+        self._crashed = false;
+        self._crash_mode = "power";
+        self._crash_at = 0;
+        self._crash_op = 0;
+        self._crash_count = 0;
+        self._eio_ops = [];
+        self._read_eio_ops = [];
+        self._short_ops = [];
+        self._short_len = 0;
+        self._torn_ops = [];
+        self._torn_len = 0;
+        self._enospc_ops = [];
+        self._enospc_cap = 0;
+        self._bitrot = [];
+        self._pending = [];
+        self._trace = [];
+        self._digest = 2166136261;
+        self._trace_on = true;
+        self._stats = map(
+            "ops", 0, "opens", 0, "closes", 0, "writes", 0, "reads", 0,
+            "syncs", 0, "truncates", 0, "faults", 0, "crashes", 0,
+            "bytes_written", 0, "bytes_read", 0
+        );
+        let s = seed % 2147483647;
+        if s < 0 {
+            s = s + 2147483646;
+        }
+        if s <= 0 {
+            s = 1;
+        }
+        self._rng = s;
+        self._seed = seed;
+    }
+
+    public fn shutdown(self) {
+        self._active = false;
+    }
+
+    public fn seed(self) -> int {
+        return self._seed;
+    }
+
+    public fn rng_next(self) -> int {
+        self._rng = (self._rng * 48271) % 2147483647;
+        return self._rng;
+    }
+
+    public fn rand_below(self, n: int) -> int {
+        let r = self.rng_next();
+        if n <= 1 {
+            return 0;
+        }
+        return r % n;
+    }
+
+    // ------------------------------------------------------------- clocks
+
+    public fn mono_ms(self) -> int {
+        return self._now_ms;
+    }
+
+    public fn mono_us(self) -> int {
+        return self._now_ms * 1000;
+    }
+
+    public fn mono_ns(self) -> int {
+        return self._now_ms * 1000000;
+    }
+
+    public fn unix_time_ms(self) -> int {
+        return self._wall_base_ms + self._now_ms + self._skew_ms;
+    }
+
+    public fn unix_time_s(self) -> int {
+        return self.unix_time_ms() / 1000;
+    }
+
+    public fn advance_ms(self, delta: int) {
+        if delta > 0 {
+            self._now_ms = self._now_ms + delta;
+        }
+    }
+
+    public fn set_skew_ms(self, ms: int) {
+        self._skew_ms = ms;
+    }
+
+    public fn set_io_delay_ms(self, ms: int) {
+        self._io_delay_ms = ms;
+    }
+
+    public fn set_slow_fsync_ms(self, ms: int) {
+        self._slow_fsync_ms = ms;
+    }
+
+    // ------------------------------------------------------------- faults
+
+    public fn set_crash_mode(self, mode: string) {
+        if mode == "kill" {
+            self._crash_mode = "kill";
+        } else {
+            self._crash_mode = "power";
+        }
+    }
+
+    public fn crash_mode(self) -> string {
+        return self._crash_mode;
+    }
+
+    public fn fault_crash_at(self, op: int) {
+        self._crash_at = op;
+    }
+
+    public fn fault_eio_at(self, op: int) {
+        self._eio_ops.push(op);
+    }
+
+    public fn fault_read_eio_at(self, op: int) {
+        self._read_eio_ops.push(op);
+    }
+
+    public fn fault_short_write_at(self, op: int, n: int) {
+        self._short_ops.push(op);
+        self._short_len = n;
+    }
+
+    public fn fault_torn_at(self, op: int, n: int) {
+        self._torn_ops.push(op);
+        self._torn_len = n;
+    }
+
+    public fn fault_enospc_at(self, op: int) {
+        self._enospc_ops.push(op);
+    }
+
+    public fn set_disk_cap(self, cap_bytes: int) {
+        self._enospc_cap = cap_bytes;
+    }
+
+    public fn fault_bitrot(self, path: string, offset: int, mask: int) {
+        self._bitrot.push(map("path", path, "offset", offset, "mask", mask));
+        if self._files.has(path) {
+            let f = self._files[path];
+            self._flip(f["data"], offset, mask);
+            self._flip(f["stable"], offset, mask);
+        }
+    }
+
+    public fn clear_faults(self) {
+        self._crash_at = 0;
+        self._eio_ops = [];
+        self._read_eio_ops = [];
+        self._short_ops = [];
+        self._torn_ops = [];
+        self._enospc_ops = [];
+        self._enospc_cap = 0;
+    }
+
+    fn _flip(self, b, offset: int, mask: int) {
+        if offset >= 0 and offset < b.len() {
+            let cur = b.get(offset);
+            b.set(offset, cur ^ (mask % 256));
+        }
+    }
+
+    public fn crashed(self) -> bool {
+        return self._crashed;
+    }
+
+    public fn op_count(self) -> int {
+        return self._ops;
+    }
+
+    public fn crash_count(self) -> int {
+        return self._crash_count;
+    }
+
+    public fn stats(self) {
+        let out = map();
+        for k in self._stats.keys() {
+            out.set(k, self._stats[k]);
+        }
+        out.set("ops", self._ops);
+        out.set("pending_writes", len(self._pending));
+        out.set("files", len(self._files));
+        out.set("open_fds", len(self._fds));
+        return out;
+    }
+
+    public fn trace_len(self) -> int {
+        return len(self._trace);
+    }
+
+    public fn trace_digest(self) -> int {
+        return self._digest;
+    }
+
+    public fn trace_text(self) -> string {
+        return self._trace.join("\n");
+    }
+
+    // ------------------------------------------------------------- helpers
+
+    fn _crashed_msg(self) -> string {
+        return "sim: process crashed at op " + string(self._crash_op);
+    }
+
+    fn _trace_add(self, kind: string, detail: string) {
+        if not self._trace_on {
+            return;
+        }
+        let line = string(self._ops) + "|" + string(self._now_ms) + "|" + kind + "|" + detail;
+        self._trace.push(line);
+        self._digest = _sim_fnv_step(self._digest, line);
+    }
+
+    public fn trace_event(self, kind: string, detail: string) {
+        self._trace_add("ev", kind + "|" + detail);
+    }
+
+    fn _op_begin(self, kind: string, detail: string) -> int {
+        if self._crashed {
+            return -1;
+        }
+        self._ops = self._ops + 1;
+        let op = self._ops;
+        self._now_ms = self._now_ms + self._io_delay_ms;
+        self._trace_add(kind, detail);
+        if self._crash_at > 0 and op == self._crash_at {
+            self._do_crash(op, "crash_before_op");
+            return -1;
+        }
+        return op;
+    }
+
+    fn _do_crash(self, op: int, reason: string) {
+        self._crashed = true;
+        self._crash_op = op;
+        self._crash_count = self._crash_count + 1;
+        self._stats.set("crashes", self._crash_count);
+        self._trace_add("CRASH", self._crash_mode + "|" + reason + "|op=" + string(op));
+        if self._crash_mode == "power" {
+            for path in self._files.keys() {
+                let f = self._files[path];
+                let nd = f["stable"].copy();
+                let pi = 0;
+                while pi < len(self._pending) {
+                    let pe = self._pending[pi];
+                    if string(pe["path"]) == string(path) and pe["torn"] {
+                        let dlen = pe["len"];
+                        if dlen > 0 {
+                            self._grow(nd, pe["offset"] + dlen);
+                            nd.copy_from(pe["data"], 0, pe["offset"], dlen);
+                        }
+                    }
+                    pi = pi + 1;
+                }
+                f.set("data", nd);
+            }
+            self._pending = [];
+        }
+        self._fds = map();
+    }
+
+    public fn reboot(self) {
+        self._crashed = false;
+        self._fds = map();
+        self._pending = [];
+        self._crash_at = 0;
+        self._trace_add("REBOOT", "");
+    }
+
+    fn _grow(self, b, need: int) {
+        let cur = b.len();
+        if need <= cur {
+            return;
+        }
+        let take = need - cur;
+        let zb = iobuf(take);
+        zb.set(take - 1, 0);
+        zb.fill(0, 0, take);
+        b.extend(zb);
+    }
+
+    fn _snap(self, src, src_off: int, n: int) {
+        let out = bytes("");
+        if n <= 0 {
+            return out;
+        }
+        self._grow(out, n);
+        out.copy_from(src, src_off, 0, n);
+        return out;
+    }
+
+    fn _file_new(self) {
+        return map("data", bytes(""), "stable", bytes(""));
+    }
+
+    fn _fd(self, fd: int) {
+        let k = string(fd);
+        if self._fds.has(k) {
+            return self._fds[k];
+        }
+        return null;
+    }
+
+    fn _dirs_add_parents(self, path: string) {
+        let i = 0;
+        let n = len(path);
+        while i < n {
+            if path.slice(i, i + 1) == "/" {
+                if i > 0 {
+                    self._dirs.set(path.slice(0, i), true);
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    fn _is_dir(self, path: string) -> bool {
+        if self._dirs.has(path) {
+            return true;
+        }
+        let prefix = path + "/";
+        for k in self._files.keys() {
+            if string(k).starts_with(prefix) {
+                return true;
+            }
+        }
+        for k in self._dirs.keys() {
+            if string(k).starts_with(prefix) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn _total_bytes(self) -> int {
+        let total = 0;
+        for k in self._files.keys() {
+            total = total + self._files[k]["data"].len();
+        }
+        return total;
+    }
+
+    fn _write_fault(self, op: int, offset: int, length: int, path: string) {
+        if _sim_list_has(self._eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return map("err", "sim_eio: injected EIO at op " + string(op) + " (" + path + ")", "n", 0, "torn", false);
+        }
+        if _sim_list_has(self._enospc_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return map("err", "sim_enospc: injected ENOSPC at op " + string(op), "n", 0, "torn", false);
+        }
+        if self._enospc_cap > 0 {
+            let used = self._total_bytes();
+            let cur_len = 0;
+            if self._files.has(path) {
+                cur_len = self._files[path]["data"].len();
+            }
+            let add = offset + length - cur_len;
+            if add < 0 {
+                add = 0;
+            }
+            if used + add > self._enospc_cap {
+                self._stats.set("faults", int(self._stats["faults"]) + 1);
+                return map("err", "sim_enospc: virtual disk full (" + string(used + add) + " > " + string(self._enospc_cap) + ")", "n", 0, "torn", false);
+            }
+        }
+        let n = length;
+        let torn = false;
+        if _sim_list_has(self._short_ops, op) {
+            if self._short_len < n {
+                n = self._short_len;
+            }
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+        }
+        if _sim_list_has(self._torn_ops, op) {
+            if self._torn_len < n {
+                n = self._torn_len;
+            }
+            torn = true;
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+        }
+        if n < 0 {
+            n = 0;
+        }
+        return map("err", "", "n", n, "torn", torn);
+    }
+
+    fn _write_range(self, path: string, offset: int, src, src_off: int, n: int, op: int, torn: bool) -> int {
+        let f = self._files[path];
+        let d = f["data"];
+        self._grow(d, offset + n);
+        if n > 0 {
+            d.copy_from(src, src_off, offset, n);
+            let snap = self._snap(src, src_off, n);
+            self._pending.push(map(
+                "path", path, "offset", offset, "op", op,
+                "data", snap, "len", n, "torn", torn
+            ));
+        }
+        self._stats.set("bytes_written", int(self._stats["bytes_written"]) + n);
+        return n;
+    }
+
+    fn _sync_file(self, path: string) {
+        let f = self._files[path];
+        f.set("stable", f["data"].copy());
+        let out = [];
+        let i = 0;
+        while i < len(self._pending) {
+            let pe = self._pending[i];
+            if string(pe["path"]) != path {
+                out.push(pe);
+            }
+            i = i + 1;
+        }
+        self._pending = out;
+    }
+
+    // ---------------------------------------------------------- file ops
+
+    public fn file_open(self, path: string, mode: string) {
+        let op = self._op_begin("open", path + "|" + mode);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let readable = false;
+        let writable = false;
+        let create = false;
+        let trunc = false;
+        let append = false;
+        if mode == "r" or mode == "rb" {
+            readable = true;
+        } else if mode == "r+" or mode == "rb+" or mode == "r+b" {
+            readable = true;
+            writable = true;
+        } else if mode == "w" or mode == "wb" {
+            writable = true;
+            create = true;
+            trunc = true;
+        } else if mode == "w+" or mode == "wb+" or mode == "w+b" {
+            readable = true;
+            writable = true;
+            create = true;
+            trunc = true;
+        } else if mode == "a" or mode == "ab" {
+            writable = true;
+            create = true;
+            append = true;
+        } else if mode == "a+" or mode == "ab+" or mode == "a+b" {
+            readable = true;
+            writable = true;
+            create = true;
+            append = true;
+        } else {
+            return err("sim file_open: unsupported mode '" + mode + "'");
+        }
+        if not self._files.has(path) {
+            if not create {
+                return err("sim file_open: no such file '" + path + "'");
+            }
+            self._files.set(path, self._file_new());
+            self._dirs_add_parents(path);
+        }
+        if trunc {
+            let f0 = self._files[path];
+            f0.set("data", bytes(""));
+            f0.set("stable", bytes(""));
+        }
+        let f = self._files[path];
+        let cur = 0;
+        if append {
+            cur = f["data"].len();
+        }
+        let fd = self._next_fd;
+        self._next_fd = fd + 1;
+        self._fds.set(string(fd), map(
+            "path", path, "cursor", cur,
+            "readable", readable, "writable", writable, "append", append
+        ));
+        self._stats.set("opens", int(self._stats["opens"]) + 1);
+        return ok(fd);
+    }
+
+    public fn file_close(self, fd: int) {
+        let op = self._op_begin("close", "fd=" + string(fd));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let k = string(fd);
+        if not self._fds.has(k) {
+            return err("sim file_close: handle " + string(fd) + " is not open");
+        }
+        self._fds.delete(k);
+        self._stats.set("closes", int(self._stats["closes"]) + 1);
+        return ok(true);
+    }
+
+    public fn file_pread(self, fd: int, offset: int, buf, buf_off: int, length: int) {
+        let op = self._op_begin("pread", "fd=" + string(fd) + "|" + string(offset) + "|" + string(length));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_pread: bad fd " + string(fd));
+        }
+        if not h["readable"] {
+            return err("sim file_pread: fd " + string(fd) + " not readable");
+        }
+        if offset < 0 or length < 0 or buf_off < 0 {
+            return err("sim file_pread: negative argument");
+        }
+        if _sim_list_has(self._read_eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected read EIO at op " + string(op));
+        }
+        let d = self._files[string(h["path"])]["data"];
+        let sz = d.len();
+        let n = length;
+        if offset >= sz {
+            n = 0;
+        } else if offset + n > sz {
+            n = sz - offset;
+        }
+        if n > 0 {
+            buf.copy_from(d, offset, buf_off, n);
+            self._stats.set("bytes_read", int(self._stats["bytes_read"]) + n);
+        }
+        self._stats.set("reads", int(self._stats["reads"]) + 1);
+        return ok(n);
+    }
+
+    public fn file_pwrite(self, fd: int, offset: int, buf, src_off: int, length: int) {
+        let op = self._op_begin("pwrite", "fd=" + string(fd) + "|" + string(offset) + "|" + string(length));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_pwrite: bad fd " + string(fd));
+        }
+        if not h["writable"] {
+            return err("sim file_pwrite: fd " + string(fd) + " not writable");
+        }
+        if offset < 0 or src_off < 0 or length < 0 {
+            return err("sim file_pwrite: negative argument");
+        }
+        let path = string(h["path"]);
+        let wf = self._write_fault(op, offset, length, path);
+        if string(wf["err"]) != "" {
+            return err(string(wf["err"]));
+        }
+        let n = wf["n"];
+        let torn = wf["torn"];
+        let written = self._write_range(path, offset, buf, src_off, n, op, torn);
+        self._stats.set("writes", int(self._stats["writes"]) + 1);
+        if torn {
+            self._do_crash(op, "torn_write");
+            return err("sim_torn: torn write at op " + string(op));
+        }
+        return ok(written);
+    }
+
+    public fn file_write(self, fd: int, buf, src_off: int, length: int) {
+        let op = self._op_begin("write", "fd=" + string(fd) + "|" + string(length));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_write: bad fd " + string(fd));
+        }
+        if not h["writable"] {
+            return err("sim file_write: fd " + string(fd) + " not writable");
+        }
+        if src_off < 0 or length < 0 {
+            return err("sim file_write: negative argument");
+        }
+        let path = string(h["path"]);
+        let off = int(h["cursor"]);
+        if h["append"] {
+            off = self._files[path]["data"].len();
+        }
+        let wf = self._write_fault(op, off, length, path);
+        if string(wf["err"]) != "" {
+            return err(string(wf["err"]));
+        }
+        let n = wf["n"];
+        let torn = wf["torn"];
+        let written = self._write_range(path, off, buf, src_off, n, op, torn);
+        self._stats.set("writes", int(self._stats["writes"]) + 1);
+        if torn {
+            self._do_crash(op, "torn_write");
+            return err("sim_torn: torn write at op " + string(op));
+        }
+        h.set("cursor", off + written);
+        return ok(written);
+    }
+
+    public fn file_read(self, fd: int, max_bytes: int) {
+        let op = self._op_begin("read", "fd=" + string(fd) + "|" + string(max_bytes));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_read: bad fd " + string(fd));
+        }
+        if not h["readable"] {
+            return err("sim file_read: fd " + string(fd) + " not readable");
+        }
+        if max_bytes < 0 {
+            return err("sim file_read: negative max_bytes");
+        }
+        if _sim_list_has(self._read_eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected read EIO at op " + string(op));
+        }
+        let d = self._files[string(h["path"])]["data"];
+        let sz = d.len();
+        let cur = int(h["cursor"]);
+        let n = max_bytes;
+        if cur >= sz {
+            n = 0;
+        } else if cur + n > sz {
+            n = sz - cur;
+        }
+        let out = d.slice(cur, cur + n);
+        h.set("cursor", cur + n);
+        self._stats.set("reads", int(self._stats["reads"]) + 1);
+        self._stats.set("bytes_read", int(self._stats["bytes_read"]) + n);
+        return ok(out);
+    }
+
+    public fn file_seek(self, fd: int, pos: int, whence: int) {
+        let op = self._op_begin("seek", "fd=" + string(fd) + "|" + string(pos) + "|" + string(whence));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_seek: bad fd " + string(fd));
+        }
+        let sz = self._files[string(h["path"])]["data"].len();
+        let target = pos;
+        if whence == 1 {
+            target = int(h["cursor"]) + pos;
+        } else if whence == 2 {
+            target = sz + pos;
+        }
+        if target < 0 {
+            return err("sim file_seek: negative seek target " + string(target));
+        }
+        h.set("cursor", target);
+        return ok(target);
+    }
+
+    public fn file_flush(self, fd: int) {
+        let op = self._op_begin("flush", "fd=" + string(fd));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_flush: bad fd " + string(fd));
+        }
+        return ok(true);
+    }
+
+    fn _sync_common(self, fd: int, kind: string) {
+        let op = self._op_begin(kind, "fd=" + string(fd));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim " + kind + ": bad fd " + string(fd));
+        }
+        if _sim_list_has(self._eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected EIO at op " + string(op) + " (" + kind + ")");
+        }
+        if _sim_list_has(self._enospc_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_enospc: injected ENOSPC at op " + string(op));
+        }
+        self._now_ms = self._now_ms + self._slow_fsync_ms;
+        self._sync_file(string(h["path"]));
+        self._stats.set("syncs", int(self._stats["syncs"]) + 1);
+        return ok(true);
+    }
+
+    public fn file_fsync(self, fd: int) {
+        return self._sync_common(fd, "fsync");
+    }
+
+    public fn file_fdatasync(self, fd: int) {
+        return self._sync_common(fd, "fdatasync");
+    }
+
+    public fn file_truncate(self, fd: int, size: int) {
+        let op = self._op_begin("truncate", "fd=" + string(fd) + "|" + string(size));
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let h = self._fd(fd);
+        if h == null {
+            return err("sim file_truncate: bad fd " + string(fd));
+        }
+        if not h["writable"] {
+            return err("sim file_truncate: fd " + string(fd) + " not writable");
+        }
+        if size < 0 {
+            return err("sim file_truncate: negative length");
+        }
+        if _sim_list_has(self._eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected EIO at op " + string(op) + " (truncate)");
+        }
+        let f = self._files[string(h["path"])];
+        let d = f["data"];
+        if size < d.len() {
+            f.set("data", d.slice(0, size));
+        } else if size > d.len() {
+            self._grow(d, size);
+        }
+        f.set("stable", f["data"].copy());
+        self._stats.set("truncates", int(self._stats["truncates"]) + 1);
+        return ok(true);
+    }
+
+    public fn dir_fsync(self, path: string) {
+        let op = self._op_begin("dir_fsync", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._is_dir(path) {
+            return err("sim dir_fsync: no such directory '" + path + "'");
+        }
+        if _sim_list_has(self._eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected EIO at op " + string(op) + " (dir_fsync)");
+        }
+        self._stats.set("syncs", int(self._stats["syncs"]) + 1);
+        return ok(true);
+    }
+
+    public fn file_exists(self, path: string) -> bool {
+        if self._files.has(path) {
+            return true;
+        }
+        return self._is_dir(path);
+    }
+
+    public fn file_size(self, path: string) {
+        let op = self._op_begin("size", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._files.has(path) {
+            if self._is_dir(path) {
+                return err("sim file_size '" + path + "': is a directory");
+            }
+            return err("sim file_size '" + path + "': no such file");
+        }
+        return ok(self._files[path]["data"].len());
+    }
+
+    public fn file_delete(self, path: string) {
+        let op = self._op_begin("delete", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._files.has(path) {
+            return err("sim file_delete '" + path + "': no such file");
+        }
+        self._files.delete(path);
+        let out = [];
+        let i = 0;
+        while i < len(self._pending) {
+            let pe = self._pending[i];
+            if string(pe["path"]) != path {
+                out.push(pe);
+            }
+            i = i + 1;
+        }
+        self._pending = out;
+        return ok(true);
+    }
+
+    public fn dir_create(self, path: string) {
+        let op = self._op_begin("mkdir", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        self._dirs.set(path, true);
+        self._dirs_add_parents(path);
+        return ok(true);
+    }
+
+    public fn rename(self, src: string, dst: string) {
+        let op = self._op_begin("rename", src + "->" + dst);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._files.has(src) {
+            return err("sim rename '" + src + "': no such file");
+        }
+        let f = self._files[src];
+        self._files.set(dst, f);
+        self._files.delete(src);
+        self._dirs_add_parents(dst);
+        return ok(null);
+    }
+
+    public fn write_atomic(self, path: string, text: string) {
+        let op = self._op_begin("write_atomic", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let f = self._file_new();
+        let b = bytes(text);
+        f.set("data", b);
+        f.set("stable", b.copy());
+        self._files.set(path, f);
+        self._dirs_add_parents(path);
+        return ok(null);
+    }
+
+    public fn write_bytes(self, path: string, data) {
+        let op = self._op_begin("write_bytes", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        let f = self._file_new();
+        let b = data.copy();
+        f.set("data", b);
+        f.set("stable", b.copy());
+        self._files.set(path, f);
+        self._dirs_add_parents(path);
+        return ok(null);
+    }
+
+    public fn read_bytes(self, path: string) {
+        let op = self._op_begin("read_bytes", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._files.has(path) {
+            return err("sim read_bytes '" + path + "': no such file");
+        }
+        if _sim_list_has(self._read_eio_ops, op) {
+            self._stats.set("faults", int(self._stats["faults"]) + 1);
+            return err("sim_eio: injected read EIO at op " + string(op) + " (read_bytes)");
+        }
+        return ok(self._files[path]["data"].copy());
+    }
+
+    public fn list_dir(self, path: string) {
+        let op = self._op_begin("list_dir", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if not self._is_dir(path) {
+            return err("sim list_dir '" + path + "': no such directory");
+        }
+        let prefix = path + "/";
+        let seen = map();
+        let names = [];
+        for k in self._files.keys() {
+            let ks = string(k);
+            if ks.starts_with(prefix) {
+                let rest = ks.slice(len(prefix), len(ks));
+                if not rest.contains("/") and not seen.has(rest) {
+                    seen.set(rest, true);
+                    names.push(rest);
+                }
+            }
+        }
+        for k in self._dirs.keys() {
+            let ks = string(k);
+            if ks.starts_with(prefix) {
+                let rest = ks.slice(len(prefix), len(ks));
+                if rest != "" and not rest.contains("/") and not seen.has(rest) {
+                    seen.set(rest, true);
+                    names.push(rest);
+                }
+            }
+        }
+        // insertion sort ascending (deterministic)
+        let a = 1;
+        while a < len(names) {
+            let key = string(names[a]);
+            let b = a - 1;
+            while b >= 0 and string(names[b]) > key {
+                names[b + 1] = names[b];
+                b = b - 1;
+            }
+            names[b + 1] = key;
+            a = a + 1;
+        }
+        return ok(names);
+    }
+
+    public fn fs_stat(self, path: string) {
+        let op = self._op_begin("fs_stat", path);
+        if op < 0 {
+            return err(self._crashed_msg());
+        }
+        if self._files.has(path) {
+            return ok(map(
+                "is_symlink", false,
+                "is_file", true,
+                "is_dir", false,
+                "size", self._files[path]["data"].len(),
+                "mode", 420,
+                "canonical_path", null
+            ));
+        }
+        if self._is_dir(path) {
+            return ok(map(
+                "is_symlink", false,
+                "is_file", false,
+                "is_dir", true,
+                "size", 0,
+                "mode", 493,
+                "canonical_path", null
+            ));
+        }
+        return err("sim fs_stat '" + path + "': no such file or directory");
+    }
+
+    // ---------------------------------------------------------- CSPRNG
+
+    public fn csprng_int(self, lo: int, hi: int) -> int {
+        let r = self.rng_next();
+        let span = hi - lo;
+        if span <= 0 {
+            return lo;
+        }
+        return lo + (r % span);
+    }
+
+    public fn csprng_bytes(self, n: int) {
+        let out = bytes("");
+        let i = 0;
+        while i < n {
+            let r = self.rng_next();
+            out.push(r % 256);
+            i = i + 1;
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------- snapshots
+
+    public fn snapshot_digest(self) -> int {
+        let h = 2166136261;
+        let keys = [];
+        for k in self._files.keys() {
+            keys.push(string(k));
+        }
+        let a = 1;
+        while a < len(keys) {
+            let key = string(keys[a]);
+            let b = a - 1;
+            while b >= 0 and string(keys[b]) > key {
+                keys[b + 1] = keys[b];
+                b = b - 1;
+            }
+            keys[b + 1] = key;
+            a = a + 1;
+        }
+        let i = 0;
+        while i < len(keys) {
+            let k = string(keys[i]);
+            let d = self._files[k]["data"];
+            h = _sim_fnv_step(h, k + ":" + string(d.len()) + ":");
+            h = _sim_fnv_bytes(h, d);
+            i = i + 1;
+        }
+        return h;
+    }
+}
+
+let _sim = SimState();
+
+// ------------------------------------------------------------- control API
+
+public fn sim_active() -> bool { return _sim.active(); }
+public fn sim_reset(seed: int, base_ms: int) { _sim.reset(seed, base_ms); }
+public fn sim_shutdown() { _sim.shutdown(); }
+public fn sim_seed() -> int { return _sim.seed(); }
+public fn sim_rng_next() -> int { return _sim.rng_next(); }
+public fn sim_rand_below(n: int) -> int { return _sim.rand_below(n); }
+
+public fn sim_mono_ms() -> int { return _sim.mono_ms(); }
+public fn sim_mono_us() -> int { return _sim.mono_us(); }
+public fn sim_mono_ns() -> int { return _sim.mono_ns(); }
+public fn sim_unix_time_ms() -> int { return _sim.unix_time_ms(); }
+public fn sim_unix_time_s() -> int { return _sim.unix_time_s(); }
+public fn sim_advance_ms(delta: int) { _sim.advance_ms(delta); }
+public fn sim_set_skew_ms(ms: int) { _sim.set_skew_ms(ms); }
+public fn sim_set_io_delay_ms(ms: int) { _sim.set_io_delay_ms(ms); }
+public fn sim_set_slow_fsync(ms: int) { _sim.set_slow_fsync_ms(ms); }
+
+public fn sim_set_crash_mode(mode: string) { _sim.set_crash_mode(mode); }
+public fn sim_crash_mode() -> string { return _sim.crash_mode(); }
+public fn sim_fault_crash_at(op: int) { _sim.fault_crash_at(op); }
+public fn sim_fault_eio_at(op: int) { _sim.fault_eio_at(op); }
+public fn sim_fault_read_eio_at(op: int) { _sim.fault_read_eio_at(op); }
+public fn sim_fault_short_write_at(op: int, n: int) { _sim.fault_short_write_at(op, n); }
+public fn sim_fault_torn_at(op: int, n: int) { _sim.fault_torn_at(op, n); }
+public fn sim_fault_enospc_at(op: int) { _sim.fault_enospc_at(op); }
+public fn sim_set_disk_cap(cap_bytes: int) { _sim.set_disk_cap(cap_bytes); }
+public fn sim_fault_bitrot(path: string, offset: int, mask: int) { _sim.fault_bitrot(path, offset, mask); }
+public fn sim_clear_faults() { _sim.clear_faults(); }
+
+public fn sim_crashed() -> bool { return _sim.crashed(); }
+public fn sim_op_count() -> int { return _sim.op_count(); }
+public fn sim_crash_count() -> int { return _sim.crash_count(); }
+public fn sim_stats() { return _sim.stats(); }
+public fn sim_trace_len() -> int { return _sim.trace_len(); }
+public fn sim_trace_digest() -> int { return _sim.trace_digest(); }
+public fn sim_trace_text() -> string { return _sim.trace_text(); }
+public fn sim_snapshot_digest() -> int { return _sim.snapshot_digest(); }
+public fn sim_reboot() { _sim.reboot(); }
+public fn sim_trace_event(kind: string, detail: string) { _sim.trace_event(kind, detail); }
+
+// ------------------------------------------------------------- file ops
+
+public fn sim_file_open(path: string, mode: string) { return _sim.file_open(path, mode); }
+public fn sim_file_close(fd: int) { return _sim.file_close(fd); }
+public fn sim_file_pread(fd: int, offset: int, buf, buf_off: int, length: int) { return _sim.file_pread(fd, offset, buf, buf_off, length); }
+public fn sim_file_pwrite(fd: int, offset: int, buf, src_off: int, length: int) { return _sim.file_pwrite(fd, offset, buf, src_off, length); }
+public fn sim_file_write(fd: int, buf, src_off: int, length: int) { return _sim.file_write(fd, buf, src_off, length); }
+public fn sim_file_read(fd: int, max_bytes: int) { return _sim.file_read(fd, max_bytes); }
+public fn sim_file_seek(fd: int, pos: int, whence: int) { return _sim.file_seek(fd, pos, whence); }
+public fn sim_file_flush(fd: int) { return _sim.file_flush(fd); }
+public fn sim_file_fsync(fd: int) { return _sim.file_fsync(fd); }
+public fn sim_file_fdatasync(fd: int) { return _sim.file_fdatasync(fd); }
+public fn sim_file_truncate(fd: int, size: int) { return _sim.file_truncate(fd, size); }
+public fn sim_dir_fsync(path: string) { return _sim.dir_fsync(path); }
+public fn sim_file_exists(path: string) -> bool { return _sim.file_exists(path); }
+public fn sim_file_size(path: string) { return _sim.file_size(path); }
+public fn sim_file_delete(path: string) { return _sim.file_delete(path); }
+public fn sim_dir_create(path: string) { return _sim.dir_create(path); }
+public fn sim_rename(src: string, dst: string) { return _sim.rename(src, dst); }
+public fn sim_write_atomic(path: string, text: string) { return _sim.write_atomic(path, text); }
+public fn sim_write_bytes(path: string, data) { return _sim.write_bytes(path, data); }
+public fn sim_read_bytes(path: string) { return _sim.read_bytes(path); }
+public fn sim_list_dir(path: string) { return _sim.list_dir(path); }
+public fn sim_fs_stat(path: string) { return _sim.fs_stat(path); }
+
+public fn sim_csprng_int(lo: int, hi: int) -> int { return _sim.csprng_int(lo, hi); }
+public fn sim_csprng_bytes(n: int) { return _sim.csprng_bytes(n); }

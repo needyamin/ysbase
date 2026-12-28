@@ -1,0 +1,101 @@
+# area: errors
+# baseline: pg16
+# description: deterministic SQLSTATE codes for common errors and the documented unsupported-feature boundary
+
+# case: err_syntax
+statement error 42601
+SELECT * FROM
+
+# case: err_undefined_table
+statement error 42P01
+SELECT * FROM no_such_table
+
+# case: err_undefined_column
+statement error 42703
+SELECT nope FROM (SELECT 1 AS a) s
+
+# case: err_division_by_zero
+statement error 22012
+SELECT 1 / 0
+
+# case: err_invalid_text_int
+statement error 22P02
+SELECT 'abc'::int
+
+# case: err_invalid_text_bool
+statement error 22P02
+SELECT 'notabool'::bool
+
+# case: err_create_dup_table_setup
+statement ok
+CREATE TABLE dup (id INT)
+
+# case: err_duplicate_table
+statement error 42P07
+CREATE TABLE dup (id INT)
+
+# case: err_duplicate_column
+statement error 42701
+CREATE TABLE dup2 (id INT, id INT)
+
+# case: err_drop_missing_table
+statement error 42P01
+DROP TABLE no_such_table
+
+# case: err_insert_unknown_column
+statement error 42703
+INSERT INTO dup (id, nope) VALUES (1, 2)
+
+# case: err_insert_value_count_mismatch
+statement error 42601
+INSERT INTO dup (id) VALUES (1, 2)
+
+# case: err_unknown_function
+statement error 42883
+SELECT nosuchfn(1)
+
+# case: err_insert_missing_column_name
+statement error 42703
+INSERT INTO dup (nope) VALUES (1)
+
+# --- documented YSBASE boundaries (no PostgreSQL 16 baseline) ---
+
+# case: err_create_extension_boundary
+# baseline: ysbase
+# reason: CREATE EXTENSION is rejected by design in v1.x (ADR-006); PostgreSQL reports a different error
+statement error 0A000
+CREATE EXTENSION postgis
+
+# case: err_plpgsql_boundary
+# baseline: ysbase
+# reason: LANGUAGE plpgsql is rejected 0A000 (sandboxed Spid3r dialect only); PostgreSQL accepts it
+statement error 0A000
+CREATE FUNCTION f_pl() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END; $$
+
+# case: err_geometry_boundary
+# baseline: ysbase
+# reason: PostGIS geometry/geography types are not provided; PostgreSQL reports type does not exist
+statement error 0A000
+SELECT 'x'::geometry
+
+# case: err_daterange_boundary
+# baseline: ysbase
+# reason: daterange/tsrange are outside the declared subset (int4range/int8range/numrange only); PostgreSQL accepts daterange
+statement error 0A000
+SELECT '[2020-01-01,2020-02-01)'::daterange
+
+# case: err_distinct_aggregate_boundary
+# baseline: ysbase
+# reason: DISTINCT aggregates are rejected 0A000 (documented M4-T4 limit); PostgreSQL accepts COUNT(DISTINCT)
+statement error 0A000
+SELECT COUNT(DISTINCT id) FROM dup
+
+# case: err_intersect_boundary
+# baseline: ysbase
+# reason: INTERSECT/EXCEPT are outside the declared subset (UNION [ALL] only); PostgreSQL accepts INTERSECT
+statement error 42601
+SELECT 1 INTERSECT SELECT 1
+
+# case: err_update_missing_table
+statement error 42P01
+UPDATE no_such_table SET x = 1

@@ -1,0 +1,541 @@
+{
+  "reference": "postgres:16-alpine (PG 16.16)",
+  "totals": {
+    "cases": 459,
+    "pg16_baseline": 373,
+    "matched": 373,
+    "diverged": 0,
+    "no_pg_baseline": 86
+  },
+  "files": {
+    "aggregates.slt": {
+      "matched": 25,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "arrays.slt": {
+      "matched": 16,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "columnar.slt": {
+      "matched": 0,
+      "diverged": 0,
+      "no_pg_baseline": 17
+    },
+    "constraints.slt": {
+      "matched": 33,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "ddl_views.slt": {
+      "matched": 38,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "dml.slt": {
+      "matched": 27,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "errors.slt": {
+      "matched": 15,
+      "diverged": 0,
+      "no_pg_baseline": 6
+    },
+    "expressions.slt": {
+      "matched": 34,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "fts.slt": {
+      "matched": 18,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "joins.slt": {
+      "matched": 25,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "jsonb.slt": {
+      "matched": 18,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "merge.slt": {
+      "matched": 13,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "procedural.slt": {
+      "matched": 0,
+      "diverged": 0,
+      "no_pg_baseline": 36
+    },
+    "ranges.slt": {
+      "matched": 12,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "set_ops.slt": {
+      "matched": 11,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "subqueries.slt": {
+      "matched": 28,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "transactions.slt": {
+      "matched": 32,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    },
+    "vector_geo.slt": {
+      "matched": 8,
+      "diverged": 0,
+      "no_pg_baseline": 27
+    },
+    "windows.slt": {
+      "matched": 20,
+      "diverged": 0,
+      "no_pg_baseline": 0
+    }
+  },
+  "diverged": [],
+  "no_pg_baseline": [
+    {
+      "id": "col_create_table",
+      "area": "columnar",
+      "reason": "MODE COLUMN is YSBASE-specific DDL (no PostgreSQL baseline); query results must match row-store semantics"
+    },
+    {
+      "id": "col_insert_rows",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_aggregate",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_group_by",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_filter_order",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_filter_order_limit",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_filter_no_match",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_join",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_join_rows",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_join_query",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_update_row",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_after_update",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_delete_row",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_after_delete",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_min_after_delete",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_ttl_rejected",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "col_partition_rejected",
+      "area": "columnar",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "err_create_extension_boundary",
+      "area": "errors",
+      "reason": "CREATE EXTENSION is rejected by design in v1.x (ADR-006); PostgreSQL reports a different error"
+    },
+    {
+      "id": "err_plpgsql_boundary",
+      "area": "errors",
+      "reason": "LANGUAGE plpgsql is rejected 0A000 (sandboxed Spid3r dialect only); PostgreSQL accepts it"
+    },
+    {
+      "id": "err_geometry_boundary",
+      "area": "errors",
+      "reason": "PostGIS geometry/geography types are not provided; PostgreSQL reports type does not exist"
+    },
+    {
+      "id": "err_daterange_boundary",
+      "area": "errors",
+      "reason": "daterange/tsrange are outside the declared subset (int4range/int8range/numrange only); PostgreSQL accepts daterange"
+    },
+    {
+      "id": "err_distinct_aggregate_boundary",
+      "area": "errors",
+      "reason": "DISTINCT aggregates are rejected 0A000 (documented M4-T4 limit); PostgreSQL accepts COUNT(DISTINCT)"
+    },
+    {
+      "id": "err_intersect_boundary",
+      "area": "errors",
+      "reason": "INTERSECT/EXCEPT are outside the declared subset (UNION [ALL] only); PostgreSQL accepts INTERSECT"
+    },
+    {
+      "id": "proc_create_function",
+      "area": "procedural",
+      "reason": "LANGUAGE spid3r routines, triggers and CALL are YSBASE-native (no PostgreSQL baseline)"
+    },
+    {
+      "id": "proc_call_function",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_create_procedure_setup",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_create_procedure",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_call_procedure",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_procedure_result",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_if",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_if_call",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_while",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_while_call",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_create_or_replace",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_replaced_function_call",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_drop_function",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_dropped_function_missing",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_raise_exception",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_raise_exception_call",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_setup",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_function",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_create",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_insert",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_rewrites_new",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_veto_insert",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_vetoed_row",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_audit_setup",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_after_function",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_after_create",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_after_insert",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_trigger_after_row",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_drop_trigger",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_view_check_option_setup",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_view_check_option_create",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_view_check_option_reject",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_view_check_option_accept",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_view_check_option_row",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_step_budget",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "proc_function_step_budget_error",
+      "area": "procedural",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_type_literal",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_type_canonical_spaces",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_invalid_text",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_distance_operators",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_cosine_zero_norm",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_functions",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_distance_functions",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_operator_type_error",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_setup_table",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_setup_rows",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_bruteforce_knn",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_ivfflat_index",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_ivfflat_probes",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_ivfflat_knn",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_drop_ivfflat",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_hnsw_index",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_hnsw_ef_search",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_hnsw_knn",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_hnsw_maintenance_insert",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_hnsw_knn_after_insert",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_index_rejects_non_vector",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_index_unknown_opclass",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "vec_pg_am_lists_access_methods",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "geo_box_four_args",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "geo_geodistance_one_degree_lon",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "geo_geodistance_same_point",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    },
+    {
+      "id": "geo_geodistance_four_args",
+      "area": "vector_geo",
+      "reason": "YSBASE-native case"
+    }
+  ],
+  "all_pg16_matched": true
+}

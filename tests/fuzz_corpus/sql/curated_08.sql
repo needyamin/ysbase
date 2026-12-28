@@ -1,0 +1,1 @@
+SELECT tenant_id, count(*) FROM fz_ev WHERE ts >= 100 GROUP BY tenant_id HAVING count(*) > 1

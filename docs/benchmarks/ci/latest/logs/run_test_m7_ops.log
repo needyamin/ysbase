@@ -1,0 +1,14 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_m7_ops.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.16
+
+--- stdout ---
+M7_GROUP_OK otel_observability
+M7_GROUP_OK objstore_backups
+M7_GROUP_OK quorum_failover
+M7_GROUP_OK throttle_and_capacity
+M7_GROUP_OK cluster_prototype
+M7_OPS_TESTS_OK
+
+--- stderr ---
+

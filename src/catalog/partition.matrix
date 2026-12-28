@@ -127,7 +127,7 @@ fn pr_collect_preds(expr, col_name: string, params, state) {
             return;
         }
     }
-    if nd == "between" and not expr["neg"] {
+    if nd == "between" and expr["negated"] == false {
         let target = expr["expr"];
         if target["node"] == "col" and string(target["name"]).lower() == lc {
             let lo = pr_eval_bound_lit(expr["low"], params);

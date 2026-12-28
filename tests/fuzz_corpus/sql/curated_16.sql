@@ -1,0 +1,1 @@
+SELECT CAST(a AS TEXT), a::TEXT, a / 2, a % 3 FROM fz_t

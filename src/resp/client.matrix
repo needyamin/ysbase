@@ -1,0 +1,97 @@
+// src/resp/client.matrix
+// Per-connection client state for the RESP3 server: identity, auth, RESP
+// protocol version, MULTI queue, WATCH set and pub/sub subscriptions.
+
+public class RespClient {
+    private let _conn;          // RespConn
+    private let _id: int;
+    private let _user: string;
+    private let _authed: bool;
+    private let _name: string;
+    private let _in_multi: bool;
+    private let _multi_queue;
+    private let _multi_error: bool;
+    private let _watched;       // map key_hex -> version at WATCH time
+    private let _subs;          // map channel_hex -> true
+    private let _psubs;         // map pattern_str -> true
+    private let _closed: bool;
+    private let _created_ms: int;
+    private let _last_cmd: string;
+    private let _last_ms: int;
+    private let _peer: string;
+
+    fn new(conn, id: int, default_user: string, authed: bool, peer: string) {
+        self._conn = conn;
+        self._id = id;
+        self._user = default_user;
+        self._authed = authed;
+        self._name = "";
+        self._in_multi = false;
+        self._multi_queue = [];
+        self._multi_error = false;
+        self._watched = map();
+        self._subs = map();
+        self._psubs = map();
+        self._closed = false;
+        self._created_ms = 0;
+        self._last_cmd = "";
+        self._last_ms = 0;
+        self._peer = peer;
+    }
+
+    public fn conn(self) { return self._conn; }
+    public fn w(self) { return self._conn; }
+    public fn id(self) -> int { return self._id; }
+    public fn peer(self) -> string { return self._peer; }
+    public fn user(self) -> string { return self._user; }
+    public fn set_user(self, u: string) { self._user = u; }
+    public fn authed(self) -> bool { return self._authed; }
+    public fn set_authed(self, v: bool) { self._authed = v; }
+    public fn name(self) -> string { return self._name; }
+    public fn set_name(self, n: string) { self._name = n; }
+
+    // ---- MULTI/EXEC ----
+    public fn in_multi(self) -> bool { return self._in_multi; }
+    public fn set_in_multi(self, v: bool) { self._in_multi = v; }
+    public fn multi_queue(self) { return self._multi_queue; }
+    public fn multi_push(self, args) { self._multi_queue.push(args); }
+    public fn multi_clear(self) {
+        self._multi_queue = [];
+        self._multi_error = false;
+    }
+    public fn multi_error(self) -> bool { return self._multi_error; }
+    public fn set_multi_error(self, v: bool) { self._multi_error = v; }
+
+    // ---- WATCH ----
+    public fn watched(self) { return self._watched; }
+    public fn watch_add(self, hex: string, ver: int) { self._watched.set(hex, ver); }
+    public fn watch_clear(self) { self._watched = map(); }
+    public fn watch_count(self) -> int { return len(self._watched); }
+
+    // ---- pub/sub ----
+    public fn subs(self) { return self._subs; }
+    public fn psubs(self) { return self._psubs; }
+    public fn sub_add(self, hex: string) { self._subs.set(hex, true); }
+    public fn sub_remove(self, hex: string) { if self._subs.has(hex) { self._subs.remove(hex); } }
+    public fn psub_add(self, pat: string) { self._psubs.set(pat, true); }
+    public fn psub_remove(self, pat: string) { if self._psubs.has(pat) { self._psubs.remove(pat); } }
+    public fn is_subscribed(self) -> bool { return len(self._subs) + len(self._psubs) > 0; }
+    public fn sub_count(self) -> int { return len(self._subs) + len(self._psubs); }
+
+    // ---- misc ----
+    public fn closed(self) -> bool { return self._closed; }
+    public fn set_closed(self, v: bool) { self._closed = v; }
+    public fn touch(self, name: string) {
+        self._last_cmd = name;
+        self._last_ms = 0;
+    }
+    public fn last_cmd(self) -> string { return self._last_cmd; }
+    public fn created_ms(self) -> int { return self._created_ms; }
+    public fn set_created_ms(self, ms: int) { self._created_ms = ms; }
+    public fn last_ms(self) -> int { return self._last_ms; }
+    public fn set_last_ms(self, ms: int) { self._last_ms = ms; }
+}
+
+public fn resp_client_new(conn, id: int, default_user: string, authed: bool, peer: string) {
+    return RespClient(conn, id, default_user, authed, peer);
+}

@@ -1,0 +1,936 @@
+// src/ops/fuzz.matrix
+// M5-T5 continuous fuzzing primitives and real-decoder target executors.
+//
+//   FuzzRng            deterministic Park-Miller LCG (cross-platform, no 64-bit overflow)
+//   fz_fnv1a_hex       FNV-1a 32-bit digest of bytes / strings (corpus file names)
+//   fz_norm            signature normaliser: digits -> '#', quoted text -> '?',
+//                      non-ASCII-class chars -> '?', capped length (bounded signatures)
+//   fz_bucket / fz_lenbucket  coarse count buckets for signatures
+//   fz_mutate_bytes    mutation engine: bit flips, boundary byte/u32 writes, zero/fill
+//                      runs, in-range copies, inserts, deletes, duplicates, truncation,
+//                      dictionary token splices, swaps, byte inc/dec
+//   fz_mutate_text     string mutation engine for SQL (token + char level)
+//   fz_repair_wal / fz_repair_bloom / fz_repair_segment
+//                      CRC-repair passes so mutations reach the deep decoders instead
+//                      of stopping at the first checksum mismatch
+//   fz_index_line / fz_parse_index_line  corpus index.tsv row codec
+//   fuzz_exec_sql      real lexer.tokenize -> parser.parse_sql -> planner.plan_stmt
+//                      -> format_explain -> part_prune
+//   fuzz_exec_wal      real wal_scan on a mutated WAL file (strict + recovery modes)
+//   fuzz_exec_page     real segment_open -> scan_all_rows -> lookup_pk -> close
+//   fuzz_exec_bloom    real bloom_deserialize -> may_contain
+//   fuzz_exec_pgwire   real wr_read_msg + wr_read_cstr over a loopback TCP socket pair
+//   fuzz_exec_resp     real RespConn.read_command over a loopback TCP socket pair
+//
+// Every executor wraps its work in try/catch: a caught runtime error is returned
+// as map("fault", true, "sig", "RUNTIME:<normalised>") instead of killing the worker.
+
+import "platform/mod" as platform;
+import "sql/lexer" as lexer;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat_mod;
+import "catalog/partition" as part_mod;
+import "plan/planner" as planner_mod;
+import "storage/wal" as wal_mod;
+import "storage/segment" as seg_mod;
+import "storage/bloom" as bloom_mod;
+import "wire/protocol" as proto;
+import "resp/protocol" as rp;
+
+// ------------------------------------------------------------------ rng
+
+public class FuzzRng {
+    private let _state;
+    private let _seed;
+
+    fn new(seed: int) {
+        let s = seed % 2147483647;
+        if s < 0 { s = s + 2147483646; }
+        if s <= 0 { s = 1; }
+        self._state = s;
+        self._seed = seed;
+    }
+
+    public fn next(self) -> int {
+        self._state = (self._state * 48271) % 2147483647;
+        return self._state;
+    }
+
+    public fn below(self, n: int) -> int {
+        if n <= 1 { return 0; }
+        return self.next() % n;
+    }
+
+    public fn chance(self, pct: int) -> bool {
+        return self.below(100) < pct;
+    }
+
+    public fn state(self) -> int { return self._state; }
+    public fn seed(self) -> int { return self._seed; }
+}
+
+public fn fuzz_rng_new(seed: int) {
+    return FuzzRng(seed);
+}
+
+// ------------------------------------------------------------------ digests / normalisation
+
+public fn fz_hex8(v: int) -> string {
+    let digits = "0123456789abcdef";
+    let out = "";
+    let shift = 28;
+    while shift >= 0 {
+        let d = (v >> shift) & 15;
+        out = out + digits.slice(d, d + 1);
+        shift = shift - 4;
+    }
+    return out;
+}
+
+public fn fz_fnv1a_hex(b) -> string {
+    let h = 2166136261;
+    let i = 0;
+    let n = len(b);
+    while i < n {
+        h = (h ^ (b.get(i) & 255)) & 4294967295;
+        h = (h * 16777619) & 4294967295;
+        i = i + 1;
+    }
+    return fz_hex8(h);
+}
+
+public fn fz_fnv1a_str(s: string) -> string {
+    return fz_fnv1a_hex(bytes(s));
+}
+
+// Count bucket 0..7 used inside signatures (keeps signature cardinality bounded).
+public fn fz_bucket(n: int) -> int {
+    if n <= 0 { return 0; }
+    if n == 1 { return 1; }
+    if n == 2 { return 2; }
+    if n <= 5 { return 3; }
+    if n <= 12 { return 4; }
+    if n <= 32 { return 5; }
+    if n <= 128 { return 6; }
+    return 7;
+}
+
+// Length bucket 0..5 for wire frame / body lengths.
+public fn fz_lenbucket(n: int) -> int {
+    if n <= 0 { return 0; }
+    if n <= 15 { return 1; }
+    if n <= 63 { return 2; }
+    if n <= 255 { return 3; }
+    if n <= 4095 { return 4; }
+    return 5;
+}
+
+// Normalises an error message into a bounded signature token: digit runs -> '#',
+// single-quoted spans -> "'?'", characters outside [A-Za-z0-9_:. ,=()/-] -> '?',
+// capped at 72 characters.
+public fn fz_norm(s: string) -> string {
+    let out = "";
+    let i = 0;
+    let n = len(s);
+    let in_quote = false;
+    let last_hash = false;
+    while i < n and len(out) < 72 {
+        let ch = s.slice(i, i + 1);
+        let c = ch.to_bytes().get(0);
+        if in_quote {
+            if c == 39 {
+                in_quote = false;
+                out = out + "'";
+                last_hash = false;
+            }
+            i = i + 1;
+        } else if c == 39 {
+            in_quote = true;
+            out = out + "'";
+            last_hash = false;
+            i = i + 1;
+        } else if c >= 48 and c <= 57 {
+            if not last_hash {
+                out = out + "#";
+                last_hash = true;
+            }
+            i = i + 1;
+        } else if (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 58 or c == 46 or c == 44 or c == 32 or c == 61 or c == 40 or c == 41 or c == 47 or c == 45 {
+            out = out + ch;
+            last_hash = false;
+            i = i + 1;
+        } else {
+            out = out + "?";
+            last_hash = false;
+            i = i + 1;
+        }
+    }
+    if in_quote { out = out + "'"; }
+    return out.trim();
+}
+
+// ------------------------------------------------------------------ byte list helpers
+
+public fn fz_bytes_to_list(b) -> list<int> {
+    let out: list<int> = [];
+    let i = 0;
+    let n = len(b);
+    while i < n {
+        out.push(b.get(i) & 255);
+        i = i + 1;
+    }
+    return out;
+}
+
+public fn fz_list_to_bytes(xs) {
+    return bytes(xs);
+}
+
+// Replaces del elements at `at` with the elements of `ins`.
+public fn fz_splice_list(xs, at: int, del: int, ins) {
+    let out: list<int> = [];
+    let n = len(xs);
+    let a = at;
+    if a < 0 { a = 0; }
+    if a > n { a = n; }
+    let i = 0;
+    while i < a {
+        out.push(xs[i]);
+        i = i + 1;
+    }
+    let k = 0;
+    while k < len(ins) {
+        out.push(ins[k] & 255);
+        k = k + 1;
+    }
+    let j = a + del;
+    if j < a { j = a; }
+    while j < n {
+        out.push(xs[j]);
+        j = j + 1;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------ byte mutation engine
+
+// Mutates `data` (bytes) with 1..3 random operators into a result of length
+// 1..max_len. Works on two reusable off-heap IoBufs (in-place ops are O(1),
+// structural ops are two memcpys) so large seeds (16 KiB pages) stay cheap.
+public fn fz_mutate_bytes(rng, data, dict, max_len: int) {
+    let cap = max_len + 1;
+    let a = platform.alloc_iobuf(cap);
+    let b = platform.alloc_iobuf(cap);
+    let n = len(data);
+    if n > max_len { n = max_len; }
+    if n > 0 { a.copy_from(data, 0, 0, n); }
+    let cur = a;
+    let alt = b;
+    let rounds = rng.below(3) + 1;
+    let r = 0;
+    while r < rounds {
+        let op = rng.below(14);
+        if op == 0 and n > 0 {
+            let i = rng.below(n);
+            cur.set(i, (cur.get(i) ^ (1 << rng.below(8))) & 255);
+        } else if op == 1 and n > 0 {
+            let i = rng.below(n);
+            let pick = rng.below(8);
+            let v = 0;
+            if pick == 0 { v = 0; }
+            else if pick == 1 { v = 1; }
+            else if pick == 2 { v = 127; }
+            else if pick == 3 { v = 128; }
+            else if pick == 4 { v = 255; }
+            else if pick == 5 { v = 13; }
+            else if pick == 6 { v = 10; }
+            else { v = rng.below(256); }
+            cur.set(i, v);
+        } else if op == 2 and n >= 4 {
+            let i = rng.below(n - 3);
+            let pick = rng.below(6);
+            let v = 0;
+            if pick == 0 { v = 0; }
+            else if pick == 1 { v = 1; }
+            else if pick == 2 { v = 65535; }
+            else if pick == 3 { v = 1048576; }
+            else if pick == 4 { v = 2147483647; }
+            else { v = 4294967295; }
+            cur.set(i, v & 255);
+            cur.set(i + 1, (v >> 8) & 255);
+            cur.set(i + 2, (v >> 16) & 255);
+            cur.set(i + 3, (v >> 24) & 255);
+        } else if op == 3 and n > 1 {
+            let i = rng.below(n);
+            let cnt = rng.below(16) + 1;
+            let k = 0;
+            while k < cnt and i + k < n {
+                cur.set(i + k, 0);
+                k = k + 1;
+            }
+        } else if op == 4 and n > 1 {
+            let i = rng.below(n);
+            let j = rng.below(n);
+            let cnt = rng.below(32) + 1;
+            if j + cnt > n { cnt = n - j; }
+            let tmp: list<int> = [];
+            let k = 0;
+            while k < cnt {
+                tmp.push(cur.get(j + k));
+                k = k + 1;
+            }
+            k = 0;
+            while k < cnt and i + k < n {
+                cur.set(i + k, tmp[k]);
+                k = k + 1;
+            }
+        } else if op == 5 and n > 0 and n < max_len {
+            let i = rng.below(n + 1);
+            let cnt = rng.below(16) + 1;
+            if n + cnt > max_len { cnt = max_len - n; }
+            if i > 0 { alt.copy_from(cur, 0, 0, i); }
+            let k = 0;
+            while k < cnt {
+                alt.set(i + k, rng.below(256));
+                k = k + 1;
+            }
+            if n - i > 0 { alt.copy_from(cur, i, i + cnt, n - i); }
+            n = n + cnt;
+            let t = cur;
+            cur = alt;
+            alt = t;
+        } else if op == 6 and n > 2 {
+            let i = rng.below(n);
+            let cnt = rng.below(16) + 1;
+            if i + cnt > n { cnt = n - i; }
+            if i > 0 { alt.copy_from(cur, 0, 0, i); }
+            if n - i - cnt > 0 { alt.copy_from(cur, i + cnt, i, n - i - cnt); }
+            n = n - cnt;
+            let t = cur;
+            cur = alt;
+            alt = t;
+        } else if op == 7 and n > 1 and n < max_len {
+            let i = rng.below(n);
+            let j = rng.below(n);
+            let cnt = rng.below(16) + 1;
+            if j + cnt > n { cnt = n - j; }
+            if n + cnt > max_len { cnt = max_len - n; }
+            if cnt > 0 {
+                if i > 0 { alt.copy_from(cur, 0, 0, i); }
+                alt.copy_from(cur, j, i, cnt);
+                if n - i > 0 { alt.copy_from(cur, i, i + cnt, n - i); }
+                n = n + cnt;
+                let t = cur;
+                cur = alt;
+                alt = t;
+            }
+        } else if op == 8 and len(dict) > 0 and n < max_len {
+            let tok = dict[rng.below(len(dict))];
+            let tl = len(tok);
+            if tl > 0 and n + tl <= max_len {
+                let i = rng.below(n + 1);
+                if i > 0 { alt.copy_from(cur, 0, 0, i); }
+                alt.copy_from(tok, 0, i, tl);
+                if n - i > 0 { alt.copy_from(cur, i, i + tl, n - i); }
+                n = n + tl;
+                let t = cur;
+                cur = alt;
+                alt = t;
+            }
+        } else if op == 9 and len(dict) > 0 and n > 0 {
+            let tok = dict[rng.below(len(dict))];
+            let tl = len(tok);
+            let i = rng.below(n);
+            let dl = rng.below(16) + 1;
+            if i + dl > n { dl = n - i; }
+            if tl > 0 and n - dl + tl <= max_len {
+                if i > 0 { alt.copy_from(cur, 0, 0, i); }
+                alt.copy_from(tok, 0, i, tl);
+                if n - i - dl > 0 { alt.copy_from(cur, i + dl, i + tl, n - i - dl); }
+                n = n - dl + tl;
+                let t = cur;
+                cur = alt;
+                alt = t;
+            }
+        } else if op == 10 and n > 4 {
+            let keep = rng.below(n);
+            n = keep;
+        } else if op == 11 and n > 0 {
+            let i = rng.below(n);
+            let cnt = rng.below(16) + 1;
+            let k = 0;
+            while k < cnt and i + k < n {
+                cur.set(i + k, 255);
+                k = k + 1;
+            }
+        } else if op == 12 and n > 1 {
+            let i = rng.below(n);
+            let j = rng.below(n);
+            let x = cur.get(i);
+            cur.set(i, cur.get(j));
+            cur.set(j, x);
+        } else if op == 13 and n > 0 {
+            let i = rng.below(n);
+            if rng.below(2) == 0 { cur.set(i, (cur.get(i) + 1) & 255); }
+            else { cur.set(i, (cur.get(i) + 255) & 255); }
+        }
+        r = r + 1;
+    }
+    if n > max_len { n = max_len; }
+    if n <= 0 {
+        cur.set(0, 0);
+        n = 1;
+    }
+    return cur.slice(0, n).to_bytes();
+}
+
+// ------------------------------------------------------------------ text mutation engine (SQL)
+
+public fn fz_mutate_text(rng, s: string, tokens, max_len: int) {
+    let cur = s;
+    let ops = rng.below(3) + 1;
+    let o = 0;
+    while o < ops {
+        let n = len(cur);
+        let op = rng.below(11);
+        if op == 0 and n > 1 {
+            let a = rng.below(n);
+            let dl = rng.below(n - a) + 1;
+            cur = cur.slice(0, a) + cur.slice(a + dl, n);
+        } else if op == 1 and len(tokens) > 0 and n < max_len {
+            let a = rng.below(n + 1);
+            let tok = string(tokens[rng.below(len(tokens))]);
+            cur = cur.slice(0, a) + " " + tok + " " + cur.slice(a, n);
+        } else if op == 2 and n > 0 and n < max_len {
+            let a = rng.below(n);
+            let dl = rng.below(n - a) + 1;
+            cur = cur.slice(0, a + dl) + cur.slice(a, a + dl) + cur.slice(a + dl, n);
+        } else if op == 3 and n > 1 {
+            cur = cur.slice(0, rng.below(n) + 1);
+        } else if op == 4 and len(tokens) > 0 and n > 0 {
+            let a = rng.below(n);
+            let dl = rng.below(n - a) + 1;
+            let tok = string(tokens[rng.below(len(tokens))]);
+            cur = cur.slice(0, a) + tok + cur.slice(a + dl, n);
+        } else if op == 5 and len(tokens) > 0 and n < max_len {
+            let tok = string(tokens[rng.below(len(tokens))]);
+            if rng.below(2) == 0 { cur = tok + " " + cur; }
+            else { cur = cur + " " + tok; }
+        } else if op == 6 and n < max_len {
+            let a = rng.below(n + 1);
+            let c = 32 + rng.below(95);
+            cur = cur.slice(0, a) + chr(c) + cur.slice(a, n);
+        } else if op == 7 and n > 0 {
+            let a = rng.below(n);
+            cur = cur.slice(0, a) + cur.slice(a + 1, n);
+        } else if op == 8 and n > 0 and n < max_len {
+            let a = rng.below(n + 1);
+            let frags = ["'", "\"", "/*", "--", "\n", ";", ")", "(", ",", "$$", "$1", "\\", "::", "[]"];
+            let frag = string(frags[rng.below(len(frags))]);
+            cur = cur.slice(0, a) + frag + cur.slice(a, n);
+        } else if op == 9 and n > 1 {
+            let a = rng.below(n);
+            let b = rng.below(n);
+            if a != b {
+                if a > b {
+                    let t = a;
+                    a = b;
+                    b = t;
+                }
+                cur = cur.slice(0, a) + cur.slice(b, b + 1) + cur.slice(a + 1, b) + cur.slice(a, a + 1) + cur.slice(b + 1, n);
+            }
+        } else if op == 10 and n > 0 {
+            let a = rng.below(n);
+            let ch = cur.slice(a, a + 1);
+            let up = ch.upper();
+            if up == ch { cur = cur.slice(0, a) + ch.lower() + cur.slice(a + 1, n); }
+            else { cur = cur.slice(0, a) + up + cur.slice(a + 1, n); }
+        }
+        o = o + 1;
+    }
+    if len(cur) > max_len {
+        cur = cur.slice(0, max_len);
+    }
+    return cur;
+}
+
+// ------------------------------------------------------------------ CRC repair passes
+
+public fn fz_repair_wal(data) {
+    let n = len(data);
+    if n < 32 { return data; }
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(data, 0, 0, n);
+    let off = 0;
+    let guard = 0;
+    while off + 32 <= n and guard < 256 {
+        if buf.read_u32_le(off) != wal_mod.WAL_MAGIC { break; }
+        let plen = buf.read_u32_le(off + 24);
+        if plen < 0 or off + 28 + plen + 4 > n { break; }
+        let crc = platform.crc32c(buf, off, 28 + plen);
+        buf.write_u32_le(off + 28 + plen, crc);
+        off = off + 28 + plen + 4;
+        guard = guard + 1;
+    }
+    return buf.slice(0, n).to_bytes();
+}
+
+public fn fz_repair_bloom(data) {
+    let n = len(data);
+    if n < 20 { return data; }
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(data, 0, 0, n);
+    if buf.read_u32_le(0) != bloom_mod.BLOOM_MAGIC {
+        return data;
+    }
+    let crc = platform.crc32c(buf, 0, n - 4);
+    buf.write_u32_le(n - 4, crc);
+    return buf.slice(0, n).to_bytes();
+}
+
+public fn fz_repair_segment(data) {
+    let n = len(data);
+    if n < seg_mod.SEG_FOOTER_SIZE { return data; }
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(data, 0, 0, n);
+    let foff = n - seg_mod.SEG_FOOTER_SIZE;
+    if buf.read_u32_le(foff) != seg_mod.SEG_MAGIC_FOOT or buf.read_u32_le(foff + 4) != seg_mod.SEG_VERSION {
+        return data;
+    }
+    let page_count = buf.read_u32_le(foff + 16);
+    let trailer_off = buf.read_i64_le(foff + 24);
+    let trailer_len = buf.read_u32_le(foff + 32);
+    let bloom_off = buf.read_i64_le(foff + 36);
+    let bloom_len = buf.read_u32_le(foff + 44);
+    if page_count <= 0 or page_count > seg_mod.SEG_MAX_PAGES { return data; }
+    if trailer_len != page_count * seg_mod.SEG_TRAILER_ENTRY_SIZE + 4 { return data; }
+    if trailer_off < 0 or trailer_off + trailer_len > n { return data; }
+    if bloom_off < 0 or bloom_len < 20 or bloom_off + bloom_len > n { return data; }
+    let tbody = page_count * seg_mod.SEG_TRAILER_ENTRY_SIZE;
+    let tcrc = platform.crc32c(buf, trailer_off, tbody);
+    buf.write_u32_le(trailer_off + tbody, tcrc);
+    if buf.read_u32_le(bloom_off) == bloom_mod.BLOOM_MAGIC {
+        let bcrc = platform.crc32c(buf, bloom_off, bloom_len - 4);
+        buf.write_u32_le(bloom_off + bloom_len - 4, bcrc);
+    }
+    let p = 0;
+    while p < page_count {
+        let base = trailer_off + p * seg_mod.SEG_TRAILER_ENTRY_SIZE;
+        let poff = buf.read_i64_le(base + 16);
+        let plen = buf.read_u32_le(base + 24);
+        let pflag = buf.read_u32_le(base + 28);
+        if poff >= 0 and plen > 0 and poff + plen <= n {
+            if pflag == seg_mod.PAGE_FLAG_RAW and plen == seg_mod.SEG_PAGE_SIZE and buf.read_u32_le(poff) == seg_mod.SEG_MAGIC_PAGE {
+                let pcrc = platform.crc32c(buf, poff, seg_mod.SEG_PAGE_SIZE - 4);
+                buf.write_u32_le(poff + seg_mod.SEG_PAGE_SIZE - 4, pcrc);
+            } else if pflag == seg_mod.PAGE_FLAG_DEFLATE and plen >= 16 and buf.read_u32_le(poff) == seg_mod.SEG_MAGIC_COMP {
+                let clen = buf.read_u32_le(poff + 8);
+                if clen >= 0 and 12 + clen + 4 <= plen {
+                    let ccrc = platform.crc32c(buf, poff, 12 + clen);
+                    buf.write_u32_le(poff + 12 + clen, ccrc);
+                }
+            }
+        }
+        p = p + 1;
+    }
+    let fcrc = platform.crc32c(buf, foff, seg_mod.SEG_FOOTER_SIZE - 4);
+    buf.write_u32_le(foff + seg_mod.SEG_FOOTER_SIZE - 4, fcrc);
+    return buf.slice(0, n).to_bytes();
+}
+
+// ------------------------------------------------------------------ corpus index codec
+
+// index.tsv row: fnv \t sig \t sha256 \t size \t origin \t iter \t stage
+public fn fz_index_line(fnv: string, sig: string, sha: string, size: int, origin: string, iter: int, stage: string) -> string {
+    return fnv + "\t" + sig + "\t" + sha + "\t" + string(size) + "\t" + origin + "\t" + string(iter) + "\t" + stage;
+}
+
+public fn fz_parse_index_line(line: string) {
+    let f = line.split("\t");
+    if len(f) < 7 {
+        return map("ok", false, "fnv", "", "sig", "", "sha256", "", "size", 0, "origin", "", "iter", 0, "stage", "");
+    }
+    return map(
+        "ok", true,
+        "fnv", string(f[0]),
+        "sig", string(f[1]),
+        "sha256", string(f[2]),
+        "size", int(f[3]),
+        "origin", string(f[4]),
+        "iter", int(f[5]),
+        "stage", string(f[6])
+    );
+}
+
+// ------------------------------------------------------------------ catalog for the SQL target
+
+public fn fuzz_cat_new() {
+    let cat = cat_mod.catalog_new();
+    let planner = planner_mod.planner_new();
+    let p_sql = "CREATE TABLE fz_ev (id INT8 PRIMARY KEY, ts INT8, tenant_id TEXT) PARTITION BY RANGE (ts)";
+    let pr0 = parser.parse_sql(p_sql);
+    if pr0.is_ok() {
+        let cr = cat.create_table("fz_ev", "STRICT", 0, pr0.unwrap()["cols"], [], false);
+        if cr.is_ok() {
+            cr.unwrap().set_partition_spec("RANGE", "ts");
+            let _c1 = cat.create_partition("fz_ev_0", "fz_ev", map("strategy", "RANGE", "from", 0, "to", 100), "", -1, false);
+            let _c2 = cat.create_partition("fz_ev_1", "fz_ev", map("strategy", "RANGE", "from", 100, "to", 200), "", -1, false);
+        }
+    }
+    let p_sql2 = "CREATE TABLE fz_t (id INT8 PRIMARY KEY, a INT8, b TEXT)";
+    let pr1 = parser.parse_sql(p_sql2);
+    if pr1.is_ok() {
+        let _cr2 = cat.create_table("fz_t", "STRICT", 0, pr1.unwrap()["cols"], [], false);
+    }
+    return map("cat", cat, "planner", planner);
+}
+
+// ------------------------------------------------------------------ target: SQL parser/planner
+
+public fn fuzz_exec_sql(q: string, cat, planner) {
+    let sig = "";
+    let fault = false;
+    try {
+        let lr = lexer.tokenize(q);
+        if lr.is_err() {
+            sig = "lex:" + fz_norm(string(lr.unwrap_err()));
+        } else {
+            let pr = parser.parse_sql(q);
+            if pr.is_err() {
+                sig = "parse:" + fz_norm(string(pr.unwrap_err()));
+            } else {
+                let ast = pr.unwrap();
+                if ast == null {
+                    sig = "parse:null";
+                } else {
+                    let pl = planner.plan_stmt("", ast, cat);
+                    if pl.is_err() {
+                        sig = "plan:" + fz_norm(string(pl.unwrap_err()));
+                    } else {
+                        let plan = pl.unwrap();
+                        let ex = planner.format_explain(plan);
+                        let nl = len(ex);
+                        let sk = string(ast["stmt"]);
+                        let pr_s = "";
+                        if sk == "select" and ast.has("where") and ast["where"] != null {
+                            let pt = part_mod.part_prune(cat.get_table("fz_ev"), ast["where"], []);
+                            pr_s = ":p" + string(fz_bucket(len(pt["pruned"]))) + "/" + string(fz_bucket(len(pt["scanned"])));
+                        }
+                        sig = "ok:" + sk + ":x" + string(fz_bucket(nl)) + pr_s;
+                    }
+                }
+            }
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: WAL decoder
+
+public fn fuzz_exec_wal(path: string, strict: bool) {
+    let sig = "";
+    let fault = false;
+    try {
+        let r = wal_mod.wal_scan(path, strict);
+        if r.is_err() {
+            sig = "err:" + fz_norm(string(r.unwrap_err()));
+        } else {
+            let m = r.unwrap();
+            let recs = m["records"];
+            let errs = m["errors"];
+            let eb = "";
+            let ei = 0;
+            while ei < len(errs) and ei < 2 {
+                if ei > 0 { eb = eb + "|"; }
+                eb = eb + fz_norm(string(errs[ei]));
+                ei = ei + 1;
+            }
+            let sb = 0;
+            if strict { sb = 1; }
+            let tb = 0;
+            if m["truncated_tail"] == true { tb = 1; }
+            let ib = 0;
+            if m["io_error"] == true { ib = 1; }
+            let cb = 0;
+            if int(m["last_commit_seq"]) > 0 { cb = 1; }
+            let lb = 0;
+            if int(m["last_lsn"]) > 0 { lb = 1; }
+            sig = "ok:s" + string(sb) + ":r" + string(fz_bucket(len(recs))) + ":t" + string(tb) + ":i" + string(ib) + ":e" + eb + ":c" + string(cb) + ":l" + string(lb);
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: 16 KiB segment page decoder
+
+public fn fuzz_exec_page(path: string) {
+    let sig = "";
+    let fault = false;
+    try {
+        let opn = seg_mod.segment_open(path);
+        if opn.is_err() {
+            sig = "open:" + fz_norm(string(opn.unwrap_err()));
+        } else {
+            let rd = opn.unwrap();
+            let pc = rd.page_count();
+            let rc = rd.row_count();
+            let scan_s = "";
+            let sr = rd.scan_all_rows();
+            if sr.is_err() {
+                scan_s = "e" + fz_norm(string(sr.unwrap_err()));
+            } else {
+                scan_s = "k" + string(fz_bucket(len(sr.unwrap())));
+            }
+            let lk = "";
+            let lke = "";
+            let pks = [0, 1, 5, 17, 100, 341, 1000, -1, 100000];
+            let i = 0;
+            while i < len(pks) {
+                let lr = rd.lookup_pk(pks[i], 2147483647, null);
+                if lr.is_err() {
+                    lk = lk + "E";
+                    if lke == "" { lke = fz_norm(string(lr.unwrap_err())); }
+                } else {
+                    let row = lr.unwrap();
+                    if row == null { lk = lk + "n"; }
+                    else { lk = lk + "f"; }
+                }
+                i = i + 1;
+            }
+            let _cl = rd.close();
+            sig = "ok:pc" + string(fz_bucket(pc)) + ":rc" + string(fz_bucket(rc)) + ":s" + scan_s + ":lk" + lk + ":e" + lke;
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: Bloom filter decoder
+
+public fn fuzz_exec_bloom(buf, total_len: int) {
+    let sig = "";
+    let fault = false;
+    try {
+        let r = bloom_mod.bloom_deserialize(buf, 0, total_len);
+        if r.is_err() {
+            sig = "err:" + fz_norm(string(r.unwrap_err()));
+        } else {
+            let bf = r.unwrap();
+            let keys = [0, 1, 2, 3, 7, 42, 99, -1, 100000];
+            let bits = "";
+            let i = 0;
+            while i < len(keys) {
+                if bf.may_contain(keys[i]) { bits = bits + "1"; }
+                else { bits = bits + "0"; }
+                i = i + 1;
+            }
+            sig = "ok:k" + string(bf.num_hashes()) + ":b" + bits + ":m" + string(fz_bucket(bf.num_bits()));
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ loopback socket pair helpers
+
+// Connects a client to the listener and accepts the server side. Retries the
+// whole pairing when the OS cannot allocate a loopback connection right now
+// (ephemeral-port pressure after long fuzzing runs is a harness condition, not
+// a decoder outcome). Returns map("ok", bool, "client", int, "server", int).
+public fn fz_loopback_pair(lr: int, addr: string) {
+    let cc = -1;
+    let sc = -1;
+    let okp = false;
+    let attempt = 0;
+    while not okp and attempt < 120 {
+        let cr = platform.tcp_connect(addr);
+        if cr.is_ok() {
+            cc = cr.unwrap();
+            let tries = 0;
+            while sc < 0 and tries < 100 {
+                let ar = platform.tcp_accept_timeout(lr, 50);
+                if ar != null and ar.is_ok() {
+                    let got = ar.unwrap();
+                    if got != null {
+                        sc = got;
+                    }
+                }
+                tries = tries + 1;
+            }
+            if sc < 0 {
+                let _c = platform.tcp_close(cc);
+                cc = -1;
+            } else {
+                let _n1 = platform.tcp_set_nodelay(cc, true);
+                let _n2 = platform.tcp_set_nodelay(sc, true);
+                okp = true;
+            }
+        }
+        if not okp {
+            sleep_ms(25);
+        }
+        attempt = attempt + 1;
+    }
+    return map("ok", okp, "client", cc, "server", sc);
+}
+
+// Writes all bytes of payload to conn and closes the client side.
+public fn fz_send_and_close(conn: int, payload) {
+    let n = len(payload);
+    if n > 0 {
+        let wb = platform.alloc_iobuf(n);
+        wb.copy_from(payload, 0, 0, n);
+        let sent = 0;
+        let guard = 0;
+        while sent < n and guard < 10000 {
+            let r = platform.tcp_write_from(conn, wb, sent, n - sent);
+            if r.is_err() { break; }
+            let chunk = r.unwrap();
+            if chunk <= 0 { break; }
+            sent = sent + chunk;
+            guard = guard + 1;
+        }
+    }
+    let _c = platform.tcp_close(conn);
+}
+
+fn fz_pg_tag_char(tag: int) -> string {
+    if tag == 81 { return "Q"; }
+    if tag == 80 { return "P"; }
+    if tag == 66 { return "B"; }
+    if tag == 69 { return "E"; }
+    if tag == 68 { return "D"; }
+    if tag == 83 { return "S"; }
+    if tag == 72 { return "H"; }
+    if tag == 67 { return "C"; }
+    if tag == 88 { return "X"; }
+    if tag == 100 { return "d"; }
+    if tag == 99 { return "c"; }
+    if tag == 102 { return "f"; }
+    if tag == 112 { return "p"; }
+    if tag == 70 { return "F"; }
+    return "?";
+}
+
+// ------------------------------------------------------------------ target: pgwire frame decoder (real wr_read_msg)
+
+public fn fuzz_exec_pgwire(payload, lr: int, addr: string) {
+    let sig = "";
+    let fault = false;
+    let sc = -1;
+    try {
+        let pr = fz_loopback_pair(lr, addr);
+        if pr["ok"] != true {
+            sig = "pair_err";
+        } else {
+            let cc = int(pr["client"]);
+            sc = int(pr["server"]);
+            fz_send_and_close(cc, payload);
+            let tags = "";
+            let lens = "";
+            let nmsg = 0;
+            let endk = "";
+            while nmsg < 4 {
+                let mr = proto.wr_read_msg(sc);
+                if mr.is_err() {
+                    endk = fz_norm(string(mr.unwrap_err()));
+                    break;
+                }
+                let m = mr.unwrap();
+                let tag = int(m["tag"]);
+                let blen = int(m["len"]);
+                tags = tags + fz_pg_tag_char(tag);
+                lens = lens + string(fz_lenbucket(blen));
+                let cs = proto.wr_read_cstr(m["buf"], 0, blen);
+                if cs["valid"] == true { tags = tags + "+"; }
+                else { tags = tags + "-"; }
+                nmsg = nmsg + 1;
+                if tag == 88 {
+                    endk = "X";
+                    break;
+                }
+            }
+            if endk == "" { endk = "n" + string(nmsg); }
+            sig = "pw:" + string(nmsg) + ":" + tags + ":" + lens + ":" + endk;
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    if sc >= 0 {
+        let _c = platform.tcp_close(sc);
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: RESP3 command parser (real RespConn.read_command)
+
+public fn fuzz_exec_resp(payload, lr: int, addr: string) {
+    let sig = "";
+    let fault = false;
+    let sc = -1;
+    try {
+        let pr = fz_loopback_pair(lr, addr);
+        if pr["ok"] != true {
+            sig = "pair_err";
+        } else {
+            let cc = int(pr["client"]);
+            sc = int(pr["server"]);
+            fz_send_and_close(cc, payload);
+            let rc = rp.resp_conn_new(sc);
+            let items = "";
+            let n = 0;
+            let endk = "";
+            while n < 4 {
+                let c = rc.read_command();
+                let kind = string(c["kind"]);
+                if kind == "cmd" {
+                    let name = string(c["name"]);
+                    let fc = "?";
+                    if len(name) > 0 {
+                        let ch = name.slice(0, 1);
+                        let code = ch.to_bytes().get(0);
+                        if code >= 65 and code <= 90 { fc = ch; }
+                        else if code >= 48 and code <= 57 { fc = "0"; }
+                        else if code == 95 { fc = "_"; }
+                    }
+                    items = items + fc + string(fz_lenbucket(len(c["args"])));
+                    n = n + 1;
+                } else if kind == "skip" {
+                    items = items + "S";
+                    n = n + 1;
+                } else if kind == "proto_err" {
+                    items = items + "E" + fz_norm(string(c["err"]));
+                    endk = "pe";
+                    n = n + 1;
+                    break;
+                } else {
+                    items = items + "F";
+                    endk = "eof";
+                    n = n + 1;
+                    break;
+                }
+            }
+            let _cl = rc.close();
+            sc = -1;
+            sig = "rp:" + string(n) + ":" + items + ":" + endk;
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    if sc >= 0 {
+        let _c = platform.tcp_close(sc);
+    }
+    return map("sig", sig, "fault", fault);
+}

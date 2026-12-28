@@ -1,0 +1,268 @@
+// src/sql/vector.matrix
+// M4-T7 native built-in vector extension: pgvector-compatible `vector` text
+// format (`[1,2,3]`), distance functions/operators (<-> <=> <#> <+>) and
+// scalar functions. No native C extension / dynamic loading is involved.
+
+import "sql/error" as sqlerr;
+
+public let VEC_METRIC_L2 = "l2";
+public let VEC_METRIC_COSINE = "cosine";
+public let VEC_METRIC_IP = "ip";
+public let VEC_METRIC_L1 = "l1";
+
+// Shortest float text for vector elements (integral values without ".0").
+public fn vec_fmt(f: float) -> string {
+    let n = int(f);
+    if float(n) == f and n > -1000000000000000 and n < 1000000000000000 {
+        return string(n);
+    }
+    return string(f);
+}
+
+fn vec_bad(v) {
+    return sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type vector: \"" + string(v) + "\"");
+}
+
+// Parse `[1,2,3]` (optional spaces around elements) into list<float>.
+public fn vec_parse(v) {
+    if type_of(v) != "string" { return err(vec_bad(v)); }
+    let s = string(v).trim();
+    if len(s) < 2 or not (s.starts_with("[") and s.ends_with("]")) { return err(vec_bad(v)); }
+    let inner = s.slice(1, len(s) - 1).trim();
+    if inner == "" { return err(vec_bad(v)); }
+    let parts = inner.split(",");
+    let out = [];
+    let i = 0;
+    while i < len(parts) {
+        let p = parts[i].trim();
+        if p == "" { return err(vec_bad(v)); }
+        let f = 0.0;
+        try {
+            f = float(p);
+        } catch (e) {
+            let _e = e;
+            return err(vec_bad(v));
+        }
+        out.push(f);
+        i = i + 1;
+    }
+    return ok(out);
+}
+
+public fn vec_text(list) -> string {
+    let parts = [];
+    let i = 0;
+    while i < len(list) {
+        parts.push(vec_fmt(float(list[i])));
+        i = i + 1;
+    }
+    return "[" + parts.join(",") + "]";
+}
+
+// Canonical vector text: starts with '[' ends with ']', no whitespace inside
+// (jsonb array text uses ", " separators, so canonical vectors are distinct
+// except for single-element arrays).
+public fn vec_is_literal(v) -> bool {
+    if type_of(v) != "string" { return false; }
+    let s = string(v).trim();
+    if len(s) < 3 or not (s.starts_with("[") and s.ends_with("]")) { return false; }
+    let b = bytes(s);
+    let i = 1;
+    let n = len(b);
+    while i < n - 1 {
+        let c = b[i];
+        let is_num = (c >= 48 and c <= 57) or c == 45 or c == 43 or c == 46 or c == 44 or c == 101 or c == 69;
+        if not is_num { return false; }
+        i = i + 1;
+    }
+    return vec_parse(s).is_ok();
+}
+
+public fn vec_dims(v) -> int {
+    let p = vec_parse(v);
+    if p.is_err() { return -1; }
+    return len(p.unwrap());
+}
+
+public fn vec_l2_sq(a, b) -> float {
+    let x = vec_parse(a).unwrap();
+    let y = vec_parse(b).unwrap();
+    let n = len(x);
+    if len(y) < n { n = len(y); }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        let d = x[i] - y[i];
+        s = s + d * d;
+        i = i + 1;
+    }
+    return s;
+}
+
+public fn vec_l2(a, b) -> float {
+    return sqrt(vec_l2_sq(a, b));
+}
+
+fn vec_dot(a, b) -> float {
+    let x = vec_parse(a).unwrap();
+    let y = vec_parse(b).unwrap();
+    let n = len(x);
+    if len(y) < n { n = len(y); }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        s = s + x[i] * y[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+public fn vec_norm(a) -> float {
+    return sqrt(vec_dot(a, a));
+}
+
+// Cosine distance 1 - (a.b)/(|a||b|); zero-norm vectors yield null.
+public fn vec_cosine(a, b) {
+    let na = vec_norm(a);
+    let nb = vec_norm(b);
+    if na == 0.0 or nb == 0.0 { return null; }
+    return 1.0 - vec_dot(a, b) / (na * nb);
+}
+
+// Negative inner product (pgvector `<#>` operator / vector_ip_ops).
+public fn vec_ip(a, b) -> float {
+    return 0.0 - vec_dot(a, b);
+}
+
+public fn vec_l1(a, b) -> float {
+    let x = vec_parse(a).unwrap();
+    let y = vec_parse(b).unwrap();
+    let n = len(x);
+    if len(y) < n { n = len(y); }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        s = s + abs(x[i] - y[i]);
+        i = i + 1;
+    }
+    return s;
+}
+
+// Internal metric distance used by indexes (null cosine -> large sentinel).
+public fn vec_metric_dist(metric: string, a, b) -> float {
+    if metric == VEC_METRIC_COSINE {
+        let c = vec_cosine(a, b);
+        if c == null { return 1.0e30; }
+        return c;
+    }
+    if metric == VEC_METRIC_IP { return vec_ip(a, b); }
+    if metric == VEC_METRIC_L1 { return vec_l1(a, b); }
+    return vec_l2(a, b);
+}
+
+public fn vec_metric_of_op(op: string) -> string {
+    if op == "<=>" { return VEC_METRIC_COSINE; }
+    if op == "<#>" { return VEC_METRIC_IP; }
+    if op == "<+>" { return VEC_METRIC_L1; }
+    return VEC_METRIC_L2;
+}
+
+public fn vec_op_of_metric(metric: string) -> string {
+    if metric == VEC_METRIC_COSINE { return "<=>"; }
+    if metric == VEC_METRIC_IP { return "<#>"; }
+    if metric == VEC_METRIC_L1 { return "<+>"; }
+    return "<->";
+}
+
+// pgvector operator class name -> metric.
+public fn vec_metric_of_opclass(opc: string) -> string {
+    let o = opc.lower();
+    if o == "vector_cosine_ops" { return VEC_METRIC_COSINE; }
+    if o == "vector_ip_ops" { return VEC_METRIC_IP; }
+    if o == "vector_l1_ops" { return VEC_METRIC_L1; }
+    return VEC_METRIC_L2;
+}
+
+public fn vec_metric_of_opclass_strict(opc: string) {
+    let o = opc.lower();
+    if o == "vector_l2_ops" { return ok(VEC_METRIC_L2); }
+    if o == "vector_cosine_ops" { return ok(VEC_METRIC_COSINE); }
+    if o == "vector_ip_ops" { return ok(VEC_METRIC_IP); }
+    if o == "vector_l1_ops" { return ok(VEC_METRIC_L1); }
+    return err(sqlerr.sql_err("42704", "operator class \"" + opc + "\" does not exist for access method"));
+}
+
+public fn eval_func(name: string, vals) {
+    if name == "vector_dims" and len(vals) == 1 {
+        if vals[0] == null { return ok(map("handled", true, "value", null)); }
+        let d = vec_dims(vals[0]);
+        if d < 0 { return err(vec_bad(vals[0])); }
+        return ok(map("handled", true, "value", d));
+    }
+    if name == "vector_norm" and len(vals) == 1 {
+        if vals[0] == null { return ok(map("handled", true, "value", null)); }
+        let p = vec_parse(vals[0]);
+        if p.is_err() { return p; }
+        return ok(map("handled", true, "value", vec_norm(vals[0])));
+    }
+    if (name == "l2_distance" or name == "cosine_distance" or name == "inner_product" or name == "l1_distance") and len(vals) == 2 {
+        if vals[0] == null or vals[1] == null { return ok(map("handled", true, "value", null)); }
+        let p0 = vec_parse(vals[0]);
+        if p0.is_err() { return p0; }
+        let p1 = vec_parse(vals[1]);
+        if p1.is_err() { return p1; }
+        if name == "l2_distance" { return ok(map("handled", true, "value", vec_l2(vals[0], vals[1]))); }
+        if name == "cosine_distance" { return ok(map("handled", true, "value", vec_cosine(vals[0], vals[1]))); }
+        if name == "inner_product" { return ok(map("handled", true, "value", vec_dot(vals[0], vals[1]))); }
+        return ok(map("handled", true, "value", vec_l1(vals[0], vals[1])));
+    }
+    return ok(map("handled", false, "value", null));
+}
+
+// ---------------------------------------------------------------- list<float> helpers (indexes)
+public fn vec_list_dot(a, b) -> float {
+    let n = len(a);
+    if len(b) < n { n = len(b); }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        s = s + a[i] * b[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+public fn vec_list_l2_sq(a, b) -> float {
+    let n = len(a);
+    if len(b) < n { n = len(b); }
+    let s = 0.0;
+    let i = 0;
+    while i < n {
+        let d = a[i] - b[i];
+        s = s + d * d;
+        i = i + 1;
+    }
+    return s;
+}
+
+public fn vec_list_dist(metric: string, a, b) -> float {
+    if metric == VEC_METRIC_COSINE {
+        let na = sqrt(vec_list_dot(a, a));
+        let nb = sqrt(vec_list_dot(b, b));
+        if na == 0.0 or nb == 0.0 { return 1.0e30; }
+        return 1.0 - vec_list_dot(a, b) / (na * nb);
+    }
+    if metric == VEC_METRIC_IP { return 0.0 - vec_list_dot(a, b); }
+    if metric == VEC_METRIC_L1 {
+        let n = len(a);
+        if len(b) < n { n = len(b); }
+        let s = 0.0;
+        let i = 0;
+        while i < n {
+            s = s + abs(a[i] - b[i]);
+            i = i + 1;
+        }
+        return s;
+    }
+    return sqrt(vec_list_l2_sq(a, b));
+}

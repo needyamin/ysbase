@@ -1,0 +1,402 @@
+// src/storage/columnar.matrix
+// Columnar segments for MODE COLUMN tables:
+//   - per-column encoding: plain or run-length, compressed with deflate
+//   - per-segment min/max zone maps + null counts for pruning
+//   - late materialisation: decode filter columns first, projection columns
+//     only when rows survive the filter
+
+import "platform/mod" as platform;
+import "sql/error" as sqlerr;
+import "sql/types" as sqltypes;
+import "exec/batch" as batch;
+
+public let COL_SEG_ROWS = 1024;
+
+// ---------------------------------------------------------------- value text codec
+
+fn col_escape(s: string) -> string {
+    let out = [];
+    let b = bytes(s);
+    let i = 0;
+    while i < len(b) {
+        let c = b[i];
+        if c == 92 {
+            out.push("\\\\");
+        } else if c == 31 {
+            out.push("\\x1f");
+        } else if c == 30 {
+            out.push("\\x1e");
+        } else if c == 29 {
+            out.push("\\x1d");
+        } else if c == 0 {
+            out.push("\\0");
+        } else {
+            out.push(chr(c));
+        }
+        i = i + 1;
+    }
+    return out.join("");
+}
+
+fn col_unescape(s: string) -> string {
+    let out = [];
+    let b = bytes(s);
+    let n = len(b);
+    let i = 0;
+    while i < n {
+        let c = b[i];
+        if c == 92 and i + 1 < n {
+            let nx = b[i + 1];
+            if nx == 92 {
+                out.push("\\");
+                i = i + 2;
+            } else if nx == 120 and i + 3 < n {
+                let h1 = b[i + 2];
+                let h2 = b[i + 3];
+                if h1 == 49 and h2 == 102 { out.push(chr(31)); }
+                else if h1 == 49 and h2 == 101 { out.push(chr(30)); }
+                else if h1 == 49 and h2 == 100 { out.push(chr(29)); }
+                else { out.push("\\x"); }
+                i = i + 4;
+            } else if nx == 48 {
+                out.push(chr(0));
+                i = i + 2;
+            } else {
+                out.push(chr(nx));
+                i = i + 2;
+            }
+        } else {
+            out.push(chr(c));
+            i = i + 1;
+        }
+    }
+    return out.join("");
+}
+
+fn col_val_token(v) -> string {
+    if v == null { return "\u0000"; }
+    return col_escape(string(v));
+}
+
+fn col_token_val(tok: string, oid: int) {
+    if tok == "\u0000" { return null; }
+    let s = col_unescape(tok);
+    if sqltypes.is_int_oid(oid) {
+        try { return int(s); } catch (e) { let _e = e; return s; }
+    }
+    if oid == sqltypes.OID_FLOAT8 {
+        try { return float(s); } catch (e2) { let _e2 = e2; return s; }
+    }
+    if oid == sqltypes.OID_BOOL {
+        return s == "true";
+    }
+    return s;
+}
+
+fn col_plain_text(vals) -> string {
+    let parts = [];
+    let i = 0;
+    while i < len(vals) {
+        parts.push(col_val_token(vals[i]));
+        i = i + 1;
+    }
+    return parts.join("\u001f");
+}
+
+fn col_plain_decode(text: string, oid: int) -> list {
+    let out = [];
+    if text == "" { return out; }
+    let parts = text.split("\u001f");
+    let i = 0;
+    while i < len(parts) {
+        out.push(col_token_val(parts[i], oid));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn col_rle_text(vals) -> string {
+    let parts = [];
+    let i = 0;
+    while i < len(vals) {
+        let tok = col_val_token(vals[i]);
+        let j = i + 1;
+        while j < len(vals) and col_val_token(vals[j]) == tok { j = j + 1; }
+        parts.push(tok + "\u001d" + string(j - i));
+        i = j;
+    }
+    return parts.join("\u001e");
+}
+
+fn col_rle_decode(text: string, oid: int) -> list {
+    let out = [];
+    if text == "" { return out; }
+    let runs = text.split("\u001e");
+    let i = 0;
+    while i < len(runs) {
+        let rp = runs[i].split("\u001d");
+        if len(rp) == 2 {
+            let v = col_token_val(rp[0], oid);
+            let cnt = int(rp[1]);
+            let j = 0;
+            while j < cnt {
+                out.push(v);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn col_deflate_text(text: string) {
+    let b = bytes(text);
+    let n = len(b);
+    let buf = platform.alloc_iobuf(n);
+    if n > 0 { buf.copy_from(b, 0, 0, n); }
+    return platform.deflate(buf, 0, n);
+}
+
+fn col_inflate_text(blob) {
+    let n = len(blob);
+    let dr = platform.inflate(blob, 0, n);
+    if dr.is_err() { return dr; }
+    return ok(dr.unwrap().utf8());
+}
+
+// ---------------------------------------------------------------- segment build
+
+fn col_less(a, b) -> bool {
+    return batch.bt_cmp(a, b, "<");
+}
+
+// Build one compressed columnar segment from rows[start..end).
+public fn col_segment_build(cols, rows, start: int, end: int) {
+    let n = end - start;
+    let seg_cols = [];
+    let raw_total = 0;
+    let comp_total = 0;
+    let ci = 0;
+    while ci < len(cols) {
+        let cname = cols[ci]["name"];
+        let oid = cols[ci]["oid"];
+        let vals = [];
+        let nulls = 0;
+        let has_mm = false;
+        let vmin = null;
+        let vmax = null;
+        let r = start;
+        while r < end {
+            let v = rows[r][ci];
+            vals.push(v);
+            if v == null {
+                nulls = nulls + 1;
+            } else if not has_mm {
+                vmin = v;
+                vmax = v;
+                has_mm = true;
+            } else {
+                if col_less(v, vmin) { vmin = v; }
+                if col_less(vmax, v) { vmax = v; }
+            }
+            r = r + 1;
+        }
+        let plain_text = col_plain_text(vals);
+        let plain_blob = col_deflate_text(plain_text);
+        let best_enc = "plain";
+        let best_blob = plain_blob;
+        // RLE candidate when runs are much fewer than rows
+        if n >= 32 and nulls < n {
+            let rle_text = col_rle_text(vals);
+            if len(rle_text) < len(plain_text) {
+                let rle_blob = col_deflate_text(rle_text);
+                if len(rle_blob) < len(best_blob) {
+                    best_enc = "rle";
+                    best_blob = rle_blob;
+                }
+            }
+        }
+        let raw_b = len(plain_text);
+        raw_total = raw_total + raw_b;
+        comp_total = comp_total + len(best_blob);
+        seg_cols.push(map(
+            "ci", ci, "name", cname, "oid", oid,
+            "enc", best_enc, "blob", best_blob,
+            "raw", raw_b, "comp", len(best_blob),
+            "nulls", nulls, "min", vmin, "max", vmax, "has_mm", has_mm
+        ));
+        ci = ci + 1;
+    }
+    return ok(map("n", n, "cols", seg_cols, "raw_bytes", raw_total, "comp_bytes", comp_total));
+}
+
+// Decode one column of a segment. Returns ok(list of values) or err.
+public fn col_decode_col(seg, ci: int) {
+    let scols = seg["cols"];
+    let i = 0;
+    while i < len(scols) {
+        let m = scols[i];
+        if int(m["ci"]) == ci {
+            let tr = col_inflate_text(m["blob"]);
+            if tr.is_err() { return tr; }
+            let text = tr.unwrap();
+            let vals = [];
+            if m["enc"] == "rle" {
+                vals = col_rle_decode(text, int(m["oid"]));
+            } else {
+                vals = col_plain_decode(text, int(m["oid"]));
+            }
+            return ok(vals);
+        }
+        i = i + 1;
+    }
+    return err(sqlerr.sql_err(sqlerr.ERR_INTERNAL, "column " + string(ci) + " missing in columnar segment"));
+}
+
+// Zone-map pruning: true when the segment cannot contain a matching row.
+public fn col_segment_prune(seg, plan) -> bool {
+    if len(plan) == 0 { return false; }
+    let scols = seg["cols"];
+    let pi = 0;
+    while pi < len(plan) {
+        let pc = plan[pi];
+        let ci = int(pc["ci"]);
+        let op = string(pc["op"]);
+        let val = pc["val"];
+        // comparison with NULL is never true
+        if val == null { return true; }
+        let meta = null;
+        let i = 0;
+        while i < len(scols) {
+            if int(scols[i]["ci"]) == ci {
+                meta = scols[i];
+                break;
+            }
+            i = i + 1;
+        }
+        if meta != null {
+            if int(meta["nulls"]) == int(seg["n"]) { return true; }
+            if meta["has_mm"] == true {
+                let vmin = meta["min"];
+                let vmax = meta["max"];
+                if op == "=" {
+                    if batch.bt_cmp(val, vmin, "<") or batch.bt_cmp(val, vmax, ">") { return true; }
+                } else if op == "!=" {
+                    if batch.bt_cmp(vmin, val, "=") and batch.bt_cmp(vmax, val, "=") { return true; }
+                } else if op == "<" {
+                    if batch.bt_cmp(vmin, val, ">=") { return true; }
+                } else if op == "<=" {
+                    if batch.bt_cmp(vmin, val, ">") { return true; }
+                } else if op == ">" {
+                    if batch.bt_cmp(vmax, val, "<=") { return true; }
+                } else if op == ">=" {
+                    if batch.bt_cmp(vmax, val, "<") { return true; }
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+    return false;
+}
+
+fn col_ci_in(idxs, ci: int) -> bool {
+    let i = 0;
+    while i < len(idxs) {
+        if int(idxs[i]) == ci { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Scan a list of segments with zone-map pruning and late materialisation.
+// Returns ok(map("rows", rows, "scanned", n, "pruned", n, "decoded", n, "materialized", n)).
+public fn col_scan(segments, proj_idxs, plan, budget) {
+    let out_rows = [];
+    let scanned = 0;
+    let pruned = 0;
+    let decoded = 0;
+    let materialized = 0;
+    let si = 0;
+    while si < len(segments) {
+        let seg = segments[si];
+        if col_segment_prune(seg, plan) {
+            pruned = pruned + 1;
+            si = si + 1;
+            continue;
+        }
+        scanned = scanned + 1;
+        let n = int(seg["n"]);
+        // filter phase: decode only columns referenced by the predicate
+        let decoded_map = map();
+        let mask = [];
+        let r = 0;
+        while r < n {
+            mask.push(true);
+            r = r + 1;
+        }
+        let pi = 0;
+        while pi < len(plan) {
+            let pc = plan[pi];
+            let ci = int(pc["ci"]);
+            if not decoded_map.has(ci) {
+                let dr = col_decode_col(seg, ci);
+                if dr.is_err() { return dr; }
+                decoded_map.set(ci, dr.unwrap());
+                decoded = decoded + 1;
+            }
+            let colvals = decoded_map[ci];
+            let op = string(pc["op"]);
+            let val = pc["val"];
+            let ri = 0;
+            while ri < n {
+                if mask[ri] == true {
+                    if not batch.bt_cmp(colvals[ri], val, op) { mask[ri] = false; }
+                }
+                ri = ri + 1;
+            }
+            pi = pi + 1;
+        }
+        let matches = 0;
+        let m0 = 0;
+        while m0 < n {
+            if mask[m0] == true { matches = matches + 1; }
+            m0 = m0 + 1;
+        }
+        if matches > 0 {
+            // projection phase (late materialisation): decode only surviving projections
+            let pj = 0;
+            while pj < len(proj_idxs) {
+                let ci2 = int(proj_idxs[pj]);
+                if not decoded_map.has(ci2) {
+                    let dr2 = col_decode_col(seg, ci2);
+                    if dr2.is_err() { return dr2; }
+                    decoded_map.set(ci2, dr2.unwrap());
+                    decoded = decoded + 1;
+                }
+                pj = pj + 1;
+            }
+            let ri2 = 0;
+            while ri2 < n {
+                if mask[ri2] == true {
+                    let row = [];
+                    let pj2 = 0;
+                    while pj2 < len(proj_idxs) {
+                        row.push(decoded_map[int(proj_idxs[pj2])][ri2]);
+                        pj2 = pj2 + 1;
+                    }
+                    out_rows.push(row);
+                    materialized = materialized + 1;
+                    ri2 = ri2 + 1;
+                } else {
+                    ri2 = ri2 + 1;
+                }
+            }
+        }
+        if (si & 3) == 3 {
+            let br = budget.check_batch(scanned * COL_SEG_ROWS, 0);
+            if br.is_err() { return br; }
+        }
+        si = si + 1;
+    }
+    return ok(map("rows", out_rows, "scanned", scanned, "pruned", pruned, "decoded", decoded, "materialized", materialized));
+}

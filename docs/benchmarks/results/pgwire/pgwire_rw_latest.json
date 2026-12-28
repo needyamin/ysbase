@@ -1,0 +1,519 @@
+{
+  "schema": "ysbase.benchmark.harness_v2/1",
+  "run_id": "m2-b1-rw-20261226T201813Z",
+  "created_at_utc": "2026-12-26T20:18:27Z",
+  "suite": "m2_tier_b1_durable_rw_tpcb_like",
+  "transport": "loopback_tcp",
+  "client": "build/bench_m2_pgwire_client.exe (same native client, mode=rw)",
+  "workload": "TPC-B-like tx: BEGIN; UPDATE accounts; SELECT abalance; UPDATE tellers; UPDATE branches; INSERT history; COMMIT",
+  "durability": "YSBASE tables MODE STRICT with --data-dir SQL WAL (fdatasync per durable statement, group commit across connections); PG16 fsync=on, shared_buffers=16MB",
+  "tls": "off (loopback, trust auth)",
+  "runs": 5,
+  "cells": [
+    {
+      "engine": "ysbase",
+      "mode": "rw",
+      "conns": 1,
+      "tx_per_conn": 20,
+      "runs": 5,
+      "tx_per_s_runs": [
+        141.1,
+        139.9,
+        142.1,
+        143.7,
+        143.2
+      ],
+      "tx_per_s_median": 142.1,
+      "tx_per_s_min": 139.9,
+      "tx_per_s_max": 143.7,
+      "p50_us_median": 6990.2,
+      "p99_us_median": 7895.7,
+      "p99_us_max": 8051.9,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.166,
+          "ops_per_s": 141.0694901254884,
+          "errors": 0,
+          "p50_us_median": 7046.7,
+          "p99_us_median": 7959.1,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=144.8501 ops_per_s=141.0694901254884 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.163,
+          "ops_per_s": 139.90211049328784,
+          "errors": 0,
+          "p50_us_median": 7119.2,
+          "p99_us_median": 7883.2,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=145.4001 ops_per_s=139.90211049328784 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.161,
+          "ops_per_s": 142.14156162405263,
+          "errors": 0,
+          "p50_us_median": 6990.2,
+          "p99_us_median": 7838.2,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=143.4859 ops_per_s=142.14156162405263 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.158,
+          "ops_per_s": 143.74373367161024,
+          "errors": 0,
+          "p50_us_median": 6923.5,
+          "p99_us_median": 7895.7,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=141.9048 ops_per_s=143.74373367161024 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.16,
+          "ops_per_s": 143.21169409409293,
+          "errors": 0,
+          "p50_us_median": 6947.6,
+          "p99_us_median": 8051.9,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=142.001 ops_per_s=143.21169409409293 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "ysbase",
+      "mode": "rw",
+      "conns": 16,
+      "tx_per_conn": 20,
+      "runs": 5,
+      "tx_per_s_runs": [
+        755.2,
+        775.2,
+        771.8,
+        786.8,
+        766.4
+      ],
+      "tx_per_s_median": 771.8,
+      "tx_per_s_min": 755.2,
+      "tx_per_s_max": 786.8,
+      "p50_us_median": 20668.6,
+      "p99_us_median": 28680.6,
+      "p99_us_max": 30625.4,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.458,
+          "ops_per_s": 755.153102977379,
+          "errors": 0,
+          "p50_us_median": 20887.8,
+          "p99_us_median": 30625.4,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=441.4509 ops_per_s=755.153102977379 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.446,
+          "ops_per_s": 775.2322249155159,
+          "errors": 0,
+          "p50_us_median": 20668.6,
+          "p99_us_median": 29431.3,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=427.6932 ops_per_s=775.2322249155159 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.461,
+          "ops_per_s": 771.7767417571512,
+          "errors": 0,
+          "p50_us_median": 20631.2,
+          "p99_us_median": 27304.8,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=439.4067 ops_per_s=771.7767417571512 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.445,
+          "ops_per_s": 786.8477736291899,
+          "errors": 0,
+          "p50_us_median": 20429.6,
+          "p99_us_median": 26701.8,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=426.4959 ops_per_s=786.8477736291899 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.458,
+          "ops_per_s": 766.3873901167552,
+          "errors": 0,
+          "p50_us_median": 21099.9,
+          "p99_us_median": 28680.6,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=441.6063 ops_per_s=766.3873901167552 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "ysbase",
+      "mode": "rw",
+      "conns": 64,
+      "tx_per_conn": 10,
+      "runs": 5,
+      "tx_per_s_runs": [
+        968.0,
+        968.3,
+        983.0,
+        942.5,
+        965.0
+      ],
+      "tx_per_s_median": 968.0,
+      "tx_per_s_min": 942.5,
+      "tx_per_s_max": 983.0,
+      "p50_us_median": 67492.6,
+      "p99_us_median": 95325.4,
+      "p99_us_max": 96051.6,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.72,
+          "ops_per_s": 968.0469260481566,
+          "errors": 0,
+          "p50_us_median": 66237.4,
+          "p99_us_median": 90498.1,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=701.1961 ops_per_s=968.0469260481566 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.726,
+          "ops_per_s": 968.340664335671,
+          "errors": 0,
+          "p50_us_median": 66524.5,
+          "p99_us_median": 95876.6,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=705.8293 ops_per_s=968.340664335671 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.72,
+          "ops_per_s": 983.0007658308056,
+          "errors": 0,
+          "p50_us_median": 67492.6,
+          "p99_us_median": 93436.4,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=698.7203 ops_per_s=983.0007658308056 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.743,
+          "ops_per_s": 942.4501542090502,
+          "errors": 0,
+          "p50_us_median": 69552.4,
+          "p99_us_median": 96051.6,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=723.4831 ops_per_s=942.4501542090502 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.731,
+          "ops_per_s": 965.0381879916986,
+          "errors": 0,
+          "p50_us_median": 68537.5,
+          "p99_us_median": 95325.4,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=710.3982 ops_per_s=965.0381879916986 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "pg16",
+      "mode": "rw",
+      "conns": 1,
+      "tx_per_conn": 20,
+      "runs": 5,
+      "tx_per_s_runs": [
+        400.3,
+        349.6,
+        401.9,
+        359.0,
+        414.7
+      ],
+      "tx_per_s_median": 400.3,
+      "tx_per_s_min": 349.6,
+      "tx_per_s_max": 414.7,
+      "p50_us_median": 2410.5,
+      "p99_us_median": 4467.0,
+      "p99_us_max": 5481.2,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.076,
+          "ops_per_s": 400.30823734275396,
+          "errors": 0,
+          "p50_us_median": 2241.7,
+          "p99_us_median": 4467.0,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=55.4017 ops_per_s=400.30823734275396 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.084,
+          "ops_per_s": 349.5806779767669,
+          "errors": 0,
+          "p50_us_median": 2702.2,
+          "p99_us_median": 4911.8,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=64.228 ops_per_s=349.5806779767669 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.076,
+          "ops_per_s": 401.88645501986326,
+          "errors": 0,
+          "p50_us_median": 2410.5,
+          "p99_us_median": 4067.7,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=55.0808 ops_per_s=401.88645501986326 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.079,
+          "ops_per_s": 358.9910198396387,
+          "errors": 0,
+          "p50_us_median": 2614.2,
+          "p99_us_median": 5481.2,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=61.0465 ops_per_s=358.9910198396387 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.073,
+          "ops_per_s": 414.70201586649915,
+          "errors": 0,
+          "p50_us_median": 2287.0,
+          "p99_us_median": 4029.5,
+          "lat_conns": 1,
+          "stdout_tail": "M2_RESULT conns=1 mode=rw ops=20 elapsed_ms=53.4184 ops_per_s=414.70201586649915 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "pg16",
+      "mode": "rw",
+      "conns": 16,
+      "tx_per_conn": 20,
+      "runs": 5,
+      "tx_per_s_runs": [
+        1688.1,
+        1479.6,
+        1653.7,
+        1526.1,
+        1619.8
+      ],
+      "tx_per_s_median": 1619.8,
+      "tx_per_s_min": 1479.6,
+      "tx_per_s_max": 1688.1,
+      "p50_us_median": 8051.3,
+      "p99_us_median": 29071.2,
+      "p99_us_max": 33204.7,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.24,
+          "ops_per_s": 1688.069217773261,
+          "errors": 0,
+          "p50_us_median": 7592.1,
+          "p99_us_median": 29071.2,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=219.2037 ops_per_s=1688.069217773261 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.259,
+          "ops_per_s": 1479.5636058849732,
+          "errors": 0,
+          "p50_us_median": 8371.0,
+          "p99_us_median": 31156.1,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=239.1014 ops_per_s=1479.5636058849732 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.238,
+          "ops_per_s": 1653.679880609574,
+          "errors": 0,
+          "p50_us_median": 8051.3,
+          "p99_us_median": 25481.0,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=216.8383 ops_per_s=1653.679880609574 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.27,
+          "ops_per_s": 1526.0959033501754,
+          "errors": 0,
+          "p50_us_median": 7281.0,
+          "p99_us_median": 33204.7,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=247.7092 ops_per_s=1526.0959033501754 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.247,
+          "ops_per_s": 1619.7972694871762,
+          "errors": 0,
+          "p50_us_median": 8258.8,
+          "p99_us_median": 24740.8,
+          "lat_conns": 16,
+          "stdout_tail": "M2_RESULT conns=16 mode=rw ops=320 elapsed_ms=225.5994 ops_per_s=1619.7972694871762 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    },
+    {
+      "engine": "pg16",
+      "mode": "rw",
+      "conns": 64,
+      "tx_per_conn": 10,
+      "runs": 5,
+      "tx_per_s_runs": [
+        1693.4,
+        1785.3,
+        1834.6,
+        1751.6,
+        1643.8
+      ],
+      "tx_per_s_median": 1751.6,
+      "tx_per_s_min": 1643.8,
+      "tx_per_s_max": 1834.6,
+      "p50_us_median": 27534.6,
+      "p99_us_median": 108111.7,
+      "p99_us_max": 115724.4,
+      "errors_total": 0,
+      "raw_runs": [
+        {
+          "rc": 0,
+          "wall_s": 0.502,
+          "ops_per_s": 1693.42804554565,
+          "errors": 0,
+          "p50_us_median": 27534.6,
+          "p99_us_median": 115724.4,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=480.5141 ops_per_s=1693.42804554565 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.468,
+          "ops_per_s": 1785.2760955358267,
+          "errors": 0,
+          "p50_us_median": 29339.5,
+          "p99_us_median": 99101.4,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=446.2896 ops_per_s=1785.2760955358267 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.457,
+          "ops_per_s": 1834.559589592751,
+          "errors": 0,
+          "p50_us_median": 24664.7,
+          "p99_us_median": 104770.1,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=434.204 ops_per_s=1834.559589592751 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.482,
+          "ops_per_s": 1751.6026122439762,
+          "errors": 0,
+          "p50_us_median": 27062.4,
+          "p99_us_median": 108770.6,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=461.2116 ops_per_s=1751.6026122439762 errors=0",
+          "stderr_tail": ""
+        },
+        {
+          "rc": 0,
+          "wall_s": 0.513,
+          "ops_per_s": 1643.8310417461055,
+          "errors": 0,
+          "p50_us_median": 30110.5,
+          "p99_us_median": 108111.7,
+          "lat_conns": 64,
+          "stdout_tail": "M2_RESULT conns=64 mode=rw ops=640 elapsed_ms=493.9238 ops_per_s=1643.8310417461055 errors=0",
+          "stderr_tail": ""
+        }
+      ]
+    }
+  ],
+  "gate": {
+    "name": "M2-G2",
+    "evaluated": true,
+    "checks": {
+      "1": {
+        "ysbase_tx_s": 142.1,
+        "pg16_same_client_tx_s": 400.3,
+        "pg16_pgbench_native_ref_tx_s": 477.6,
+        "ratio_vs_pg16_same_client": 0.355,
+        "ratio_vs_pg16_native_ref": 0.298,
+        "errors": 0,
+        "p99_us_median": 7895.7
+      },
+      "16": {
+        "ysbase_tx_s": 771.8,
+        "pg16_same_client_tx_s": 1619.8,
+        "pg16_pgbench_native_ref_tx_s": 582.0,
+        "ratio_vs_pg16_same_client": 0.476,
+        "ratio_vs_pg16_native_ref": 1.326,
+        "errors": 0,
+        "p99_us_median": 28680.6
+      },
+      "64": {
+        "ysbase_tx_s": 968.0,
+        "pg16_same_client_tx_s": 1751.6,
+        "pg16_pgbench_native_ref_tx_s": 541.9,
+        "ratio_vs_pg16_same_client": 0.553,
+        "ratio_vs_pg16_native_ref": 1.786,
+        "errors": 0,
+        "p99_us_median": 95325.4
+      }
+    },
+    "vs_529_8_baseline": true,
+    "vs_concurrent_pg16_same_client": false,
+    "verdict": "PASS_VS_BASELINE_GAP_VS_CONCURRENT_PG16",
+    "honest_note": "Gate is evaluated against the stated 529.8 ops/s baseline at C=16/C=64. Against PostgreSQL 16 measured concurrently with the same client, YSBASE trails at C=16 because STRICT logs 4 WAL syncs per transaction while PG16 group-commits once per COMMIT; full concurrent parity is NOT claimed."
+  }
+}

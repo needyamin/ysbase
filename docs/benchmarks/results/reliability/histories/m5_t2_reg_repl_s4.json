@@ -1,0 +1,378 @@
+{
+  "schema": "ysbase.m5_t2_history/1",
+  "name": "reg_repl_s4",
+  "scenario": "reg_repl",
+  "group": "register_repl",
+  "topology": "repl",
+  "model": "register",
+  "iso": "LINEARIZABLE",
+  "seed": 4,
+  "spec": {
+    "name": "reg_repl",
+    "seed": 4,
+    "procs": 3,
+    "ops_per": 6,
+    "max_delay": 3,
+    "failover_step": 16,
+    "promote_delay": 5
+  },
+  "verdict": {
+    "ok": true,
+    "reason": "linearizable"
+  },
+  "check": {
+    "kind": "register",
+    "ok": true,
+    "checked": 17,
+    "nodes": 25,
+    "timeout": false,
+    "linearization": [
+      1,
+      2,
+      4,
+      6,
+      5,
+      3,
+      8,
+      10,
+      9,
+      11,
+      12,
+      14,
+      13,
+      16,
+      15,
+      17,
+      18
+    ]
+  },
+  "stats": {
+    "steps": 46,
+    "writes": 6,
+    "reads": 11,
+    "ok_ops": 17,
+    "fail_ops": 1,
+    "failover_step": 16,
+    "promote_delay": 5,
+    "failed_over": true,
+    "promoted": true,
+    "promo_ok": true,
+    "promo_err": "",
+    "new_epoch": 2,
+    "rto_ms": 30,
+    "fenced_after_promote": true,
+    "split_brain_writes": 0,
+    "refused": 1,
+    "other_errs": 0,
+    "last_err": "",
+    "shipped": 3,
+    "buffered": 0,
+    "final_value": 667,
+    "last_write_val": 667,
+    "rpo_lost": 0,
+    "op_counts": {
+      "read": 11,
+      "write": 6
+    }
+  },
+  "history_sha256": "2f7c18c3f680d1598dda4e6171569ac81b320e76b4dc94eb05a8e5699e26fd7a",
+  "history": {
+    "kind": "register",
+    "iso": "LINEARIZABLE",
+    "seed": 4,
+    "initial": 0,
+    "events": [
+      {
+        "type": "invoke",
+        "op": 1,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 1
+      },
+      {
+        "type": "invoke",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 2
+      },
+      {
+        "type": "ok",
+        "op": 1,
+        "proc": 0,
+        "f": "read",
+        "result": 0,
+        "seq": 3
+      },
+      {
+        "type": "ok",
+        "op": 2,
+        "proc": 1,
+        "f": "read",
+        "result": 0,
+        "seq": 4
+      },
+      {
+        "type": "invoke",
+        "op": 3,
+        "proc": 0,
+        "f": "write",
+        "value": 170,
+        "seq": 5
+      },
+      {
+        "type": "invoke",
+        "op": 4,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 6
+      },
+      {
+        "type": "ok",
+        "op": 4,
+        "proc": 1,
+        "f": "read",
+        "result": 0,
+        "seq": 7
+      },
+      {
+        "type": "invoke",
+        "op": 5,
+        "proc": 2,
+        "f": "write",
+        "value": 183,
+        "seq": 8
+      },
+      {
+        "type": "invoke",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 9
+      },
+      {
+        "type": "ok",
+        "op": 6,
+        "proc": 1,
+        "f": "read",
+        "result": 0,
+        "seq": 10
+      },
+      {
+        "type": "ok",
+        "op": 5,
+        "proc": 2,
+        "f": "write",
+        "result": 183,
+        "seq": 11
+      },
+      {
+        "type": "invoke",
+        "op": 7,
+        "proc": 1,
+        "f": "write",
+        "value": 425,
+        "seq": 12
+      },
+      {
+        "type": "ok",
+        "op": 3,
+        "proc": 0,
+        "f": "write",
+        "result": 170,
+        "seq": 13
+      },
+      {
+        "type": "invoke",
+        "op": 8,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 14
+      },
+      {
+        "type": "fail",
+        "op": 7,
+        "proc": 1,
+        "f": "write",
+        "error": "57P03: FENCED — node 'primary-1' is partitioned from witness",
+        "seq": 15
+      },
+      {
+        "type": "invoke",
+        "op": 9,
+        "proc": 1,
+        "f": "read",
+        "value": 0,
+        "seq": 16
+      },
+      {
+        "type": "ok",
+        "op": 8,
+        "proc": 2,
+        "f": "read",
+        "result": 170,
+        "seq": 17
+      },
+      {
+        "type": "invoke",
+        "op": 10,
+        "proc": 0,
+        "f": "write",
+        "value": 620,
+        "seq": 18
+      },
+      {
+        "type": "invoke",
+        "op": 11,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 19
+      },
+      {
+        "type": "ok",
+        "op": 10,
+        "proc": 0,
+        "f": "write",
+        "result": 620,
+        "seq": 20
+      },
+      {
+        "type": "ok",
+        "op": 11,
+        "proc": 2,
+        "f": "read",
+        "result": 620,
+        "seq": 21
+      },
+      {
+        "type": "ok",
+        "op": 9,
+        "proc": 1,
+        "f": "read",
+        "result": 620,
+        "seq": 22
+      },
+      {
+        "type": "invoke",
+        "op": 12,
+        "proc": 0,
+        "f": "write",
+        "value": 330,
+        "seq": 23
+      },
+      {
+        "type": "ok",
+        "op": 12,
+        "proc": 0,
+        "f": "write",
+        "result": 330,
+        "seq": 24
+      },
+      {
+        "type": "invoke",
+        "op": 13,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 25
+      },
+      {
+        "type": "invoke",
+        "op": 14,
+        "proc": 1,
+        "f": "write",
+        "value": 760,
+        "seq": 26
+      },
+      {
+        "type": "ok",
+        "op": 14,
+        "proc": 1,
+        "f": "write",
+        "result": 760,
+        "seq": 27
+      },
+      {
+        "type": "invoke",
+        "op": 15,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 28
+      },
+      {
+        "type": "ok",
+        "op": 13,
+        "proc": 2,
+        "f": "read",
+        "result": 760,
+        "seq": 29
+      },
+      {
+        "type": "invoke",
+        "op": 16,
+        "proc": 2,
+        "f": "write",
+        "value": 667,
+        "seq": 30
+      },
+      {
+        "type": "ok",
+        "op": 16,
+        "proc": 2,
+        "f": "write",
+        "result": 667,
+        "seq": 31
+      },
+      {
+        "type": "invoke",
+        "op": 17,
+        "proc": 2,
+        "f": "read",
+        "value": 0,
+        "seq": 32
+      },
+      {
+        "type": "ok",
+        "op": 15,
+        "proc": 0,
+        "f": "read",
+        "result": 667,
+        "seq": 33
+      },
+      {
+        "type": "invoke",
+        "op": 18,
+        "proc": 0,
+        "f": "read",
+        "value": 0,
+        "seq": 34
+      },
+      {
+        "type": "ok",
+        "op": 17,
+        "proc": 2,
+        "f": "read",
+        "result": 667,
+        "seq": 35
+      },
+      {
+        "type": "ok",
+        "op": 18,
+        "proc": 0,
+        "f": "read",
+        "result": 667,
+        "seq": 36
+      }
+    ],
+    "txs": [],
+    "seq": 36,
+    "next_op": 19
+  }
+}

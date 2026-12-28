@@ -1,0 +1,40 @@
+{
+  "schema": "ysbase.m8_gate/1",
+  "gate": "M8",
+  "generated_at_utc": "2026-12-28T17:50:12Z",
+  "local_engineering_verdict": "OK",
+  "external_pending": [
+    "Live mbedTLS 3.6.2 encrypted hostfwd pgwire traffic on YamOS QEMU (m8-t1)",
+    "Bare-metal Linux/YamOS NVMe + NUMA + O_DIRECT benchmark (m8-t3)",
+    "Physical TPM 2.0 unsealing & live kernel io_uring benchmark on Linux >= 5.10 (m8-t4, m8-t6)",
+    "ARM64 Linux & macOS CI runner execution (m8-t5)"
+  ],
+  "ok": true,
+  "checks": [
+    {
+      "name": "test_platform_parity",
+      "pass": true,
+      "detail": "M8_GROUP_OK shm_ring_parity | M8_PLATFORM_TESTS_OK"
+    },
+    {
+      "name": "test_yamos_contracts",
+      "pass": true,
+      "detail": "PHASE8_YAMOS_CONTRACTS_OK"
+    },
+    {
+      "name": "platform_boundary",
+      "pass": true,
+      "detail": "Platform boundary check PASSED (166 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "name": "m8_benchmarks",
+      "pass": true,
+      "detail": "nvme_ok=True ipc_ok=True"
+    },
+    {
+      "name": "m8_docs_and_workflow",
+      "pass": true,
+      "detail": "4/4 present"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+[Unit]
+Description=YSBASE Hybrid Relational Database Server
+Documentation=https://ysbase.example/docs/dev.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ysbase
+Group=ysbase
+ExecStart=/usr/local/bin/ysbased serve \
+  --listen 0.0.0.0:5432 \
+  --data-dir /var/lib/ysbase \
+  --metrics-listen 127.0.0.1:9090 \
+  --tls-cert /etc/ysbase/tls/server.p12 \
+  --max-conns 512 --max-queue 256 --tenant-qps 1000 --tenant-mem-mb 64 \
+  --slow-query-ms 100 --disk-cap-mb 10240
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+KillSignal=SIGTERM
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ysbase
+
+[Install]
+WantedBy=multi-user.target

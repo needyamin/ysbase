@@ -1,0 +1,7 @@
+apiVersion: v2
+name: ysbase
+description: YSBASE memory-first hybrid relational database engine (single binary)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords: [database, sql, cache, kv, pgwire, resp3]

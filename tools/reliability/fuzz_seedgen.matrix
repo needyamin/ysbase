@@ -1,0 +1,432 @@
+// tools/reliability/fuzz_seedgen.matrix
+// M5-T5 seed corpus generator (AOT). Writes genuine artifacts for every fuzz
+// target into <out_root>/<target>/:
+//
+//   sql/     queries (existing sql_seeds.txt lines + curated statements)
+//   wal/     WAL segments produced by the real WalWriter (puts/commits/deletes/checkpoint)
+//   page/    segment files produced by the real segment_write (raw 1-page, raw 2-page,
+//            deflate-compressed)
+//   bloom/   serialized Bloom filters produced by the real BloomFilter
+//   pgwire/  valid frontend message streams (startup, Q, P/B/D/E/S, X, p, d/c/f, SSLRequest)
+//   resp/    valid RESP2/RESP3 command byte streams (multibulk, inline, pipelined)
+//
+// Usage: fuzz_seedgen <out_root>
+
+import "platform/mod" as platform;
+import "storage/wal" as wal_mod;
+import "storage/segment" as seg_mod;
+import "storage/bloom" as bloom_mod;
+
+fn sg_str_bytes(s: string) {
+    let b = bytes(s);
+    let xs: list<int> = [];
+    let i = 0;
+    while i < len(b) {
+        xs.push(b.get(i));
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn sg_push_str(xs, s: string) {
+    let b = bytes(s);
+    let i = 0;
+    while i < len(b) {
+        xs.push(b.get(i));
+        i = i + 1;
+    }
+}
+
+fn sg_push_u16_be(xs, v: int) {
+    xs.push((v >> 8) & 255);
+    xs.push(v & 255);
+}
+
+fn sg_push_u32_be(xs, v: int) {
+    xs.push((v >> 24) & 255);
+    xs.push((v >> 16) & 255);
+    xs.push((v >> 8) & 255);
+    xs.push(v & 255);
+}
+
+fn sg_write(out_root: string, rel: string, data) {
+    let r = platform.write_bytes(out_root + "/" + rel, data);
+    if r.is_err() {
+        println("SEEDGEN_FAIL " + rel + " " + string(r.unwrap_err()));
+    }
+}
+
+fn sg_write_text(out_root: string, rel: string, text: string) {
+    sg_write(out_root, rel, bytes(text));
+}
+
+// ---- pgwire frame builders
+
+fn sg_pgw_startup() {
+    let xs: list<int> = [];
+    let body: list<int> = [];
+    sg_push_u32_be(body, 196608); // protocol 3.0
+    sg_push_str(body, "user");
+    body.push(0);
+    sg_push_str(body, "ysbase");
+    body.push(0);
+    sg_push_str(body, "database");
+    body.push(0);
+    sg_push_str(body, "ysbase");
+    body.push(0);
+    body.push(0);
+    sg_push_u32_be(xs, 4 + len(body));
+    let i = 0;
+    while i < len(body) {
+        xs.push(body[i]);
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn sg_pgw_msg(tag: int, body) {
+    let xs: list<int> = [];
+    xs.push(tag);
+    sg_push_u32_be(xs, 4 + len(body));
+    let i = 0;
+    while i < len(body) {
+        xs.push(body[i]);
+        i = i + 1;
+    }
+    return xs;
+}
+
+fn sg_pgw_append(dst, src) {
+    let i = 0;
+    while i < len(src) {
+        dst.push(src[i]);
+        i = i + 1;
+    }
+}
+
+fn sg_pgw_query(sql: string) {
+    let body = sg_str_bytes(sql);
+    body.push(0);
+    return sg_pgw_msg(81, body);
+}
+
+fn sg_pgw_parse(stmt: string, sql: string) {
+    let body: list<int> = [];
+    sg_push_str(body, stmt);
+    body.push(0);
+    sg_push_str(body, sql);
+    body.push(0);
+    sg_push_u16_be(body, 0);
+    return sg_pgw_msg(80, body);
+}
+
+fn sg_pgw_bind(portal: string, stmt: string) {
+    let body: list<int> = [];
+    sg_push_str(body, portal);
+    body.push(0);
+    sg_push_str(body, stmt);
+    body.push(0);
+    sg_push_u16_be(body, 0);
+    sg_push_u16_be(body, 0);
+    sg_push_u16_be(body, 0);
+    return sg_pgw_msg(66, body);
+}
+
+fn sg_pgw_describe(kind: int, name: string) {
+    let body: list<int> = [];
+    body.push(kind);
+    sg_push_str(body, name);
+    body.push(0);
+    return sg_pgw_msg(68, body);
+}
+
+fn sg_pgw_execute(portal: string) {
+    let body: list<int> = [];
+    sg_push_str(body, portal);
+    body.push(0);
+    sg_push_u32_be(body, 0);
+    return sg_pgw_msg(69, body);
+}
+
+fn sg_pgw_empty(tag: int) {
+    let body: list<int> = [];
+    return sg_pgw_msg(tag, body);
+}
+
+fn sg_pgw_password(pw: string) {
+    let body = sg_str_bytes(pw);
+    body.push(0);
+    return sg_pgw_msg(112, body);
+}
+
+fn sg_pgw_copy_data(line: string) {
+    let body = sg_str_bytes(line);
+    return sg_pgw_msg(100, body);
+}
+
+fn sg_pgw_copy_fail(reason: string) {
+    let body = sg_str_bytes(reason);
+    body.push(0);
+    return sg_pgw_msg(102, body);
+}
+
+// ---- generators
+
+fn sg_sql(out_root: string) {
+    let sr = platform.read_bytes("tests/fuzz_corpus/sql_seeds.txt");
+    if sr.is_ok() {
+        let lines = sr.unwrap().utf8().split("\n");
+        let li = 0;
+        let idx = 0;
+        while li < len(lines) {
+            let ln = lines[li].trim();
+            if ln != "" {
+                let name = "seed_sql_" + string(idx);
+                if idx < 10 { name = "seed_sql_0" + string(idx); }
+                sg_write_text(out_root, "sql/" + name + ".sql", ln);
+                idx = idx + 1;
+            }
+            li = li + 1;
+        }
+    }
+    let curated = [
+        "SELECT 1",
+        "SELECT id, a, b FROM fz_t WHERE id = 7 ORDER BY a DESC LIMIT 5",
+        "SELECT t.id, e.ts FROM fz_t t JOIN fz_ev e ON t.id = e.id WHERE e.ts BETWEEN 10 AND 150",
+        "SELECT id, sum(a) OVER (PARTITION BY b ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM fz_t",
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT n FROM r",
+        "INSERT INTO fz_t (id, a, b) VALUES (1, 2, 'x'), (3, 4, 'y') RETURNING id",
+        "UPDATE fz_t SET a = a + 1, b = 'z' WHERE id IN (SELECT id FROM fz_t WHERE a > 0)",
+        "DELETE FROM fz_ev WHERE ts < 50",
+        "SELECT tenant_id, count(*) FROM fz_ev WHERE ts >= 100 GROUP BY tenant_id HAVING count(*) > 1",
+        "SELECT * FROM fz_ev WHERE ts = 120",
+        "EXPLAIN SELECT id FROM fz_t WHERE id = 3",
+        "SELECT CASE WHEN a > 0 THEN 'p' ELSE 'n' END, coalesce(b, 'none') FROM fz_t",
+        "SELECT id FROM fz_t UNION ALL SELECT id FROM fz_ev ORDER BY 1",
+        "SELECT id FROM fz_t WHERE EXISTS (SELECT 1 FROM fz_ev WHERE fz_ev.id = fz_t.id)",
+        "SELECT count(DISTINCT b) FILTER (WHERE a > 0) FROM fz_t",
+        "SELECT id, row_number() OVER (ORDER BY id), lag(a) OVER (ORDER BY id) FROM fz_t",
+        "SELECT CAST(a AS TEXT), a::TEXT, a / 2, a % 3 FROM fz_t",
+        "CREATE TABLE fz_new (id INT8 PRIMARY KEY, v TEXT NOT NULL DEFAULT 'd')",
+        "ALTER TABLE fz_t ADD COLUMN c INT8",
+        "DROP TABLE IF EXISTS fz_missing",
+        "BEGIN; INSERT INTO fz_t (id) VALUES (99); COMMIT",
+        "SELECT json_build_object('a', 1), ARRAY[1, 2, 3], ROW(1, 'x')",
+        "SELECT * FROM fz_t ORDER BY b NULLS FIRST, a NULLS LAST",
+        "SELECT id FROM fz_t WHERE b LIKE 'a%' AND a IN (1, 2, 3) AND NOT (id = 4)",
+        "SELECT sum(a) OVER w FROM fz_t WINDOW w AS (PARTITION BY b)",
+        "COPY fz_t (id, a, b) FROM STDIN",
+        "PREPARE p1 AS SELECT id FROM fz_t WHERE id = $1",
+        "SELECT $1, $2::INT8"
+    ];
+    let ci = 0;
+    while ci < len(curated) {
+        let cname = "curated_" + string(ci);
+        if ci < 10 { cname = "curated_0" + string(ci); }
+        sg_write_text(out_root, "sql/" + cname + ".sql", string(curated[ci]));
+        ci = ci + 1;
+    }
+}
+
+fn sg_wal(out_root: string) {
+    // seed_wal_00: mixed records (put, put, commit, delete, checkpoint, put, commit)
+    let p0 = out_root + "/wal/seed_wal_00.wal";
+    let wr0 = wal_mod.wal_open_writer(p0, 1, 0, 1000);
+    if wr0.is_ok() {
+        let w = wr0.unwrap();
+        let _a1 = w.append_put(1, 10, 100, 2, 3);
+        let _a2 = w.append_put(1, 11, 200, 4, 5);
+        let _a3 = w.append_commit(1, 1);
+        let _a4 = w.append_delete(2, 10);
+        let _a5 = w.append_checkpoint(2, 3);
+        let _a6 = w.append_put(3, 12, 300, 6, 7);
+        let _a7 = w.append_commit(3, 2);
+        w.flush_and_sync(true);
+        w.close();
+    }
+    // seed_wal_01: three puts + commit
+    let p1 = out_root + "/wal/seed_wal_01.wal";
+    let wr1 = wal_mod.wal_open_writer(p1, 1, 0, 2000);
+    if wr1.is_ok() {
+        let w = wr1.unwrap();
+        let _b1 = w.append_put(1, 1, 11, 21, 31);
+        let _b2 = w.append_put(1, 2, 12, 22, 32);
+        let _b3 = w.append_put(1, 3, 13, 23, 33);
+        let _b4 = w.append_commit(1, 7);
+        w.flush_and_sync(true);
+        w.close();
+    }
+    // seed_wal_02: single put + commit
+    let p2 = out_root + "/wal/seed_wal_02.wal";
+    let wr2 = wal_mod.wal_open_writer(p2, 1, 0, 3000);
+    if wr2.is_ok() {
+        let w = wr2.unwrap();
+        let _c1 = w.append_put(1, 42, 4200, 7, 9);
+        let _c2 = w.append_commit(1, 3);
+        w.flush_and_sync(true);
+        w.close();
+    }
+}
+
+fn sg_make_rows(n: int, variant: int) {
+    let rows = [];
+    let i = 0;
+    while i < n {
+        let pk = i * 3 + 1;
+        if variant == 0 {
+            rows.push(map("pk", pk, "xmin", 1, "xmax", 0, "int_v0", i * 17, "k2", i % 7, "var_u64", i * 13 + 5));
+        } else {
+            rows.push(map("pk", pk, "xmin", 1, "xmax", 0, "int_v0", i % 4, "k2", 1, "var_u64", 0));
+        }
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn sg_page(out_root: string) {
+    let r0 = seg_mod.segment_write(out_root + "/page/seed_seg_00.seg", 1, sg_make_rows(100, 0), false);
+    let _a = r0;
+    let r1 = seg_mod.segment_write(out_root + "/page/seed_seg_01.seg", 2, sg_make_rows(420, 0), false);
+    let _b = r1;
+    let r2 = seg_mod.segment_write(out_root + "/page/seed_seg_02.seg", 3, sg_make_rows(420, 1), true);
+    let _c = r2;
+}
+
+fn sg_bloom_one(out_root: string, rel: string, nkeys: int, step: int) {
+    let bf = bloom_mod.bloom_new(nkeys, 10);
+    let i = 0;
+    while i < nkeys {
+        bf.add(i * step + 3);
+        i = i + 1;
+    }
+    let slen = bf.serialized_len();
+    let buf = platform.alloc_iobuf(slen);
+    let w = bf.serialize_into(buf, 0);
+    sg_write(out_root, rel, buf.slice(0, w).to_bytes());
+}
+
+fn sg_bloom(out_root: string) {
+    sg_bloom_one(out_root, "bloom/seed_bloom_00.bloom", 64, 1);
+    sg_bloom_one(out_root, "bloom/seed_bloom_01.bloom", 1024, 7);
+    sg_bloom_one(out_root, "bloom/seed_bloom_02.bloom", 16, 1);
+}
+
+fn sg_pgwire(out_root: string) {
+    // 00: startup + simple query + terminate
+    let s0: list<int> = [];
+    sg_pgw_append(s0, sg_pgw_startup());
+    sg_pgw_append(s0, sg_pgw_query("SELECT 1"));
+    sg_pgw_append(s0, sg_pgw_empty(88));
+    sg_write(out_root, "pgwire/seed_pgw_00.bin", bytes(s0));
+
+    // 01: startup + extended query (Parse/Bind/Describe/Execute/Sync) + terminate
+    let s1: list<int> = [];
+    sg_pgw_append(s1, sg_pgw_startup());
+    sg_pgw_append(s1, sg_pgw_parse("", "SELECT id FROM fz_t WHERE id = 1"));
+    sg_pgw_append(s1, sg_pgw_bind("", ""));
+    sg_pgw_append(s1, sg_pgw_describe(83, ""));
+    sg_pgw_append(s1, sg_pgw_execute(""));
+    sg_pgw_append(s1, sg_pgw_empty(83));
+    sg_pgw_append(s1, sg_pgw_empty(88));
+    sg_write(out_root, "pgwire/seed_pgw_01.bin", bytes(s1));
+
+    // 02: startup + two pipelined simple queries + terminate
+    let s2: list<int> = [];
+    sg_pgw_append(s2, sg_pgw_startup());
+    sg_pgw_append(s2, sg_pgw_query("SELECT 1"));
+    sg_pgw_append(s2, sg_pgw_query("SELECT 2"));
+    sg_pgw_append(s2, sg_pgw_empty(88));
+    sg_write(out_root, "pgwire/seed_pgw_02.bin", bytes(s2));
+
+    // 03: startup only
+    let s3 = sg_pgw_startup();
+    sg_write(out_root, "pgwire/seed_pgw_03.bin", bytes(s3));
+
+    // 04: extended protocol without startup
+    let s4: list<int> = [];
+    sg_pgw_append(s4, sg_pgw_parse("s1", "SELECT 1"));
+    sg_pgw_append(s4, sg_pgw_bind("", "s1"));
+    sg_pgw_append(s4, sg_pgw_execute(""));
+    sg_pgw_append(s4, sg_pgw_empty(83));
+    sg_write(out_root, "pgwire/seed_pgw_04.bin", bytes(s4));
+
+    // 05: SSLRequest (len=8, code=80877103)
+    let s5: list<int> = [];
+    sg_push_u32_be(s5, 8);
+    sg_push_u32_be(s5, 80877103);
+    sg_write(out_root, "pgwire/seed_pgw_05.bin", bytes(s5));
+
+    // 06: startup + password message + terminate
+    let s6: list<int> = [];
+    sg_pgw_append(s6, sg_pgw_startup());
+    sg_pgw_append(s6, sg_pgw_password("ysbase"));
+    sg_pgw_append(s6, sg_pgw_empty(88));
+    sg_write(out_root, "pgwire/seed_pgw_06.bin", bytes(s6));
+
+    // 07: startup + COPY IN stream (query, copy data, copy done, terminate)
+    let s7: list<int> = [];
+    sg_pgw_append(s7, sg_pgw_startup());
+    sg_pgw_append(s7, sg_pgw_query("COPY fz_t (id, a, b) FROM STDIN"));
+    sg_pgw_append(s7, sg_pgw_copy_data("1\t2\tx\n"));
+    sg_pgw_append(s7, sg_pgw_empty(99));
+    sg_pgw_append(s7, sg_pgw_empty(88));
+    sg_write(out_root, "pgwire/seed_pgw_07.bin", bytes(s7));
+
+    // 08: startup + copy fail
+    let s8: list<int> = [];
+    sg_pgw_append(s8, sg_pgw_startup());
+    sg_pgw_append(s8, sg_pgw_copy_fail("abort"));
+    sg_write(out_root, "pgwire/seed_pgw_08.bin", bytes(s8));
+
+    // 09: startup + Parse/Bind/Describe/Execute/Sync/Flush
+    let s9: list<int> = [];
+    sg_pgw_append(s9, sg_pgw_startup());
+    sg_pgw_append(s9, sg_pgw_parse("st", "SELECT $1::INT8"));
+    sg_pgw_append(s9, sg_pgw_bind("po", "st"));
+    sg_pgw_append(s9, sg_pgw_describe(80, "po"));
+    sg_pgw_append(s9, sg_pgw_execute("po"));
+    sg_pgw_append(s9, sg_pgw_empty(72));
+    sg_pgw_append(s9, sg_pgw_empty(83));
+    sg_write(out_root, "pgwire/seed_pgw_09.bin", bytes(s9));
+}
+
+fn sg_resp(out_root: string) {
+    let seeds = [
+        "*1\r\n$4\r\nPING\r\n",
+        "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$3\r\nbar\r\n",
+        "*2\r\n$3\r\nGET\r\n$3\r\nfoo\r\n",
+        "PING\r\n",
+        "SET \"a b\" \"c d\"\r\n",
+        "*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n",
+        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n",
+        "*0\r\n",
+        "*-1\r\n",
+        "*2\r\n$4\r\nTYPE\r\n$3\r\nkey\r\n",
+        "GET k\r\n",
+        "*2\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$1\r\nv\r\n"
+    ];
+    let i = 0;
+    while i < len(seeds) {
+        let name = "seed_resp_" + string(i);
+        if i < 10 { name = "seed_resp_0" + string(i); }
+        sg_write(out_root, "resp/" + name + ".resp", bytes(string(seeds[i])));
+        i = i + 1;
+    }
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: fuzz_seedgen <out_root>");
+        return 2;
+    }
+    let out_root = argv[0];
+    sg_sql(out_root);
+    sg_wal(out_root);
+    sg_page(out_root);
+    sg_bloom(out_root);
+    sg_pgwire(out_root);
+    sg_resp(out_root);
+    println("M5_FUZZ_SEEDGEN_OK root=" + out_root);
+    return 0;
+}

@@ -1,0 +1,156 @@
+# area: windows
+# baseline: pg16
+# description: window functions, partitions, ranking, frames, LAG/LEAD, FIRST/LAST/NTH_VALUE, NULL ordering
+
+statement ok
+CREATE TABLE w (dept TEXT, emp TEXT, sal INT)
+
+statement ok
+INSERT INTO w VALUES ('a', 'e1', 100), ('a', 'e2', 200), ('a', 'e3', 200), ('a', 'e4', 300), ('b', 'e5', 50), ('b', 'e6', 100)
+
+# case: win_row_number
+query TI
+SELECT emp, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY sal, emp) FROM w ORDER BY dept, emp
+----
+e1	1
+e2	2
+e3	3
+e4	4
+e5	1
+e6	2
+
+# case: win_rank_dense_rank
+query TII
+SELECT emp, RANK() OVER (PARTITION BY dept ORDER BY sal), DENSE_RANK() OVER (PARTITION BY dept ORDER BY sal) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	1	1
+e2	2	2
+e3	2	2
+e4	4	3
+
+# case: win_sum_running
+query TI
+SELECT emp, SUM(sal) OVER (PARTITION BY dept ORDER BY sal, emp) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	100
+e2	300
+e3	500
+e4	800
+
+# case: win_sum_peer_default_range
+query TI
+SELECT emp, SUM(sal) OVER (PARTITION BY dept ORDER BY sal) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	100
+e2	500
+e3	500
+e4	800
+
+# case: win_rows_frame_between
+query TI
+SELECT emp, SUM(sal) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	300
+e2	500
+e3	700
+e4	500
+
+# case: win_count_running
+query TI
+SELECT emp, COUNT(*) OVER (ORDER BY emp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w ORDER BY emp
+----
+e1	1
+e2	2
+e3	3
+e4	4
+e5	5
+e6	6
+
+# case: win_avg_partition
+query TR
+SELECT emp, AVG(sal) OVER (PARTITION BY dept) FROM w WHERE dept = 'b' ORDER BY emp
+----
+e5	75
+e6	75
+
+# case: win_min_max_partition
+query TII
+SELECT emp, MIN(sal) OVER (PARTITION BY dept), MAX(sal) OVER (PARTITION BY dept) FROM w WHERE dept = 'b' ORDER BY emp
+----
+e5	50	100
+e6	50	100
+
+# case: win_lag_lead
+query TII
+SELECT emp, LAG(sal) OVER (ORDER BY emp), LEAD(sal, 1, -1) OVER (ORDER BY emp) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	NULL	200
+e2	100	200
+e3	200	300
+e4	200	-1
+
+# case: win_lag_offset
+query TI
+SELECT emp, LAG(sal, 2) OVER (ORDER BY emp) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	NULL
+e2	NULL
+e3	100
+e4	200
+
+# case: win_first_last
+query TII
+SELECT emp, FIRST_VALUE(sal) OVER (PARTITION BY dept ORDER BY sal, emp), LAST_VALUE(sal) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	100	300
+e2	100	300
+e3	100	300
+e4	100	300
+
+# case: win_nth_value
+query TI
+SELECT emp, NTH_VALUE(sal, 2) OVER (PARTITION BY dept ORDER BY sal, emp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	200
+e2	200
+e3	200
+e4	200
+
+# case: win_desc_running
+query TI
+SELECT emp, SUM(sal) OVER (ORDER BY sal DESC, emp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w WHERE dept = 'a' ORDER BY emp
+----
+e1	800
+e2	500
+e3	700
+e4	300
+
+statement ok
+CREATE TABLE wn (x INT)
+
+statement ok
+INSERT INTO wn VALUES (1), (NULL), (2)
+
+# case: win_order_nulls_last
+query II
+SELECT x, ROW_NUMBER() OVER (ORDER BY x) FROM wn ORDER BY x NULLS LAST
+----
+1	1
+2	2
+NULL	3
+
+# case: win_order_nulls_first
+query II
+SELECT x, ROW_NUMBER() OVER (ORDER BY x NULLS FIRST) FROM wn ORDER BY x NULLS FIRST
+----
+NULL	1
+1	2
+2	3
+
+# case: win_filter_then_window
+query T
+SELECT emp FROM w WHERE sal > 100 ORDER BY emp
+----
+e2
+e3
+e4

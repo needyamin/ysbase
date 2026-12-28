@@ -1,0 +1,74 @@
+// src/index/gin.matrix
+// Inverted index (lexeme -> sorted posting list of row slots) used by GIN
+// full-text indexes on tsvector columns.
+
+public fn gin_new() {
+    return map();
+}
+
+public fn gin_add(gin, lexemes, slot: int) {
+    let i = 0;
+    while i < len(lexemes) {
+        let lx = string(lexemes[i]);
+        if not gin.has(lx) {
+            gin.set(lx, [slot]);
+        } else {
+            let lst = gin[lx];
+            let found = false;
+            let j = 0;
+            while j < len(lst) {
+                if int(lst[j]) == slot {
+                    found = true;
+                    break;
+                }
+                j = j + 1;
+            }
+            if not found { lst.push(slot); }
+        }
+        i = i + 1;
+    }
+}
+
+public fn gin_remove(gin, lexemes, slot: int) {
+    let empty_keys = [];
+    let i = 0;
+    while i < len(lexemes) {
+        let lx = string(lexemes[i]);
+        if gin.has(lx) {
+            let old = gin[lx];
+            let out = [];
+            let j = 0;
+            while j < len(old) {
+                if int(old[j]) != slot { out.push(int(old[j])); }
+                j = j + 1;
+            }
+            if len(out) == 0 {
+                empty_keys.push(lx);
+            } else {
+                gin.set(lx, out);
+            }
+        }
+        i = i + 1;
+    }
+    let k = 0;
+    while k < len(empty_keys) {
+        gin.remove(empty_keys[k]);
+        k = k + 1;
+    }
+}
+
+public fn gin_lookup(gin, lexeme: string) -> list {
+    if not gin.has(lexeme) { return []; }
+    let out = [];
+    let src = gin[lexeme];
+    let i = 0;
+    while i < len(src) {
+        out.push(int(src[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+public fn gin_size(gin) -> int {
+    return len(gin.keys());
+}

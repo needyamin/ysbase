@@ -1,0 +1,1 @@
+INSERT INTO fz_t (id, a, b) VALUES (1, 2, 'x'), (3, 4, 'y') RETURNING id

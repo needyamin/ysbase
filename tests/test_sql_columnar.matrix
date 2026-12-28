@@ -1,0 +1,292 @@
+// tests/test_sql_columnar.matrix
+// M4-T5 columnar table mode (MODE COLUMN):
+//   - DDL/parser: MODE COLUMN accepted; TTL/PARTITION rejected; invalid mode 42601
+//   - compressed columnar segments (deflate + RLE/plain encoding selection)
+//   - min/max zone maps + null-count pruning
+//   - late materialisation (filter columns decoded first, projection only for survivors)
+//   - result parity with row-mode (CACHE) tables across filters, aggregates, joins
+//   - DML invalidation + rebuild (INSERT/UPDATE/DELETE/ROLLBACK), constraints intact
+//   - parallel columnar segment scan; cached AST re-execution
+
+import "sql/error" as sqlerr;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+
+fn run_q(sql_text: string, params, catalog, planner, session) {
+    let pr = parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = budget_mod.query_budget_new(session.stmt_timeout_ms(), session.lock_timeout_ms(), session.work_mem_bytes(), session.cancel_flag());
+    return exec_mod.execute_stmt(pr.unwrap(), params, catalog, planner, session, b);
+}
+
+fn assert_sqlstate(res, want_code: string) {
+    assert(res.is_err());
+    let pe = sqlerr.parse_sql_err(string(res.unwrap_err()));
+    assert_eq(pe["code"], want_code);
+}
+
+fn rows_of(sql_text: string, c, pl, sess) {
+    let r = run_q(sql_text, [], c, pl, sess);
+    assert(r.is_ok());
+    return r.unwrap()["rows"];
+}
+
+fn parity(qsql: string, c, pl, sess) {
+    let a = rows_of(qsql, c, pl, sess);
+    return json_stringify(a);
+}
+
+fn build_rows(n: int) -> string {
+    let parts = ["INSERT INTO ct VALUES "];
+    let parts2 = ["INSERT INTO rt VALUES "];
+    let i = 1;
+    while i <= n {
+        if i > 1 {
+            parts.push(", ");
+            parts2.push(", ");
+        }
+        let tag = "tag" + string(i % 10);
+        let c3 = "c" + string(i % 5);
+        let dv = 0.5 * (i % 5);
+        let row = "(" + string(i) + ", " + string(i % 10) + ", " + string(i * 2) + ", '" + tag + "', " + string(dv) + ", " + string(i % 3) + ", " + string(i % 100) + ", '" + c3 + "', 'note')";
+        parts.push(row);
+        parts2.push(row);
+        i = i + 1;
+    }
+    return parts.join("") + ";" + parts2.join("");
+}
+
+fn main() -> int {
+    let c = cat.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(100, 12345);
+
+    // ---------------------------------------------------------------- DDL / parser
+    assert(run_q("CREATE TABLE ct (id INT8 PRIMARY KEY, grp INT8, v INT8, tag TEXT, d FLOAT8, c1 INT8, c2 INT8, c3 TEXT, note TEXT) MODE COLUMN", [], c, pl, sess).is_ok());
+    assert(run_q("CREATE TABLE rt (id INT8 PRIMARY KEY, grp INT8, v INT8, tag TEXT, d FLOAT8, c1 INT8, c2 INT8, c3 TEXT, note TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    let mode_row = rows_of("SELECT mode FROM pg_catalog.pg_tables WHERE tablename = 'ct'", c, pl, sess);
+    assert_eq(mode_row[0][0], "COLUMN");
+    assert_sqlstate(run_q("CREATE TABLE bad_ttl (id INT8) MODE COLUMN TTL 10", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("CREATE TABLE bad_part (id INT8) MODE COLUMN PARTITION BY RANGE (id)", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    assert_sqlstate(run_q("CREATE TABLE bad_mode (id INT8) MODE BOGUS", [], c, pl, sess), sqlerr.ERR_SYNTAX);
+    let ct = c.get_table("ct");
+    assert_eq(ct.is_columnar(), true);
+    assert_eq(c.get_table("rt").is_columnar(), false);
+
+    // load 3000 identical rows into both tables
+    let ins = build_rows(3000);
+    let stmts = parser.parse_sql_multi(ins);
+    assert(stmts.is_ok());
+    let sl = stmts.unwrap();
+    let si = 0;
+    while si < len(sl) {
+        let b = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+        let rr = exec_mod.execute_stmt(sl[si], [], c, pl, sess, b);
+        assert(rr.is_ok());
+        si = si + 1;
+    }
+    assert_eq(ct.columnar_stats()["dirty"], true);
+
+    // ---------------------------------------------------------------- compression + segment stats
+    let r0 = run_q("SELECT id FROM ct WHERE id = 1", [], c, pl, sess).unwrap();
+    assert_eq(json_stringify(r0["rows"]), "[[1]]");
+    let st0 = ct.columnar_stats();
+    assert_eq(st0["mode"], "COLUMN");
+    assert_eq(st0["segments"], 3); // 1024 + 1024 + 952
+    assert_eq(st0["rows"], 3000);
+    assert_eq(st0["dirty"], false);
+    assert(int(st0["rebuilds"]) >= 1);
+    assert(int(st0["raw_bytes"]) > 0);
+    assert(int(st0["comp_bytes"]) < int(st0["raw_bytes"]));
+    assert(float(st0["ratio"]) < 0.5);
+    assert(int(st0["rle_cols"]) > 0); // constant / low-cardinality columns use RLE
+
+    // ---------------------------------------------------------------- parity with row mode
+    let queries = [
+        "SELECT id, v FROM ct WHERE grp = 3 ORDER BY id LIMIT 5",
+        "SELECT id, v FROM ct WHERE grp = 3 ORDER BY id",
+        "SELECT id FROM ct WHERE id > 2500 ORDER BY id",
+        "SELECT id, tag FROM ct WHERE v >= 4000 AND v < 5000 ORDER BY id",
+        "SELECT id, grp FROM ct WHERE grp = 3 AND v > 5000 ORDER BY id LIMIT 10 OFFSET 3",
+        "SELECT id, c2 FROM ct WHERE tag = 'tag3' ORDER BY id LIMIT 7",
+        "SELECT id FROM ct WHERE grp != 3 ORDER BY id LIMIT 10",
+        "SELECT id, v FROM ct ORDER BY id LIMIT 5",
+        "SELECT id FROM ct WHERE grp = 999 ORDER BY id",
+        "SELECT * FROM ct WHERE id <= 3 ORDER BY id",
+        "SELECT id * 2 AS d2, v FROM ct WHERE grp = 3 ORDER BY id LIMIT 5",
+        "SELECT id, note FROM ct WHERE c1 = 1 AND c3 = 'c1' ORDER BY id LIMIT 5",
+        "SELECT COUNT(*) FROM ct",
+        "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM ct WHERE tag = 'tag3'",
+        "SELECT grp, COUNT(*), SUM(v), MIN(v), MAX(v) FROM ct WHERE id > 100 GROUP BY grp ORDER BY grp",
+        "SELECT grp, SUM(v) AS s FROM ct WHERE id > 100 GROUP BY grp HAVING SUM(v) > 20000 ORDER BY grp",
+        "SELECT c1, COUNT(*) FROM ct GROUP BY c1 ORDER BY c1"
+    ];
+    let qi = 0;
+    while qi < len(queries) {
+        let qc = queries[qi];
+        let qr = qc.replace("FROM ct", "FROM rt");
+        let a = rows_of(qc, c, pl, sess);
+        let b = rows_of(qr, c, pl, sess);
+        assert_eq(json_stringify(a), json_stringify(b));
+        qi = qi + 1;
+    }
+    // sanity on expected counts
+    assert_eq(len(rows_of("SELECT id, v FROM ct WHERE grp = 3 ORDER BY id", c, pl, sess)), 300);
+    assert_eq(len(rows_of("SELECT id FROM ct WHERE id > 2500 ORDER BY id", c, pl, sess)), 500);
+
+    // ---------------------------------------------------------------- zone maps + late materialisation
+    ct.columnar_reset_scan_stats();
+    let q_late = rows_of("SELECT v FROM ct WHERE grp = 3", c, pl, sess);
+    let s_late = ct.columnar_stats();
+    assert_eq(len(q_late), 300);
+    assert_eq(s_late["scanned"], 3);
+    assert_eq(s_late["pruned"], 0);
+    assert_eq(s_late["decoded"], 6); // grp + v only, 2 columns x 3 segments
+    assert_eq(s_late["materialized"], 300);
+
+    ct.columnar_reset_scan_stats();
+    let q_prune = rows_of("SELECT id FROM ct WHERE id > 2500", c, pl, sess);
+    let s_prune = ct.columnar_stats();
+    assert_eq(len(q_prune), 500);
+    assert_eq(s_prune["scanned"], 1);
+    assert_eq(s_prune["pruned"], 2);
+    assert_eq(s_prune["decoded"], 1); // id serves as filter and projection
+    assert_eq(s_prune["materialized"], 500);
+
+    ct.columnar_reset_scan_stats();
+    let q_none = rows_of("SELECT id FROM ct WHERE grp = 999", c, pl, sess);
+    let s_none = ct.columnar_stats();
+    assert_eq(len(q_none), 0);
+    assert_eq(s_none["scanned"], 0);
+    assert_eq(s_none["pruned"], 3);
+    assert_eq(s_none["decoded"], 0);
+    assert_eq(s_none["materialized"], 0);
+
+    ct.columnar_reset_scan_stats();
+    let q_all = rows_of("SELECT * FROM ct WHERE grp = 3", c, pl, sess);
+    let s_all = ct.columnar_stats();
+    assert_eq(len(q_all), 300);
+    assert_eq(s_all["scanned"], 3);
+    assert_eq(s_all["decoded"], 27); // 9 columns x 3 segments
+    assert_eq(s_all["materialized"], 300);
+
+    ct.columnar_reset_scan_stats();
+    let q_agg = rows_of("SELECT COUNT(*), SUM(v) FROM ct WHERE id > 2500", c, pl, sess);
+    let s_agg = ct.columnar_stats();
+    assert_eq(q_agg[0][0], 500);
+    assert_eq(s_agg["scanned"], 1);
+    assert_eq(s_agg["pruned"], 2);
+    assert_eq(s_agg["decoded"], 9); // general aggregate path materialises all columns
+    assert_eq(s_agg["materialized"], 500);
+
+    ct.columnar_reset_scan_stats();
+    let q_two = rows_of("SELECT id, v FROM ct WHERE id > 2500 AND grp = 3 ORDER BY id", c, pl, sess);
+    let s_two = ct.columnar_stats();
+    assert_eq(len(q_two), 50);
+    assert_eq(s_two["scanned"], 1);
+    assert_eq(s_two["pruned"], 2);
+    assert_eq(s_two["decoded"], 3); // id, grp, v
+    assert_eq(s_two["materialized"], 50);
+
+    // ---------------------------------------------------------------- parallel columnar scan
+    ct.columnar_reset_scan_stats();
+    let par1 = run_q("SELECT id, v FROM ct WHERE grp = 3 ORDER BY id", [], c, pl, sess).unwrap();
+    assert(int(par1["workers_used"]) > 0);
+    assert(par1["columnar"] == true);
+    assert(run_q("SET max_parallel_workers_per_gather = 0", [], c, pl, sess).is_ok());
+    let par0 = run_q("SELECT id, v FROM ct WHERE grp = 3 ORDER BY id", [], c, pl, sess).unwrap();
+    assert_eq(int(par0["workers_used"]), 0);
+    assert_eq(json_stringify(par0["rows"]), json_stringify(par1["rows"]));
+    assert(run_q("SET max_parallel_workers_per_gather = 2", [], c, pl, sess).is_ok());
+
+    // ---------------------------------------------------------------- NULL handling + null-zone pruning
+    assert(run_q("CREATE TABLE nt (id INT8, g INT8, x INT8) MODE COLUMN", [], c, pl, sess).is_ok());
+    let np = ["INSERT INTO nt VALUES "];
+    let ni = 1;
+    while ni <= 3000 {
+        if ni > 1 { np.push(", "); }
+        let xv = "NULL";
+        if ni > 2000 { xv = string(ni % 10); }
+        np.push("(" + string(ni) + ", " + string(ni % 5) + ", " + xv + ")");
+        ni = ni + 1;
+    }
+    assert(run_q(np.join(""), [], c, pl, sess).is_ok());
+    let nt = c.get_table("nt");
+    nt.columnar_reset_scan_stats();
+    let nr1 = rows_of("SELECT id FROM nt WHERE x = 5 ORDER BY id", c, pl, sess);
+    let ns1 = nt.columnar_stats();
+    assert_eq(len(nr1), 100);
+    assert_eq(ns1["pruned"], 1); // segment 0 is all-NULL in x (segment 1 has rows id 2001..2048)
+    assert_eq(ns1["scanned"], 2);
+    assert_eq(ns1["decoded"], 4); // x + id on 2 surviving segments
+    nt.columnar_reset_scan_stats();
+    let nr2 = rows_of("SELECT id FROM nt WHERE x = NULL", c, pl, sess);
+    let ns2 = nt.columnar_stats();
+    assert_eq(len(nr2), 0);
+    assert_eq(ns2["pruned"], 3); // comparison with NULL can never match
+    assert_eq(ns2["scanned"], 0);
+    let nr3 = rows_of("SELECT COUNT(*) FROM nt WHERE x IS NULL", c, pl, sess);
+    assert_eq(nr3[0][0], 2000);
+
+    // ---------------------------------------------------------------- DML invalidation, constraints, rollback
+    assert(run_q("INSERT INTO ct VALUES (3001, 3, 9999, 'new', 1.5, 2, 7, 'cx', 'n')", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO rt VALUES (3001, 3, 9999, 'new', 1.5, 2, 7, 'cx', 'n')", [], c, pl, sess).is_ok());
+    assert_eq(ct.columnar_stats()["dirty"], true);
+    let rb0 = int(ct.columnar_stats()["rebuilds"]);
+    assert_eq(json_stringify(rows_of("SELECT id, v FROM ct WHERE id = 3001", c, pl, sess)), json_stringify(rows_of("SELECT id, v FROM rt WHERE id = 3001", c, pl, sess)));
+    assert_eq(ct.columnar_stats()["dirty"], false);
+    assert(int(ct.columnar_stats()["rebuilds"]) > rb0);
+    assert_eq(ct.columnar_stats()["rows"], 3001);
+    assert_sqlstate(run_q("INSERT INTO ct VALUES (1, 0, 0, 'dup', 0.0, 0, 0, 'c0', 'n')", [], c, pl, sess), sqlerr.ERR_UNIQUE);
+    assert(run_q("UPDATE ct SET v = 777 WHERE id = 1", [], c, pl, sess).is_ok());
+    assert(run_q("UPDATE rt SET v = 777 WHERE id = 1", [], c, pl, sess).is_ok());
+    assert_eq(json_stringify(rows_of("SELECT v FROM ct WHERE id = 1", c, pl, sess)), "[[777]]");
+    assert(run_q("DELETE FROM ct WHERE id = 2", [], c, pl, sess).is_ok());
+    assert(run_q("DELETE FROM rt WHERE id = 2", [], c, pl, sess).is_ok());
+    assert_eq(json_stringify(rows_of("SELECT COUNT(*) FROM ct WHERE id = 2", c, pl, sess)), "[[0]]");
+    assert_eq(json_stringify(rows_of("SELECT id, v FROM ct WHERE grp = 3 ORDER BY id LIMIT 5", c, pl, sess)), json_stringify(rows_of("SELECT id, v FROM rt WHERE grp = 3 ORDER BY id LIMIT 5", c, pl, sess)));
+    // explicit transaction rollback must not leak into columnar segments
+    assert(run_q("BEGIN", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO ct VALUES (4001, 4, 1, 'tx', 0.0, 0, 0, 'c0', 'n')", [], c, pl, sess).is_ok());
+    assert(run_q("UPDATE ct SET v = 12345 WHERE id = 3", [], c, pl, sess).is_ok());
+    assert(run_q("ROLLBACK", [], c, pl, sess).is_ok());
+    assert_eq(json_stringify(rows_of("SELECT COUNT(*) FROM ct WHERE id = 4001", c, pl, sess)), "[[0]]");
+    assert_eq(json_stringify(rows_of("SELECT v FROM ct WHERE id = 3", c, pl, sess)), "[[6]]");
+
+    // ---------------------------------------------------------------- joins with columnar filter pushdown
+    assert(run_q("CREATE TABLE orders (o_orderkey INT8 PRIMARY KEY, o_priority TEXT) MODE CACHE", [], c, pl, sess).is_ok());
+    assert(run_q("INSERT INTO orders VALUES (0, 'high'), (1, 'low'), (2, 'high'), (3, 'low'), (4, 'high'), (5, 'low'), (6, 'high'), (7, 'low'), (8, 'high'), (9, 'low')", [], c, pl, sess).is_ok());
+    ct.columnar_reset_scan_stats();
+    let jq = "SELECT o.o_priority, COUNT(*), SUM(ct.v) FROM orders o JOIN ct ON o.o_orderkey = ct.grp WHERE ct.id > 2500 GROUP BY o.o_priority ORDER BY o.o_priority";
+    let jr = "SELECT o.o_priority, COUNT(*), SUM(rt.v) FROM orders o JOIN rt ON o.o_orderkey = rt.grp WHERE rt.id > 2500 GROUP BY o.o_priority ORDER BY o.o_priority";
+    let jc = rows_of(jq, c, pl, sess);
+    let jrow = rows_of(jr, c, pl, sess);
+    assert_eq(json_stringify(jc), json_stringify(jrow));
+    assert_eq(len(jc), 2);
+    let s_join = ct.columnar_stats();
+    assert_eq(s_join["pruned"], 2); // ct.id > 2500 pushed down -> 2 segments pruned
+    assert_eq(s_join["scanned"], 1);
+    assert(int(s_join["materialized"]) > 0);
+
+    // ---------------------------------------------------------------- ALTER TABLE ADD COLUMN on columnar
+    assert(run_q("ALTER TABLE ct ADD COLUMN extra INT8 DEFAULT 7", [], c, pl, sess).is_ok());
+    assert(run_q("ALTER TABLE rt ADD COLUMN extra INT8 DEFAULT 7", [], c, pl, sess).is_ok());
+    assert_eq(json_stringify(rows_of("SELECT id, extra FROM ct WHERE id <= 3 ORDER BY id", c, pl, sess)), json_stringify(rows_of("SELECT id, extra FROM rt WHERE id <= 3 ORDER BY id", c, pl, sess)));
+    assert_eq(json_stringify(rows_of("SELECT COUNT(*), SUM(extra) FROM ct", c, pl, sess)), json_stringify(rows_of("SELECT COUNT(*), SUM(extra) FROM rt", c, pl, sess)));
+
+    // ---------------------------------------------------------------- cached AST re-execution
+    let prq = parser.parse_sql("SELECT id, v FROM ct WHERE grp = 3 ORDER BY id LIMIT 3").unwrap();
+    let b1 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x1 = exec_mod.execute_stmt(prq, [], c, pl, sess, b1).unwrap();
+    let rb_before = int(ct.columnar_stats()["rebuilds"]);
+    let b2 = budget_mod.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    let x2 = exec_mod.execute_stmt(prq, [], c, pl, sess, b2).unwrap();
+    assert_eq(json_stringify(x1["rows"]), json_stringify(x2["rows"]));
+    assert_eq(int(ct.columnar_stats()["rebuilds"]), rb_before); // clean cache reused, no rebuild
+
+    println("SQL_M4_T5_TESTS_OK");
+    return 0;
+}

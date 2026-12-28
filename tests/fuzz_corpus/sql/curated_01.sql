@@ -1,0 +1,1 @@
+SELECT id, a, b FROM fz_t WHERE id = 7 ORDER BY a DESC LIMIT 5

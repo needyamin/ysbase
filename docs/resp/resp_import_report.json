@@ -1,0 +1,101 @@
+{
+  "generated_utc": "2026-12-26T18:25:09Z",
+  "scenarios": {
+    "rdb": {
+      "rc": 0,
+      "import_stdout": "YSBASE_RESP_IMPORT_OK keys=21 commands=0 skipped=0 out_bytes=74278",
+      "report": {
+        "keys": 21,
+        "keys_replayed": 21,
+        "rdb_keys": 21,
+        "aof_commands_applied": 0,
+        "replayed_commands": 23,
+        "skipped": 0,
+        "out_bytes": 74278,
+        "out_records": 21,
+        "digest_source": "31313335373935313333",
+        "digest_replayed": "31313335373935313333",
+        "verified": true,
+        "reasons": []
+      },
+      "input_bytes": 24325,
+      "compare_diffs": [],
+      "compare_stats": {
+        "keys": 21,
+        "types": {
+          "string": 8,
+          "zset": 4,
+          "hash": 3,
+          "list": 3,
+          "set": 3
+        }
+      },
+      "passed": true
+    },
+    "aof": {
+      "rc": 0,
+      "import_stdout": "YSBASE_RESP_IMPORT_OK keys=23 commands=29 skipped=0 out_bytes=89885",
+      "report": {
+        "keys": 23,
+        "keys_replayed": 23,
+        "rdb_keys": 0,
+        "aof_commands_applied": 29,
+        "replayed_commands": 27,
+        "skipped": 0,
+        "out_bytes": 89885,
+        "out_records": 23,
+        "digest_source": "32373438383032333535",
+        "digest_replayed": "32373438383032333535",
+        "verified": true,
+        "reasons": []
+      },
+      "input_bytes": 78317,
+      "compare_diffs": [],
+      "compare_stats": {
+        "keys": 23,
+        "types": {
+          "string": 9,
+          "zset": 4,
+          "hash": 3,
+          "list": 3,
+          "set": 3,
+          "stream": 1
+        }
+      },
+      "passed": true
+    },
+    "combined": {
+      "rc": 0,
+      "import_stdout": "YSBASE_RESP_IMPORT_OK keys=23 commands=29 skipped=0 out_bytes=89885",
+      "report": {
+        "keys": 23,
+        "keys_replayed": 23,
+        "rdb_keys": 21,
+        "aof_commands_applied": 29,
+        "replayed_commands": 27,
+        "skipped": 0,
+        "out_bytes": 89885,
+        "out_records": 23,
+        "digest_source": "32373438383032333535",
+        "digest_replayed": "32373438383032333535",
+        "verified": true,
+        "reasons": []
+      },
+      "compare_diffs": [],
+      "compare_stats": {
+        "keys": 23,
+        "types": {
+          "string": 9,
+          "zset": 4,
+          "hash": 3,
+          "list": 3,
+          "set": 3,
+          "stream": 1
+        }
+      },
+      "passed": true
+    }
+  },
+  "redis_version": "Redis server v=7.4.12 sha=00000000:0 malloc=jemalloc-5.3.0 bits=64 build=97c9b7ac751c8f00",
+  "all_passed": true
+}

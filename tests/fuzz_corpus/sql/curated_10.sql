@@ -1,0 +1,1 @@
+EXPLAIN SELECT id FROM fz_t WHERE id = 3

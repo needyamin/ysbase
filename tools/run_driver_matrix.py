@@ -21,10 +21,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 YSBASED = ROOT / "build" / "ysbased.exe"
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
 DRV_CACHE = ROOT / "build" / "drv_cache"
 TLS_P12 = ROOT / "build" / "driver_dev.p12"
 TLS_PASS = "ysbase"
+
+
+def find_spid3r() -> Path:
+    """Locate the Spid3r binary (SPID3R_BIN env, sibling repo, CI checkout, or PATH)."""
+    exe = "spid3r.exe" if os.name == "nt" else "spid3r"
+    cands: list[Path] = []
+    env = os.environ.get("SPID3R_BIN", "").strip()
+    if env:
+        cands.append(Path(env))
+    cands.extend([
+        ROOT.parent / "spid3r" / "target" / "release" / exe,
+        ROOT / "spid3r-src" / "target" / "release" / exe,
+        ROOT / "spid3r" / "target" / "release" / exe,
+    ])
+    which = shutil.which("spid3r")
+    if which:
+        cands.append(Path(which))
+    for c in cands:
+        if c.is_file():
+            return c
+    raise FileNotFoundError("spid3r binary not found; set SPID3R_BIN")
+
+
+SPID3R = find_spid3r()
 
 
 def free_port() -> int:
@@ -35,8 +58,40 @@ def free_port() -> int:
     return p
 
 
+def _find_openssl() -> str | None:
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for cand in (
+        Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files\Git\mingw64\bin\openssl.exe"),
+        Path(r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
 def ensure_tls_cert() -> None:
     if TLS_P12.is_file():
+        return
+    openssl = _find_openssl()
+    if openssl:
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="ysbase_tls_"))
+        key, crt = tmp / "drv.key", tmp / "drv.crt"
+        subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
+             "-days", "7", "-subj", "/CN=localhost",
+             "-addext", "subjectAltName=DNS:localhost,DNS:host.docker.internal,IP:127.0.0.1"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [openssl, "pkcs12", "-export", "-out", str(TLS_P12), "-inkey", str(key), "-in", str(crt),
+             "-passout", f"pass:{TLS_PASS}"],
+            check=True, capture_output=True,
+        )
+        shutil.rmtree(tmp, ignore_errors=True)
         return
     cmd = [
         "docker", "run", "--rm", "-v", f"{ROOT}:/ysbase", "yamos-ci:local", "sh", "-c",
@@ -58,14 +113,20 @@ def main() -> int:
     local_addr = f"127.0.0.1:{port}"
     docker_addr = f"host.docker.internal:{port}"
 
+    workers = 0
+    if "--workers" in sys.argv:
+        workers = int(sys.argv[sys.argv.index("--workers") + 1])
+    serve_cmd = [
+        str(YSBASED), "serve",
+        "--listen", f"0.0.0.0:{port}",
+        "--tls-cert", str(TLS_P12),
+        "--tls-pass", TLS_PASS,
+        "--allow-plaintext-loopback",
+    ]
+    if workers > 0:
+        serve_cmd += ["--workers", str(workers)]
     srv = subprocess.Popen(
-        [
-            str(YSBASED), "serve",
-            "--listen", f"0.0.0.0:{port}",
-            "--tls-cert", str(TLS_P12),
-            "--tls-pass", TLS_PASS,
-            "--allow-plaintext-loopback",
-        ],
+        serve_cmd,
         cwd=str(ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -83,7 +144,7 @@ def main() -> int:
         if not line.startswith("YSBASE_LISTENING "):
             err = srv.stderr.read() if srv.stderr else ""
             raise RuntimeError(f"server failed to start: {line!r} stderr={err!r}")
-        print(f"=== LIVE YSBASED SERVE ON {line.split(' ', 1)[1]} (TLS enabled, loopback plain allowed) ===", flush=True)
+        print(f"=== LIVE YSBASED SERVE ON {line.split(' ', 1)[1]} (TLS enabled, loopback plain allowed, workers={workers}) ===", flush=True)
 
         results: list[tuple[str, str]] = []
         failed = 0

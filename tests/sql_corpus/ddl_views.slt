@@ -1,0 +1,180 @@
+# area: ddl_views
+# baseline: pg16
+# description: ALTER TABLE variants, views with automatic DML and CHECK OPTION, DROP behaviour
+
+statement ok
+CREATE TABLE a (id INT PRIMARY KEY, name TEXT, score INT)
+
+statement ok
+INSERT INTO a VALUES (1, 'x', 10)
+
+# case: ddl_add_column_default_not_null
+statement ok
+ALTER TABLE a ADD COLUMN status TEXT DEFAULT 'new' NOT NULL
+
+# case: ddl_add_column_select
+query IT
+SELECT id, status FROM a
+----
+1	new
+
+# case: ddl_rename_column
+statement ok
+ALTER TABLE a RENAME COLUMN status TO state
+
+# case: ddl_alter_type
+statement ok
+ALTER TABLE a ALTER COLUMN score TYPE INT8
+
+# case: ddl_rename_alter_select
+query ITI
+SELECT id, name, score FROM a ORDER BY id
+----
+1	x	10
+
+# case: ddl_insert_after_alter
+statement ok
+INSERT INTO a (id, name, score) VALUES (2, 'y', 20)
+
+# case: ddl_set_default
+statement ok
+ALTER TABLE a ALTER COLUMN state SET DEFAULT 'ok'
+
+# case: ddl_insert_uses_new_default
+statement ok
+INSERT INTO a (id, name, score) VALUES (3, 'z', 30)
+
+# case: ddl_new_default_value
+query T
+SELECT state FROM a WHERE id = 3
+----
+ok
+
+# case: ddl_drop_not_null
+statement ok
+ALTER TABLE a ALTER COLUMN name DROP NOT NULL
+
+# case: ddl_insert_null_after_drop_not_null
+statement ok
+INSERT INTO a (id, name, score) VALUES (4, NULL, 40)
+
+# case: ddl_null_value
+query T
+SELECT name FROM a WHERE id = 4
+----
+NULL
+
+# case: ddl_add_check_constraint
+statement ok
+ALTER TABLE a ADD CONSTRAINT chk_score CHECK (score >= 0)
+
+# case: ddl_check_constraint_enforced
+statement error 23514
+INSERT INTO a (id, name, score) VALUES (5, 'q', -1)
+
+# case: ddl_drop_constraint
+statement ok
+ALTER TABLE a DROP CONSTRAINT chk_score
+
+# case: ddl_insert_after_drop_constraint
+statement ok
+INSERT INTO a (id, name, score) VALUES (5, 'q', -1)
+
+# case: ddl_count_rows
+query I
+SELECT COUNT(*) FROM a
+----
+5
+
+# case: ddl_drop_column
+statement ok
+ALTER TABLE a DROP COLUMN name
+
+# case: ddl_select_after_drop_column
+query II
+SELECT id, score FROM a ORDER BY id
+----
+1	10
+2	20
+3	30
+4	40
+5	-1
+
+# case: ddl_create_view
+statement ok
+CREATE VIEW v AS SELECT id, score FROM a WHERE score > 0
+
+# case: ddl_select_view
+query II
+SELECT id, score FROM v ORDER BY id
+----
+1	10
+2	20
+3	30
+4	40
+
+# case: ddl_view_auto_insert
+statement ok
+INSERT INTO v (id, score) VALUES (6, 60)
+
+# case: ddl_view_insert_into_base
+query I
+SELECT COUNT(*) FROM a
+----
+6
+
+# case: ddl_view_auto_update
+statement ok
+UPDATE v SET score = 61 WHERE id = 6
+
+# case: ddl_view_update_base
+query I
+SELECT score FROM a WHERE id = 6
+----
+61
+
+# case: ddl_view_auto_delete
+statement ok
+DELETE FROM v WHERE id = 6
+
+# case: ddl_view_delete_base
+query I
+SELECT COUNT(*) FROM a
+----
+5
+
+# case: ddl_view_check_option_create
+statement ok
+CREATE VIEW vc AS SELECT id, score FROM a WHERE score > 0 WITH CHECK OPTION
+
+# case: ddl_view_check_option_violation
+statement error 44000
+INSERT INTO vc (id, score) VALUES (7, -5)
+
+# case: ddl_view_check_option_valid
+statement ok
+INSERT INTO vc (id, score) VALUES (7, 70)
+
+# case: ddl_drop_view
+statement ok
+DROP VIEW v
+
+# case: ddl_select_dropped_view
+statement error 42P01
+SELECT * FROM v
+
+# case: ddl_create_table_if_not_exists
+statement ok
+CREATE TABLE IF NOT EXISTS a (id INT)
+
+# case: ddl_duplicate_table
+statement error 42P07
+CREATE TABLE a (id INT)
+
+# case: ddl_drop_view_vc
+statement ok
+DROP VIEW vc
+
+# case: ddl_select_dropped_view_vc
+statement error 42P01
+SELECT * FROM vc

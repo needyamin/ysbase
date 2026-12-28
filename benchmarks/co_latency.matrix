@@ -1,0 +1,94 @@
+// benchmarks/co_latency.matrix
+// Harness v2 open-loop latency probe (M0):
+//   Each operation has a scheduled (intended) start time t0 + i * interval_ns.
+//   The loop waits until the intended start, executes the op, and records:
+//     intended_ns, actual_start_ns, end_ns   (all relative to t0)
+//   The Python harness (harness.py) builds HdrHistograms for both:
+//     raw latency        = end - start
+//     CO-corrected latency = end - intended   (coordinated-omission correction)
+//   Samples are buffered in memory and printed after the timed loop so output
+//   I/O never perturbs the measurement.
+
+import "platform/mod" as platform;
+import "memtier/table" as mt;
+import "index/hash" as hidx;
+
+fn emit_samples(name: string, n_ops: int, interval_ns: int, errs: int, intended: list<int>, starts: list<int>, ends: list<int>) {
+    println("V2_BEGIN " + name + " ops=" + string(n_ops) + " interval_ns=" + string(interval_ns));
+    let i = 0;
+    while i < n_ops {
+        println("S " + string(intended[i]) + " " + string(starts[i]) + " " + string(ends[i]));
+        i = i + 1;
+    }
+    println("V2_END " + name + " errors=" + string(errs));
+}
+
+fn bench_open_loop_pk_get(n_keys: int, n_ops: int, interval_ns: int) {
+    let t = mt.mem_table_new(1, 1, 1, n_keys + 64, 65536);
+    let idx = hidx.hash_index_new(n_keys * 2, n_keys * 4);
+    let k = 0;
+    while k < n_keys {
+        let row = t.alloc_slot(k, 1);
+        if row >= 0 {
+            t.set_int(row, 0, k);
+            let _ok = idx.put(k, row);
+        }
+        k = k + 1;
+    }
+    let intended: list<int> = [];
+    let starts: list<int> = [];
+    let ends: list<int> = [];
+    let errs = 0;
+    let t0 = platform.mono_ns();
+    let i = 0;
+    while i < n_ops {
+        let due = i * interval_ns;
+        while platform.mono_ns() - t0 < due {
+            let _spin = 0;
+        }
+        let s = platform.mono_ns() - t0;
+        let key = i % n_keys;
+        let slot = idx.get(key);
+        let e = platform.mono_ns() - t0;
+        if slot < 0 { errs = errs + 1; }
+        intended.push(due);
+        starts.push(s);
+        ends.push(e);
+        i = i + 1;
+    }
+    emit_samples("pk_get", n_ops, interval_ns, errs, intended, starts, ends);
+}
+
+fn bench_open_loop_incr(n_ops: int, interval_ns: int) {
+    let ctr = atomic_int(0);
+    let intended: list<int> = [];
+    let starts: list<int> = [];
+    let ends: list<int> = [];
+    let errs = 0;
+    let t0 = platform.mono_ns();
+    let i = 0;
+    while i < n_ops {
+        let due = i * interval_ns;
+        while platform.mono_ns() - t0 < due {
+            let _spin = 0;
+        }
+        let s = platform.mono_ns() - t0;
+        let _v = ctr.fetch_add(1);
+        let e = platform.mono_ns() - t0;
+        intended.push(due);
+        starts.push(s);
+        ends.push(e);
+        i = i + 1;
+    }
+    emit_samples("incr", n_ops, interval_ns, errs, intended, starts, ends);
+}
+
+fn main() -> int {
+    // 20,000 ops each. Target rates are intentionally below the host's measured
+    // CACHE capacity so the schedule is normally sustainable; any stall shows up
+    // as CO-corrected tail latency.
+    bench_open_loop_pk_get(10000, 20000, 4000);   // 250,000 ops/s target
+    bench_open_loop_incr(20000, 2500);            // 400,000 ops/s target
+    println("BENCH_V2_LATENCY_DONE");
+    return 0;
+}

@@ -1,0 +1,597 @@
+// src/sql/fts.matrix
+// Full-text search: tsvector / tsquery parsing, canonical PG-compatible text
+// form, tsquery evaluation (@@) and inverted-index candidate lookup.
+// Tokenisation is the PostgreSQL "simple" configuration (lowercase alnum
+// tokens, no stemming, no stopwords); compound hyphen/underscore tokens are
+// split into separate tokens.
+
+import "sql/error" as sqlerr;
+
+fn fts_is_word_byte(c) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c >= 128;
+}
+
+fn fts_less(a: string, b: string) -> bool {
+    let ba = bytes(a);
+    let bb = bytes(b);
+    let n = len(ba);
+    if len(bb) < n { n = len(bb); }
+    let i = 0;
+    while i < n {
+        if ba[i] != bb[i] { return ba[i] < bb[i]; }
+        i = i + 1;
+    }
+    return len(ba) < len(bb);
+}
+
+fn fts_sort_strings(keys) -> list {
+    let arr = [];
+    let i = 0;
+    while i < len(keys) {
+        arr.push(keys[i]);
+        i = i + 1;
+    }
+    let a = 1;
+    while a < len(arr) {
+        let key = arr[a];
+        let j = a - 1;
+        while j >= 0 and fts_less(key, arr[j]) {
+            arr[j + 1] = arr[j];
+            j = j - 1;
+        }
+        arr[j + 1] = key;
+        a = a + 1;
+    }
+    return arr;
+}
+
+fn fts_sort_ints(vals) -> list {
+    let arr = [];
+    let i = 0;
+    while i < len(vals) {
+        arr.push(int(vals[i]));
+        i = i + 1;
+    }
+    let a = 1;
+    while a < len(arr) {
+        let key = arr[a];
+        let j = a - 1;
+        while j >= 0 and arr[j] > key {
+            arr[j + 1] = arr[j];
+            j = j - 1;
+        }
+        arr[j + 1] = key;
+        a = a + 1;
+    }
+    return arr;
+}
+
+public fn fts_tokens(text: string) -> list {
+    let b = bytes(text);
+    let n = len(b);
+    let out = [];
+    let cur = [];
+    let i = 0;
+    while i < n {
+        let c = b[i];
+        if fts_is_word_byte(c) {
+            if c >= 65 and c <= 90 { c = c + 32; }
+            cur.push(chr(c));
+        } else {
+            if len(cur) > 0 {
+                out.push(cur.join(""));
+                cur = [];
+            }
+        }
+        i = i + 1;
+    }
+    if len(cur) > 0 { out.push(cur.join("")); }
+    return out;
+}
+
+fn fts_escape_lexeme(lx: string) -> string {
+    return lx.replace("'", "''");
+}
+
+public fn to_tsvector(config: string, text: string) -> string {
+    let _cfg = config;
+    let toks = fts_tokens(text);
+    let posmap = map();
+    let i = 0;
+    while i < len(toks) {
+        let t = toks[i];
+        if not posmap.has(t) {
+            posmap.set(t, [i + 1]);
+        } else {
+            let l = posmap[t];
+            l.push(i + 1);
+        }
+        i = i + 1;
+    }
+    let keys = fts_sort_strings(posmap.keys());
+    let parts = [];
+    let k = 0;
+    while k < len(keys) {
+        let ps = posmap[keys[k]];
+        let pstr = [];
+        let pi = 0;
+        while pi < len(ps) {
+            pstr.push(string(ps[pi]));
+            pi = pi + 1;
+        }
+        parts.push("'" + fts_escape_lexeme(keys[k]) + "':" + pstr.join(","));
+        k = k + 1;
+    }
+    return parts.join(" ");
+}
+
+// Parse a tsvector literal into map(lexeme -> list<int> positions).
+public fn parse_tsvector(vtext: string) -> map {
+    let out = map();
+    let b = bytes(string(vtext));
+    let n = len(b);
+    let i = 0;
+    while i < n {
+        while i < n and (b[i] == 32 or b[i] == 9 or b[i] == 10 or b[i] == 13) { i = i + 1; }
+        if i >= n { break; }
+        let lex = "";
+        if b[i] == 39 {
+            i = i + 1;
+            let buf = [];
+            while i < n {
+                if b[i] == 39 {
+                    if i + 1 < n and b[i + 1] == 39 {
+                        buf.push("'");
+                        i = i + 2;
+                    } else {
+                        i = i + 1;
+                        break;
+                    }
+                } else {
+                    buf.push(chr(b[i]));
+                    i = i + 1;
+                }
+            }
+            lex = buf.join("");
+        } else {
+            let buf2 = [];
+            while i < n and b[i] != 32 and b[i] != 9 and b[i] != 10 and b[i] != 13 and b[i] != 58 {
+                buf2.push(chr(b[i]));
+                i = i + 1;
+            }
+            lex = buf2.join("");
+        }
+        let positions = [];
+        if i < n and b[i] == 58 {
+            i = i + 1;
+            while i < n and ((b[i] >= 48 and b[i] <= 57) or b[i] == 44 or b[i] == 65 or b[i] == 66 or b[i] == 67 or b[i] == 68) {
+                if b[i] >= 48 and b[i] <= 57 {
+                    let pv = 0;
+                    while i < n and b[i] >= 48 and b[i] <= 57 {
+                        pv = pv * 10 + (b[i] - 48);
+                        i = i + 1;
+                    }
+                    positions.push(pv);
+                } else {
+                    i = i + 1;
+                }
+            }
+        }
+        if lex != "" {
+            if out.has(lex) {
+                let l = out[lex];
+                let pi = 0;
+                while pi < len(positions) {
+                    l.push(positions[pi]);
+                    pi = pi + 1;
+                }
+            } else {
+                out.set(lex, positions);
+            }
+        }
+    }
+    return out;
+}
+
+public fn canonical_tsvector(s: string) {
+    let m = parse_tsvector(s);
+    let keys = fts_sort_strings(m.keys());
+    let parts = [];
+    let k = 0;
+    while k < len(keys) {
+        let ps = m[keys[k]];
+        if len(ps) == 0 {
+            parts.push("'" + fts_escape_lexeme(keys[k]) + "'");
+        } else {
+            let pstr = [];
+            let pi = 0;
+            while pi < len(ps) {
+                pstr.push(string(ps[pi]));
+                pi = pi + 1;
+            }
+            parts.push("'" + fts_escape_lexeme(keys[k]) + "':" + pstr.join(","));
+        }
+        k = k + 1;
+    }
+    return ok(parts.join(" "));
+}
+
+public fn tsvector_lexemes(vtext) -> list {
+    let m = parse_tsvector(string(vtext));
+    return fts_sort_strings(m.keys());
+}
+
+// ---------------------------------------------------------------- tsquery
+
+fn tq_skip_ws(st) {
+    let b = st["b"];
+    let n = st["n"];
+    let i = st["i"];
+    while i < n and (b[i] == 32 or b[i] == 9 or b[i] == 10 or b[i] == 13) { i = i + 1; }
+    st.set("i", i);
+}
+
+fn tq_peek(st) -> int {
+    tq_skip_ws(st);
+    let i = st["i"];
+    if i >= st["n"] { return -1; }
+    return st["b"][i];
+}
+
+fn tq_err() {
+    return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "syntax error in tsquery"));
+}
+
+fn tq_parse_or(st) {
+    let lr = tq_parse_and(st);
+    if lr.is_err() { return lr; }
+    let left = lr.unwrap();
+    while tq_peek(st) == 124 {
+        st.set("i", st["i"] + 1);
+        let rr = tq_parse_and(st);
+        if rr.is_err() { return rr; }
+        left = map("k", "or", "l", left, "r", rr.unwrap());
+    }
+    return ok(left);
+}
+
+fn tq_parse_and(st) {
+    let lr = tq_parse_phrase(st);
+    if lr.is_err() { return lr; }
+    let left = lr.unwrap();
+    while tq_peek(st) == 38 {
+        st.set("i", st["i"] + 1);
+        let rr = tq_parse_phrase(st);
+        if rr.is_err() { return rr; }
+        left = map("k", "and", "l", left, "r", rr.unwrap());
+    }
+    return ok(left);
+}
+
+fn tq_parse_phrase(st) {
+    let lr = tq_parse_not(st);
+    if lr.is_err() { return lr; }
+    let left = lr.unwrap();
+    while true {
+        tq_skip_ws(st);
+        let i = st["i"];
+        let b = st["b"];
+        let n = st["n"];
+        if i + 2 < n and b[i] == 60 and b[i + 1] == 45 and b[i + 2] == 62 {
+            st.set("i", i + 3);
+            let rr = tq_parse_not(st);
+            if rr.is_err() { return rr; }
+            left = map("k", "phrase", "l", left, "r", rr.unwrap());
+        } else {
+            break;
+        }
+    }
+    return ok(left);
+}
+
+fn tq_parse_not(st) {
+    if tq_peek(st) == 33 {
+        st.set("i", st["i"] + 1);
+        let ar = tq_parse_not(st);
+        if ar.is_err() { return ar; }
+        return ok(map("k", "not", "arg", ar.unwrap()));
+    }
+    return tq_parse_primary(st);
+}
+
+fn tq_parse_primary(st) {
+    tq_skip_ws(st);
+    let b = st["b"];
+    let n = st["n"];
+    let i = st["i"];
+    if i >= n { return tq_err(); }
+    if b[i] == 40 {
+        st.set("i", i + 1);
+        let ir = tq_parse_or(st);
+        if ir.is_err() { return ir; }
+        if tq_peek(st) != 41 { return tq_err(); }
+        st.set("i", st["i"] + 1);
+        return ok(ir.unwrap());
+    }
+    if b[i] == 39 {
+        i = i + 1;
+        let buf = [];
+        let closed = false;
+        while i < n {
+            if b[i] == 39 {
+                if i + 1 < n and b[i + 1] == 39 {
+                    buf.push("'");
+                    i = i + 2;
+                } else {
+                    i = i + 1;
+                    closed = true;
+                    break;
+                }
+            } else {
+                buf.push(chr(b[i]));
+                i = i + 1;
+            }
+        }
+        if not closed { return tq_err(); }
+        st.set("i", i);
+        return ok(map("k", "term", "lex", buf.join("").lower()));
+    }
+    let start = i;
+    let buf2 = [];
+    while i < n {
+        let c = b[i];
+        if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 {
+            if c >= 65 and c <= 90 { c = c + 32; }
+            buf2.push(chr(c));
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if i == start { return tq_err(); }
+    if i < n and b[i] == 58 { return tq_err(); }
+    st.set("i", i);
+    return ok(map("k", "term", "lex", buf2.join("")));
+}
+
+// Parse a tsquery string. Empty input -> ok(null).
+public fn tsquery_parse(qtext: string) {
+    let s = string(qtext).trim();
+    if s == "" { return ok(null); }
+    let st = map("b", bytes(s), "n", len(bytes(s)), "i", 0);
+    let nr = tq_parse_or(st);
+    if nr.is_err() { return nr; }
+    tq_skip_ws(st);
+    if st["i"] != st["n"] { return tq_err(); }
+    return ok(nr.unwrap());
+}
+
+fn tq_prec(k: string) -> int {
+    if k == "or" { return 1; }
+    if k == "and" { return 2; }
+    if k == "phrase" { return 3; }
+    if k == "not" { return 4; }
+    return 5;
+}
+
+fn tq_format(node, parent_prec: int) -> string {
+    let k = node["k"];
+    if k == "term" {
+        return "'" + fts_escape_lexeme(node["lex"]) + "'";
+    }
+    if k == "not" {
+        let inner = tq_format(node["arg"], 4);
+        let s0 = "!" + inner;
+        if 4 < parent_prec { return "( " + s0 + " )"; }
+        return s0;
+    }
+    let p = tq_prec(k);
+    let opstr = " & ";
+    if k == "or" { opstr = " | "; }
+    else if k == "phrase" { opstr = " <-> "; }
+    let left = tq_format(node["l"], p);
+    let right = tq_format(node["r"], p + 1);
+    let s = left + opstr + right;
+    if p < parent_prec { return "( " + s + " )"; }
+    return s;
+}
+
+public fn to_tsquery(config: string, qtext: string) {
+    let _cfg = config;
+    let pr = tsquery_parse(qtext);
+    if pr.is_err() { return pr; }
+    let ast = pr.unwrap();
+    if ast == null { return ok(""); }
+    return ok(tq_format(ast, 0));
+}
+
+public fn canonical_tsquery(s: string) {
+    return to_tsquery("simple", s);
+}
+
+public fn plainto_tsquery(config: string, text: string) -> string {
+    let _cfg = config;
+    let toks = fts_tokens(text);
+    let parts = [];
+    let i = 0;
+    while i < len(toks) {
+        parts.push("'" + fts_escape_lexeme(toks[i]) + "'");
+        i = i + 1;
+    }
+    return parts.join(" & ");
+}
+
+public fn phraseto_tsquery(config: string, text: string) -> string {
+    let _cfg = config;
+    let toks = fts_tokens(text);
+    let parts = [];
+    let i = 0;
+    while i < len(toks) {
+        parts.push("'" + fts_escape_lexeme(toks[i]) + "'");
+        i = i + 1;
+    }
+    return parts.join(" <-> ");
+}
+
+fn tq_union(a, b) -> list {
+    let out = [];
+    let seen = map();
+    let i = 0;
+    while i < len(a) {
+        let k = string(a[i]);
+        if not seen.has(k) { seen.set(k, true); out.push(int(a[i])); }
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(b) {
+        let k2 = string(b[j]);
+        if not seen.has(k2) { seen.set(k2, true); out.push(int(b[j])); }
+        j = j + 1;
+    }
+    return fts_sort_ints(out);
+}
+
+fn tq_inter(a, b) -> list {
+    let out = [];
+    let i = 0;
+    while i < len(a) {
+        let j = 0;
+        while j < len(b) {
+            if a[i] == b[j] { out.push(int(a[i])); break; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return fts_sort_ints(out);
+}
+
+fn tq_eval(node, lexmap) {
+    let k = node["k"];
+    if k == "term" {
+        let lx = node["lex"];
+        if lexmap.has(lx) {
+            return map("bool", true, "pos", lexmap[lx]);
+        }
+        return map("bool", false, "pos", []);
+    }
+    if k == "not" {
+        let e = tq_eval(node["arg"], lexmap);
+        return map("bool", not (e["bool"] == true), "pos", []);
+    }
+    let a = tq_eval(node["l"], lexmap);
+    let b = tq_eval(node["r"], lexmap);
+    if k == "or" {
+        let u = tq_union(a["pos"], b["pos"]);
+        return map("bool", (a["bool"] == true or b["bool"] == true), "pos", u);
+    }
+    if k == "and" {
+        let iv = tq_inter(a["pos"], b["pos"]);
+        return map("bool", (a["bool"] == true and b["bool"] == true), "pos", iv);
+    }
+    // phrase: right position == left position + 1
+    let out = [];
+    let pa = a["pos"];
+    let pb = b["pos"];
+    let i = 0;
+    while i < len(pa) {
+        let j = 0;
+        while j < len(pb) {
+            if int(pb[j]) == int(pa[i]) + 1 { out.push(int(pb[j])); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    let res = fts_sort_ints(out);
+    return map("bool", len(res) > 0, "pos", res);
+}
+
+public fn ts_match(vtext, qtext) -> bool {
+    let qr = tsquery_parse(string(qtext));
+    if qr.is_err() { return false; }
+    let ast = qr.unwrap();
+    if ast == null { return false; }
+    let lexmap = parse_tsvector(string(vtext));
+    let e = tq_eval(ast, lexmap);
+    return e["bool"] == true;
+}
+
+// Candidate slots from a GIN inverted index for a tsquery. Returns
+// ok(map("usable", bool, "slots", list<int>)); usable=false means the query
+// contains NOT and requires a full scan.
+fn idx_eval(node, gin) {
+    let k = node["k"];
+    if k == "term" {
+        let lx = node["lex"];
+        let out = [];
+        if gin.has(lx) {
+            let lst = gin[lx];
+            let i = 0;
+            while i < len(lst) {
+                out.push(int(lst[i]));
+                i = i + 1;
+            }
+        }
+        return ok(map("usable", true, "slots", out));
+    }
+    if k == "not" {
+        return ok(map("usable", false, "slots", []));
+    }
+    let ar = idx_eval(node["l"], gin);
+    if ar.is_err() { return ar; }
+    let a = ar.unwrap();
+    if a["usable"] != true { return ok(map("usable", false, "slots", [])); }
+    let br = idx_eval(node["r"], gin);
+    if br.is_err() { return br; }
+    let b = br.unwrap();
+    if b["usable"] != true { return ok(map("usable", false, "slots", [])); }
+    if k == "or" {
+        return ok(map("usable", true, "slots", tq_union(a["slots"], b["slots"])));
+    }
+    // and / phrase: posting-list intersection is a superset for phrase queries
+    return ok(map("usable", true, "slots", tq_inter(a["slots"], b["slots"])));
+}
+
+public fn index_candidates(gin, qtext: string) {
+    let pr = tsquery_parse(qtext);
+    if pr.is_err() { return pr; }
+    let ast = pr.unwrap();
+    if ast == null { return ok(map("usable", true, "slots", [])); }
+    return idx_eval(ast, gin);
+}
+
+// Returns ok(map("handled", bool, "value", v)) or err.
+public fn eval_func(name: string, vals) {
+    if name == "to_tsvector" {
+        if len(vals) == 1 {
+            if vals[0] == null { return ok(map("handled", true, "value", null)); }
+            return ok(map("handled", true, "value", to_tsvector("simple", string(vals[0]))));
+        }
+        if len(vals) == 2 {
+            if vals[1] == null { return ok(map("handled", true, "value", null)); }
+            return ok(map("handled", true, "value", to_tsvector(string(vals[0]), string(vals[1]))));
+        }
+        return ok(map("handled", false, "value", null));
+    }
+    if name == "to_tsquery" {
+        let q = null;
+        if len(vals) == 1 { q = vals[0]; }
+        else if len(vals) == 2 { q = vals[1]; }
+        else { return ok(map("handled", false, "value", null)); }
+        if q == null { return ok(map("handled", true, "value", null)); }
+        let tr = to_tsquery("simple", string(q));
+        if tr.is_err() { return tr; }
+        return ok(map("handled", true, "value", tr.unwrap()));
+    }
+    if name == "plainto_tsquery" or name == "phraseto_tsquery" {
+        let q2 = null;
+        if len(vals) == 1 { q2 = vals[0]; }
+        else if len(vals) == 2 { q2 = vals[1]; }
+        else { return ok(map("handled", false, "value", null)); }
+        if q2 == null { return ok(map("handled", true, "value", null)); }
+        if name == "plainto_tsquery" {
+            return ok(map("handled", true, "value", plainto_tsquery("simple", string(q2))));
+        }
+        return ok(map("handled", true, "value", phraseto_tsquery("simple", string(q2))));
+    }
+    return ok(map("handled", false, "value", null));
+}

@@ -1,0 +1,207 @@
+{
+  "schema": "ysbase.m5_t7_gameday/1",
+  "task": "M5-T7",
+  "generated_at_utc": "2026-12-28T16:13:50Z",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "python": "3.15.0",
+    "logical_cpus": 20
+  },
+  "engine": {
+    "binary": "build/ysbased.exe",
+    "sha256": "338af132af3cb6d736b7a4fd6783e909630c9893aaed3860945d5438deb04d10"
+  },
+  "backup": {
+    "full_id": "gd_full_1",
+    "full_backup_ms": 266.17,
+    "full_format_version": 2,
+    "full_data_format": 2,
+    "full_files": 3,
+    "inc_id": "gd_inc_1",
+    "inc_backup_ms": 21.74,
+    "inc_new_segs_copied": 1,
+    "inc_files": 3,
+    "wal_archive_files": [
+      "wal_arch_1.enc",
+      "wal_arch_2.enc"
+    ]
+  },
+  "restores": [
+    {
+      "drill": "cli_restore_base_inc",
+      "expected_rows": 80,
+      "restored_rows": 80,
+      "checksum_match": true,
+      "rpo_lost_rows": 0,
+      "rto_wall_ms": 31.46,
+      "ok": true
+    },
+    {
+      "drill": "cli_pitr_latest",
+      "expected_rows": 100,
+      "restored_rows": 100,
+      "checksum_match": true,
+      "rpo_lost_rows": 0,
+      "rto_wall_ms": 68.43,
+      "ok": true
+    },
+    {
+      "drill": "cli_pitr_to_lsn",
+      "target_lsn": 269,
+      "expected_rows": 90,
+      "restored_rows": 90,
+      "checksum_match": true,
+      "rpo_lost_rows": 0,
+      "rto_wall_ms": 57.52,
+      "ok": true
+    },
+    {
+      "drill": "cli_pitr_to_time",
+      "target_ts_ms": 1766910000000,
+      "expected_rows": 90,
+      "restored_rows": 90,
+      "checksum_match": true,
+      "rpo_lost_rows": 0,
+      "rto_wall_ms": 52.34,
+      "ok": true
+    },
+    {
+      "drill": "engine_pitr_latest",
+      "expected_rows": 100,
+      "restored_rows": 100,
+      "checksum_match": true,
+      "rpo_lost_rows": 0,
+      "rto_engine_ms": 51,
+      "replayed_archived": 20,
+      "ok": true
+    }
+  ],
+  "corruption_checks": [
+    {
+      "case": "bitflip_manifest_enc",
+      "caught": true,
+      "error": "backup SHA-256 mismatch (tampered): MANIFEST.enc"
+    },
+    {
+      "case": "bitflip_segment_enc",
+      "caught": true,
+      "error": "backup SHA-256 mismatch (tampered): seg_1.seg.enc"
+    },
+    {
+      "case": "bitflip_wal_archive",
+      "caught": true,
+      "error": "archived WAL SHA-256 mismatch: wal_arch_1.enc"
+    },
+    {
+      "case": "truncated_wal_archive",
+      "caught": true,
+      "error": "archived WAL SHA-256 mismatch: wal_arch_1.enc"
+    },
+    {
+      "case": "wrong_decryption_key",
+      "caught": true,
+      "error": "backup decrypt failed for 'MANIFEST.enc': AES-256-GCM authentication failed (tampered ciphertext or wrong AAD)"
+    },
+    {
+      "case": "tampered_manifest_sha256",
+      "caught": true,
+      "error": "backup SHA-256 mismatch (tampered): MANIFEST.enc"
+    },
+    {
+      "case": "deleted_segment_enc",
+      "caught": true,
+      "error": "missing backup file: seg_1.seg.enc"
+    },
+    {
+      "case": "retired_key_version",
+      "caught": true,
+      "error": "backup decrypt failed for 'MANIFEST.enc': missing decryption key version 1"
+    },
+    {
+      "case": "corrupt_source_cli_backup",
+      "caught": true,
+      "error": "ysbased backup: backup refused: source data_dir corrupt (manifest_error: manifest_corrupt)"
+    }
+  ],
+  "receiver_checks": [
+    {
+      "case": "non_loopback_without_tls_refused",
+      "status": 2,
+      "ok": true
+    },
+    {
+      "case": "health_200",
+      "status": 200,
+      "ok": true
+    },
+    {
+      "case": "missing_token_401",
+      "status": 401,
+      "ok": true
+    },
+    {
+      "case": "wrong_token_401",
+      "status": 401,
+      "ok": true
+    },
+    {
+      "case": "upload_real_manifest_enc_201",
+      "status": 201,
+      "ok": true
+    },
+    {
+      "case": "upload_real_segment_enc_201",
+      "status": 201,
+      "ok": true
+    },
+    {
+      "case": "upload_audit_seg_201",
+      "status": 201,
+      "ok": true
+    },
+    {
+      "case": "overwrite_rejected_409",
+      "status": 409,
+      "ok": true
+    },
+    {
+      "case": "get_forbidden_403",
+      "status": 403,
+      "ok": true
+    },
+    {
+      "case": "put_forbidden_403",
+      "status": 403,
+      "ok": true
+    },
+    {
+      "case": "delete_forbidden_403",
+      "status": 403,
+      "ok": true
+    },
+    {
+      "case": "traversal_encoded_blocked",
+      "status": 400,
+      "ok": true
+    },
+    {
+      "case": "traversal_nested_blocked",
+      "status": 400,
+      "ok": true
+    }
+  ],
+  "summary": {
+    "restore_drills_passed": 5,
+    "restore_drills_total": 5,
+    "corruption_caught": 9,
+    "corruption_total": 9,
+    "receiver_passed": 13,
+    "receiver_total": 13,
+    "max_rpo_lost_rows": 0,
+    "max_cli_rto_ms": 68.43
+  },
+  "verdict": "PASS",
+  "ok": true
+}

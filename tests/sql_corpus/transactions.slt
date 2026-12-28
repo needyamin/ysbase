@@ -1,0 +1,128 @@
+# area: transactions
+# baseline: pg16
+# description: BEGIN/COMMIT/ROLLBACK, SAVEPOINT/RELEASE/ROLLBACK TO, SHOW isolation level
+
+statement ok
+CREATE TABLE tx (id INT PRIMARY KEY)
+
+# case: tx_begin_commit
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (1)
+
+statement ok
+COMMIT
+
+# case: tx_after_commit
+query I
+SELECT COUNT(*) FROM tx
+----
+1
+
+# case: tx_rollback_discards
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (2)
+
+statement ok
+ROLLBACK
+
+# case: tx_after_rollback
+query I
+SELECT COUNT(*) FROM tx
+----
+1
+
+# case: tx_savepoint_rollback_to
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (3)
+
+statement ok
+SAVEPOINT s1
+
+statement ok
+INSERT INTO tx VALUES (4)
+
+statement ok
+ROLLBACK TO SAVEPOINT s1
+
+statement ok
+COMMIT
+
+# case: tx_after_savepoint_rollback
+query I
+SELECT id FROM tx ORDER BY id
+----
+1
+3
+
+# case: tx_savepoint_release_then_rollback
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO tx VALUES (5)
+
+statement ok
+SAVEPOINT s2
+
+statement ok
+INSERT INTO tx VALUES (6)
+
+statement ok
+RELEASE SAVEPOINT s2
+
+statement ok
+ROLLBACK
+
+# case: tx_after_release_rollback
+query I
+SELECT COUNT(*) FROM tx
+----
+2
+
+# case: tx_autocommit_insert
+statement ok
+INSERT INTO tx VALUES (7)
+
+# case: tx_after_autocommit
+query I
+SELECT COUNT(*) FROM tx
+----
+3
+
+# case: tx_savepoint_outside_transaction
+statement error 25P01
+SAVEPOINT s_out
+
+# case: tx_show_isolation_level
+query T
+SHOW transaction isolation level
+----
+read committed
+
+# case: tx_begin_isolation_serializable
+statement ok
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok
+COMMIT
+
+# case: tx_begin_for_unknown_savepoint
+statement ok
+BEGIN
+
+# case: tx_rollback_to_unknown_savepoint
+statement error 3B001
+ROLLBACK TO SAVEPOINT no_such_sp
+
+# case: tx_cleanup_rollback
+statement ok
+ROLLBACK

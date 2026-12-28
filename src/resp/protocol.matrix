@@ -1,0 +1,966 @@
+// src/resp/protocol.matrix
+// RESP2/RESP3 wire protocol for YSBASE's Redis-class in-memory service (M3).
+//   - Binary-safe command parsing (multibulk + inline) with hard size caps
+//     validated BEFORE allocation.
+//   - Pipelining: one 64 KiB read buffer serves every complete command already
+//     buffered; replies are appended to a 64 KiB write buffer and flushed when
+//     the buffer fills, before a blocking read, or at the end of a pipelined batch.
+//   - Reply encoders for RESP2 (arrays, bulk strings) and RESP3 (maps, sets,
+//     doubles, booleans, push frames, null `_`).
+// Zero direct OS calls: sockets go through src/platform/mod.matrix only.
+
+import "platform/mod" as platform;
+
+public let RESP_RBUF_CAP = 65536;
+public let RESP_WBUF_CAP = 65536;
+public let RESP_MAX_BULK = 8388608;      // 8 MiB single bulk string cap
+public let RESP_MAX_MULTIBULK = 1048576; // max elements in one command
+public let RESP_MAX_INLINE = 65536;      // max inline command line
+
+// ---------------------------------------------------------------- low-level IO
+
+public fn rp_write_all(conn: int, buf, off: int, n: int) {
+    let sent = 0;
+    while sent < n {
+        let r = platform.tcp_write_from(conn, buf, off + sent, n - sent);
+        if r.is_err() { return r; }
+        let chunk = r.unwrap();
+        if chunk <= 0 { return err("write_closed"); }
+        sent = sent + chunk;
+    }
+    return ok(sent);
+}
+
+// ------------------------------------------------------------- value formatting
+
+// Strict Redis-style 64-bit integer parse over bytes: optional '-', digits only,
+// no leading zeros (except "0"), no '+', no whitespace, int64 range.
+public fn rp_parse_int_bytes(b) {
+    let n = len(b);
+    if n == 0 or n > 20 { return map("ok", false, "val", 0); }
+    let i = 0;
+    let neg = false;
+    if b.get(0) == 45 {
+        neg = true;
+        i = 1;
+        if n == 1 { return map("ok", false, "val", 0); }
+    }
+    if b.get(i) == 48 and n - i > 1 { return map("ok", false, "val", 0); }
+    let v = 0;
+    while i < n {
+        let ch = b.get(i);
+        if ch < 48 or ch > 57 { return map("ok", false, "val", 0); }
+        let d = ch - 48;
+        // overflow guard (int64: -9223372036854775808 .. 9223372036854775807)
+        let av = v;
+        if av < 0 { av = -av; }
+        if av > 922337203685477580 {
+            return map("ok", false, "val", 0);
+        }
+        if av == 922337203685477580 {
+            if not neg and d > 7 { return map("ok", false, "val", 0); }
+            if neg and d > 8 { return map("ok", false, "val", 0); }
+        }
+        if neg {
+            v = v * 10 - d;
+        } else {
+            v = v * 10 + d;
+        }
+        i = i + 1;
+    }
+    return map("ok", true, "val", v);
+}
+
+public fn rp_parse_int_str(s: string) {
+    return rp_parse_int_bytes(bytes(s));
+}
+
+// Redis-compatible float parse (accepts inf/-inf/+inf/nan, rejects whitespace).
+public fn rp_parse_float_bytes(b) {
+    let n = len(b);
+    if n == 0 or n > 128 { return map("ok", false, "val", 0.0); }
+    let s = "";
+    try {
+        s = b.utf8().trim();
+    } catch _e {
+        return map("ok", false, "val", 0.0);
+    }
+    if s == "" { return map("ok", false, "val", 0.0); }
+    let low = s.lower();
+    if low == "inf" or low == "+inf" or low == "infinity" or low == "+infinity" {
+        return map("ok", true, "val", 1.0e308 * 10.0);
+    }
+    if low == "-inf" or low == "-infinity" {
+        return map("ok", true, "val", -1.0e308 * 10.0);
+    }
+    if low == "nan" {
+        return map("ok", false, "val", 0.0);
+    }
+    // Reject hex / underscore / whitespace forms accepted by generic parsers.
+    let i = 0;
+    let seen_digit = false;
+    while i < n {
+        let ch = s.slice(i, i + 1);
+        if ch >= "0" and ch <= "9" {
+            seen_digit = true;
+        } else if ch != "-" and ch != "+" and ch != "." and ch != "e" and ch != "E" {
+            return map("ok", false, "val", 0.0);
+        }
+        i = i + 1;
+    }
+    if not seen_digit { return map("ok", false, "val", 0.0); }
+    let f = 0.0;
+    try {
+        f = float(s);
+    } catch _e {
+        return map("ok", false, "val", 0.0);
+    }
+    return map("ok", true, "val", f);
+}
+
+public fn rp_format_double(f: float) -> string {
+    if f != f { return "nan"; }
+    if f > 1.0e308 * 9.0 { return "inf"; }
+    if f < -1.0e308 * 9.0 { return "-inf"; }
+    if f == 0.0 { return "0"; }
+    let af = f;
+    if af < 0.0 { af = -af; }
+    if af < 9.0e15 {
+        let as_int = int(f);
+        if float(as_int) == f { return string(as_int); }
+    }
+    // 15 significant digits, trailing zeros trimmed (f64 vs Redis long double
+    // precision difference is documented in docs/resp/RESP_COMPATIBILITY.md).
+    let s = "{:.15}".format(f);
+    if s.contains(".") {
+        let lo = 0;
+        let hi = len(s);
+        while hi > lo and s.slice(hi - 1, hi) == "0" { hi = hi - 1; }
+        if hi > lo and s.slice(hi - 1, hi) == "." { hi = hi - 1; }
+        return s.slice(0, hi);
+    }
+    return s;
+}
+
+public fn rp_parse_float_str(s: string) {
+    return rp_parse_float_bytes(bytes(s));
+}
+
+// ------------------------------------------------------------------- encoders
+
+public fn enc_simple(buf, off: int, s: string) -> int {
+    buf.set(off, 43); // '+'
+    let sb = bytes(s);
+    let n = len(sb);
+    if n > 0 { buf.copy_from(sb, 0, off + 1, n); }
+    buf.set(off + 1 + n, 13);
+    buf.set(off + 2 + n, 10);
+    return off + 3 + n;
+}
+
+public fn enc_error(buf, off: int, msg: string) -> int {
+    buf.set(off, 45); // '-'
+    let sb = bytes(msg);
+    let n = len(sb);
+    if n > 0 { buf.copy_from(sb, 0, off + 1, n); }
+    buf.set(off + 1 + n, 13);
+    buf.set(off + 2 + n, 10);
+    return off + 3 + n;
+}
+
+public fn enc_int(buf, off: int, v: int) -> int {
+    let sb = bytes(string(v));
+    let n = len(sb);
+    buf.set(off, 58); // ':'
+    buf.copy_from(sb, 0, off + 1, n);
+    buf.set(off + 1 + n, 13);
+    buf.set(off + 2 + n, 10);
+    return off + 3 + n;
+}
+
+public fn enc_bulk_header(buf, off: int, n: int) -> int {
+    let sb = bytes(string(n));
+    let ln = len(sb);
+    buf.set(off, 36); // '$'
+    buf.copy_from(sb, 0, off + 1, ln);
+    buf.set(off + 1 + ln, 13);
+    buf.set(off + 2 + ln, 10);
+    return off + 3 + ln;
+}
+
+public fn enc_bulk(buf, off: int, b) -> int {
+    let p = enc_bulk_header(buf, off, len(b));
+    if len(b) > 0 { buf.copy_from(b, 0, p, len(b)); }
+    buf.set(p + len(b), 13);
+    buf.set(p + len(b) + 1, 10);
+    return p + len(b) + 2;
+}
+
+public fn enc_bulk_str(buf, off: int, s: string) -> int {
+    return enc_bulk(buf, off, bytes(s));
+}
+
+public fn enc_array_header(buf, off: int, n: int) -> int {
+    let sb = bytes(string(n));
+    let ln = len(sb);
+    buf.set(off, 42); // '*'
+    buf.copy_from(sb, 0, off + 1, ln);
+    buf.set(off + 1 + ln, 13);
+    buf.set(off + 2 + ln, 10);
+    return off + 3 + ln;
+}
+
+// Encodes a canonical multibulk request (used for AOF records and replication).
+public fn enc_multibulk(buf, off: int, args) -> int {
+    let p = enc_array_header(buf, off, len(args));
+    let i = 0;
+    while i < len(args) {
+        p = enc_bulk(buf, p, args[i]);
+        i = i + 1;
+    }
+    return p;
+}
+
+public fn enc_multibulk_len(args) -> int {
+    let total = 16;
+    let i = 0;
+    while i < len(args) {
+        total = total + len(args[i]) + 16;
+        i = i + 1;
+    }
+    return total;
+}
+
+public fn enc_multibulk_bytes(args) {
+    let buf = platform.alloc_iobuf(enc_multibulk_len(args));
+    let end = enc_multibulk(buf, 0, args);
+    return buf.slice(0, end).to_bytes();
+}
+
+// ------------------------------------------------------------- RespConn (per socket)
+
+public class RespConn {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rpos: int;
+    private let _rlen: int;
+    private let _rcap: int;
+    private let _wbuf;
+    private let _wlen: int;
+    private let _wcap: int;
+    private let _proto: int;
+    private let _wmu;
+    private let _write_failed: bool;
+    private let _err_flag: bool;
+    private let _closing: bool;
+    private let _is_tls: bool;
+    private let _tls_maybe: bool;
+    private let _restore_timeout: int;
+
+    fn new(conn: int) {
+        self._conn = conn;
+        self._rcap = RESP_RBUF_CAP;
+        self._rbuf = platform.alloc_iobuf(RESP_RBUF_CAP);
+        self._rpos = 0;
+        self._rlen = 0;
+        self._wcap = RESP_WBUF_CAP;
+        self._wbuf = platform.alloc_iobuf(RESP_WBUF_CAP);
+        self._wlen = 0;
+        self._proto = 2;
+        self._wmu = mutex(0);
+        self._write_failed = false;
+        self._err_flag = false;
+        self._closing = false;
+        self._is_tls = false;
+        self._tls_maybe = false;
+        self._restore_timeout = 0;
+    }
+
+    public fn set_tls_mode(self, is_tls: bool, restore_timeout_ms: int) {
+        self._is_tls = is_tls;
+        self._restore_timeout = restore_timeout_ms;
+    }
+
+    fn _sock_read(self, buf, off: int, n: int) {
+        let rr = platform.tcp_read_into(self._conn, buf, off, n);
+        if rr.is_ok() {
+            let got = rr.unwrap();
+            if self._is_tls { self._tls_maybe = (got == n and n > 0); }
+            else { self._tls_maybe = false; }
+        }
+        return rr;
+    }
+
+    // Pulls plaintext left in the TLS stack into the read buffer using a 1 ms
+    // socket timeout. Returns 1 (bytes appended), 0 (none), -1 (EOF).
+    // The TLS stack may hold further decrypted records after a short read, so
+    // every TLS turn probes before parking the fd (a short read is not proof
+    // that the socket has no more bytes).
+    fn _probe_extra(self) -> int {
+        if not self._is_tls { return 0; }
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._rcap { self._compact(); }
+        let space = self._rcap - self._rlen;
+        if space <= 0 { return 0; }
+        let _t1 = platform.tcp_set_timeout(self._conn, 1);
+        let rr = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, space);
+        let _t2 = platform.tcp_set_timeout(self._conn, self._restore_timeout);
+        if rr.is_err() { self._tls_maybe = false; return 0; }
+        let n = rr.unwrap();
+        if n <= 0 { self._tls_maybe = false; return -1; }
+        self._rlen = self._rlen + n;
+        self._tls_maybe = (n == space);
+        return 1;
+    }
+
+    // Graceful shutdown: makes a blocked reader wake up and return EOF.
+    public fn mark_closing(self) { self._closing = true; }
+
+    // Waits until the socket has readable bytes (or timeout). Never blocks
+    // inside tcp_read_into while holding the stream lock, so another thread can
+    // still write (pub/sub push frames) to this connection concurrently.
+    fn _wait_readable(self, timeout_ms: int) -> bool {
+        if self._conn < 0 { return false; }
+        let pr = platform.tcp_poll([self._conn], timeout_ms);
+        if pr.is_err() { return false; }
+        let m = pr.unwrap();
+        let rd = m["readable"];
+        let i = 0;
+        while i < len(rd) {
+            if rd[i] == self._conn { return true; }
+            i = i + 1;
+        }
+        return false;
+    }
+
+    // Null-sink support: a connection with handle < 0 discards all output
+    // (used by resp-import to reuse the dispatcher without a socket).
+    public fn begin_reply(self) { self._err_flag = false; }
+    public fn reply_is_error(self) -> bool { return self._err_flag; }
+
+    public fn conn(self) -> int { return self._conn; }
+    public fn proto(self) -> int { return self._proto; }
+    public fn set_proto(self, p: int) { self._proto = p; }
+    public fn pending(self) -> int { return self._wlen; }
+    public fn has_pending(self) -> bool { return self._wlen > 0; }
+    public fn write_failed(self) -> bool { return self._write_failed; }
+
+    // True when the read buffer already holds bytes of the next pipelined command.
+    public fn has_buffered_input(self) -> bool {
+        return self._rlen > self._rpos;
+    }
+
+    // Drops unflushed reply bytes back to a previously recorded pending() offset
+    // (used by EVAL to keep only the last inner command's reply).
+    public fn truncate_pending(self, n: int) {
+        if n >= 0 and n <= self._wlen { self._wlen = n; }
+    }
+
+    // ---- write buffer management ----
+
+    public fn flush(self) {
+        if self._wlen <= 0 { return ok(0); }
+        if self._conn < 0 {
+            self._wlen = 0;
+            return ok(0);
+        }
+        let wg = self._wmu.lock();
+        let n = self._wlen;
+        self._wlen = 0;
+        let r = rp_write_all(self._conn, self._wbuf, 0, n);
+        self._wmu.unlock();
+        if r.is_err() {
+            self._write_failed = true;
+            return r;
+        }
+        return ok(n);
+    }
+
+    fn _reserve(self, need: int) -> bool {
+        if self._wlen + need <= self._wcap { return true; }
+        let fr = self.flush();
+        if fr.is_err() { return false; }
+        return self._wlen + need <= self._wcap;
+    }
+
+    // Write raw bytes straight to the socket (flush pending first, atomic vs pushes).
+    public fn _write_raw(self, b, off: int, n: int) {
+        let fr = self.flush();
+        if fr.is_err() { return fr; }
+        if self._conn < 0 { return ok(n); }
+        let wg = self._wmu.lock();
+        let r = rp_write_all(self._conn, b, off, n);
+        self._wmu.unlock();
+        if r.is_err() { self._write_failed = true; }
+        return r;
+    }
+
+    // ---- RESP writers (append to wbuf; auto-flush on capacity) ----
+
+    public fn w_simple(self, s: string) {
+        let need = len(bytes(s)) + 3;
+        if not self._reserve(need) { return; }
+        self._wlen = enc_simple(self._wbuf, self._wlen, s);
+    }
+
+    public fn w_ok(self) { self.w_simple("OK"); }
+
+    public fn w_error(self, msg: string) {
+        self._err_flag = true;
+        let need = len(bytes(msg)) + 3;
+        if not self._reserve(need) { return; }
+        self._wlen = enc_error(self._wbuf, self._wlen, msg);
+    }
+
+    public fn w_int(self, v: int) {
+        if not self._reserve(24) { return; }
+        self._wlen = enc_int(self._wbuf, self._wlen, v);
+    }
+
+    public fn w_bulk(self, b) {
+        if b == null { self.w_null(); return; }
+        let n = len(b);
+        if n + 24 > self._wcap {
+            let hdr = platform.alloc_iobuf(32);
+            let hl = enc_bulk_header(hdr, 0, n);
+            if not self._reserve(hl + 2) { return; }
+            self._wbuf.copy_from(hdr, 0, self._wlen, hl);
+            self._wlen = self._wlen + hl;
+            let r1 = self._write_raw(b, 0, n);
+            if r1.is_err() { return; }
+            if not self._reserve(2) { return; }
+            self._wbuf.set(self._wlen, 13);
+            self._wbuf.set(self._wlen + 1, 10);
+            self._wlen = self._wlen + 2;
+            return;
+        }
+        if not self._reserve(n + 24) { return; }
+        self._wlen = enc_bulk(self._wbuf, self._wlen, b);
+    }
+
+    public fn w_bulk_str(self, s: string) {
+        self.w_bulk(bytes(s));
+    }
+
+    public fn w_null(self) {
+        if not self._reserve(8) { return; }
+        if self._proto >= 3 {
+            self._wbuf.set(self._wlen, 95); // '_'
+            self._wbuf.set(self._wlen + 1, 13);
+            self._wbuf.set(self._wlen + 2, 10);
+            self._wlen = self._wlen + 3;
+        } else {
+            self._wbuf.set(self._wlen, 36); // '$'
+            self._wbuf.set(self._wlen + 1, 45); // '-'
+            self._wbuf.set(self._wlen + 2, 49); // '1'
+            self._wbuf.set(self._wlen + 3, 13);
+            self._wbuf.set(self._wlen + 4, 10);
+            self._wlen = self._wlen + 5;
+        }
+    }
+
+    public fn w_null_array(self) {
+        if not self._reserve(8) { return; }
+        if self._proto >= 3 {
+            self._wbuf.set(self._wlen, 95);
+            self._wbuf.set(self._wlen + 1, 13);
+            self._wbuf.set(self._wlen + 2, 10);
+            self._wlen = self._wlen + 3;
+        } else {
+            self._wbuf.set(self._wlen, 42); // '*'
+            self._wbuf.set(self._wlen + 1, 45);
+            self._wbuf.set(self._wlen + 2, 49);
+            self._wbuf.set(self._wlen + 3, 13);
+            self._wbuf.set(self._wlen + 4, 10);
+            self._wlen = self._wlen + 5;
+        }
+    }
+
+    public fn w_array_header(self, n: int) {
+        if not self._reserve(24) { return; }
+        self._wlen = enc_array_header(self._wbuf, self._wlen, n);
+    }
+
+    public fn w_map_header(self, n: int) {
+        if not self._reserve(24) { return; }
+        if self._proto >= 3 {
+            let sb = bytes(string(n));
+            let ln = len(sb);
+            self._wbuf.set(self._wlen, 37); // '%'
+            self._wbuf.copy_from(sb, 0, self._wlen + 1, ln);
+            self._wbuf.set(self._wlen + 1 + ln, 13);
+            self._wbuf.set(self._wlen + 2 + ln, 10);
+            self._wlen = self._wlen + 3 + ln;
+        } else {
+            self._wlen = enc_array_header(self._wbuf, self._wlen, n * 2);
+        }
+    }
+
+    public fn w_set_header(self, n: int) {
+        if not self._reserve(24) { return; }
+        if self._proto >= 3 {
+            let sb = bytes(string(n));
+            let ln = len(sb);
+            self._wbuf.set(self._wlen, 126); // '~'
+            self._wbuf.copy_from(sb, 0, self._wlen + 1, ln);
+            self._wbuf.set(self._wlen + 1 + ln, 13);
+            self._wbuf.set(self._wlen + 2 + ln, 10);
+            self._wlen = self._wlen + 3 + ln;
+        } else {
+            self._wlen = enc_array_header(self._wbuf, self._wlen, n);
+        }
+    }
+
+    public fn w_push_header(self, n: int) {
+        if not self._reserve(24) { return; }
+        if self._proto >= 3 {
+            let sb = bytes(string(n));
+            let ln = len(sb);
+            self._wbuf.set(self._wlen, 62); // '>'
+            self._wbuf.copy_from(sb, 0, self._wlen + 1, ln);
+            self._wbuf.set(self._wlen + 1 + ln, 13);
+            self._wbuf.set(self._wlen + 2 + ln, 10);
+            self._wlen = self._wlen + 3 + ln;
+        } else {
+            self._wlen = enc_array_header(self._wbuf, self._wlen, n);
+        }
+    }
+
+    public fn w_double(self, f: float) {
+        let s = rp_format_double(f);
+        if self._proto >= 3 {
+            if not self._reserve(len(s) + 5) { return; }
+            self._wbuf.set(self._wlen, 44); // ','
+            let sb = bytes(s);
+            self._wbuf.copy_from(sb, 0, self._wlen + 1, len(sb));
+            self._wbuf.set(self._wlen + 1 + len(sb), 13);
+            self._wbuf.set(self._wlen + 2 + len(sb), 10);
+            self._wlen = self._wlen + 3 + len(sb);
+        } else {
+            self.w_bulk_str(s);
+        }
+    }
+
+    public fn w_bool(self, v: bool) {
+        if self._proto >= 3 {
+            if not self._reserve(8) { return; }
+            self._wbuf.set(self._wlen, 35); // '#'
+            if v { self._wbuf.set(self._wlen + 1, 116); } else { self._wbuf.set(self._wlen + 1, 102); }
+            self._wbuf.set(self._wlen + 2, 13);
+            self._wbuf.set(self._wlen + 3, 10);
+            self._wlen = self._wlen + 4;
+        } else {
+            if v { self.w_int(1); } else { self.w_int(0); }
+        }
+    }
+
+    public fn w_verbatim(self, s: string) {
+        if self._proto >= 3 {
+            let sb = bytes(s);
+            let total = 4 + len(sb);
+            if not self._reserve(total + 24) { return; }
+            let hdr = platform.alloc_iobuf(24);
+            let p = enc_bulk_header(hdr, 0, total);
+            hdr.set(0, 61); // '='
+            self._wbuf.copy_from(hdr, 0, self._wlen, p);
+            self._wlen = self._wlen + p;
+            let pre = bytes("txt:");
+            self._wbuf.copy_from(pre, 0, self._wlen, 4);
+            self._wlen = self._wlen + 4;
+            self._wbuf.copy_from(sb, 0, self._wlen, len(sb));
+            self._wlen = self._wlen + len(sb);
+            self._wbuf.set(self._wlen, 13);
+            self._wbuf.set(self._wlen + 1, 10);
+            self._wlen = self._wlen + 2;
+        } else {
+            self.w_bulk_str(s);
+        }
+    }
+
+    // Atomic push from another thread: direct socket write under the write mutex
+    // (never touches this connection's wbuf, so ordering with flush() is safe).
+    public fn push_raw(self, msg_buf, msg_len: int) {
+        if self._conn < 0 { return ok(msg_len); }
+        let wg = self._wmu.lock();
+        let r = rp_write_all(self._conn, msg_buf, 0, msg_len);
+        self._wmu.unlock();
+        if r.is_err() { self._write_failed = true; }
+        return r;
+    }
+
+    // ---- reader ----
+
+    fn _compact(self) {
+        let rem = self._rlen - self._rpos;
+        if rem > 0 and self._rpos > 0 {
+            self._rbuf.copy_from(self._rbuf, self._rpos, 0, rem);
+        }
+        self._rpos = 0;
+        self._rlen = rem;
+    }
+
+    // 1 = ok, 0 = clean EOF / closing, -1 = IO error / truncated frame
+    fn _fill(self, need: int) -> int {
+        if self._rlen - self._rpos >= need { return 1; }
+        self._compact();
+        while self._rlen < need {
+            if not self._wait_readable(100) {
+                if self._closing { return 0; }
+                continue;
+            }
+            let rr = self._sock_read(self._rbuf, self._rlen, self._rcap - self._rlen);
+            if rr.is_err() { return -1; }
+            let n = rr.unwrap();
+            if n <= 0 {
+                if self._rlen > self._rpos { return -1; }
+                return 0;
+            }
+            self._rlen = self._rlen + n;
+        }
+        return 1;
+    }
+
+    fn _read_line(self, limit: int) {
+        while true {
+            let avail = self._rlen - self._rpos;
+            let i = 0;
+            while i + 1 < avail {
+                if self._rbuf.get(self._rpos + i) == 13 and self._rbuf.get(self._rpos + i + 1) == 10 {
+                    let line = "";
+                    if i > 0 {
+                        try {
+                            line = self._rbuf.slice(self._rpos, i).to_bytes().utf8();
+                        } catch _e {
+                            return map("kind", "bad", "line", "");
+                        }
+                    }
+                    self._rpos = self._rpos + i + 2;
+                    return map("kind", "ok", "line", line);
+                }
+                i = i + 1;
+            }
+            if avail >= limit {
+                return map("kind", "too_long", "line", "");
+            }
+            self._compact();
+            if not self._wait_readable(100) {
+                if self._closing { return map("kind", "eof", "line", ""); }
+                continue;
+            }
+            let rr = self._sock_read(self._rbuf, self._rlen, self._rcap - self._rlen);
+            if rr.is_err() { return map("kind", "eof", "line", ""); }
+            let n = rr.unwrap();
+            if n <= 0 {
+                if self._rlen > self._rpos { return map("kind", "bad", "line", ""); }
+                return map("kind", "eof", "line", "");
+            }
+            self._rlen = self._rlen + n;
+        }
+        return map("kind", "bad", "line", "");
+    }
+
+    fn _read_bulk(self, blen: int) {
+        let need = blen + 2;
+        let avail = self._rlen - self._rpos;
+        if avail >= need {
+            let v = self._rbuf.slice(self._rpos, blen).to_bytes();
+            self._rpos = self._rpos + need;
+            return map("kind", "ok", "val", v);
+        }
+        let tmp = platform.alloc_iobuf(need);
+        let got = 0;
+        if avail > 0 {
+            let c = avail;
+            if c > need { c = need; }
+            tmp.copy_from(self._rbuf, self._rpos, 0, c);
+            got = c;
+            self._rpos = self._rlen;
+        }
+        while got < need {
+            if not self._wait_readable(100) {
+                if self._closing { return map("kind", "eof", "val", bytes("")); }
+                continue;
+            }
+            let rr = self._sock_read(tmp, got, need - got);
+            if rr.is_err() { return map("kind", "err", "val", bytes("")); }
+            let n = rr.unwrap();
+            if n <= 0 { return map("kind", "eof", "val", bytes("")); }
+            got = got + n;
+        }
+        let v = tmp.slice(0, blen).to_bytes();
+        return map("kind", "ok", "val", v);
+    }
+
+    fn _proto_err(self, msg: string) {
+        return map("kind", "proto_err", "args", [], "name", "", "err", "ERR Protocol error: " + msg);
+    }
+
+    fn _read_multibulk(self) {
+        self._rpos = self._rpos + 1; // skip '*'
+        let lr = self._read_line(64);
+        if lr["kind"] == "eof" { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+        if lr["kind"] != "ok" { return self._proto_err("invalid multibulk length"); }
+        let pi = rp_parse_int_str(lr["line"]);
+        if not pi["ok"] { return self._proto_err("invalid multibulk length"); }
+        let count = pi["val"];
+        if count <= 0 { return map("kind", "skip", "args", [], "name", "", "err", ""); }
+        if count > RESP_MAX_MULTIBULK { return self._proto_err("invalid multibulk length"); }
+        let args = [];
+        let i = 0;
+        while i < count {
+            let f = self._fill(1);
+            if f == 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            if f < 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            let tag = self._rbuf.get(self._rpos);
+            if tag != 36 {
+                return self._proto_err("expected '$', got '" + string(tag) + "'");
+            }
+            self._rpos = self._rpos + 1;
+            let bl = self._read_line(64);
+            if bl["kind"] == "eof" { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            if bl["kind"] != "ok" { return self._proto_err("invalid bulk length"); }
+            let bi = rp_parse_int_str(bl["line"]);
+            if not bi["ok"] { return self._proto_err("invalid bulk length"); }
+            let blen = bi["val"];
+            if blen < 0 or blen > RESP_MAX_BULK { return self._proto_err("invalid bulk length"); }
+            let br = self._read_bulk(blen);
+            if br["kind"] == "eof" { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            if br["kind"] != "ok" { return self._proto_err("invalid bulk length"); }
+            args.push(br["val"]);
+            i = i + 1;
+        }
+        let name = "";
+        try {
+            name = args[0].utf8().upper();
+        } catch _e {
+            return self._proto_err("invalid command name");
+        }
+        return map("kind", "cmd", "args", args, "name", name, "err", "");
+    }
+
+    fn _read_inline(self) {
+        let lr = self._read_line(RESP_MAX_INLINE);
+        if lr["kind"] == "eof" { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+        if lr["kind"] == "too_long" { return self._proto_err("too big inline request"); }
+        if lr["kind"] != "ok" { return self._proto_err("invalid inline request"); }
+        let sp = resp_split_inline(lr["line"]);
+        if sp["err"] != "" { return self._proto_err(sp["err"]); }
+        let args = sp["args"];
+        if len(args) == 0 { return map("kind", "skip", "args", [], "name", "", "err", ""); }
+        let name = "";
+        try {
+            name = args[0].utf8().upper();
+        } catch _e {
+            return self._proto_err("invalid command name");
+        }
+        return map("kind", "cmd", "args", args, "name", name, "err", "");
+    }
+
+    // Returns map("kind": "cmd"|"skip"|"eof"|"proto_err", "args": list<bytes>,
+    //               "name": uppercase command name, "err": message)
+    public fn read_command(self) {
+        let f = self._fill(1);
+        if f == 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+        if f < 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+        let b0 = self._rbuf.get(self._rpos);
+        if b0 == 42 { return self._read_multibulk(); }
+        if b0 == 13 or b0 == 10 {
+            // stray empty line: consume and skip
+            let lr = self._read_line(RESP_MAX_INLINE);
+            if lr["kind"] == "eof" { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            return map("kind", "skip", "args", [], "name", "", "err", "");
+        }
+        return self._read_inline();
+    }
+
+    // ---- M2-T1 multiplexer support: non-blocking read turn helpers ----
+
+    fn _find_crlf(self, from: int, to: int) -> int {
+        let i = from;
+        while i + 1 < to {
+            if self._rbuf.get(i) == 13 and self._rbuf.get(i + 1) == 10 { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn _buf_line_str(self, s: int, e: int) -> string {
+        let out = "";
+        try { out = self._rbuf.slice(s, e - s).to_bytes().utf8(); } catch _e { out = "?"; }
+        return out;
+    }
+
+    // True when at least one complete RESP command is buffered (no socket read).
+    // Mirrors the parser's framing rules (multibulk, inline, stray empty line).
+    public fn command_available(self) -> bool {
+        let avail = self._rlen - self._rpos;
+        if avail < 1 { return false; }
+        let b0 = self._rbuf.get(self._rpos);
+        if b0 == 42 {
+            let nl = self._find_crlf(self._rpos + 1, self._rlen);
+            if nl < 0 { return false; }
+            let pi = rp_parse_int_str(self._buf_line_str(self._rpos + 1, nl));
+            if not pi["ok"] { return true; }
+            let count = pi["val"];
+            if count <= 0 { return true; }
+            if count > RESP_MAX_MULTIBULK { return true; }
+            let p = nl + 2;
+            let i = 0;
+            while i < count {
+                if p >= self._rlen { return false; }
+                if self._rbuf.get(p) != 36 { return true; }
+                let nl2 = self._find_crlf(p + 1, self._rlen);
+                if nl2 < 0 { return false; }
+                let bi = rp_parse_int_str(self._buf_line_str(p + 1, nl2));
+                if not bi["ok"] { return true; }
+                let blen = bi["val"];
+                if blen < 0 or blen > RESP_MAX_BULK { return true; }
+                let nextp = nl2 + 2 + blen + 2;
+                if nextp > self._rlen { return false; }
+                p = nextp;
+                i = i + 1;
+            }
+            return true;
+        }
+        return self._find_crlf(self._rpos, self._rlen) >= 0;
+    }
+
+    // Called by a multiplexer turn right before parking the connection.
+    // Returns 1 when a complete command is already buffered or the TLS stack
+    // still holds decrypted plaintext (probed with a 1 ms timeout), 0 when the
+    // socket is truly idle, -1 on EOF/IO error.
+    public fn probe_more(self) -> int {
+        if self.command_available() { return 1; }
+        let pr = self._probe_extra();
+        if pr < 0 { return -1; }
+        if pr > 0 { return 1; }
+        return 0;
+    }
+
+    // Appends readable bytes without blocking (0 = nothing readable, -1 = EOF/IO
+    // error). Compacts consumed bytes first so the 64 KiB buffer is reused.
+    public fn fill_once(self) -> int {
+        let rem = self._rlen - self._rpos;
+        if self._rpos > 0 and rem < self._rcap {
+            self._compact();
+        }
+        let space = self._rcap - self._rlen;
+        if space <= 0 { return 0; }
+        let pr = platform.tcp_poll([self._conn], 0);
+        if pr.is_err() { return -1; }
+        if len(pr.unwrap()["readable"]) == 0 { return 0; }
+        let rr = self._sock_read(self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    // Non-blocking command read for the multiplexer: returns kind "again" when
+    // no complete command is buffered yet (after one non-blocking fill attempt).
+    // Commands larger than the 64 KiB read buffer fall back to the blocking
+    // parser once the buffer is nearly full so large bulk values still work.
+    public fn try_read_command(self) {
+        if self._closing { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+        while true {
+            if self.command_available() { return self.read_command(); }
+            let n = self.fill_once();
+            if n < 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            if self.command_available() { return self.read_command(); }
+            if self._rlen - self._rpos >= self._rcap - 4096 {
+                let cmd = self.read_command();
+                if self._is_tls {
+                    let pr0 = self._probe_extra();
+                    if pr0 < 0 { self._tls_maybe = false; }
+                }
+                return cmd;
+            }
+            let pr = self._probe_extra();
+            if pr < 0 { return map("kind", "eof", "args", [], "name", "", "err", ""); }
+            if pr > 0 { continue; }
+            return map("kind", "again", "args", [], "name", "", "err", "");
+        }
+        return map("kind", "again", "args", [], "name", "", "err", "");
+    }
+
+    // Flush pending output before blocking for the next command.
+    public fn flush_before_read(self) {
+        if self._wlen > 0 {
+            let _f = self.flush();
+        }
+    }
+
+    public fn close(self) {
+        let _f = self.flush();
+        let _c = platform.tcp_close(self._conn);
+    }
+}
+
+public fn resp_conn_new(conn: int) {
+    return RespConn(conn);
+}
+
+// Inline command splitting: whitespace separated, supports "double quoted"
+// arguments with \\ \" \n \r \t \xHH escapes (Redis inline protocol subset).
+public fn resp_split_inline(line: string) {
+    let args = [];
+    let n = len(line);
+    let i = 0;
+    while i < n {
+        while i < n and (line.slice(i, i + 1) == " " or line.slice(i, i + 1) == "\t") {
+            i = i + 1;
+        }
+        if i >= n { break; }
+        let out = [];
+        if line.slice(i, i + 1) == "\"" {
+            i = i + 1;
+            let closed = false;
+            while i < n {
+                let ch = line.slice(i, i + 1);
+                if ch == "\\" and i + 1 < n {
+                    let nx = line.slice(i + 1, i + 2);
+                    if nx == "n" { out.push(10); i = i + 2; }
+                    else if nx == "r" { out.push(13); i = i + 2; }
+                    else if nx == "t" { out.push(9); i = i + 2; }
+                    else if nx == "\"" { out.push(34); i = i + 2; }
+                    else if nx == "\\" { out.push(92); i = i + 2; }
+                    else if nx == "x" and i + 3 < n {
+                        let hx = line.slice(i + 2, i + 4);
+                        let hv = 0;
+                        let okh = true;
+                        try { hv = int("0x" + hx); } catch _e { okh = false; }
+                        if okh { out.push(hv & 255); i = i + 4; }
+                        else { out.push(120); i = i + 2; }
+                    } else {
+                        out.push(line.slice(i + 1, i + 2).to_bytes().get(0));
+                        i = i + 2;
+                    }
+                } else if ch == "\"" {
+                    closed = true;
+                    i = i + 1;
+                    break;
+                } else {
+                    out.push(line.slice(i, i + 1).to_bytes().get(0));
+                    i = i + 1;
+                }
+            }
+            if not closed {
+                return map("args", [], "err", "unbalanced quotes in request");
+            }
+            if i < n and line.slice(i, i + 1) != " " and line.slice(i, i + 1) != "\t" {
+                return map("args", [], "err", "unbalanced quotes in request");
+            }
+            args.push(bytes(out));
+        } else {
+            while i < n {
+                let ch = line.slice(i, i + 1);
+                if ch == " " or ch == "\t" { break; }
+                out.push(line.slice(i, i + 1).to_bytes().get(0));
+                i = i + 1;
+            }
+            args.push(bytes(out));
+        }
+    }
+    return map("args", args, "err", "");
+}

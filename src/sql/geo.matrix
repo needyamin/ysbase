@@ -1,0 +1,188 @@
+// src/sql/geo.matrix
+// M4-T7 native geospatial primitives: PostgreSQL-compatible `point` and `box`
+// text formats, Euclidean point distance (`<->`), box/point containment
+// (`@>` / `<@`) and WGS84 haversine distance (`geodistance`).
+
+import "sql/error" as sqlerr;
+import "sql/vector" as vector;
+
+public let GEO_EARTH_M = 6372797.560856;
+public let GEO_PI = 3.141592653589793;
+
+fn geo_bad_point(v) {
+    return sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type point: \"" + string(v) + "\"");
+}
+
+fn geo_bad_box(v) {
+    return sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type box: \"" + string(v) + "\"");
+}
+
+// Parse "(x,y)" -> ok([x, y]).
+public fn geo_parse_point(v) {
+    if type_of(v) != "string" { return err(geo_bad_point(v)); }
+    let s = string(v).trim();
+    if len(s) < 5 or not (s.starts_with("(") and s.ends_with(")")) { return err(geo_bad_point(v)); }
+    let inner = s.slice(1, len(s) - 1);
+    let parts = inner.split(",");
+    if len(parts) != 2 { return err(geo_bad_point(v)); }
+    let x = 0.0;
+    let y = 0.0;
+    try {
+        x = float(parts[0].trim());
+        y = float(parts[1].trim());
+    } catch (e) {
+        let _e = e;
+        return err(geo_bad_point(v));
+    }
+    return ok([x, y]);
+}
+
+public fn geo_point_text(x: float, y: float) -> string {
+    return "(" + vector.vec_fmt(x) + "," + vector.vec_fmt(y) + ")";
+}
+
+public fn geo_is_point(v) -> bool {
+    if type_of(v) != "string" { return false; }
+    let s = string(v).trim();
+    if len(s) < 5 or not (s.starts_with("(") and s.ends_with(")")) { return false; }
+    if s.contains("),(") or s.starts_with("((") { return false; }
+    return geo_parse_point(s).is_ok();
+}
+
+// Parse "(x1,y1),(x2,y2)" or "((x1,y1),(x2,y2))" -> ok([maxx, maxy, minx, miny])
+// (PostgreSQL normalizes a box to upper-right, lower-left).
+public fn geo_parse_box(v) {
+    if type_of(v) != "string" { return err(geo_bad_box(v)); }
+    let s = string(v).trim();
+    let body = s;
+    if body.starts_with("((") and body.ends_with("))") {
+        body = body.slice(1, len(body) - 1);
+    }
+    if not (body.starts_with("(") and body.ends_with(")")) { return err(geo_bad_box(v)); }
+    let bparts = body.split("),(");
+    if len(bparts) != 2 { return err(geo_bad_box(v)); }
+    let p1s = bparts[0] + ")";
+    let p2s = "(" + bparts[1];
+    let p1 = geo_parse_point(p1s);
+    if p1.is_err() { return err(geo_bad_box(v)); }
+    let p2 = geo_parse_point(p2s);
+    if p2.is_err() { return err(geo_bad_box(v)); }
+    let a = p1.unwrap();
+    let b = p2.unwrap();
+    let maxx = a[0];
+    let minx = a[0];
+    if b[0] > maxx { maxx = b[0]; }
+    if b[0] < minx { minx = b[0]; }
+    let maxy = a[1];
+    let miny = a[1];
+    if b[1] > maxy { maxy = b[1]; }
+    if b[1] < miny { miny = b[1]; }
+    return ok([maxx, maxy, minx, miny]);
+}
+
+public fn geo_box_text(maxx: float, maxy: float, minx: float, miny: float) -> string {
+    return "(" + vector.vec_fmt(maxx) + "," + vector.vec_fmt(maxy) + "),(" + vector.vec_fmt(minx) + "," + vector.vec_fmt(miny) + ")";
+}
+
+public fn geo_is_box(v) -> bool {
+    if type_of(v) != "string" { return false; }
+    let s = string(v).trim();
+    if not s.contains("),(") { return false; }
+    return geo_parse_box(s).is_ok();
+}
+
+public fn geo_point_dist(a, b) -> float {
+    let p = geo_parse_point(a).unwrap();
+    let q = geo_parse_point(b).unwrap();
+    let dx = p[0] - q[0];
+    let dy = p[1] - q[1];
+    return sqrt(dx * dx + dy * dy);
+}
+
+// box @> point (inclusive bounds)
+public fn geo_box_contains_point(bx, pt) -> bool {
+    let b = geo_parse_box(bx).unwrap();
+    let p = geo_parse_point(pt).unwrap();
+    return p[0] >= b[2] and p[0] <= b[0] and p[1] >= b[3] and p[1] <= b[1];
+}
+
+// outer box @> inner box
+public fn geo_box_contains_box(outer, inner) -> bool {
+    let o = geo_parse_box(outer).unwrap();
+    let i = geo_parse_box(inner).unwrap();
+    return i[2] >= o[2] and i[0] <= o[0] and i[3] >= o[3] and i[1] <= o[1];
+}
+
+fn geo_rad(d: float) -> float {
+    return d * GEO_PI / 180.0;
+}
+
+// Haversine distance in meters on the Redis/WGS84 earth radius, using
+// (lon, lat) in degrees.
+public fn geo_haversine(lon1: float, lat1: float, lon2: float, lat2: float) -> float {
+    let rlat1 = geo_rad(lat1);
+    let rlat2 = geo_rad(lat2);
+    let dlat = geo_rad(lat2 - lat1);
+    let dlon = geo_rad(lon2 - lon1);
+    let s1 = sqrt((1.0 - cos(dlat)) / 2.0);
+    let s2 = sqrt((1.0 - cos(dlon)) / 2.0);
+    let a = s1 * s1 + cos(rlat1) * cos(rlat2) * s2 * s2;
+    let c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+    return GEO_EARTH_M * c;
+}
+
+public fn eval_func(name: string, vals) {
+    if name == "point" and len(vals) == 2 {
+        if vals[0] == null or vals[1] == null { return ok(map("handled", true, "value", null)); }
+        let x = float(vals[0]);
+        let y = float(vals[1]);
+        return ok(map("handled", true, "value", geo_point_text(x, y)));
+    }
+    if name == "box" and len(vals) == 2 {
+        if vals[0] == null or vals[1] == null { return ok(map("handled", true, "value", null)); }
+        let p1 = geo_parse_point(vals[0]);
+        if p1.is_err() { return err(geo_bad_box(vals[0])); }
+        let p2 = geo_parse_point(vals[1]);
+        if p2.is_err() { return err(geo_bad_box(vals[1])); }
+        let a = p1.unwrap();
+        let b = p2.unwrap();
+        let maxx = a[0];
+        let minx = a[0];
+        if b[0] > maxx { maxx = b[0]; }
+        if b[0] < minx { minx = b[0]; }
+        let maxy = a[1];
+        let miny = a[1];
+        if b[1] > maxy { maxy = b[1]; }
+        if b[1] < miny { miny = b[1]; }
+        return ok(map("handled", true, "value", geo_box_text(maxx, maxy, minx, miny)));
+    }
+    if name == "box" and len(vals) == 4 {
+        let x1 = float(vals[0]);
+        let y1 = float(vals[1]);
+        let x2 = float(vals[2]);
+        let y2 = float(vals[3]);
+        let maxx = x1;
+        let minx = x1;
+        if x2 > maxx { maxx = x2; }
+        if x2 < minx { minx = x2; }
+        let maxy = y1;
+        let miny = y1;
+        if y2 > maxy { maxy = y2; }
+        if y2 < miny { miny = y2; }
+        return ok(map("handled", true, "value", geo_box_text(maxx, maxy, minx, miny)));
+    }
+    if name == "geodistance" and len(vals) == 2 {
+        if vals[0] == null or vals[1] == null { return ok(map("handled", true, "value", null)); }
+        let p1 = geo_parse_point(vals[0]);
+        if p1.is_err() { return p1; }
+        let p2 = geo_parse_point(vals[1]);
+        if p2.is_err() { return p2; }
+        let a = p1.unwrap();
+        let b = p2.unwrap();
+        return ok(map("handled", true, "value", geo_haversine(a[0], a[1], b[0], b[1])));
+    }
+    if name == "geodistance" and len(vals) == 4 {
+        return ok(map("handled", true, "value", geo_haversine(float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))));
+    }
+    return ok(map("handled", false, "value", null));
+}

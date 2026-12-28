@@ -1,0 +1,1 @@
+SELECT t.id, e.ts FROM fz_t t JOIN fz_ev e ON t.id = e.id WHERE e.ts BETWEEN 10 AND 150

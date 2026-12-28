@@ -1,0 +1,277 @@
+// tests/test_mux.matrix
+// M2-T1: connection multiplexer with N poller-based worker event loops.
+//   - 2 workers, 8 concurrent line-echo connections (4 per tenant, 2 tenants):
+//     all requests answered in order, connections interleaved across workers
+//   - turn quantum: at most 2 lines per turn, remaining lines come back as
+//     "busy" and are serviced on the worker's pending list (fair round-robin)
+//   - backpressure: bounded worker queue sheds adopt() when full
+//   - stop(): parked connections are closed and worker tasks joined
+//   - adopt() on a stopped mux returns false
+
+import "platform/mod" as platform;
+import "ops/mux" as mux_mod;
+
+// Minimal line-echo connection state: reads available bytes without blocking,
+// answers at most 2 complete lines per turn ("R:<line>\n"), returns
+// "idle" / "busy" / "closed".
+class EchoConn {
+    private let _conn: int;
+    private let _rbuf;
+    private let _rlen: int;
+    private let _wbuf;
+    private let _wlen: int;
+    private let _max_turn: int;
+    private let _delay_ms: int;
+    public let turns: int;
+    public let closed_flag: bool;
+
+    fn new(conn: int, max_turn: int, delay_ms: int) {
+        self._conn = conn;
+        self._rbuf = platform.alloc_iobuf(8192);
+        self._rlen = 0;
+        self._wbuf = platform.alloc_iobuf(8192);
+        self._wlen = 0;
+        self._max_turn = max_turn;
+        self._delay_ms = delay_ms;
+        self.turns = 0;
+        self.closed_flag = false;
+    }
+
+    fn _flush(self) {
+        let sent = 0;
+        while sent < self._wlen {
+            let r = platform.tcp_write_from(self._conn, self._wbuf, sent, self._wlen - sent);
+            if r.is_err() { self._wlen = 0; return; }
+            let c = r.unwrap();
+            if c <= 0 { self._wlen = 0; return; }
+            sent = sent + c;
+        }
+        self._wlen = 0;
+    }
+
+    fn _line_end(self) -> int {
+        let i = 0;
+        while i < self._rlen {
+            if self._rbuf.get(i) == 10 { return i; }
+            i = i + 1;
+        }
+        return -1;
+    }
+
+    fn _fill(self) -> int {
+        let space = 8192 - self._rlen;
+        if space <= 0 { return 0; }
+        let pr = platform.tcp_poll([self._conn], 0);
+        if pr.is_err() { return -1; }
+        if len(pr.unwrap()["readable"]) == 0 { return 0; }
+        let rr = platform.tcp_read_into(self._conn, self._rbuf, self._rlen, space);
+        if rr.is_err() { return -1; }
+        let n = rr.unwrap();
+        if n <= 0 { return -1; }
+        self._rlen = self._rlen + n;
+        return n;
+    }
+
+    public fn turn(self) -> string {
+        self.turns = self.turns + 1;
+        if self._wlen > 0 { self._flush(); }
+        if self._delay_ms > 0 { sleep_ms(self._delay_ms); }
+        let processed = 0;
+        while processed < self._max_turn {
+            let nl = self._line_end();
+            if nl < 0 { break; }
+            let line = "";
+            try { line = self._rbuf.slice(0, nl).to_bytes().utf8(); } catch _e { line = "?"; }
+            let reply = "R:" + line + "\n";
+            let rb = bytes(reply);
+            let rn = len(rb);
+            if self._wlen + rn > 8192 { self._flush(); }
+            self._wbuf.copy_from(rb, 0, self._wlen, rn);
+            self._wlen = self._wlen + rn;
+            // shift remaining bytes
+            let rem = self._rlen - (nl + 1);
+            if rem > 0 { self._rbuf.copy_from(self._rbuf, nl + 1, 0, rem); }
+            self._rlen = rem;
+            processed = processed + 1;
+        }
+        if self._wlen > 0 { self._flush(); }
+        if processed >= self._max_turn and self._line_end() >= 0 { return "busy"; }
+        let n = self._fill();
+        if n < 0 { return "closed"; }
+        if self._line_end() >= 0 { return "busy"; }
+        return "idle";
+    }
+
+    public fn close(self) {
+        self.closed_flag = true;
+        let _c = platform.tcp_close(self._conn);
+    }
+}
+
+fn run_client(addr: string, id: int, reqs: int) -> int {
+    let cr = platform.tcp_connect(addr);
+    if cr.is_err() { return 100; }
+    let conn = cr.unwrap();
+    let _nd = platform.tcp_set_nodelay(conn, true);
+    let _to = platform.tcp_set_timeout(conn, 5000);
+    let ok_count = 0;
+    let rbuf = platform.alloc_iobuf(4096);
+    let rlen = 0;
+    let i = 0;
+    while i < reqs {
+        let msg = "c" + string(id) + "-" + string(i) + "\n";
+        let mb = bytes(msg);
+        let wr = platform.tcp_write_from(conn, mb, 0, len(mb));
+        if wr.is_err() { let _c = platform.tcp_close(conn); return 101; }
+        // wait for the reply line
+        let got = -1;
+        let tries = 0;
+        while got < 0 and tries < 2000 {
+            let j = 0;
+            while j < rlen {
+                if rbuf.get(j) == 10 { got = j; break; }
+                j = j + 1;
+            }
+            if got < 0 {
+                let rr = platform.tcp_read_into(conn, rbuf, rlen, 4096 - rlen);
+                if rr.is_err() { break; }
+                let n = rr.unwrap();
+                if n <= 0 { break; }
+                rlen = rlen + n;
+            }
+            tries = tries + 1;
+        }
+        if got < 0 { let _c = platform.tcp_close(conn); return 102; }
+        let line = "";
+        try { line = rbuf.slice(0, got).to_bytes().utf8(); } catch _e { line = "?"; }
+        let want = "R:c" + string(id) + "-" + string(i);
+        if line != want { let _c = platform.tcp_close(conn); return 103; }
+        let rem = rlen - (got + 1);
+        if rem > 0 { rbuf.copy_from(rbuf, got + 1, 0, rem); }
+        rlen = rem;
+        ok_count = ok_count + 1;
+        i = i + 1;
+    }
+    let _c = platform.tcp_close(conn);
+    if ok_count == reqs { return 0; }
+    return 104;
+}
+
+fn test_multiplexed_echo() {
+    let lr = platform.tcp_listen("127.0.0.1:0").unwrap();
+    let addr = platform.tcp_local_addr(lr).unwrap();
+    let mux = mux_mod.connection_mux_new(2, 64);
+    assert(mux.start().is_ok());
+    assert_eq(mux.workers(), 2);
+
+    let n_conns = 8;
+    let reqs = 12;
+    let clients = [];
+    let ci = 0;
+    while ci < n_conns {
+        let cid = ci;
+        let t = spawn fn() {
+            return run_client(addr, cid, reqs);
+        };
+        clients.push(t);
+        ci = ci + 1;
+    }
+    let states = [];
+    let accepted = 0;
+    while accepted < n_conns {
+        let ar = platform.tcp_accept_timeout(lr, 200);
+        if ar == null or ar.is_err() { continue; }
+        let conn = ar.unwrap();
+        if conn == null { continue; }
+        let _nd = platform.tcp_set_nodelay(conn, true);
+        let st = EchoConn(conn, 2, 0);
+        states.push(st);
+        let tenant = "t" + string(accepted % 2);
+        let turn_fn = fn() { return st.turn(); };
+        let close_fn = fn() { st.close(); return 0; };
+        let adopted = mux.adopt(conn, tenant, turn_fn, close_fn);
+        assert(adopted);
+        accepted = accepted + 1;
+    }
+    let bad = 0;
+    let k = 0;
+    while k < len(clients) {
+        bad = bad + clients[k].join();
+        k = k + 1;
+    }
+    assert_eq(bad, 0);
+    // wait until the workers notice the client-side close (turns -> closed)
+    let spins = 0;
+    while spins < 400 {
+        let stt = mux.stats();
+        if stt["closed"] >= n_conns { break; }
+        sleep_ms(10);
+        spins = spins + 1;
+    }
+    let stt = mux.stats();
+    assert_eq(stt["adopted"], n_conns);
+    assert_eq(stt["shed"], 0);
+    assert(stt["turns"] >= n_conns);
+    assert(stt["closed"] >= n_conns);
+    // both workers got connections
+    let wc = stt["worker_conns"];
+    assert_eq(len(wc), 2);
+    assert(mux.stop().is_ok());
+    // adopt after stop is refused
+    let stopped_conn = EchoConn(-1, 1, 0);
+    let turn_fn2 = fn() { return stopped_conn.turn(); };
+    let close_fn2 = fn() { stopped_conn.close(); return 0; };
+    assert(not mux.adopt(-1, "t0", turn_fn2, close_fn2));
+    let _cl = platform.tcp_close(lr);
+}
+
+fn test_backpressure_shed() {
+    let lr = platform.tcp_listen("127.0.0.1:0").unwrap();
+    let addr = platform.tcp_local_addr(lr).unwrap();
+    // 1 worker, queue capacity 1: first connection occupies the worker in a
+    // 300 ms turn, second fills the bounded queue, third is shed.
+    let mux = mux_mod.connection_mux_new(1, 1);
+    assert(mux.start().is_ok());
+    let c1 = platform.tcp_connect(addr).unwrap();
+    let a1 = platform.tcp_accept_timeout(lr, 500).unwrap();
+    let s1 = EchoConn(a1, 1, 300);
+    let t1 = fn() { return s1.turn(); };
+    let f1 = fn() { s1.close(); return 0; };
+    assert(mux.adopt(a1, "t0", t1, f1));
+    sleep_ms(80); // worker has dequeued conn1 and is inside its 300 ms turn
+    let c2 = platform.tcp_connect(addr).unwrap();
+    let a2 = platform.tcp_accept_timeout(lr, 500).unwrap();
+    let s2 = EchoConn(a2, 1, 0);
+    let t2 = fn() { return s2.turn(); };
+    let f2 = fn() { s2.close(); return 0; };
+    assert(mux.adopt(a2, "t0", t2, f2));
+    let c3 = platform.tcp_connect(addr).unwrap();
+    let a3 = platform.tcp_accept_timeout(lr, 500).unwrap();
+    let s3 = EchoConn(a3, 1, 0);
+    let t3 = fn() { return s3.turn(); };
+    let f3 = fn() { s3.close(); return 0; };
+    let adopted3 = mux.adopt(a3, "t0", t3, f3);
+    assert(not adopted3); // queue full -> shed
+    let stt = mux.stats();
+    assert_eq(stt["shed"], 1);
+    // a2 is still queued behind the busy worker (queue depth 1), a1 is adopted
+    assert_eq(stt["adopted"], 1);
+    assert_eq(stt["worker_queue"][0], 1);
+    // cleanup: stop() closes parked/adopted sockets and drains the queue, so the
+    // queued connection (a2) is closed too and never leaks its slot.
+    assert(mux.stop().is_ok());
+    assert(s1.closed_flag);
+    assert(s2.closed_flag);
+    assert(not s3.closed_flag); // shed connection never entered the mux
+    let _x1 = platform.tcp_close(c1);
+    let _x2 = platform.tcp_close(c2);
+    let _x3 = platform.tcp_close(c3);
+    let _cl = platform.tcp_close(lr);
+}
+
+fn main() -> int {
+    test_multiplexed_echo();
+    test_backpressure_shed();
+    println("MUX_TESTS_OK");
+    return 0;
+}

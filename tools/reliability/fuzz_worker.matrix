@@ -1,0 +1,517 @@
+// tools/reliability/fuzz_worker.matrix
+// M5-T5 fuzz worker (AOT). One process per target:
+//
+//   fuzz_worker <target> <seed_dir> <evolved_dir> <work_dir> <out_json>
+//                  <seed> <duration_s> <max_iters> <max_new>
+//
+//   target      sql | wal | page | bloom | pgwire | resp
+//   seed_dir    read-only seed corpus directory (one input per file)
+//   evolved_dir evolved corpus directory; new interesting inputs are written here
+//               as <fnv>.bin, expected signatures are read from index.tsv
+//   work_dir    scratch: work.wal / work.seg, current.bin + current.meta (last
+//               input, captured for crash triage), findings.tsv, new_entries.tsv
+//   duration_s  wall-clock budget (> 0) and/or max_iters iteration cap
+//   max_new     cap on new corpus entries written in this run
+//
+// Flow: load seed + evolved corpus -> replay every entry (compare with the
+// signature recorded in index.tsv) -> mutate loop (deterministic RNG stream,
+// CRC repair on wal/page/bloom) -> record outcome signatures, save inputs that
+// produce a new signature as corpus entries, save runtime faults as findings.
+
+import "platform/mod" as platform;
+import "ops/fuzz" as fz;
+
+fn fw_gc_map(g) {
+    return map(
+        "minor_collections", int(g["minor_collections"]),
+        "full_collections", int(g["full_collections"]),
+        "max_stw_us", int(g["max_stw_us"]),
+        "live_cells", int(g["live_cells"])
+    );
+}
+
+fn fw_open_w(path: string) {
+    let r = platform.file_open(path, "w+");
+    if r.is_err() { return -1; }
+    return r.unwrap();
+}
+
+fn fw_write_fd(fd: int, data, n: int) {
+    if fd < 0 { return; }
+    let buf = platform.alloc_iobuf(n);
+    if n > 0 {
+        buf.copy_from(data, 0, 0, n);
+        let _w = platform.file_pwrite(fd, 0, buf, 0, n);
+    }
+    let _t = platform.file_truncate(fd, n);
+}
+
+fn fw_exec(tcode: int, input, ctx, iter: int) {
+    if tcode == 0 {
+        let q = "";
+        let conv_ok = true;
+        try { q = input.utf8(); } catch e { conv_ok = false; }
+        if not conv_ok { return map("sig", "invalid_utf8", "fault", false); }
+        return fz.fuzz_exec_sql(q, ctx["cat"], ctx["planner"]);
+    }
+    if tcode == 1 {
+        let fd = int(ctx["wal_fd"]);
+        let n = len(input);
+        if fd >= 0 {
+            let buf = platform.alloc_iobuf(n);
+            if n > 0 {
+                buf.copy_from(input, 0, 0, n);
+                let _w = platform.file_pwrite(fd, 0, buf, 0, n);
+            }
+            let _t = platform.file_truncate(fd, n);
+        }
+        // Run both scan modes on every input so the outcome signature depends only
+        // on the bytes (replay-deterministic), not on the iteration index.
+        let r1 = fz.fuzz_exec_wal(string(ctx["wal_path"]), true);
+        let r2 = fz.fuzz_exec_wal(string(ctx["wal_path"]), false);
+        let flt = false;
+        if r1["fault"] == true or r2["fault"] == true { flt = true; }
+        return map("sig", "wal[" + string(r1["sig"]) + "][" + string(r2["sig"]) + "]", "fault", flt);
+    }
+    if tcode == 2 {
+        let fd = int(ctx["page_fd"]);
+        let n = len(input);
+        if fd >= 0 {
+            let buf = platform.alloc_iobuf(n);
+            if n > 0 {
+                buf.copy_from(input, 0, 0, n);
+                let _w = platform.file_pwrite(fd, 0, buf, 0, n);
+            }
+            let _t = platform.file_truncate(fd, n);
+        }
+        return fz.fuzz_exec_page(string(ctx["page_path"]));
+    }
+    if tcode == 3 {
+        let n = len(input);
+        let buf = platform.alloc_iobuf(n);
+        if n > 0 { buf.copy_from(input, 0, 0, n); }
+        return fz.fuzz_exec_bloom(buf, n);
+    }
+    // Loopback wire targets: a connect/accept failure (e.g. transient ephemeral
+    // port exhaustion after tens of thousands of TIME_WAIT sockets) is a harness
+    // condition, not a decoder outcome. Back off and retry so the input is
+    // actually exercised; report pair_fail only if retries are exhausted.
+    if tcode == 4 {
+        let r = fz.fuzz_exec_pgwire(input, int(ctx["lr"]), string(ctx["addr"]));
+        let tries = 0;
+        while string(r["sig"]) == "pair_err" and tries < 900 {
+            sleep_ms(100);
+            r = fz.fuzz_exec_pgwire(input, int(ctx["lr"]), string(ctx["addr"]));
+            tries = tries + 1;
+        }
+        let pf = false;
+        if string(r["sig"]) == "pair_err" { pf = true; }
+        return map("sig", string(r["sig"]), "fault", r["fault"], "pair_fail", pf, "pair_waits", tries);
+    }
+    let r = fz.fuzz_exec_resp(input, int(ctx["lr"]), string(ctx["addr"]));
+    let tries = 0;
+    while string(r["sig"]) == "pair_err" and tries < 900 {
+        sleep_ms(100);
+        r = fz.fuzz_exec_resp(input, int(ctx["lr"]), string(ctx["addr"]));
+        tries = tries + 1;
+    }
+    let pf = false;
+    if string(r["sig"]) == "pair_err" { pf = true; }
+    return map("sig", string(r["sig"]), "fault", r["fault"], "pair_fail", pf, "pair_waits", tries);
+}
+
+fn fw_run(argv) -> int {
+    if len(argv) < 9 {
+        println("usage: fuzz_worker <target> <seed_dir> <evolved_dir> <work_dir> <out_json> <seed> <duration_s> <max_iters> <max_new>");
+        return 2;
+    }
+    let target = string(argv[0]);
+    let seed_dir = string(argv[1]);
+    let evolved_dir = string(argv[2]);
+    let work_dir = string(argv[3]);
+    let out_json = string(argv[4]);
+    let seed = int(argv[5]);
+    let duration_s = int(argv[6]);
+    let max_iters = int(argv[7]);
+    let max_new = int(argv[8]);
+    if max_new <= 0 { max_new = 128; }
+
+    let tcode = -1;
+    let max_len = 1024;
+    let repair_pct = 0;
+    if target == "sql" { tcode = 0; max_len = 1024; }
+    else if target == "wal" { tcode = 1; max_len = 4096; repair_pct = 55; }
+    else if target == "page" { tcode = 2; max_len = 40960; repair_pct = 60; }
+    else if target == "bloom" { tcode = 3; max_len = 4096; repair_pct = 55; }
+    else if target == "pgwire" { tcode = 4; max_len = 1024; }
+    else if target == "resp" { tcode = 5; max_len = 1024; }
+    else {
+        println("unknown target " + target);
+        return 2;
+    }
+
+    let t_all = platform.mono_ns();
+    let ctx = map(
+        "tcode", tcode,
+        "work", work_dir,
+        "wal_path", work_dir + "/work.wal",
+        "page_path", work_dir + "/work.seg",
+        "wal_fd", -1,
+        "page_fd", -1,
+        "lr", -1,
+        "addr", "",
+        "cat", null,
+        "planner", null
+    );
+    if tcode == 0 {
+        let c = fz.fuzz_cat_new();
+        ctx.set("cat", c["cat"]);
+        ctx.set("planner", c["planner"]);
+    } else if tcode == 1 {
+        ctx.set("wal_fd", fw_open_w(string(ctx["wal_path"])));
+    } else if tcode == 2 {
+        ctx.set("page_fd", fw_open_w(string(ctx["page_path"])));
+    } else if tcode == 4 or tcode == 5 {
+        let lr_res = platform.tcp_listen("127.0.0.1:0");
+        if lr_res.is_ok() {
+            let lr = lr_res.unwrap();
+            ctx.set("lr", lr);
+            let ar = platform.tcp_local_addr(lr);
+            if ar.is_ok() { ctx.set("addr", ar.unwrap()); }
+        }
+    }
+
+    let dict: list<bytes> = [];
+    let tokens: list<string> = [];
+    if tcode == 0 {
+        tokens = [
+            "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "JOIN", "LEFT", "ON",
+            "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "ALTER",
+            "DROP", "WITH", "RECURSIVE", "UNION", "ALL", "WINDOW", "OVER", "PARTITION", "AS",
+            "AND", "OR", "NOT", "IN", "BETWEEN", "LIKE", "IS", "NULL", "CASE", "WHEN", "THEN",
+            "ELSE", "END", "CAST", "EXPLAIN", "BEGIN", "COMMIT", "ROLLBACK", "COPY", "STDIN",
+            "PREPARE", "EXECUTE", "RETURNING", "HAVING", "DISTINCT", "FILTER", "NULLS", "FIRST",
+            "LAST", "PRECEDING", "FOLLOWING", "CURRENT", "ROW", "ROWS", "RANGE", "(", ")", ",",
+            ";", "=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/", "%", "::", "'x'", "''",
+            "0", "1", "-1", "999999999999999999", "1.5", "1e9", "$1", "?", "fz_t", "fz_ev", "id",
+            "a", "b", "ts", "tenant_id", "--c\n", "/*x*/", "$$q$$", "\"Id\"", "\\", "[", "]", "{", "}"
+        ];
+    } else if tcode == 1 {
+        dict = [bytes([76, 87, 89, 83]), bytes([0, 0, 0, 0]), bytes([255, 255, 255, 127]), bytes([1, 0, 0, 0]), bytes([8, 0, 0, 0]), bytes([16, 0, 0, 0]), bytes([32, 0, 0, 0]), bytes([255, 255, 255, 255])];
+    } else if tcode == 2 {
+        dict = [bytes([71, 80, 83, 89]), bytes([67, 80, 83, 89]), bytes([71, 83, 83, 89]), bytes([0, 0, 0, 0]), bytes([255, 255, 255, 255]), bytes([0, 0, 16, 0]), bytes([64, 0, 0, 0]), bytes([32, 0, 0, 0]), bytes([1, 0, 0, 0])];
+    } else if tcode == 3 {
+        dict = [bytes([70, 66, 83, 89]), bytes([0, 0, 0, 0]), bytes([255, 255, 255, 255]), bytes([16, 0, 0, 0]), bytes([1, 0, 0, 0]), bytes([32, 0, 0, 0]), bytes([0, 0, 1, 0])];
+    } else if tcode == 4 {
+        dict = [bytes([81, 0, 0, 0, 12]), bytes([80, 0, 0, 0, 8]), bytes([66, 0, 0, 0, 8]), bytes([69, 0, 0, 0, 9]), bytes([83, 0, 0, 0, 4]), bytes([88, 0, 0, 0, 4]), bytes([0, 3, 0, 0]), bytes([255, 255, 255, 255]), bytes([0, 0, 0, 0])];
+        let s1 = bytes("SELECT 1");
+        let s2 = bytes("user");
+        dict.push(s1);
+        dict.push(s2);
+    } else if tcode == 5 {
+        dict = [bytes("*3\r\n"), bytes("$3\r\nSET\r\n"), bytes("$3\r\nGET\r\n"), bytes("\r\n"), bytes("$4\r\nPING\r\n"), bytes("*-1\r\n"), bytes("\""), bytes("\\x"), bytes(":1\r\n"), bytes("+OK\r\n")];
+    }
+
+    // ---- load expected signatures from index.tsv
+    let emap = map();
+    let ir = platform.read_bytes(evolved_dir + "/index.tsv");
+    if ir.is_ok() {
+        let lines = ir.unwrap().utf8().split("\n");
+        let li = 0;
+        while li < len(lines) {
+            let ln = lines[li].trim();
+            if ln != "" {
+                let p = fz.fz_parse_index_line(ln);
+                if p["ok"] == true { emap.set(string(p["fnv"]), string(p["sig"])); }
+            }
+            li = li + 1;
+        }
+    }
+
+    // ---- load corpus: seeds first, then evolved entries (sorted for determinism)
+    let corpus: list<bytes> = [];
+    let origins: list<string> = [];
+    let expected: list<string> = [];
+    let n_seed = 0;
+    let n_evolved = 0;
+    let sd = platform.list_dir(seed_dir);
+    if sd.is_ok() {
+        let names = sd.unwrap();
+        names.sort();
+        let i = 0;
+        while i < len(names) {
+            let nm = string(names[i]);
+            let skip = false;
+            if nm.starts_with(".") { skip = true; }
+            if nm == "index.tsv" or nm == "index.json" or nm == "README.md" { skip = true; }
+            if not skip {
+                let rr = platform.read_bytes(seed_dir + "/" + nm);
+                if rr.is_ok() {
+                    let b = rr.unwrap();
+                    if len(b) > 0 {
+                        corpus.push(b);
+                        origins.push("seed:" + nm);
+                        expected.push("");
+                        n_seed = n_seed + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let ed = platform.list_dir(evolved_dir);
+    if ed.is_ok() {
+        let names = ed.unwrap();
+        names.sort();
+        let i = 0;
+        while i < len(names) {
+            let nm = string(names[i]);
+            let skip = false;
+            if nm.starts_with(".") { skip = true; }
+            if nm == "index.tsv" or nm == "index.json" or nm == "README.md" { skip = true; }
+            if nm.ends_with(".json") or nm.ends_with(".tsv") { skip = true; }
+            if not skip {
+                let rr = platform.read_bytes(evolved_dir + "/" + nm);
+                if rr.is_ok() {
+                    let b = rr.unwrap();
+                    if len(b) > 0 {
+                        let fnv = nm;
+                        if nm.ends_with(".bin") { fnv = nm.slice(0, len(nm) - 4); }
+                        let ex = "";
+                        if emap.has(fnv) { ex = string(emap[fnv]); }
+                        corpus.push(b);
+                        origins.push("evolved:" + fnv);
+                        expected.push(ex);
+                        n_evolved = n_evolved + 1;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let load_ms = (platform.mono_ns() - t_all) / 1000000;
+
+    // ---- current-input capture files (crash triage)
+    let cur_fd = fw_open_w(work_dir + "/current.bin");
+    let meta_fd = fw_open_w(work_dir + "/current.meta");
+
+    let SEEN_CAP = 4000;
+    let OUT_CAP = 400;
+    let seen = map();
+    let seen_n = 0;
+    let outcomes = map();
+    let outcomes_other = 0;
+    let findings_seen = map();
+    let findings_lines = "";
+    let runtime_faults = 0;
+    let replay_diff = 0;
+    let replay_faults = 0;
+    let new_sigs = 0;
+    let added = 0;
+    let capped = false;
+    let new_lines = "";
+    let pair_waits = 0;
+    let pair_failures = 0;
+
+    // ---- replay pass
+    let t_rep = platform.mono_ns();
+    let ri = 0;
+    while ri < len(corpus) {
+        let r = fw_exec(tcode, corpus[ri], ctx, ri);
+        let sig = string(r["sig"]);
+        if r.has("pair_waits") { pair_waits = pair_waits + int(r["pair_waits"]); }
+        if r.has("pair_fail") and r["pair_fail"] == true { pair_failures = pair_failures + 1; }
+        if r["fault"] == true {
+            replay_faults = replay_faults + 1;
+            runtime_faults = runtime_faults + 1;
+            let fnv = fz.fz_fnv1a_hex(corpus[ri]);
+            if not findings_seen.has(fnv) {
+                findings_seen.set(fnv, 1);
+                let _wf = platform.write_bytes(work_dir + "/finding_" + fnv + ".bin", corpus[ri]);
+                findings_lines = findings_lines + fnv + "\t" + sig + "\t" + string(len(corpus[ri])) + "\t" + string(ri) + "\t" + origins[ri] + "\treplay\n";
+                let _wa = platform.write_atomic(work_dir + "/findings.tsv", findings_lines);
+            }
+        } else if expected[ri] != "" and sig != expected[ri] {
+            replay_diff = replay_diff + 1;
+        }
+        if not seen.has(sig) and seen_n < SEEN_CAP {
+            seen.set(sig, 1);
+            seen_n = seen_n + 1;
+        }
+        if outcomes.has(sig) {
+            outcomes.set(sig, int(outcomes[sig]) + 1);
+        } else if len(outcomes) < OUT_CAP {
+            outcomes.set(sig, 1);
+        } else {
+            outcomes_other = outcomes_other + 1;
+        }
+        ri = ri + 1;
+    }
+    let replay_ms = (platform.mono_ns() - t_rep) / 1000000;
+
+    // ---- fuzz loop
+    let rng = fz.fuzz_rng_new(seed);
+    let t_fuzz = platform.mono_ns();
+    let dur_ns = duration_s * 1000000000;
+    let iters = 0;
+    let done = false;
+    while not done {
+        if max_iters > 0 and iters >= max_iters { done = true; break; }
+        if dur_ns > 0 and platform.mono_ns() - t_fuzz >= dur_ns { done = true; break; }
+        if len(corpus) == 0 {
+            // no seeds at all: synthesise a tiny input so the loop still exercises the decoder
+            corpus.push(bytes([0]));
+            origins.push("synth:zero");
+            expected.push("");
+        }
+        let si = rng.below(len(corpus));
+        let parent = corpus[si];
+        let mut = parent;
+        if tcode == 0 {
+            let ptxt = "";
+            let pok = true;
+            try { ptxt = parent.utf8(); } catch e { pok = false; }
+            if not pok { ptxt = "SELECT 1"; }
+            let mtxt = fz.fz_mutate_text(rng, ptxt, tokens, max_len);
+            mut = bytes(mtxt);
+        } else {
+            mut = fz.fz_mutate_bytes(rng, parent, dict, max_len);
+            if repair_pct > 0 and rng.chance(repair_pct) {
+                if tcode == 1 { mut = fz.fz_repair_wal(mut); }
+                else if tcode == 2 { mut = fz.fz_repair_segment(mut); }
+                else if tcode == 3 { mut = fz.fz_repair_bloom(mut); }
+            }
+        }
+        // capture the exact input before executing it
+        let mn = len(mut);
+        if cur_fd >= 0 {
+            let cb = platform.alloc_iobuf(mn);
+            if mn > 0 {
+                cb.copy_from(mut, 0, 0, mn);
+                let _w = platform.file_pwrite(cur_fd, 0, cb, 0, mn);
+            }
+            let _t = platform.file_truncate(cur_fd, mn);
+        }
+        if meta_fd >= 0 {
+            let meta = "target=" + target + "\niter=" + string(iters) + "\nseed=" + string(seed) + "\norigin=" + origins[si] + "\nlen=" + string(mn) + "\n";
+            let mb = bytes(meta);
+            let ml = len(mb);
+            let mbf = platform.alloc_iobuf(ml);
+            mbf.copy_from(mb, 0, 0, ml);
+            let _mw = platform.file_pwrite(meta_fd, 0, mbf, 0, ml);
+            let _mt = platform.file_truncate(meta_fd, ml);
+        }
+        let r = fw_exec(tcode, mut, ctx, iters);
+        let sig = string(r["sig"]);
+        let pfail = false;
+        if r.has("pair_fail") and r["pair_fail"] == true { pfail = true; }
+        if r.has("pair_waits") { pair_waits = pair_waits + int(r["pair_waits"]); }
+        if pfail { pair_failures = pair_failures + 1; }
+        iters = iters + 1;
+        if outcomes.has(sig) {
+            outcomes.set(sig, int(outcomes[sig]) + 1);
+        } else if len(outcomes) < OUT_CAP {
+            outcomes.set(sig, 1);
+        } else {
+            outcomes_other = outcomes_other + 1;
+        }
+        if pfail {
+            // harness pairing failure after retries: not a decoder outcome
+            capped = true;
+        } else if r["fault"] == true {
+            runtime_faults = runtime_faults + 1;
+            let fnv = fz.fz_fnv1a_hex(mut);
+            if not findings_seen.has(fnv) {
+                findings_seen.set(fnv, 1);
+                let _wf = platform.write_bytes(work_dir + "/finding_" + fnv + ".bin", mut);
+                findings_lines = findings_lines + fnv + "\t" + sig + "\t" + string(mn) + "\t" + string(iters - 1) + "\t" + origins[si] + "\tfuzz\n";
+                let _wa = platform.write_atomic(work_dir + "/findings.tsv", findings_lines);
+            }
+            // keep seen set bounded even when faults repeat
+            if not seen.has(sig) and seen_n < SEEN_CAP {
+                seen.set(sig, 1);
+                seen_n = seen_n + 1;
+            }
+        } else if not seen.has(sig) {
+            if mn <= 0 {
+                // empty inputs carry no bytes and are skipped by the corpus loader;
+                // record the signature as seen without storing a dead corpus entry
+                seen.set(sig, 1);
+                seen_n = seen_n + 1;
+            } else if seen_n < SEEN_CAP and added < max_new {
+                seen.set(sig, 1);
+                seen_n = seen_n + 1;
+                new_sigs = new_sigs + 1;
+                let fnv = fz.fz_fnv1a_hex(mut);
+                let path = evolved_dir + "/" + fnv + ".bin";
+                if not platform.file_exists(path) {
+                    let _wc = platform.write_bytes(path, mut);
+                }
+                added = added + 1;
+                new_lines = new_lines + fnv + "\t" + sig + "\t" + string(mn) + "\t" + origins[si] + "\t" + string(iters - 1) + "\n";
+                let _wn = platform.write_atomic(work_dir + "/new_entries.tsv", new_lines);
+                corpus.push(mut);
+                origins.push("new:" + fnv);
+                expected.push(sig);
+            } else {
+                capped = true;
+            }
+        }
+    }
+    let fuzz_ms = (platform.mono_ns() - t_fuzz) / 1000000;
+    let total_ms = (platform.mono_ns() - t_all) / 1000000;
+    let ops_per_s = 0.0;
+    if total_ms > 0 {
+        ops_per_s = float(iters) / (float(total_ms) / 1000.0);
+    }
+
+    // ---- cleanup handles
+    if cur_fd >= 0 { let _c = platform.file_close(cur_fd); }
+    if meta_fd >= 0 { let _c = platform.file_close(meta_fd); }
+    if int(ctx["wal_fd"]) >= 0 { let _c = platform.file_close(int(ctx["wal_fd"])); }
+    if int(ctx["page_fd"]) >= 0 { let _c = platform.file_close(int(ctx["page_fd"])); }
+    if int(ctx["lr"]) >= 0 { let _c = platform.tcp_close(int(ctx["lr"])); }
+
+    let g = platform.gc_stats();
+    let out = map(
+        "schema", "ysbase.m5_t5_fuzz_worker/1",
+        "target", target,
+        "seed", seed,
+        "duration_ms", total_ms,
+        "iterations", iters,
+        "ops_per_s", ops_per_s,
+        "corpus_seed", n_seed,
+        "corpus_evolved", n_evolved,
+        "corpus_replayed", n_seed + n_evolved,
+        "replay_sig_diff", replay_diff,
+        "replay_faults", replay_faults,
+        "signatures_seen", seen_n,
+        "new_signatures", new_sigs,
+        "corpus_added", added,
+        "corpus_capped", capped,
+        "runtime_faults", runtime_faults,
+        "pair_waits", pair_waits,
+        "pair_failures", pair_failures,
+        "outcomes", outcomes,
+        "outcomes_other", outcomes_other,
+        "load_ms", load_ms,
+        "replay_ms", replay_ms,
+        "fuzz_ms", fuzz_ms,
+        "gc", fw_gc_map(g)
+    );
+    let _wo = platform.write_atomic(out_json, json_stringify(out));
+    println("FUZZ_DONE target=" + target + " iters=" + string(iters) + " ops_per_s=" + string(int(ops_per_s)) + " faults=" + string(runtime_faults) + " sigs=" + string(seen_n) + " added=" + string(added) + " replay_diff=" + string(replay_diff) + " pair_waits=" + string(pair_waits) + " pair_failures=" + string(pair_failures));
+    if runtime_faults == 0 and replay_diff == 0 and pair_failures == 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: fuzz_worker <target> <seed_dir> <evolved_dir> <work_dir> <out_json> <seed> <duration_s> <max_iters> <max_new>");
+        return 2;
+    }
+    return fw_run(argv);
+}

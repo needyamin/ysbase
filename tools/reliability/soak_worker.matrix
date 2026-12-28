@@ -1,0 +1,385 @@
+// tools/reliability/soak_worker.matrix
+// M5-T4 soak-ladder worker (AOT).
+//
+//   calibrate <data_dir> <out_json> <duration_s> <keyspace> <ckpt_ms> <compact_bytes>
+//       Closed-loop run of the declared soak mix (durable STRICT puts/gets,
+//       SQL FORCE-RLS SELECT, time-based checkpoint + compact). Measures the
+//       peak service rate P on this host and writes the measurement JSON.
+//
+//   soak <data_dir> <stats_jsonl> <final_json> <duration_s> <offered_ops_s>
+//        <window_ms> <keyspace> <ckpt_ms> <compact_bytes>
+//       Open-loop paced run at offered_ops_s (the ladder's 2x peak): slots are
+//       scheduled at 1/rate; if the worker is behind schedule it sheds missed
+//       slots (counted, never queued), so in-flight work is bounded to one
+//       operation. Every window_ms one JSON line of window stats is appended
+//       to stats_jsonl: served ops, shed slots, coordinated-omission-corrected
+//       latency percentiles (from the scheduled slot), service-time
+//       percentiles, GC counters and the max STW pause discovered in the
+//       window. At the end the engine checkpoints, closes, the data directory
+//       is verified, reopened fresh and every written key is checked for its
+//       exact value; final_json is written and SOAK_DONE is printed.
+
+import "platform/mod" as platform;
+import "ops/soak" as soak;
+
+fn sw_write_line(fd: int, line: string) {
+    let b = bytes(line + "\n");
+    let _w = platform.file_write(fd, b, 0, len(b));
+    let _f = platform.file_flush(fd);
+}
+
+fn sw_gc_map(g) {
+    return map(
+        "minor_collections", int(g["minor_collections"]),
+        "full_collections", int(g["full_collections"]),
+        "max_stw_us", int(g["max_stw_us"]),
+        "last_stw_us", int(g["last_stw_us"]),
+        "max_minor_us", int(g["max_minor_us"]),
+        "max_full_us", int(g["max_full_us"]),
+        "live_cells", int(g["live_cells"]),
+        "tenured_cells", int(g["tenured_cells"])
+    );
+}
+
+fn sw_window_record(t_start: int, t1: int, win_start: int, win_ops: int, win_shed: int, win_errors: int, svc, co, prev_minor: int, prev_full: int, last_seen_max_stw: int) {
+    let g = platform.gc_stats();
+    let cur_minor = int(g["minor_collections"]);
+    let cur_full = int(g["full_collections"]);
+    let cur_max = int(g["max_stw_us"]);
+    let cur_last = int(g["last_stw_us"]);
+    let win_stw_max = 0;
+    let seen = last_seen_max_stw;
+    if cur_max > seen {
+        win_stw_max = cur_max;
+        seen = cur_max;
+    }
+    let win_ns = t1 - win_start;
+    if win_ns <= 0 { win_ns = 1; }
+    let rate = float(win_ops) / (float(win_ns) / 1000000000.0);
+    let rec = map(
+        "type", "window",
+        "t_ms", (t1 - t_start) / 1000000,
+        "ops", win_ops,
+        "shed", win_shed,
+        "errors", win_errors,
+        "ops_per_s", rate,
+        "p50_us", co.percentile_us(0.50),
+        "p99_us", co.percentile_us(0.99),
+        "p999_us", co.percentile_us(0.999),
+        "max_us", co.max_us(),
+        "svc_p50_us", svc.percentile_us(0.50),
+        "svc_p99_us", svc.percentile_us(0.99),
+        "svc_p999_us", svc.percentile_us(0.999),
+        "svc_max_us", svc.max_us(),
+        "gc_minor", cur_minor - prev_minor,
+        "gc_full", cur_full - prev_full,
+        "gc_max_stw_us", win_stw_max,
+        "gc_last_stw_us", cur_last,
+        "gc_live_cells", int(g["live_cells"])
+    );
+    return map("rec", rec, "seen", seen, "minor", cur_minor, "full", cur_full);
+}
+
+fn sw_decile_finalize(d: int, dec_start: int, t_end: int, ops_d: int, shed_d: int, err_d: int, h) {
+    let ns = t_end - dec_start;
+    if ns <= 0 { ns = 1; }
+    return map(
+        "d", d,
+        "ops", ops_d,
+        "shed", shed_d,
+        "errors", err_d,
+        "duration_ms", ns / 1000000,
+        "ops_per_s", float(ops_d) / (float(ns) / 1000000000.0),
+        "p50_us", h.percentile_us(0.50),
+        "p99_us", h.percentile_us(0.99),
+        "p999_us", h.percentile_us(0.999),
+        "max_us", h.max_us()
+    );
+}
+
+fn sw_calibrate(argv) -> int {
+    if len(argv) < 7 {
+        println("usage: calibrate <data_dir> <out_json> <duration_s> <keyspace> <ckpt_ms> <compact_bytes>");
+        return 2;
+    }
+    let data_dir = argv[1];
+    let out_json = argv[2];
+    let duration_s = int(argv[3]);
+    let keyspace = int(argv[4]);
+    let ckpt_ms = int(argv[5]);
+    let compact_bytes = int(argv[6]);
+    let env = soak.SoakEnv(data_dir, keyspace, ckpt_ms, compact_bytes);
+    let h = soak.SoakHist();
+    let t_start = platform.mono_ns();
+    let dur_ns = duration_s * 1000000000;
+    let ops = 0;
+    let errors = 0;
+    let k = 0;
+    let ckpts = [];
+    let g0 = platform.gc_stats();
+    let last_seen = int(g0["max_stw_us"]);
+    let prev_minor = int(g0["minor_collections"]);
+    let prev_full = int(g0["full_collections"]);
+
+    while platform.mono_ns() - t_start < dur_ns {
+        let now_ms = platform.mono_ms();
+        if env.should_checkpoint(now_ms) {
+            let cr = env.maintain(now_ms);
+            let g = platform.gc_stats();
+            let cur_max = int(g["max_stw_us"]);
+            let win_stw = 0;
+            if cur_max > last_seen {
+                win_stw = cur_max;
+                last_seen = cur_max;
+            }
+            ckpts.push(map(
+                "t_ms", (platform.mono_ns() - t_start) / 1000000,
+                "ok", bool(cr["ok"]),
+                "disk_bytes", soak.soak_dir_bytes(data_dir),
+                "flushed_rows", int(cr["flushed_rows"]),
+                "new_segs", int(cr["new_segs"]),
+                "compacted_segs", int(cr["compacted_segs"]),
+                "gc_max_stw_us", win_stw,
+                "gc_minor", int(g["minor_collections"]) - prev_minor,
+                "gc_full", int(g["full_collections"]) - prev_full
+            ));
+            prev_minor = int(g["minor_collections"]);
+            prev_full = int(g["full_collections"]);
+        }
+        let t0 = platform.mono_ns();
+        let ok = soak.soak_mix_op(env, k, keyspace, now_ms);
+        let t1 = platform.mono_ns();
+        h.record((t1 - t0) / 1000);
+        if not ok { errors = errors + 1; }
+        ops = ops + 1;
+        k = k + 1;
+    }
+    let elapsed_ns = platform.mono_ns() - t_start;
+    if elapsed_ns <= 0 { elapsed_ns = 1; }
+    let ops_per_s = float(ops) / (float(elapsed_ns) / 1000000000.0);
+    let vr = env.verify_reopen();
+    let gfin = platform.gc_stats();
+    let out = map(
+        "kind", "m5_t4_calibration_run",
+        "duration_ms", elapsed_ns / 1000000,
+        "ops", ops,
+        "ops_per_s", ops_per_s,
+        "p50_us", h.percentile_us(0.50),
+        "p99_us", h.percentile_us(0.99),
+        "p999_us", h.percentile_us(0.999),
+        "max_us", h.max_us(),
+        "errors", errors,
+        "puts", env.puts(),
+        "gets", env.gets(),
+        "sql_checks", env.sql_checks(),
+        "ckpts", ckpts,
+        "ckpts_done", env.ckpts_done(),
+        "compacts_done", env.compacts_done(),
+        "verify", vr,
+        "gc", sw_gc_map(gfin)
+    );
+    let _wr = platform.write_atomic(out_json, json_stringify(out));
+    println("SOAK_CALIBRATE_OK ops=" + string(ops) + " ops_per_s=" + string(ops_per_s) + " p50_us=" + string(h.percentile_us(0.50)) + " p99_us=" + string(h.percentile_us(0.99)) + " errors=" + string(errors) + " verify_ok=" + string(vr["verify_ok"]) + " lost_strict=" + string(vr["lost_strict"]));
+    if errors == 0 and vr["verify_ok"] == true and int(vr["lost_strict"]) == 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn sw_soak(argv) -> int {
+    if len(argv) < 10 {
+        println("usage: soak <data_dir> <stats_jsonl> <final_json> <duration_s> <offered_ops_s> <window_ms> <keyspace> <ckpt_ms> <compact_bytes>");
+        return 2;
+    }
+    let data_dir = argv[1];
+    let stats_jsonl = argv[2];
+    let final_json = argv[3];
+    let duration_s = int(argv[4]);
+    let offered_ops_s = float(argv[5]);
+    let window_ms = int(argv[6]);
+    let keyspace = int(argv[7]);
+    let ckpt_ms = int(argv[8]);
+    let compact_bytes = int(argv[9]);
+
+    let interval_ns = int(1000000000.0 / offered_ops_s);
+    if interval_ns < 1 { interval_ns = 1; }
+    let sfd = platform.file_open(stats_jsonl, "w").unwrap();
+    let env = soak.SoakEnv(data_dir, keyspace, ckpt_ms, compact_bytes);
+    let svc = soak.SoakHist();
+    let co = soak.SoakHist();
+
+    let g0 = platform.gc_stats();
+    let last_seen = int(g0["max_stw_us"]);
+    let prev_minor = int(g0["minor_collections"]);
+    let prev_full = int(g0["full_collections"]);
+
+    let t_start = platform.mono_ns();
+    let dur_ns = duration_s * 1000000000;
+    let window_ns = window_ms * 1000000;
+    if window_ns < 1 { window_ns = 1; }
+    let next_slot = t_start;
+    let win_start = t_start;
+    let ops = 0;
+    let shed = 0;
+    let errors = 0;
+    let k = 0;
+    let win_ops = 0;
+    let win_shed = 0;
+    let win_errors = 0;
+    let windows_n = 0;
+    let ckpts = [];
+    let seen = last_seen;
+    let dhist = [];
+    let di = 0;
+    while di < 10 {
+        dhist.push(soak.SoakHist());
+        di = di + 1;
+    }
+    let deciles = [];
+    let cur_dec = 0;
+    let dec_start = t_start;
+    let d_ops = 0;
+    let d_shed = 0;
+    let d_err = 0;
+
+    while true {
+        let now = platform.mono_ns();
+        if now - t_start >= dur_ns { break; }
+        if now < next_slot {
+            while platform.mono_ns() < next_slot { }
+            now = platform.mono_ns();
+        }
+        let adv = soak.soak_pace_advance(next_slot, interval_ns, now);
+        let slot = int(adv["slot_ns"]);
+        next_slot = int(adv["next_slot_ns"]);
+        let s = int(adv["shed"]);
+        if s > 0 {
+            shed = shed + s;
+            win_shed = win_shed + s;
+        }
+        let now_ms = platform.mono_ms();
+        if env.should_checkpoint(now_ms) {
+            let cr = env.maintain(now_ms);
+            let g = platform.gc_stats();
+            let cur_max = int(g["max_stw_us"]);
+            let win_stw = 0;
+            if cur_max > seen {
+                win_stw = cur_max;
+                seen = cur_max;
+            }
+            ckpts.push(map(
+                "t_ms", (platform.mono_ns() - t_start) / 1000000,
+                "ok", bool(cr["ok"]),
+                "disk_bytes", soak.soak_dir_bytes(data_dir),
+                "flushed_rows", int(cr["flushed_rows"]),
+                "new_segs", int(cr["new_segs"]),
+                "compacted_segs", int(cr["compacted_segs"]),
+                "gc_max_stw_us", win_stw,
+                "gc_minor", int(g["minor_collections"]) - prev_minor,
+                "gc_full", int(g["full_collections"]) - prev_full
+            ));
+            prev_minor = int(g["minor_collections"]);
+            prev_full = int(g["full_collections"]);
+        }
+        let t0 = platform.mono_ns();
+        let ok = soak.soak_mix_op(env, k, keyspace, now_ms);
+        let t1 = platform.mono_ns();
+        svc.record((t1 - t0) / 1000);
+        let co_us = (t1 - slot) / 1000;
+        if co_us < 0 { co_us = 0; }
+        co.record(co_us);
+        let dec = ((t1 - t_start) * 10) / dur_ns;
+        if dec > 9 { dec = 9; }
+        if dec != cur_dec {
+            deciles.push(sw_decile_finalize(cur_dec, dec_start, t1, d_ops, d_shed, d_err, dhist[cur_dec]));
+            dhist[cur_dec].reset();
+            d_ops = 0;
+            d_shed = 0;
+            d_err = 0;
+            dec_start = t1;
+            cur_dec = dec;
+        }
+        d_ops = d_ops + 1;
+        d_shed = d_shed + s;
+        if not ok { d_err = d_err + 1; }
+        dhist[cur_dec].record(co_us);
+        ops = ops + 1;
+        win_ops = win_ops + 1;
+        k = k + 1;
+        if not ok {
+            errors = errors + 1;
+            win_errors = win_errors + 1;
+        }
+        if t1 - win_start >= window_ns {
+            let wr = sw_window_record(t_start, t1, win_start, win_ops, win_shed, win_errors, svc, co, prev_minor, prev_full, seen);
+            sw_write_line(sfd, json_stringify(wr["rec"]));
+            seen = int(wr["seen"]);
+            prev_minor = int(wr["minor"]);
+            prev_full = int(wr["full"]);
+            windows_n = windows_n + 1;
+            win_start = t1;
+            win_ops = 0;
+            win_shed = 0;
+            win_errors = 0;
+            svc.reset();
+            co.reset();
+        }
+    }
+    let t_end = platform.mono_ns();
+    deciles.push(sw_decile_finalize(cur_dec, dec_start, t_end, d_ops, d_shed, d_err, dhist[cur_dec]));
+    if win_ops > 0 or windows_n == 0 {
+        let wr = sw_window_record(t_start, t_end, win_start, win_ops, win_shed, win_errors, svc, co, prev_minor, prev_full, seen);
+        sw_write_line(sfd, json_stringify(wr["rec"]));
+        windows_n = windows_n + 1;
+    }
+    let _sc = platform.file_close(sfd);
+
+    let elapsed_ms = (t_end - t_start) / 1000000;
+    let vr = env.verify_reopen();
+    let gfin = platform.gc_stats();
+    let fin = map(
+        "kind", "m5_t4_soak_run",
+        "duration_ms", elapsed_ms,
+        "ops_served", ops,
+        "ops_shed", shed,
+        "errors", errors,
+        "windows", windows_n,
+        "ckpts", ckpts,
+        "deciles", deciles,
+        "verify", vr,
+        "offered_ops_s", offered_ops_s,
+        "interval_ns", interval_ns,
+        "puts", env.puts(),
+        "gets", env.gets(),
+        "sql_checks", env.sql_checks(),
+        "put_errors", env.put_errors(),
+        "get_errors", env.get_errors(),
+        "sql_errors", env.sql_errors(),
+        "ckpt_errors", env.ckpt_errors(),
+        "ckpts_done", env.ckpts_done(),
+        "compacts_done", env.compacts_done(),
+        "gc_final", sw_gc_map(gfin)
+    );
+    let _fw = platform.write_atomic(final_json, json_stringify(fin));
+    println("SOAK_DONE ops_served=" + string(ops) + " ops_shed=" + string(shed) + " errors=" + string(errors) + " windows=" + string(windows_n) + " verify_ok=" + string(vr["verify_ok"]) + " lost_strict=" + string(vr["lost_strict"]));
+    if errors == 0 and vr["verify_ok"] == true and int(vr["lost_strict"]) == 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 1 {
+        println("usage: soak_worker calibrate|soak ...");
+        return 2;
+    }
+    if argv[0] == "calibrate" {
+        return sw_calibrate(argv);
+    }
+    if argv[0] == "soak" {
+        return sw_soak(argv);
+    }
+    println("unknown mode " + string(argv[0]));
+    return 2;
+}

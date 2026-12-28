@@ -1,0 +1,95 @@
+# area: arrays
+# baseline: pg16
+# description: array literals/constructors, operators, subscripts, ANY/ALL, unnest and array functions, array_agg
+
+# case: arr_literal_int
+query T
+SELECT ARRAY[1, 2, 3]
+----
+{1,2,3}
+
+# case: arr_literal_text
+query T
+SELECT ARRAY['a', 'b']
+----
+{a,b}
+
+# case: arr_subscript
+query I
+SELECT (ARRAY[10, 20, 30])[2]
+----
+20
+
+# case: arr_contains_overlap
+query BBBB
+SELECT ARRAY[1,2,3] @> ARRAY[1,2], ARRAY[1,2] <@ ARRAY[1,2,3], ARRAY[1,2] && ARRAY[2,3], ARRAY[1] && ARRAY[2]
+----
+true	true	true	false
+
+# case: arr_text_contains
+query B
+SELECT ARRAY['a','b','c'] @> ARRAY['b']
+----
+true
+
+# case: arr_concat_op
+query T
+SELECT ARRAY[1,2] || ARRAY[3]
+----
+{1,2,3}
+
+# case: arr_dimension_functions
+query IIII
+SELECT array_length(ARRAY[1,2,3], 1), array_upper(ARRAY[1,2,3], 1), array_lower(ARRAY[1,2,3], 1), cardinality(ARRAY[1,2,3])
+----
+3	3	1	3
+
+# case: arr_any_all
+query BBB
+SELECT 2 = ANY(ARRAY[1,2,3]), 4 = ANY(ARRAY[1,2,3]), 5 > ALL(ARRAY[1,2,3])
+----
+true	false	true
+
+# case: arr_unnest_select_list
+query I
+SELECT unnest(ARRAY[10, 20]) AS x
+----
+10
+20
+
+# case: arr_string_to_array
+query T
+SELECT string_to_array('a,b,c', ',')
+----
+{a,b,c}
+
+# case: arr_array_to_string
+query T
+SELECT array_to_string(ARRAY[1,2,3], '-')
+----
+1-2-3
+
+# case: arr_position
+query I
+SELECT array_position(ARRAY['a','b','c'], 'b')
+----
+2
+
+# case: arr_mutation_functions
+query TTTTT
+SELECT array_append(ARRAY[1,2], 3), array_prepend(0, ARRAY[1,2]), array_cat(ARRAY[1], ARRAY[2,3]), array_remove(ARRAY[1,2,1], 1), array_dims(ARRAY[1,2,3])
+----
+{1,2,3}	{0,1,2}	{1,2,3}	{2}	[1:3]
+
+statement ok
+CREATE TABLE ag (k INT, v INT)
+
+statement ok
+INSERT INTO ag VALUES (1, 10), (1, 20), (2, 30)
+
+# case: arr_array_agg_group
+query IT
+SELECT k, array_agg(v) FROM ag GROUP BY k ORDER BY k
+----
+1	{10,20}
+2	{30}

@@ -1,0 +1,186 @@
+{
+  "schema": "ysbase.benchmark.harness_v2/1",
+  "run_id": "co-latency-20261226T170431Z",
+  "created_at_utc": "2026-12-26T17:04:33Z",
+  "suite": "co_latency_open_loop",
+  "commit": "2b4303f97605e966d697a57a036272b302d6539d",
+  "engine": {
+    "name": "ysbase",
+    "version": "0.1.0",
+    "binary": "build/bench_v2_latency.exe",
+    "binary_sha256": "a7dae1f6f7b7205570202109616b830e6c9bdbd35c1a7cd8278ec3da4c8f571a",
+    "spid3r": "1.7.5"
+  },
+  "peer": null,
+  "host": {
+    "hostname": "needyamin",
+    "os": "Windows-11-10.0.26300-SP0",
+    "cpu": "Intel(R) Core(TM) Ultra 7 265K",
+    "logical_cpus": 20,
+    "ram_gb": 31.5,
+    "python": "3.13.14"
+  },
+  "workload": {
+    "name": "open_loop_fixed_rate",
+    "runs": 5,
+    "ops_per_run": 20000,
+    "warmup_s": 0
+  },
+  "transport": "in_process",
+  "durability": [
+    "CACHE"
+  ],
+  "tls": "off",
+  "runs": 5,
+  "cpu_affinity": {
+    "applied": true,
+    "requested_cpu": 0,
+    "method": "SetProcessAffinityMask",
+    "note": "pinned to logical CPU 0 (P-core on hybrid CPUs)"
+  },
+  "latency_method": "HdrHistogram (3 significant figures, unit=1 ns) + coordinated-omission correction: corrected latency = end_ns - intended_start_ns",
+  "rows": [
+    {
+      "workload": "pk_get",
+      "n_ops_per_run": 20000,
+      "interval_ns": 4000,
+      "target_ops_s": 250000,
+      "throughput_ops_s_runs": [
+        250020.9,
+        250016.6,
+        250021.6,
+        250021.6,
+        250022.2
+      ],
+      "throughput_ops_s_median": 250021.6,
+      "throughput_ops_s_min": 250016.6,
+      "throughput_ops_s_max": 250022.2,
+      "raw_median": {
+        "p50_us": 0.4,
+        "p95_us": 0.6,
+        "p99_us": 0.7,
+        "p99_9_us": 0.9,
+        "max_us": 57.3,
+        "mean_us": 0.443
+      },
+      "co_corrected_median": {
+        "p50_us": 0.8,
+        "p95_us": 4.503,
+        "p99_us": 45.439,
+        "p99_9_us": 287.231,
+        "max_us": 341.3,
+        "mean_us": 2.788
+      },
+      "late_start_pct_median": 5.855,
+      "max_lag_us_median": 339.8,
+      "errors_total": 0
+    },
+    {
+      "workload": "incr",
+      "n_ops_per_run": 20000,
+      "interval_ns": 2500,
+      "target_ops_s": 400000,
+      "throughput_ops_s_runs": [
+        400030.4,
+        400030.4,
+        400027.2,
+        400029.6,
+        400028.0
+      ],
+      "throughput_ops_s_median": 400029.6,
+      "throughput_ops_s_min": 400027.2,
+      "throughput_ops_s_max": 400030.4,
+      "raw_median": {
+        "p50_us": 0.3,
+        "p95_us": 0.4,
+        "p99_us": 0.4,
+        "p99_9_us": 0.7,
+        "max_us": 31.7,
+        "mean_us": 0.331
+      },
+      "co_corrected_median": {
+        "p50_us": 0.7,
+        "p95_us": 0.8,
+        "p99_us": 27.103,
+        "p99_9_us": 107.519,
+        "max_us": 137.8,
+        "mean_us": 1.495
+      },
+      "late_start_pct_median": 2.935,
+      "max_lag_us_median": 137.5,
+      "errors_total": 0
+    }
+  ],
+  "per_run": [
+    {
+      "run": 1,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 327.28,
+      "resources": {
+        "peak_rss_mb": 12.32,
+        "cpu_seconds": 0.234,
+        "io_write_mb": 1.087,
+        "io_read_mb": 0.002
+      },
+      "artifact": "docs/benchmarks/harness_v2/runs/co_run1.json"
+    },
+    {
+      "run": 2,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 321.73,
+      "resources": {
+        "peak_rss_mb": 12.32,
+        "cpu_seconds": 0.266,
+        "io_write_mb": 1.087,
+        "io_read_mb": 0.002
+      },
+      "artifact": "docs/benchmarks/harness_v2/runs/co_run2.json"
+    },
+    {
+      "run": 3,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 322.83,
+      "resources": {
+        "peak_rss_mb": 12.37,
+        "cpu_seconds": 0.234,
+        "io_write_mb": 1.087,
+        "io_read_mb": 0.002
+      },
+      "artifact": "docs/benchmarks/harness_v2/runs/co_run3.json"
+    },
+    {
+      "run": 4,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 323.86,
+      "resources": {
+        "peak_rss_mb": 12.37,
+        "cpu_seconds": 0.219,
+        "io_write_mb": 1.087,
+        "io_read_mb": 0.002
+      },
+      "artifact": "docs/benchmarks/harness_v2/runs/co_run4.json"
+    },
+    {
+      "run": 5,
+      "returncode": 0,
+      "timed_out": false,
+      "wall_ms": 326.46,
+      "resources": {
+        "peak_rss_mb": 12.37,
+        "cpu_seconds": 0.219,
+        "io_write_mb": 1.087,
+        "io_read_mb": 0.002
+      },
+      "artifact": "docs/benchmarks/harness_v2/runs/co_run5.json"
+    }
+  ],
+  "caveats": [
+    "In-process CACHE-only probe; no network, no WAL.",
+    "Target rates (250k and 400k ops/s) are chosen below host CACHE capacity so the open-loop schedule is sustainable; late_start_pct and max_lag_us show whether the loop kept up.",
+    "Recording three timestamps per op adds loop overhead; this probe measures the methodology and tail behaviour, not peak throughput."
+  ]
+}

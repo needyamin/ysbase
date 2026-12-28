@@ -1,0 +1,120 @@
+{
+  "schema": "ysbase.m5_t2_gate/1",
+  "gate": "M5-T2",
+  "generated_at_utc": "2026-12-28T16:22:53Z",
+  "criteria": [
+    "Jepsen-style linearizability checks for registers and lists (single-node and replication/failover topologies)",
+    "Elle-style snapshot-isolation and RC/RR anomaly checks (single-node and replication/failover topologies)",
+    "All checked histories pass their isolation contract; RC/RR classes are distinguished",
+    "Histories are archived with sha256 hashes and reproduce byte-identically on re-run",
+    "Negative controls: corrupted/synthetic histories are rejected or classified as expected",
+    "Failover histories: zero split-brain writes, RPO 0 on promoted standby, fencing holds, measured RTO <= 30 s",
+    "AOT test suite tests/test_m5_t2.matrix passes"
+  ],
+  "overall": "PASS",
+  "checks": [
+    {
+      "name": "jepsen_report",
+      "pass": true,
+      "detail": "overall=PASS groups=9/9 histories=66/66 (lin=38, elle=28) determinism=66/66 archives=66/66 neg_controls=13/13 failover_histories=26 split_brain=0 rpo_lost=0 rto_ms_max=50 failures=0"
+    },
+    {
+      "name": "archived_histories",
+      "pass": true,
+      "detail": "verified=66 index_ok=True problems=0"
+    },
+    {
+      "name": "aot_test_m5_t2",
+      "pass": true,
+      "detail": "rc=0 exe=test_m5_t2.exe output=M5_T2_TESTS_OK"
+    }
+  ],
+  "details": {
+    "jepsen_report": {
+      "generated_at_utc": "2026-12-28T10:26:23Z",
+      "duration_s": 7.87,
+      "summary": {
+        "groups_ok": 9,
+        "groups_total": 9,
+        "histories_total": 66,
+        "histories_passed": 66,
+        "linearizability_histories": 38,
+        "elle_histories": 28,
+        "failover_histories": 26,
+        "determinism_checks": 66,
+        "determinism_passed": 66,
+        "archive_files": 66,
+        "archive_verified": 66,
+        "negative_controls_total": 13,
+        "negative_controls_passed": 13
+      },
+      "failover": {
+        "histories": 26,
+        "split_brain_writes": 0,
+        "rpo_lost": 0,
+        "fenced_after_promote_all": true,
+        "new_epoch_all_2": true,
+        "promo_ok_all": true,
+        "rto_ms_min": 26,
+        "rto_ms_max": 50,
+        "rto_ms_values": [
+          34,
+          34,
+          34,
+          30,
+          30,
+          30,
+          34,
+          30,
+          26,
+          34,
+          50,
+          50,
+          26,
+          34
+        ],
+        "refused": 49,
+        "failover_aborted": 22,
+        "shipped": 86,
+        "buffered": 0
+      },
+      "anomaly_classes": {
+        "RC": {
+          "g0": 0,
+          "g1a": 0,
+          "g1b": 0,
+          "g1c": 0,
+          "g_single": 26,
+          "g2_item": 203,
+          "non_repeatable": 23
+        },
+        "RR": {
+          "g0": 0,
+          "g1a": 0,
+          "g1b": 0,
+          "g1c": 0,
+          "g_single": 0,
+          "g2_item": 0,
+          "non_repeatable": 0
+        }
+      },
+      "failures": []
+    },
+    "archived_histories": {
+      "verified": 66,
+      "problems": [],
+      "index_ok": true
+    },
+    "aot_test_m5_t2": {
+      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_m5_t2.exe",
+      "rc": 0,
+      "output_tail": "M5_T2_TESTS_OK"
+    }
+  },
+  "artifacts": {
+    "jepsen_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m5/m5_t2_jepsen.json",
+    "histories_dir": "docs/benchmarks/harness_m5/histories/",
+    "histories_index": "docs/benchmarks/harness_m5/histories/index.json",
+    "aot_test": "tests/test_m5_t2.matrix"
+  }
+}

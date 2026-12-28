@@ -1,0 +1,9 @@
+$ C:\Users\needyamin\OneDrive\Desktop\YSBASE\build\ci\test_mvcc_and_shards.exe
+(cwd=C:\Users\needyamin\OneDrive\Desktop\YSBASE)
+exit=0 timed_out=False duration_s=0.14
+
+--- stdout ---
+MVCC_AND_SHARDS_OK
+
+--- stderr ---
+

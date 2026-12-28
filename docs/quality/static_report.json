@@ -1,6 +1,6 @@
 {
   "schema": "ysbase.static_gate/1",
-  "generated_at_utc": "2026-12-28T19:16:31Z",
+  "generated_at_utc": "2026-12-28T20:47:06Z",
   "spid3r_version": "1.7.5",
   "thresholds": {
     "max_complexity": 200
@@ -22,22 +22,31 @@
       "benchmarks/tpcc_oltp.matrix",
       "src/audit/chain.matrix",
       "src/audit/mod.matrix",
+      "src/audit/privacy_abac.matrix",
       "src/audit/siem.matrix",
+      "src/auth/federation.matrix",
       "src/auth/mod.matrix",
       "src/auth/mtls.matrix",
       "src/auth/rbac.matrix",
       "src/auth/scram.matrix",
       "src/auth/tls.matrix",
       "src/backup/backup.matrix",
+      "src/backup/cluster_pitr.matrix",
       "src/backup/mod.matrix",
       "src/backup/objstore.matrix",
       "src/backup/pitr.matrix",
       "src/backup/receiver.matrix",
+      "src/backup/worm_dr.matrix",
       "src/catalog/catalog.matrix",
       "src/catalog/mod.matrix",
       "src/catalog/partition.matrix",
+      "src/cluster/dist_sql.matrix",
+      "src/cluster/gossip.matrix",
+      "src/cluster/locality.matrix",
       "src/cluster/mod.matrix",
+      "src/cluster/multiraft.matrix",
       "src/cluster/router.matrix",
+      "src/cluster/sharding.matrix",
       "src/console/auth.matrix",
       "src/console/desktop.matrix",
       "src/console/main.matrix",
@@ -48,15 +57,20 @@
       "src/console/ui_css.matrix",
       "src/console/ui_js.matrix",
       "src/crypto/envelope.matrix",
+      "src/crypto/fips.matrix",
+      "src/crypto/hsm_kms.matrix",
       "src/crypto/keystore.matrix",
       "src/crypto/kms.matrix",
       "src/crypto/mod.matrix",
       "src/crypto/page_enc.matrix",
       "src/exec/batch.matrix",
       "src/exec/budget.matrix",
+      "src/exec/cbo_exec.matrix",
       "src/exec/copy_bulk.matrix",
       "src/exec/executor.matrix",
+      "src/exec/explain.matrix",
       "src/exec/mod.matrix",
+      "src/exec/online_ddl.matrix",
       "src/exec/spill.matrix",
       "src/fastpath/compiler.matrix",
       "src/fastpath/mod.matrix",
@@ -74,15 +88,23 @@
       "src/memtier/table.matrix",
       "src/ops/admission.matrix",
       "src/ops/fuzz.matrix",
+      "src/ops/introspection.matrix",
+      "src/ops/mem_governor.matrix",
       "src/ops/metrics.matrix",
       "src/ops/mod.matrix",
       "src/ops/mux.matrix",
       "src/ops/otel.matrix",
+      "src/ops/self_healing.matrix",
+      "src/ops/shadow_mirror.matrix",
       "src/ops/soak.matrix",
       "src/ops/throttle.matrix",
+      "src/ops/tier_migration.matrix",
       "src/ops/tx_pool.matrix",
+      "src/ops/upgrade.matrix",
+      "src/plan/cbo.matrix",
       "src/plan/mod.matrix",
       "src/plan/planner.matrix",
+      "src/plan/stats.matrix",
       "src/platform/async_io.matrix",
       "src/platform/host.matrix",
       "src/platform/iouring_adapter.matrix",
@@ -93,8 +115,10 @@
       "src/platform/sim.matrix",
       "src/repl/failover.matrix",
       "src/repl/fencing.matrix",
+      "src/repl/geo_dr.matrix",
       "src/repl/mod.matrix",
       "src/repl/quorum.matrix",
+      "src/repl/raft.matrix",
       "src/repl/stream.matrix",
       "src/resp/acl.matrix",
       "src/resp/aof.matrix",
@@ -115,6 +139,7 @@
       "src/sim/history.matrix",
       "src/sim/jepsen.matrix",
       "src/sim/lin.matrix",
+      "src/sim/nemesis.matrix",
       "src/sim/rng.matrix",
       "src/sim/sched.matrix",
       "src/sql/arrays.matrix",
@@ -147,6 +172,8 @@
       "src/storage/verify.matrix",
       "src/storage/wal.matrix",
       "src/txn/coordinator.matrix",
+      "src/txn/dist_txn.matrix",
+      "src/txn/hlc.matrix",
       "src/txn/mod.matrix",
       "src/txn/mvcc.matrix",
       "src/txn/shard.matrix",
@@ -174,7 +201,15 @@
       "tests/test_partition_ops.matrix",
       "tests/test_pg_catalog.matrix",
       "tests/test_pgwire_db_driver.matrix",
+      "tests/test_phase10_rollout.matrix",
       "tests/test_phase2_wire_and_wal.matrix",
+      "tests/test_phase3_cbo_sql.matrix",
+      "tests/test_phase4_distributed.matrix",
+      "tests/test_phase5_multiregion_dr.matrix",
+      "tests/test_phase6_security.matrix",
+      "tests/test_phase7_nemesis.matrix",
+      "tests/test_phase8_ops_upgrades.matrix",
+      "tests/test_phase9_runtime_ecosystem.matrix",
       "tests/test_platform_host.matrix",
       "tests/test_platform_parity.matrix",
       "tests/test_protocol_fuzz.matrix",
@@ -263,12 +298,92 @@
         "message": "strict-types: return type of public function 'module_info' requires an explicit type annotation"
       },
       {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'MASK_FULL' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 11,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'MASK_LAST4' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 12,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'MASK_EMAIL' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 13,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'MASK_HASH' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 14,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'MASK_NULL' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 57,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'PrivacyPolicyEngine.tag_column' requires an explicit type annotation"
+      },
+      {
+        "file": "src/audit/privacy_abac.matrix",
+        "line": 220,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'keyring' of public function 'privacy_policy_engine_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/audit/siem.matrix",
         "line": 14,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public function 'event_severity' requires an explicit type annotation"
+      },
+      {
+        "file": "src/auth/federation.matrix",
+        "line": 41,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'LiveCertRotator.rotate_server_cert' requires an explicit type annotation"
+      },
+      {
+        "file": "src/auth/federation.matrix",
+        "line": 121,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'claims' of public method 'IdentityFederation.sign_oidc_jwt' requires an explicit type annotation"
+      },
+      {
+        "file": "src/auth/federation.matrix",
+        "line": 237,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'live_cert_rotator_new' requires an explicit type annotation"
       },
       {
         "file": "src/auth/mod.matrix",
@@ -383,6 +498,22 @@
         "message": "strict-types: parameter 'records' of public method 'WalArchiver.archive_wal_records' requires an explicit type annotation"
       },
       {
+        "file": "src/backup/cluster_pitr.matrix",
+        "line": 57,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'state_by_shard' of public function 'compute_global_checksum' requires an explicit type annotation"
+      },
+      {
+        "file": "src/backup/cluster_pitr.matrix",
+        "line": 87,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'val' of public method 'ClusterPitrEngine.record_change' requires an explicit type annotation"
+      },
+      {
         "file": "src/backup/mod.matrix",
         "line": 4,
         "severity": "error",
@@ -431,6 +562,38 @@
         "message": "strict-types: return type of public function 'build_receiver_app' requires an explicit type annotation"
       },
       {
+        "file": "src/backup/worm_dr.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'WORM_WEEK_MS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/backup/worm_dr.matrix",
+        "line": 11,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'WORM_DAY_MS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/backup/worm_dr.matrix",
+        "line": 26,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'WormBackupVault.drills' requires an explicit type annotation"
+      },
+      {
+        "file": "src/backup/worm_dr.matrix",
+        "line": 212,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'keyring' of public function 'worm_backup_vault_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/catalog/catalog.matrix",
         "line": 23,
         "severity": "error",
@@ -464,15 +627,15 @@
       },
       {
         "file": "src/catalog/catalog.matrix",
-        "line": 190,
+        "line": 196,
         "severity": "error",
         "code": "E1300",
         "lint": null,
-        "message": "strict-types: return type of public method 'TableStore.attach_disk_storage' requires an explicit type annotation"
+        "message": "strict-types: return type of public method 'TableStore.reset_mutations_since_analyze' requires an explicit type annotation"
       },
       {
         "file": "src/catalog/catalog.matrix",
-        "line": 1603,
+        "line": 1799,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -480,7 +643,7 @@
       },
       {
         "file": "src/catalog/catalog.matrix",
-        "line": 3710,
+        "line": 4024,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -503,12 +666,132 @@
         "message": "strict-types: parameter 'val' of public function 'part_hash_bucket' requires an explicit type annotation"
       },
       {
+        "file": "src/cluster/dist_sql.matrix",
+        "line": 57,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'cols' of public method 'DistSqlCoordinator.ddl_create_table' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/dist_sql.matrix",
+        "line": 306,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'range_dir' of public function 'dist_sql_coordinator_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/gossip.matrix",
+        "line": 17,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'GossipNetwork.gossip_round' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/gossip.matrix",
+        "line": 72,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'RangeLocatorCache.lookup' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/gossip.matrix",
+        "line": 149,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'StatelessGateway.cache' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/gossip.matrix",
+        "line": 220,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'cluster' of public function 'gossip_network_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 6,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'LOC_REGIONAL_TABLE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 7,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'LOC_REGIONAL_ROW' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 8,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'LOC_GLOBAL' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 9,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'SURVIVE_ZONE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'SURVIVE_REGION' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 36,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'LocalityController.set_node_region' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/locality.matrix",
+        "line": 297,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'cluster' of public function 'locality_controller_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/cluster/mod.matrix",
-        "line": 4,
+        "line": 8,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public function 'module_info' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/multiraft.matrix",
+        "line": 41,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'MultiRaftCluster.add_node' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/multiraft.matrix",
+        "line": 527,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'multiraft_cluster_new' requires an explicit type annotation"
       },
       {
         "file": "src/cluster/router.matrix",
@@ -517,6 +800,22 @@
         "code": "E1300",
         "lint": null,
         "message": "strict-types: parameter 'nodes' of public function 'build_partition_map' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/sharding.matrix",
+        "line": 63,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'RangeDirectory.cluster' requires an explicit type annotation"
+      },
+      {
+        "file": "src/cluster/sharding.matrix",
+        "line": 537,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'cluster' of public function 'range_directory_new' requires an explicit type annotation"
       },
       {
         "file": "src/console/auth.matrix",
@@ -581,6 +880,86 @@
         "code": "E1300",
         "lint": null,
         "message": "strict-types: parameter 'keyring' of public function 'tenant_key_vault_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 8,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CRYPTO_MODE_STANDARD' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 9,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CRYPTO_MODE_FIPS_STRICT' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 11,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'NIST_SHA256_ABC' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 12,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'RFC4231_HMAC_TC2' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 46,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'FipsCryptoGate.approved_tls13_ciphers' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/fips.matrix",
+        "line": 162,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'fips_crypto_gate_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/hsm_kms.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'HSM_PROVIDERS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/hsm_kms.matrix",
+        "line": 43,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'EnterpriseKmsHsm.rotation_log' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/hsm_kms.matrix",
+        "line": 147,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'CitizenCryptoShredder.erasure_certs' requires an explicit type annotation"
+      },
+      {
+        "file": "src/crypto/hsm_kms.matrix",
+        "line": 240,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'wrap_key' of public function 'enterprise_kms_hsm_new' requires an explicit type annotation"
       },
       {
         "file": "src/crypto/keystore.matrix",
@@ -687,6 +1066,14 @@
         "message": "strict-types: parameter 'cancel_flag' of public function 'query_budget_new' requires an explicit type annotation"
       },
       {
+        "file": "src/exec/cbo_exec.matrix",
+        "line": 76,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'tbl' of public function 'cbo_exec_index_or_bitmap_slots' requires an explicit type annotation"
+      },
+      {
         "file": "src/exec/copy_bulk.matrix",
         "line": 12,
         "severity": "error",
@@ -696,7 +1083,7 @@
       },
       {
         "file": "src/exec/executor.matrix",
-        "line": 77,
+        "line": 81,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -704,7 +1091,7 @@
       },
       {
         "file": "src/exec/executor.matrix",
-        "line": 163,
+        "line": 167,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -712,11 +1099,19 @@
       },
       {
         "file": "src/exec/executor.matrix",
-        "line": 6896,
+        "line": 7428,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public method 'CopyOutCursor.next_batch' requires an explicit type annotation"
+      },
+      {
+        "file": "src/exec/explain.matrix",
+        "line": 127,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'stmt' of public function 'exec_explain' requires an explicit type annotation"
       },
       {
         "file": "src/exec/mod.matrix",
@@ -725,6 +1120,22 @@
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public function 'module_info' requires an explicit type annotation"
+      },
+      {
+        "file": "src/exec/online_ddl.matrix",
+        "line": 9,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ONLINE_DDL_CHUNK' requires an explicit type annotation"
+      },
+      {
+        "file": "src/exec/online_ddl.matrix",
+        "line": 27,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'stmt' of public function 'exec_create_index_concurrently' requires an explicit type annotation"
       },
       {
         "file": "src/exec/spill.matrix",
@@ -1176,11 +1587,67 @@
       },
       {
         "file": "src/ops/fuzz.matrix",
-        "line": 72,
+        "line": 74,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public function 'fuzz_rng_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/introspection.matrix",
+        "line": 23,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'YsStatStatements.record' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/introspection.matrix",
+        "line": 116,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'ys_stat_statements_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/introspection.matrix",
+        "line": 129,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'LiveLockWaitGraph.acquire' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/introspection.matrix",
+        "line": 259,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'BloatAutovacuumMonitor.update_table' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/introspection.matrix",
+        "line": 316,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'DistributedTraceCollector.start_root' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/mem_governor.matrix",
+        "line": 52,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'DeterministicMemoryGovernor.acquire_arena' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/mem_governor.matrix",
+        "line": 119,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'deterministic_memory_governor_new' requires an explicit type annotation"
       },
       {
         "file": "src/ops/metrics.matrix",
@@ -1263,6 +1730,46 @@
         "message": "strict-types: return type of public function 'make_trace_context' requires an explicit type annotation"
       },
       {
+        "file": "src/ops/self_healing.matrix",
+        "line": 40,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'SelfHealingController.quarantined_nodes' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/self_healing.matrix",
+        "line": 104,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'self_healing_controller_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/self_healing.matrix",
+        "line": 123,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'SloBurnRateEvaluator.evaluate' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/shadow_mirror.matrix",
+        "line": 29,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'row_map' of public method 'ShadowMirrorEngine.mirror_put' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/shadow_mirror.matrix",
+        "line": 131,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'shadow_mirror_engine_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/ops/soak.matrix",
         "line": 32,
         "severity": "error",
@@ -1335,6 +1842,54 @@
         "message": "strict-types: return type of public function 'io_throttle_new' requires an explicit type annotation"
       },
       {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 5,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'TIER_1_READ_ANALYTICS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 6,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'TIER_2_CACHE_SESSIONS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 7,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'TIER_3_NONCRITICAL_REGISTRIES' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 8,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'TIER_4_CRITICAL_TXN_REGISTRIES' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 28,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'TieredMigrationController.audit_log' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/tier_migration.matrix",
+        "line": 91,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'tiered_migration_controller_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/ops/tx_pool.matrix",
         "line": 112,
         "severity": "error",
@@ -1351,6 +1906,118 @@
         "message": "strict-types: return type of public function 'tx_pool_new' requires an explicit type annotation"
       },
       {
+        "file": "src/ops/upgrade.matrix",
+        "line": 7,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'UP_STATE_IDLE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 8,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'UP_STATE_ROLLING' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 9,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'UP_STATE_AWAITING_FINALIZE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'UP_STATE_FINALIZED' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 11,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'UP_STATE_ROLLED_BACK' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 13,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'parse_semver' requires an explicit type annotation"
+      },
+      {
+        "file": "src/ops/upgrade.matrix",
+        "line": 80,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'RollingUpgradeCoordinator.stats' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_SEQ_PAGE_COST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 11,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_RANDOM_PAGE_COST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 12,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_CPU_TUPLE_COST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 13,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_CPU_INDEX_TUPLE_COST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 14,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_CPU_OP_COST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 15,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'CBO_TUPLES_PER_PAGE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/cbo.matrix",
+        "line": 227,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'tbl' of public function 'cbo_get_stats' requires an explicit type annotation"
+      },
+      {
         "file": "src/plan/mod.matrix",
         "line": 6,
         "severity": "error",
@@ -1360,7 +2027,7 @@
       },
       {
         "file": "src/plan/planner.matrix",
-        "line": 35,
+        "line": 28,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -1368,11 +2035,43 @@
       },
       {
         "file": "src/plan/planner.matrix",
-        "line": 197,
+        "line": 147,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: return type of public function 'planner_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/stats.matrix",
+        "line": 8,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'STATS_DEFAULT_SAMPLE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/stats.matrix",
+        "line": 9,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'STATS_MAX_MCV' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/stats.matrix",
+        "line": 10,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'STATS_MAX_HIST' requires an explicit type annotation"
+      },
+      {
+        "file": "src/plan/stats.matrix",
+        "line": 341,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'tbl' of public function 'stats_analyze_table' requires an explicit type annotation"
       },
       {
         "file": "src/platform/async_io.matrix",
@@ -1695,8 +2394,24 @@
         "message": "strict-types: return type of public function 'witness_lease_new' requires an explicit type annotation"
       },
       {
+        "file": "src/repl/geo_dr.matrix",
+        "line": 46,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'GeoDrPair.alerts' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/geo_dr.matrix",
+        "line": 163,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'geo_dr_pair_new' requires an explicit type annotation"
+      },
+      {
         "file": "src/repl/mod.matrix",
-        "line": 4,
+        "line": 5,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -1717,6 +2432,86 @@
         "code": "E1300",
         "lint": null,
         "message": "strict-types: parameter 'witness_ids' of public function 'witness_quorum_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 13,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ROLE_FOLLOWER' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 14,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ROLE_PRE_CANDIDATE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 15,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ROLE_CANDIDATE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 16,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ROLE_LEADER' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 17,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ROLE_LEARNER' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 19,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'RAFT_LEASE_MS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 20,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'RAFT_ELECTION_TIMEOUT_MS' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 21,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'RAFT_SNAP_CHUNK_BYTES' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 177,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'RaftNode.voters' requires an explicit type annotation"
+      },
+      {
+        "file": "src/repl/raft.matrix",
+        "line": 934,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'voters' of public function 'raft_node_new' requires an explicit type annotation"
       },
       {
         "file": "src/repl/stream.matrix",
@@ -2263,6 +3058,14 @@
         "message": "strict-types: parameter 'events' of public function 'lin_check_register' requires an explicit type annotation"
       },
       {
+        "file": "src/sim/nemesis.matrix",
+        "line": 42,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'nemesis_asymmetric_partition' requires an explicit type annotation"
+      },
+      {
         "file": "src/sim/rng.matrix",
         "line": 44,
         "severity": "error",
@@ -2440,7 +3243,7 @@
       },
       {
         "file": "src/sql/fts.matrix",
-        "line": 196,
+        "line": 262,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2480,7 +3283,7 @@
       },
       {
         "file": "src/sql/lexer.matrix",
-        "line": 64,
+        "line": 66,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2496,7 +3299,7 @@
       },
       {
         "file": "src/sql/parser.matrix",
-        "line": 2858,
+        "line": 2963,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2504,7 +3307,7 @@
       },
       {
         "file": "src/sql/ranges.matrix",
-        "line": 61,
+        "line": 241,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2724,7 +3527,15 @@
         "severity": "error",
         "code": "E1300",
         "lint": null,
-        "message": "strict-types: public let 'OID_INT8RANGE' requires an explicit type annotation"
+        "message": "strict-types: public let 'OID_TSRANGE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/sql/types.matrix",
+        "line": 40,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'OID_TSTZRANGE' requires an explicit type annotation"
       },
       {
         "file": "src/sql/types.matrix",
@@ -2732,7 +3543,7 @@
         "severity": "error",
         "code": "E1300",
         "lint": null,
-        "message": "strict-types: public let 'OID_POINT' requires an explicit type annotation"
+        "message": "strict-types: public let 'OID_DATERANGE' requires an explicit type annotation"
       },
       {
         "file": "src/sql/types.matrix",
@@ -2740,11 +3551,27 @@
         "severity": "error",
         "code": "E1300",
         "lint": null,
+        "message": "strict-types: public let 'OID_INT8RANGE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/sql/types.matrix",
+        "line": 44,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'OID_POINT' requires an explicit type annotation"
+      },
+      {
+        "file": "src/sql/types.matrix",
+        "line": 45,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
         "message": "strict-types: public let 'OID_BOX' requires an explicit type annotation"
       },
       {
         "file": "src/sql/types.matrix",
-        "line": 43,
+        "line": 46,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2752,7 +3579,7 @@
       },
       {
         "file": "src/sql/types.matrix",
-        "line": 49,
+        "line": 52,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -2968,19 +3795,19 @@
       },
       {
         "file": "src/storage/columnar_disk.matrix",
-        "line": 220,
+        "line": 228,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'cseg_verify_and_decode_file' requires an explicit type annotation"
+      },
+      {
+        "file": "src/storage/columnar_disk.matrix",
+        "line": 288,
         "severity": "error",
         "code": "E1300",
         "lint": null,
         "message": "strict-types: parameter 'cols' of public method 'DiskColumnarStore.append_batch' requires an explicit type annotation"
-      },
-      {
-        "file": "src/storage/columnar_disk.matrix",
-        "line": 444,
-        "severity": "error",
-        "code": "E1300",
-        "lint": null,
-        "message": "strict-types: return type of public function 'disk_columnar_open' requires an explicit type annotation"
       },
       {
         "file": "src/storage/doublewrite.matrix",
@@ -3951,6 +4778,54 @@
         "message": "strict-types: return type of public function 'coordinator_new' requires an explicit type annotation"
       },
       {
+        "file": "src/txn/dist_txn.matrix",
+        "line": 12,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ISO_SNAPSHOT' requires an explicit type annotation"
+      },
+      {
+        "file": "src/txn/dist_txn.matrix",
+        "line": 13,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: public let 'ISO_SERIALIZABLE' requires an explicit type annotation"
+      },
+      {
+        "file": "src/txn/dist_txn.matrix",
+        "line": 53,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'DistTxnManager.stats' requires an explicit type annotation"
+      },
+      {
+        "file": "src/txn/dist_txn.matrix",
+        "line": 476,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: parameter 'range_dir' of public function 'dist_txn_manager_new' requires an explicit type annotation"
+      },
+      {
+        "file": "src/txn/hlc.matrix",
+        "line": 5,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public function 'hlc_make' requires an explicit type annotation"
+      },
+      {
+        "file": "src/txn/hlc.matrix",
+        "line": 52,
+        "severity": "error",
+        "code": "E1300",
+        "lint": null,
+        "message": "strict-types: return type of public method 'HlcClock.now' requires an explicit type annotation"
+      },
+      {
         "file": "src/txn/mod.matrix",
         "line": 8,
         "severity": "error",
@@ -4168,7 +5043,7 @@
       },
       {
         "file": "src/wire/server.matrix",
-        "line": 29,
+        "line": 30,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -4176,7 +5051,7 @@
       },
       {
         "file": "src/wire/server.matrix",
-        "line": 30,
+        "line": 31,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -4184,7 +5059,7 @@
       },
       {
         "file": "src/wire/server.matrix",
-        "line": 1347,
+        "line": 1348,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -4192,7 +5067,7 @@
       },
       {
         "file": "src/wire/server.matrix",
-        "line": 2431,
+        "line": 2459,
         "severity": "error",
         "code": "E1300",
         "lint": null,
@@ -4201,23 +5076,17 @@
     ]
   },
   "complexity": {
-    "functions": 2630,
+    "functions": 3171,
     "max": 199,
     "median": 2,
-    "over_60": 37,
+    "over_60": 39,
     "over_100": 14,
     "top": [
       {
         "complexity": 199,
         "function": "ex_exec_select",
         "file": "src/exec/executor.matrix",
-        "line": 4831
-      },
-      {
-        "complexity": 198,
-        "function": "ex_execute_stmt_core",
-        "file": "src/exec/executor.matrix",
-        "line": 6271
+        "line": 5399
       },
       {
         "complexity": 194,
@@ -4226,34 +5095,46 @@
         "line": 26
       },
       {
-        "complexity": 184,
-        "function": "parse_one",
-        "file": "src/sql/parser.matrix",
-        "line": 2284
+        "complexity": 192,
+        "function": "ex_execute_stmt_core",
+        "file": "src/exec/executor.matrix",
+        "line": 6826
       },
       {
-        "complexity": 169,
+        "complexity": 180,
+        "function": "parse_one",
+        "file": "src/sql/parser.matrix",
+        "line": 2400
+      },
+      {
+        "complexity": 173,
         "function": "query_system_table",
         "file": "src/catalog/catalog.matrix",
-        "line": 2746
+        "line": 3054
       },
       {
         "complexity": 158,
         "function": "ex_eval_expr",
         "file": "src/exec/executor.matrix",
-        "line": 646
+        "line": 653
       },
       {
         "complexity": 139,
         "function": "tokenize",
         "file": "src/sql/lexer.matrix",
-        "line": 64
+        "line": 66
       },
       {
-        "complexity": 134,
+        "complexity": 137,
         "function": "ex_eval_func",
         "file": "src/exec/executor.matrix",
-        "line": 270
+        "line": 274
+      },
+      {
+        "complexity": 132,
+        "function": "_serve_msg",
+        "file": "src/wire/server.matrix",
+        "line": 1952
       },
       {
         "complexity": 121,
@@ -4280,16 +5161,10 @@
         "line": 2217
       },
       {
-        "complexity": 107,
-        "function": "_serve_msg",
-        "file": "src/wire/server.matrix",
-        "line": 1950
-      },
-      {
         "complexity": 102,
         "function": "parse_create_table",
         "file": "src/sql/parser.matrix",
-        "line": 1384
+        "line": 1387
       },
       {
         "complexity": 100,
@@ -4301,7 +5176,7 @@
     "method": "token-based decision-point count (if/while/for/and/or/match/case) + 1 per function; comments and string literals stripped"
   },
   "secrets": {
-    "files_scanned": 555,
+    "files_scanned": 623,
     "findings": [],
     "allowlisted": [
       {
@@ -4336,12 +5211,12 @@
       "findings": []
     },
     "audit_ok": true,
-    "entry_modules": 84,
+    "entry_modules": 89,
     "module_origins": {
-      "disk": 84
+      "disk": 89
     },
     "module_classes": {
-      "repo": 82,
+      "repo": 87,
       "spid3r_stdlib": 2
     },
     "spid3r_stdlib_files": [
@@ -4356,22 +5231,22 @@
     "modules_rc": 0
   },
   "formatting": {
-    "files": 134,
+    "files": 161,
     "formatted": 15,
-    "unformatted_count": 119,
+    "unformatted_count": 146,
     "unformatted_sample": [
       "src/audit/chain.matrix",
+      "src/audit/privacy_abac.matrix",
       "src/audit/siem.matrix",
+      "src/auth/federation.matrix",
       "src/auth/mtls.matrix",
       "src/auth/rbac.matrix",
       "src/auth/scram.matrix",
       "src/auth/tls.matrix",
       "src/backup/backup.matrix",
+      "src/backup/cluster_pitr.matrix",
       "src/backup/objstore.matrix",
-      "src/backup/pitr.matrix",
-      "src/backup/receiver.matrix",
-      "src/catalog/catalog.matrix",
-      "src/catalog/partition.matrix"
+      "src/backup/pitr.matrix"
     ]
   },
   "iso5055_mapping": {

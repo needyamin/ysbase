@@ -52,7 +52,7 @@ WORKER_EXE = ROOT / "build" / "fuzz_worker.exe"
 SEEDGEN_SRC = ROOT / "tools" / "reliability" / "fuzz_seedgen.matrix"
 SEEDGEN_EXE = ROOT / "build" / "fuzz_seedgen.exe"
 
-TARGETS = ["sql", "wal", "page", "bloom", "pgwire", "resp"]
+TARGETS = ["sql", "wal", "page", "bloom", "pgwire", "resp", "columnar", "raft"]
 STAGES = {
     "smoke": {"required_s": 0, "ladder": False, "default_s": 120},
     "24h": {"required_s": 86400, "ladder": True, "default_s": 86400},

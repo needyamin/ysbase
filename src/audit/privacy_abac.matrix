@@ -1,0 +1,222 @@
+// src/audit/privacy_abac.matrix
+// Phase 6 (p6-t4): Dynamic column-level data masking, PII tagging,
+// fine-grained ABAC (DENY-overrides-ALLOW), query-level immutable WORM audit sink,
+// and signed tamper-proof exports.
+
+import "platform/mod" as pa_plat;
+import "audit/siem" as pa_siem;
+import "backup/objstore" as pa_obj;
+
+public let MASK_FULL = "FULL";
+public let MASK_LAST4 = "LAST4";
+public let MASK_EMAIL = "EMAIL";
+public let MASK_HASH = "HASH";
+public let MASK_NULL = "NULL";
+
+fn pa_apply_mask(val, mode: string) {
+    if val == null { return null; }
+    let s = string(val);
+    if mode == MASK_NULL { return null; }
+    if mode == MASK_FULL { return "***REDACTED***"; }
+    if mode == MASK_HASH { return "sha256:" + sha256(s).slice(0, 16); }
+    if mode == MASK_LAST4 {
+        if len(s) <= 4 { return "****"; }
+        return "***-**-" + s.slice(len(s) - 4, len(s));
+    }
+    if mode == MASK_EMAIL {
+        let parts = s.split("@");
+        if len(parts) != 2 { return "***@***"; }
+        let local = parts[0];
+        let head = "*";
+        if len(local) >= 1 { head = local.slice(0, 1); }
+        return head + "***@" + parts[1];
+    }
+    return "***REDACTED***";
+}
+
+public class PrivacyPolicyEngine {
+    private let _pii_tags;
+    private let _abac_rules;
+    private let _audit_pending;
+    private let _audit_prev_hash: string;
+    private let _audit_seq: int;
+    private let _worm_obj;
+    private let _export_key: string;
+
+    fn new(worm_provider: string, worm_bucket: string, worm_stage_dir: string, keyring, export_key: string) {
+        self._pii_tags = map();
+        self._abac_rules = [];
+        self._audit_pending = [];
+        self._audit_prev_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+        self._audit_seq = 0;
+        self._worm_obj = pa_obj.objstore_client_new(worm_provider, worm_bucket, "audit-worm", worm_stage_dir, keyring);
+        self._export_key = export_key;
+    }
+
+    // ---- PII Tagging & Dynamic Column Masking ----
+    public fn tag_column(self, table: string, col: string, pii_class: string, mask_mode: string, min_clearance: int) {
+        let key = table.lower() + "." + col.lower();
+        self._pii_tags.set(key, map(
+            "table", table.lower(),
+            "col", col.lower(),
+            "pii_class", pii_class,
+            "mask_mode", mask_mode,
+            "min_clearance", min_clearance
+        ));
+    }
+
+    public fn mask_row(self, table: string, row_map, subject) {
+        let clearance = 0;
+        if subject != null and subject.has("clearance") { clearance = int(subject["clearance"]); }
+        let out = map();
+        let tlc = table.lower();
+        for col in row_map.keys() {
+            let ck = tlc + "." + string(col).lower();
+            let v = row_map[col];
+            if self._pii_tags.has(ck) {
+                let tag = self._pii_tags[ck];
+                if clearance < int(tag["min_clearance"]) {
+                    out.set(col, pa_apply_mask(v, string(tag["mask_mode"])));
+                } else {
+                    out.set(col, v);
+                }
+            } else {
+                out.set(col, v);
+            }
+        }
+        return out;
+    }
+
+    // ---- Fine-Grained ABAC (DENY-overrides-ALLOW, default DENY) ----
+    public fn add_abac_rule(self, rule) {
+        self._abac_rules.push(rule);
+    }
+
+    fn _rule_matches(self, rule, subject, table: string, action: string) -> bool {
+        if rule.has("table") and string(rule["table"]) != "*" and string(rule["table"]).lower() != table.lower() { return false; }
+        if rule.has("action") and string(rule["action"]) != "*" and string(rule["action"]).upper() != action.upper() { return false; }
+        if rule.has("role") and string(rule["role"]) != "*" and string(rule["role"]) != string(subject["role"]) { return false; }
+        if rule.has("required_region") and string(rule["required_region"]) != "" and string(rule["required_region"]) != string(subject["region"]) { return false; }
+        if rule.has("min_clearance") and int(subject["clearance"]) < int(rule["min_clearance"]) { return false; }
+        if rule.has("require_mfa") and rule["require_mfa"] == true and subject["mfa"] != true { return false; }
+        if rule.has("allowed_purpose") and string(rule["allowed_purpose"]) != "" and string(rule["allowed_purpose"]) != string(subject["purpose"]) { return false; }
+        return true;
+    }
+
+    public fn evaluate_abac(self, subject, table: string, action: string) {
+        let allowed = false;
+        let allow_id = "";
+        let i = 0;
+        while i < len(self._abac_rules) {
+            let r = self._abac_rules[i];
+            if self._rule_matches(r, subject, table, action) {
+                let eff = string(r["effect"]).upper();
+                if eff == "DENY" {
+                    return map("allowed", false, "effect", "DENY", "rule_id", string(r["id"]));
+                }
+                if eff == "ALLOW" {
+                    allowed = true;
+                    allow_id = string(r["id"]);
+                }
+            }
+            i = i + 1;
+        }
+        if allowed {
+            return map("allowed", true, "effect", "ALLOW", "rule_id", allow_id);
+        }
+        return map("allowed", false, "effect", "DEFAULT_DENY", "rule_id", "");
+    }
+
+    // ---- Immutable WORM Query-Level Audit Sink ----
+    public fn log_query_audit(self, role: string, tenant_id: string, req_id: string, sql_text: string, outcome: string) {
+        self._audit_seq = self._audit_seq + 1;
+        let ev = pa_siem.make_security_event("QUERY_AUDIT", role, tenant_id, req_id, sql_text, outcome, true);
+        let entry_body = self._audit_prev_hash + "|" + string(self._audit_seq) + "|" + string(ev["fingerprint"]) + "|" + string(ev["outcome"]);
+        let entry_hash = sha256(entry_body);
+        let rec = map(
+            "seq", self._audit_seq,
+            "prev_hash", self._audit_prev_hash,
+            "entry_hash", entry_hash,
+            "event", ev
+        );
+        self._audit_prev_hash = entry_hash;
+        self._audit_pending.push(rec);
+        return rec;
+    }
+
+    public fn flush_audit_to_worm(self, batch_id: string) {
+        let payload = bytes(json_stringify(self._audit_pending));
+        let put_r = self._worm_obj.put_encrypted_immutable(batch_id + ".audit.json", self._audit_seq, payload);
+        if put_r.is_err() { return put_r; }
+        self._audit_pending = [];
+        return ok(put_r.unwrap());
+    }
+
+    public fn try_overwrite_audit_batch(self, batch_id: string, fake_payload: string) {
+        return self._worm_obj.put_encrypted_immutable(batch_id + ".audit.json", 9999, bytes(fake_payload));
+    }
+
+    public fn verify_worm_audit_batch(self, batch_id: string, expected_start_prev_hash: string) {
+        let dr = self._worm_obj.get_and_decrypt(batch_id + ".audit.json");
+        if dr.is_err() { return dr; }
+        let entries = json_parse(dr.unwrap().utf8());
+        let prev = expected_start_prev_hash;
+        let i = 0;
+        while i < len(entries) {
+            let e = entries[i];
+            if string(e["prev_hash"]) != prev {
+                return err("audit_chain_broken_prev_hash at seq=" + string(e["seq"]));
+            }
+            let ev = e["event"];
+            let body = prev + "|" + string(e["seq"]) + "|" + string(ev["fingerprint"]) + "|" + string(ev["outcome"]);
+            let expect_h = sha256(body);
+            if string(e["entry_hash"]) != expect_h {
+                return err("audit_chain_broken_entry_hash at seq=" + string(e["seq"]));
+            }
+            prev = expect_h;
+            i = i + 1;
+        }
+        return ok(map("ok", true, "entries_verified", len(entries), "tail_hash", prev));
+    }
+
+    // ---- Signed Tamper-Proof Exports ----
+    public fn create_signed_export(self, export_id: string, table: string, raw_rows, subject, now_ms: int) {
+        let ab = self.evaluate_abac(subject, table, "EXPORT");
+        if ab["allowed"] != true {
+            return err("42501: ABAC_DENY export on " + table + " (" + string(ab["effect"]) + ")");
+        }
+        let masked_rows = [];
+        let i = 0;
+        while i < len(raw_rows) {
+            masked_rows.push(self.mask_row(table, raw_rows[i], subject));
+            i = i + 1;
+        }
+        let rows_json = json_stringify(masked_rows);
+        let rows_sha = sha256(rows_json);
+        let seal_body = export_id + "|" + table + "|" + string(subject["role"]) + "|" + string(subject["purpose"]) + "|" + rows_sha + "|" + string(now_ms);
+        let seal = hmac_sha256(bytes(self._export_key), seal_body);
+        return ok(map(
+            "schema", "ysbase.signed_export/1",
+            "export_id", export_id,
+            "table", table,
+            "actor_role", string(subject["role"]),
+            "purpose", string(subject["purpose"]),
+            "rows_json", rows_json,
+            "rows_sha256", rows_sha,
+            "exported_at_ms", now_ms,
+            "seal", seal
+        ));
+    }
+
+    public fn verify_signed_export(self, pkg) -> bool {
+        let rj = string(pkg["rows_json"]);
+        if sha256(rj) != string(pkg["rows_sha256"]) { return false; }
+        let body = string(pkg["export_id"]) + "|" + string(pkg["table"]) + "|" + string(pkg["actor_role"]) + "|" + string(pkg["purpose"]) + "|" + string(pkg["rows_sha256"]) + "|" + string(pkg["exported_at_ms"]);
+        let expect = hmac_sha256(bytes(self._export_key), body);
+        return pa_plat.constant_time_eq(bytes(expect), bytes(string(pkg["seal"])));
+    }
+}
+
+public fn privacy_policy_engine_new(worm_provider: string, worm_bucket: string, worm_stage_dir: string, keyring, export_key: string) {
+    return PrivacyPolicyEngine(worm_provider, worm_bucket, worm_stage_dir, keyring, export_key);
+}

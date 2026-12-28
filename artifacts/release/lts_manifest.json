@@ -1,0 +1,38 @@
+{
+  "schema": "ysbase.lts_release/1",
+  "track": "1.8-lts",
+  "version": "1.8.0-lts.1",
+  "released_at_utc": "2026-12-28T20:44:21Z",
+  "eol_at_utc": "2031-12-28T20:44:21Z",
+  "support_years": 5,
+  "active_years": 3,
+  "security_backport_years": 2,
+  "git_commit": "9ca232721215a0df1c19526838deaa4327d3e66c",
+  "compiler": "spid3r v1.7.5",
+  "binary": {
+    "path": "build/ysbased.exe",
+    "sha256": "1c44ae56da73b852aab2f220fce5bab62144721078f0b3b20f910d206d896806"
+  },
+  "source": {
+    "files": 159,
+    "merkle_sha256": "1f885fe4d3b8757099b54a0ee836a6b7eb931d68027e9d4222d89db5ee03ad02"
+  },
+  "sbom_slsa_verified": true,
+  "cve_summary": {
+    "open_critical": 0,
+    "open_high": 0,
+    "zero_dep_core": true
+  },
+  "compatibility_promise": {
+    "wire_protocols": [
+      "pgwire-v3",
+      "RESP3"
+    ],
+    "disk_formats_readable": [
+      1,
+      2,
+      3
+    ],
+    "mixed_version_skew": "N-1 / N-2"
+  }
+}

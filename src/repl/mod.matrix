@@ -1,6 +1,7 @@
 // src/repl/mod.matrix
-// YSBASE WAL streaming, sync standby ack, async replicas, fencing epoch (Phase 6).
+// YSBASE WAL streaming, sync standby ack, async replicas, fencing epoch,
+// and Phase 4 Multi-Raft consensus engine (src/repl/raft.matrix).
 
 public fn module_info() {
-    return map("module", "repl", "phase", 6, "status", "ready");
+    return map("module", "repl", "phase", 4, "status", "active", "multiraft", true);
 }

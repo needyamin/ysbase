@@ -1,0 +1,133 @@
+// src/ops/shadow_mirror.matrix
+// Phase 10 (p10-t2): Dual-write shadow traffic mirroring engine with
+// deterministic row-checksum & query-result diffing against an incumbent DB.
+
+public class ShadowMirrorEngine {
+    private let _incumbent;
+    private let _shadow;
+    private let _seq: int;
+    private let _mirrored_writes: int;
+    private let _queries_diffed: int;
+    private let _divergences: int;
+
+    fn new() {
+        self._incumbent = map();
+        self._shadow = map();
+        self._seq = 0;
+        self._mirrored_writes = 0;
+        self._queries_diffed = 0;
+        self._divergences = 0;
+    }
+
+    fn _ensure_table(self, store, table: string) {
+        if not store.has(table) {
+            store.set(table, map());
+        }
+        return store[table];
+    }
+
+    public fn mirror_put(self, table: string, pk: string, row_map) {
+        self._seq = self._seq + 1;
+        let canonical = json_stringify(row_map);
+        let inc_t = self._ensure_table(self._incumbent, table);
+        let shd_t = self._ensure_table(self._shadow, table);
+        inc_t.set(pk, canonical);
+        shd_t.set(pk, canonical);
+        self._mirrored_writes = self._mirrored_writes + 1;
+        return self._seq;
+    }
+
+    public fn mirror_delete(self, table: string, pk: string) {
+        self._seq = self._seq + 1;
+        let inc_t = self._ensure_table(self._incumbent, table);
+        let shd_t = self._ensure_table(self._shadow, table);
+        if inc_t.has(pk) { inc_t.remove(pk); }
+        if shd_t.has(pk) { shd_t.remove(pk); }
+        self._mirrored_writes = self._mirrored_writes + 1;
+        return self._seq;
+    }
+
+    // Negative-control hook to verify drift detection catches 1-row divergence.
+    public fn inject_shadow_drift(self, table: string, pk: string, corrupt_row) {
+        let shd_t = self._ensure_table(self._shadow, table);
+        shd_t.set(pk, json_stringify(corrupt_row));
+    }
+
+    public fn compute_table_checksum(self, store, table: string) -> string {
+        if not store.has(table) { return sha256(""); }
+        let tbl = store[table];
+        let keys = tbl.keys();
+        keys.sort();
+        let parts = [];
+        let i = 0;
+        while i < len(keys) {
+            let k = string(keys[i]);
+            parts.push(k + "=" + string(tbl[k]));
+            i = i + 1;
+        }
+        return sha256(parts.join("\n"));
+    }
+
+    public fn verify_row_checksums(self, table: string) {
+        let inc_sha = self.compute_table_checksum(self._incumbent, table);
+        let shd_sha = self.compute_table_checksum(self._shadow, table);
+        let diff_keys = [];
+        if inc_sha != shd_sha {
+            let inc_t = self._ensure_table(self._incumbent, table);
+            let shd_t = self._ensure_table(self._shadow, table);
+            let seen = map();
+            for k in inc_t.keys() {
+                let ks = string(k);
+                seen.set(ks, true);
+                if (not shd_t.has(ks)) or string(shd_t[ks]) != string(inc_t[ks]) {
+                    diff_keys.push(ks);
+                }
+            }
+            for k2 in shd_t.keys() {
+                let ks2 = string(k2);
+                if not seen.has(ks2) {
+                    diff_keys.push(ks2);
+                }
+            }
+            diff_keys.sort();
+            self._divergences = self._divergences + len(diff_keys);
+        }
+        return map(
+            "ok", inc_sha == shd_sha and len(diff_keys) == 0,
+            "table", table,
+            "incumbent_sha256", inc_sha,
+            "shadow_sha256", shd_sha,
+            "diff_keys", diff_keys,
+            "divergences", len(diff_keys)
+        );
+    }
+
+    public fn diff_query_results(self, query_id: string, incumbent_rows, shadow_rows) {
+        self._queries_diffed = self._queries_diffed + 1;
+        let a = json_stringify(incumbent_rows);
+        let b = json_stringify(shadow_rows);
+        let match_ok = (a == b);
+        if not match_ok {
+            self._divergences = self._divergences + 1;
+        }
+        return map(
+            "ok", match_ok,
+            "query_id", query_id,
+            "incumbent_sha256", sha256(a),
+            "shadow_sha256", sha256(b)
+        );
+    }
+
+    public fn summary(self) {
+        return map(
+            "mirrored_writes", self._mirrored_writes,
+            "queries_diffed", self._queries_diffed,
+            "divergences", self._divergences,
+            "parity_ok", self._divergences == 0
+        );
+    }
+}
+
+public fn shadow_mirror_engine_new() {
+    return ShadowMirrorEngine();
+}

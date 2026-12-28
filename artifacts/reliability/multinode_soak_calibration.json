@@ -1,0 +1,25 @@
+{
+  "schema": "ysbase.phase7_multinode_calibration/1",
+  "duration_s": 10.00031,
+  "ops": 5012,
+  "errors": 0,
+  "peak_ops_s": 501.1844632816382,
+  "offered_2x_ops_s": 1002.3689265632764,
+  "p50_us": 1808,
+  "p99_us": 4480,
+  "p999_us": 7296,
+  "verify": {
+    "raft_safety_ok": true,
+    "verify_ok": true,
+    "lost_strict": 0,
+    "corrupt": 0
+  },
+  "generated_at_utc": "2026-12-28T20:26:02Z",
+  "host": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "processor": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "python": "3.15.0",
+    "logical_cpus": 20
+  }
+}

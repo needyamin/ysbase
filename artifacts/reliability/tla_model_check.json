@@ -1,0 +1,154 @@
+{
+  "schema": "ysbase.phase7_formal/1",
+  "generated_at_utc": "2026-12-28T20:32:20Z",
+  "tlc": {
+    "tlc_available": false,
+    "reason": "java or TLA2TOOLS_JAR not installed on host"
+  },
+  "structural_validation": [
+    {
+      "name": "MultiRaft",
+      "tla": "specs/tla/MultiRaft.tla",
+      "cfg": "specs/tla/MultiRaft.cfg",
+      "invariants": [
+        "ElectionSafety",
+        "LogMatching",
+        "LeaderCompleteness",
+        "StateMachineSafety",
+        "JointQuorumOverlap"
+      ],
+      "ok": true,
+      "problems": []
+    },
+    {
+      "name": "DistTxn2PC",
+      "tla": "specs/tla/DistTxn2PC.tla",
+      "cfg": "specs/tla/DistTxn2PC.cfg",
+      "invariants": [
+        "Atomicity",
+        "CommitIrreversibility",
+        "ParallelCommitEquivalence",
+        "NoDirtyRead"
+      ],
+      "ok": true,
+      "problems": []
+    },
+    {
+      "name": "FencingEpoch",
+      "tla": "specs/tla/FencingEpoch.tla",
+      "cfg": "specs/tla/FencingEpoch.cfg",
+      "invariants": [
+        "MonotonicEpoch",
+        "NoSplitBrain",
+        "StaleEpochFenced"
+      ],
+      "ok": true,
+      "problems": []
+    },
+    {
+      "name": "WalCrashRecovery",
+      "tla": "specs/tla/WalCrashRecovery.tla",
+      "cfg": "specs/tla/WalCrashRecovery.cfg",
+      "invariants": [
+        "AckedCommitDurability",
+        "PrefixConsistency",
+        "ManifestAtomicity"
+      ],
+      "ok": true,
+      "problems": []
+    }
+  ],
+  "exhaustive_bfs_models": [
+    {
+      "model": "MultiRaft",
+      "ok": true,
+      "states_explored": 31290,
+      "distinct_states": 31290,
+      "transitions": 85256,
+      "max_depth": 18,
+      "violations": 0,
+      "invariants_checked": [
+        "ElectionSafety",
+        "LogMatching",
+        "StateMachineSafety",
+        "JointQuorumOverlap"
+      ]
+    },
+    {
+      "model": "DistTxn2PC",
+      "ok": true,
+      "states_explored": 80,
+      "distinct_states": 80,
+      "transitions": 386,
+      "max_depth": 8,
+      "violations": 0,
+      "invariants_checked": [
+        "Atomicity",
+        "CommitIrreversibility",
+        "ParallelCommitEquivalence",
+        "NoDirtyRead"
+      ]
+    },
+    {
+      "model": "FencingEpoch",
+      "ok": true,
+      "states_explored": 30320,
+      "distinct_states": 30320,
+      "transitions": 126648,
+      "max_depth": 14,
+      "violations": 0,
+      "invariants_checked": [
+        "MonotonicEpoch",
+        "NoSplitBrain",
+        "StaleEpochFenced"
+      ]
+    },
+    {
+      "model": "WalCrashRecovery",
+      "ok": true,
+      "states_explored": 138,
+      "distinct_states": 138,
+      "transitions": 264,
+      "max_depth": 11,
+      "violations": 0,
+      "invariants_checked": [
+        "AckedCommitDurability",
+        "PrefixConsistency",
+        "ManifestAtomicity"
+      ]
+    }
+  ],
+  "negative_controls": [
+    {
+      "model": "MultiRaft_negative_control",
+      "caught": true,
+      "violated_invariant": "ElectionSafety",
+      "counterexample_depth": 6
+    },
+    {
+      "model": "DistTxn2PC_negative_control",
+      "caught": true,
+      "violated_invariant": "Atomicity",
+      "counterexample_depth": 2
+    },
+    {
+      "model": "FencingEpoch_negative_control",
+      "caught": true,
+      "violated_invariant": "StaleEpochFenced",
+      "counterexample_depth": 1
+    },
+    {
+      "model": "WalCrashRecovery_negative_control",
+      "caught": true,
+      "violated_invariant": "AckedCommitDurability",
+      "counterexample_depth": 2
+    }
+  ],
+  "totals": {
+    "specs": 4,
+    "states_explored": 61828,
+    "violations": 0,
+    "negative_controls_caught": 4
+  },
+  "overall": "PASS"
+}

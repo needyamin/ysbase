@@ -1,44 +1,44 @@
 // src/plan/planner.matrix
-// Cost-based planner with schema-versioned plan cache, FastPath annotation,
-// PK / secondary index vs SeqScan selection, join order hint, and EXPLAIN formatting.
+// Cost-based planner with (schema_version, stats_epoch)-versioned plan cache,
+// FastPath annotation, full CBO access-path & DP join selection, and EXPLAIN formatting.
 
 import "fastpath/compiler" as fp;
 import "catalog/partition" as part_mod;
-
-fn pl_extract_eq_col(where_expr, cname: string) {
-    if where_expr == null or where_expr["node"] != "binop" or where_expr["op"] != "=" {
-        return null;
-    }
-    let l = where_expr["left"];
-    let r = where_expr["right"];
-    if l["node"] == "col" and l["name"] == cname { return r; }
-    if r["node"] == "col" and r["name"] == cname { return l; }
-    return null;
-}
+import "plan/cbo" as cbo_mod;
 
 public class Planner {
     private let _cache;
     private let _cached_ver: int;
+    private let _cached_stats_epoch: int;
     private let _hits: int;
     private let _misses: int;
 
     fn new() {
         self._cache = map();
         self._cached_ver = 0;
+        self._cached_stats_epoch = 0;
         self._hits = 0;
         self._misses = 0;
     }
 
     public fn hits(self) -> int { return self._hits; }
     public fn misses(self) -> int { return self._misses; }
+    public fn cached_stats_epoch(self) -> int { return self._cached_stats_epoch; }
 
     public fn plan_stmt(self, sql_key: string, stmt, catalog) {
+        return self.plan_stmt_with_params(sql_key, stmt, catalog, []);
+    }
+
+    public fn plan_stmt_with_params(self, sql_key: string, stmt, catalog, params) {
         let sver = catalog.schema_version();
-        if sver != self._cached_ver {
+        let sepoch = catalog.stats_epoch();
+        if sver != self._cached_ver or sepoch != self._cached_stats_epoch {
             self._cache = map();
             self._cached_ver = sver;
+            self._cached_stats_epoch = sepoch;
         }
-        if sql_key != "" and self._cache.has(sql_key) {
+        let use_cache = (sql_key != "" and len(params) == 0);
+        if use_cache and self._cache.has(sql_key) {
             self._hits = self._hits + 1;
             return ok(self._cache[sql_key]);
         }
@@ -50,11 +50,15 @@ public class Planner {
             "scan", "None",
             "table", "",
             "index", "",
+            "startup_cost", 0.0,
             "cost", 0.1,
             "est_rows", 1,
+            "width", 16,
             "fastpath_eligible", fplan != null,
             "fastpath", fplan,
             "join_order", [],
+            "join_algo", "",
+            "join_steps", [],
             "lines", []
         );
 
@@ -62,73 +66,12 @@ public class Planner {
         if sk == "select" {
             let fr = stmt["from"];
             if fr != null and fr["kind"] == "table" and fr["schema"] == "" {
-                let tname = fr["table"];
-                let tbl = catalog.get_table(tname);
-                if tbl != null {
-                    if tbl.rls_enabled() {
-                        let mode_s = "ENABLE";
-                        if tbl.rls_forced() { mode_s = "FORCE"; }
-                        plan.set("rls_enforced", true);
-                        plan.set("rls_note", "RLS Policy (" + mode_s + ") on " + tname);
-                    }
-                    if tbl.is_partitioned() {
-                        let pr = part_mod.part_prune(tbl, stmt["where"], []);
-                        plan.set("partitioned", true);
-                        plan.set("part_strategy", tbl.part_strategy());
-                        plan.set("part_col", tbl.part_col());
-                        plan.set("partitions_scanned", pr["scanned"]);
-                        plan.set("partitions_pruned", pr["pruned"]);
-                        plan.set("partitions_total", pr["total"]);
-                    }
-                    let est = tbl.live_count();
-                    plan.set("table", tname);
-                    plan.set("est_rows", est);
-                    let chose_idx = false;
-                    if tbl.pk_col_idx() >= 0 {
-                        let pk_name = tbl.cols()[tbl.pk_col_idx()]["name"];
-                        let eq_val = pl_extract_eq_col(stmt["where"], pk_name);
-                        if eq_val != null {
-                            plan.set("scan", "PkIndexScan");
-                            plan.set("index", pk_name + "_pkey");
-                            plan.set("cost", 1.0);
-                            plan.set("est_rows", 1);
-                            chose_idx = true;
-                        }
-                    }
-                    if not chose_idx and stmt["where"] != null and stmt["where"]["node"] == "binop" and stmt["where"]["op"] == "=" {
-                        let wl = stmt["where"]["left"];
-                        let wr = stmt["where"]["right"];
-                        let cname = "";
-                        if wl["node"] == "col" { cname = wl["name"]; }
-                        else if wr["node"] == "col" { cname = wr["name"]; }
-                        if cname != "" {
-                            let sidx = tbl.find_secondary_index_for_col(cname);
-                            if sidx != null {
-                                plan.set("scan", "SecondaryIndexScan");
-                                plan.set("index", sidx["name"]);
-                                plan.set("cost", float(est) * 0.1 + 2.0);
-                                chose_idx = true;
-                            }
-                        }
-                    }
-                    if not chose_idx {
-                        plan.set("scan", "SeqScan");
-                        let c = float(est);
-                        if c < 1.0 { c = 1.0; }
-                        plan.set("cost", c);
-                    }
-                    // Estimate join order (smaller build side first)
-                    let joins = stmt["joins"];
-                    if len(joins) > 0 {
-                        let jorder = [tname];
-                        let ji = 0;
-                        while ji < len(joins) {
-                            jorder.push(joins[ji]["table"]);
-                            ji = ji + 1;
-                        }
-                        plan.set("join_order", jorder);
-                    }
+                let cp = cbo_mod.cbo_plan_select(stmt, catalog, params);
+                for k in cp.keys() {
+                    plan.set(k, cp[k]);
                 }
+                plan.set("fastpath_eligible", fplan != null);
+                plan.set("fastpath", fplan);
             } else if fr != null and fr["schema"] != "" {
                 plan.set("scan", "SystemScan");
                 plan.set("table", fr["schema"] + "." + fr["table"]);
@@ -144,7 +87,7 @@ public class Planner {
             plan.set("table", stmt["table"]);
             let mtbl = catalog.get_table(stmt["table"]);
             if mtbl != null and mtbl.is_partitioned() and (sk == "update" or sk == "delete") {
-                let prm = part_mod.part_prune(mtbl, stmt["where"], []);
+                let prm = part_mod.part_prune(mtbl, stmt["where"], params);
                 plan.set("partitioned", true);
                 plan.set("part_strategy", mtbl.part_strategy());
                 plan.set("part_col", mtbl.part_col());
@@ -159,9 +102,12 @@ public class Planner {
                 plan.set("scan", "TableMutate");
                 plan.set("cost", 5.0);
             }
+        } else if sk == "set_op" or sk == "union" or sk == "intersect" or sk == "except" {
+            plan.set("scan", "SetOp");
+            plan.set("cost", 10.0);
         }
 
-        if sql_key != "" {
+        if use_cache {
             self._cache.set(sql_key, plan);
         }
         return ok(plan);
@@ -178,7 +124,11 @@ public class Planner {
         lines.push(scan_line);
         let jo = plan["join_order"];
         if len(jo) > 1 {
-            lines.push("  -> JoinOrder: " + jo.join(" -> "));
+            let ja = "";
+            if plan.has("join_algo") and string(plan["join_algo"]) != "" {
+                ja = " [" + string(plan["join_algo"]) + "]";
+            }
+            lines.push("  -> JoinOrder" + ja + ": " + jo.join(" -> "));
         }
         if plan.has("rls_enforced") and plan["rls_enforced"] {
             lines.push("  -> " + string(plan["rls_note"]));

@@ -2,6 +2,20 @@ groups:
   - name: ysbase-slo-99.95
     interval: 30s
     rules:
+      - alert: YsbaseSloFastBurnCritical
+        expr: (ysbase_error_ratio_5m / 0.0005 >= 14.4) and (ysbase_error_ratio_1h / 0.0005 >= 14.4)
+        for: 2m
+        labels: { severity: critical, slo: "99.95", page: "oncall" }
+        annotations:
+          summary: "YSBASE 99.95% SLO fast burn >= 14.4x (5m + 1h windows)"
+
+      - alert: YsbaseSloSlowBurnWarning
+        expr: (ysbase_error_ratio_30m / 0.0005 >= 6.0) and (ysbase_error_ratio_6h / 0.0005 >= 6.0)
+        for: 15m
+        labels: { severity: warning, slo: "99.95" }
+        annotations:
+          summary: "YSBASE 99.95% SLO slow burn >= 6.0x (30m + 6h windows)"
+
       - alert: YsbaseHighShedRate
         expr: rate(ysbase_shed_conn_cap_total[5m]) + rate(ysbase_shed_queue_depth_total[5m]) > 10
         for: 2m
@@ -23,6 +37,34 @@ groups:
         labels: { severity: critical, slo: "99.95" }
         annotations:
           summary: "YSBASE disk utilization >= 85% (CRITICAL watermark)"
+
+      - alert: YsbaseEmergencyReadOnly
+        expr: ysbase_emergency_readonly == 1
+        for: 0s
+        labels: { severity: critical, slo: "99.95", self_healing: "readonly" }
+        annotations:
+          summary: "YSBASE node entered emergency read-only mode (disk free < 5%)"
+
+      - alert: YsbaseNodeQuarantined
+        expr: ysbase_node_quarantined == 1
+        for: 1m
+        labels: { severity: warning, self_healing: "quarantine" }
+        annotations:
+          summary: "YSBASE degraded node quarantined and Raft leadership evicted"
+
+      - alert: YsbaseRollingUpgradeStalled
+        expr: ysbase_rolling_upgrade_active == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "YSBASE rolling upgrade active > 30m without finalization"
+
+      - alert: YsbaseReplicationLagCritical
+        expr: ysbase_geo_replication_lag_ms > 30000
+        for: 2m
+        labels: { severity: critical, slo: "99.95" }
+        annotations:
+          summary: "YSBASE cross-region DR replication lag exceeded 30s"
 
       - alert: YsbaseWalWatermarkCritical
         expr: ysbase_wal_utilization_pct >= 85

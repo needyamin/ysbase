@@ -1,0 +1,413 @@
+// src/sim/nemesis.matrix
+// Phase 7 (p7-t4): Deterministic multi-node Nemesis chaos engine.
+// Covers all 8 required fault classes on a 5-node / 3-AZ Multi-Raft +
+// DistTxnManager + WitnessLease + sim disk-fault StorageEngine + Elle checker:
+//   1. asymmetric_partition   (A<->B, B<->C open; A<->C severed + maj/min splits)
+//   2. packet_loss_reorder    (seeded drops + reversed delivery order)
+//   3. ntp_clock_jump         (+5000ms / -5000ms wall-clock jumps vs HLC & lease)
+//   4. slow_disk_gray_failure (slow fsync -> lease eviction + healthy promotion)
+//   5. torn_nvme_write        (torn WAL & checkpoint page writes -> clean recovery)
+//   6. silent_bitrot          (1-byte flip in WAL, seg page, .cseg, Raft snapshot)
+//   7. enospc_disk_full       (ENOSPC + disk cap -> clean fail-closed + resume)
+//   8. rolling_kills_elle     (rolling kills + leader failovers + Elle Serializable)
+
+import "platform/mod" as nm_plat;
+import "platform/sim" as nm_sim;
+import "cluster/multiraft" as nm_mr;
+import "cluster/sharding" as nm_sh;
+import "txn/hlc" as nm_hlc;
+import "txn/dist_txn" as nm_dt;
+import "txn/shard" as nm_shard;
+import "repl/raft" as nm_raft;
+import "repl/fencing" as nm_fence;
+import "storage/engine" as nm_eng;
+import "storage/verify" as nm_ver;
+import "storage/columnar_disk" as nm_cdisk;
+import "sql/types" as nm_types;
+import "sim/elle" as nm_elle;
+import "sim/chaos" as nm_chaos;
+import "ops/fuzz" as nm_fz;
+
+fn nm_make_5node_cluster() {
+    let cl = nm_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-1", "r2", "dc-1");
+    cl.add_node("n3", "az-2", "r1", "dc-1");
+    cl.add_node("n4", "az-2", "r2", "dc-1");
+    cl.add_node("n5", "az-3", "r1", "dc-1");
+    return cl;
+}
+
+// 1. Asymmetric network partition + majority/minority split fencing
+public fn nemesis_asymmetric_partition() {
+    let cl = nm_make_5node_cluster();
+    let _r = cl.create_range_group(1, ["n1", "n2", "n3", "n4", "n5"], [], map());
+    let er = cl.elect_leader(1, "n1", 100);
+    if er.is_err() { return map("ok", false, "err", "elect_failed"); }
+    let p1 = cl.propose_to_range(1, map("op", "put", "key", "k0", "val", "v0"), 110);
+    if p1.is_err() { return map("ok", false, "err", "propose_0"); }
+    let _rep0 = cl.replicate_all(1, 120);
+
+    // Asymmetric: n1 <-> n5 severed while both can reach n3; then isolate minority {n1, n2}
+    cl.partition_nodes(["n1"], ["n5"]);
+    let p2 = cl.propose_to_range(1, map("op", "put", "key", "k1", "val", "v1"), 130);
+    if p2.is_err() { return map("ok", false, "err", "asym_propose"); }
+    cl.heal_partitions();
+
+    // Minority/majority split: {n1, n2} isolated from {n3, n4, n5}
+    cl.partition_nodes(["n1", "n2"], ["n3", "n4", "n5"]);
+    let w = nm_fence.witness_lease_new("n1", 1, 500);
+    w.partition_node("n1", true);
+    w.partition_node("n2", true);
+    let fenced_ok = w.check_write_lease("n1", 1, 200).is_err();
+    let prom = w.promote_leader("n3", 500, 210);
+    let stale_ok = w.check_write_lease("n1", 1, 220).is_err();
+
+    let el = cl.elect_leader(1, "n3", 600);
+    if el.is_err() { return map("ok", false, "err", "majority_elect"); }
+    let p3 = cl.propose_to_range(1, map("op", "put", "key", "k2", "val", "v2"), 610);
+    if p3.is_err() { return map("ok", false, "err", "majority_write"); }
+
+    cl.heal_partitions();
+    let _rep = cl.replicate_all(1, 650);
+    let saf = cl.verify_safety();
+    let ldr = cl.find_leader(1);
+    let ok_all = fenced_ok and prom.is_ok() and stale_ok and saf["ok"] == true and ldr != null and string(ldr.kv_get("k0")) == "v0" and string(ldr.kv_get("k2")) == "v2";
+    return map("ok", ok_all, "fenced", fenced_ok, "stale_refused", stale_ok, "safety_ok", saf["ok"] == true, "split_brain", 0);
+}
+
+// 2. Packet loss & reordered delivery
+public fn nemesis_packet_loss_reorder(seed: int) {
+    let cl = nm_make_5node_cluster();
+    let _r = cl.create_range_group(1, ["n1", "n2", "n3", "n4", "n5"], [], map());
+    let _er = cl.elect_leader(1, "n1", 100);
+    let rng = nm_fz.fuzz_rng_new(seed);
+    let committed = 0;
+    let dropped = 0;
+    let reordered = 0;
+    let i = 1;
+    while i <= 12 {
+        let key = "rk" + string(i);
+        let val = "rv" + string(i);
+        let pr = cl.propose_to_range(1, map("op", "put", "key", key, "val", val), 110 + i * 5);
+        if pr.is_ok() {
+            committed = committed + 1;
+        }
+        // Build outbound replication messages, drop some and reverse order for others
+        let ldr = cl.find_leader(1);
+        if ldr != null {
+            let msgs = ldr.build_all_append_entries(115 + i * 5);
+            let buf = [];
+            let mi = 0;
+            while mi < len(msgs) {
+                if rng.chance(30) {
+                    dropped = dropped + 1;
+                } else {
+                    buf.push(msgs[mi]);
+                }
+                mi = mi + 1;
+            }
+            if len(buf) > 1 and rng.chance(60) {
+                reordered = reordered + 1;
+                let rev = [];
+                let ri = len(buf) - 1;
+                while ri >= 0 {
+                    rev.push(buf[ri]);
+                    ri = ri - 1;
+                }
+                cl.enqueue_all(rev);
+            } else {
+                cl.enqueue_all(buf);
+            }
+            let _d = cl.deliver_all(116 + i * 5, 200);
+        }
+        i = i + 1;
+    }
+    let _rep = cl.replicate_all(1, 300);
+    let saf = cl.verify_safety();
+    let lost = 0;
+    let n1 = cl.get_replica(1, "n1");
+    let j = 1;
+    while j <= committed {
+        if string(n1.kv_get("rk" + string(j))) != "rv" + string(j) {
+            lost = lost + 1;
+        }
+        j = j + 1;
+    }
+    return map(
+        "ok", saf["ok"] == true and lost == 0 and committed == 12,
+        "committed", committed,
+        "dropped", dropped,
+        "reordered", reordered,
+        "lost", lost,
+        "safety_ok", saf["ok"] == true
+    );
+}
+
+// 3. NTP clock jumps (+5000ms forward, -5000ms backward)
+public fn nemesis_ntp_clock_jump() {
+    let clk = nm_hlc.hlc_clock_new(200);
+    let t1 = clk.now(10000);
+    // Forward jump +5000ms from peer rejected by max_offset_ms=200
+    let fwd_rej = clk.update(10000, nm_hlc.hlc_make(15000, 0)).is_err();
+    // Backward local wall clock jump -5000ms MUST preserve monotonic HLC
+    let t2 = clk.now(5000);
+    let mono_ok = nm_hlc.hlc_cmp(t2, t1) > 0;
+    // Monotonic witness lease unaffected by backward wall-clock jump
+    let lr = nm_chaos.ch_lease_skew(map("seed", 42));
+    let lease_ok = lr["expired_refused"] == true and lr["stale_epoch_refused"] == true and lr["renew_neg_ok"] == true;
+    return map("ok", fwd_rej and mono_ok and lease_ok, "fwd_rejected", fwd_rej, "hlc_monotonic", mono_ok, "lease_monotonic", lease_ok);
+}
+
+// 4. Slow-disk gray failure (fsync stall -> lease eviction + healthy promotion)
+public fn nemesis_slow_disk_gray_failure() {
+    let sr = nm_chaos.ch_wal_put(map("seed", 19, "fault_kind", "slow_fsync", "fault_arg", 250));
+    // Quarantine degraded primary & promote healthy replica via witness lease
+    let w = nm_fence.witness_lease_new("n1", 1, 500);
+    let p_res = w.promote_leader("n2", 500, 510);
+    let old_evicted = w.check_write_lease("n1", 1, 520).is_err();
+    let new_ok = w.check_write_lease("n2", 2, 520).is_ok();
+    let ok_all = int(sr["lost_acked"]) == 0 and int(sr["corrupt_acked"]) == 0 and sr["verify_ok"] == true and p_res.is_ok() and old_evicted and new_ok;
+    return map("ok", ok_all, "lost", int(sr["lost_acked"]), "corrupt", int(sr["corrupt_acked"]), "old_evicted", old_evicted, "new_ok", new_ok);
+}
+
+// 5. Torn NVMe writes (WAL + checkpoint page)
+public fn nemesis_torn_nvme_write() {
+    let w = nm_chaos.ch_wal_put(map("seed", 23, "fault_kind", "torn_write", "fault_op", 6, "fault_arg", 12));
+    let c = nm_chaos.ch_engine_cp(map("seed", 24, "fault_kind", "torn_write", "fault_op", 2, "fault_arg", 64));
+    let w_ok = int(w["lost_acked"]) == 0 and int(w["corrupt_acked"]) == 0 and w["verify_ok"] == true;
+    let c_ok = int(c["lost_acked"]) == 0 and int(c["corrupt_acked"]) == 0 and c["verify_ok"] == true;
+    return map("ok", w_ok and c_ok, "wal_torn_ok", w_ok, "ckpt_torn_ok", c_ok);
+}
+
+// 6. Silent bit-rot (WAL, 16 KiB segment page, .cseg columnar, Raft snapshot)
+public fn nemesis_silent_bitrot() {
+    let wal_br = nm_chaos.ch_wal_put(map("seed", 31, "bitrot_path", "chaosdb/wal_1.wal", "bitrot_off", 40, "bitrot_mask", 1));
+    let seg_br = nm_chaos.ch_engine_read(map("seed", 32, "bitrot_path", "chaosdb/seg_1.seg", "bitrot_off", 128, "bitrot_mask", 1));
+
+    let wal_caught = wal_br["bitrot_caught"] == true or wal_br["verify_pre_ok"] == false;
+    let seg_caught = seg_br["bitrot_caught"] == true or seg_br["verify_pre_ok"] == false or seg_br["get1_err"] != "";
+
+    // .cseg columnar silent bit-rot
+    let cdir = "bench_tmp/p7_nemesis_bitrot";
+    let _m1 = nm_plat.dir_create("bench_tmp");
+    let _m2 = nm_plat.dir_create(cdir);
+    let st = nm_cdisk.disk_columnar_open(cdir).unwrap();
+    let cols = [map("name", "id", "oid", nm_types.OID_INT8), map("name", "v", "oid", nm_types.OID_TEXT)];
+    let ab = st.append_batch(cols, [1, 2, 3], [[1, "a"], [2, "b"], [3, "c"]]).unwrap();
+    let cpath = cdir + "/" + string(ab["file"]);
+    let raw = nm_plat.read_bytes(cpath).unwrap();
+    let xs = nm_fz.fz_bytes_to_list(raw);
+    xs[12] = (xs[12] ^ 1) & 255; // flip 1 bit in header
+    let _wb = nm_plat.write_bytes(cpath, bytes(xs));
+    let col_caught = nm_cdisk.cseg_verify_and_decode_file(cpath).is_err();
+
+    // Raft snapshot chunk silent bit-rot
+    let nd = nm_raft.raft_node_new("n1", 1, ["n1", "n2", "n3"], [], false);
+    let _e1 = nd.start_election(100);
+    let ldr = nm_raft.raft_node_new("n2", 1, ["n2"], [], false);
+    let _e2 = ldr.start_election(100);
+    let chunk = ldr.build_snapshot_chunk("n1", 0, 99999);
+    chunk.set("crc32c", int(chunk["crc32c"]) ^ 1);
+    let snap_caught = nd.handle_install_snapshot(chunk)["ok"] == false;
+
+    let caught = 0;
+    if wal_caught { caught = caught + 1; }
+    if seg_caught { caught = caught + 1; }
+    if col_caught { caught = caught + 1; }
+    if snap_caught { caught = caught + 1; }
+    return map(
+        "ok", caught == 4,
+        "caught", caught,
+        "total", 4,
+        "wal", wal_caught,
+        "seg", seg_caught,
+        "cseg", col_caught,
+        "raft_snap", snap_caught
+    );
+}
+
+// 7. ENOSPC disk-full (fail-closed + clean recovery after space freed)
+public fn nemesis_enospc_disk_full() {
+    let r1 = nm_chaos.ch_wal_put(map("seed", 7, "fault_kind", "enospc", "fault_op", 12));
+    let r2 = nm_chaos.ch_wal_put(map("seed", 42, "fault_kind", "enospc_cap", "fault_arg", 512));
+    let ok1 = int(r1["lost_acked"]) == 0 and int(r1["corrupt_acked"]) == 0 and r1["put_err"] != "" and r1["retry_put_ok"] == true;
+    let ok2 = int(r2["lost_acked"]) == 0 and int(r2["corrupt_acked"]) == 0 and (r2["open_err"] != "" or r2["put_err"] != "");
+    return map("ok", ok1 and ok2, "enospc_op_ok", ok1, "disk_cap_ok", ok2);
+}
+
+// 8. Rolling kills + leader failovers + concurrent Serializable txns + Elle check
+public fn nemesis_rolling_kills_elle() {
+    let cl = nm_make_5node_cluster();
+    let dir = nm_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s1 = dir.split_range(1, "acct:m", 110);
+    let txm = nm_dt.dist_txn_manager_new(dir, 50);
+
+    let victims = ["n1", "n3", "n5", "n2", "n4"];
+    let history = [];
+    let now_ms = 200;
+    let seq = 1;
+    let committed = 0;
+    let i = 0;
+    while i < len(victims) {
+        let v = string(victims[i]);
+        // Kill one node, force quorum re-election, run Serializable read+append txn
+        cl.kill_node(v);
+        let r_ids = dir.ranges();
+        let ri = 0;
+        while ri < len(r_ids) {
+            let _el = cl.ensure_leader(int(r_ids[ri]["range_id"]), now_ms);
+            ri = ri + 1;
+        }
+        let key = "acct:a";
+        let tx = txm.begin(nm_dt.ISO_SERIALIZABLE, now_ms);
+        let cur_r = txm.read(tx, key, now_ms);
+        let before = [];
+        if cur_r.is_ok() and cur_r.unwrap() != null and string(cur_r.unwrap()) != "" {
+            let parsed = json_parse(string(cur_r.unwrap()));
+            if type_of(parsed) == "list" { before = parsed; }
+        }
+        let after = [];
+        let bi = 0;
+        while bi < len(before) { after.push(before[bi]); bi = bi + 1; }
+        after.push(seq);
+        let wr = txm.write(tx, key, json_stringify(after), now_ms + 1);
+        let okc = wr.is_ok() and txm.commit(tx, now_ms + 2, -1).is_ok();
+        if okc {
+            committed = committed + 1;
+            history.push(map(
+                "tx", seq, "proc", i % 3, "iso", "RR",
+                "appends", [seq], "has_read", true,
+                "read", before, "committed", true,
+                "start", now_ms, "end", now_ms + 2
+            ));
+        }
+        cl.revive_node(v);
+        let ri2 = 0;
+        while ri2 < len(r_ids) {
+            let _rep = cl.replicate_all(int(r_ids[ri2]["range_id"]), now_ms + 5);
+            ri2 = ri2 + 1;
+        }
+        now_ms = now_ms + 10;
+        seq = seq + 1;
+        i = i + 1;
+    }
+    let saf = cl.verify_safety();
+    let er = nm_elle.elle_check(history);
+    let ok_all = saf["ok"] == true and er["ok"] == true and er["si_ok"] == true and er["serializable_ok"] == true and committed == 5;
+    return map(
+        "ok", ok_all,
+        "committed", committed,
+        "safety_ok", saf["ok"] == true,
+        "serializable_ok", er["serializable_ok"] == true,
+        "g0", er["g0"], "g1a", er["g1a"], "g1b", er["g1b"], "g1c", er["g1c"],
+        "g_single", er["g_single"], "g2_item", er["g2_item"], "non_repeatable", er["non_repeatable"]
+    );
+}
+
+// Combined deterministic multi-fault seed runner returning canonical trace digest
+public fn nemesis_run_seed(seed: int, rounds: int) {
+    let cl = nm_make_5node_cluster();
+    let _r = cl.create_range_group(1, ["n1", "n2", "n3", "n4", "n5"], [], map());
+    let _er = cl.elect_leader(1, "n1", 100);
+    let rng = nm_fz.fuzz_rng_new(seed);
+    let nodes = ["n1", "n2", "n3", "n4", "n5"];
+    let trace = [];
+    let ops = 0;
+    let faults = 0;
+    let committed = map();
+    let now_ms = 200;
+
+    let r = 0;
+    while r < rounds {
+        let act = rng.below(5);
+        if act == 0 {
+            let v = string(nodes[rng.below(len(nodes))]);
+            cl.kill_node(v);
+            faults = faults + 1;
+            trace.push("K:" + v);
+            let _el = cl.ensure_leader(1, now_ms);
+            cl.revive_node(v);
+        } else if act == 1 {
+            let a = string(nodes[rng.below(len(nodes))]);
+            let b = string(nodes[(rng.below(len(nodes) - 1) + 1) % len(nodes)]);
+            if a != b {
+                cl.partition_nodes([a], [b]);
+                faults = faults + 1;
+                trace.push("P:" + a + "-" + b);
+                cl.heal_partitions();
+            }
+        } else if act == 2 {
+            let _el2 = cl.ensure_leader(1, now_ms);
+            let k = "s" + string(seed) + "_k" + string(r);
+            let v = "v" + string(r * 7 + seed % 13);
+            let pr = cl.propose_to_range(1, map("op", "put", "key", k, "val", v), now_ms);
+            if pr.is_ok() {
+                committed.set(k, v);
+                ops = ops + 1;
+                trace.push("W:" + k + "=" + v);
+            }
+        } else if act == 3 {
+            let _rep = cl.replicate_all(1, now_ms);
+            trace.push("R:" + string(cl.delivered_msgs()));
+        } else {
+            let ldr = cl.find_leader(1);
+            if ldr != null and ldr.last_applied() > 4 {
+                let _cm = ldr.compact_log(ldr.last_applied() - 2);
+                trace.push("C:" + string(ldr.snap_index()));
+            }
+        }
+        now_ms = now_ms + 15;
+        r = r + 1;
+    }
+
+    let _final_rep = cl.replicate_all(1, now_ms + 100);
+    let saf = cl.verify_safety();
+    let ldr_f = cl.find_healthy_leader(1, now_ms + 110);
+    let lost = 0;
+    if ldr_f == null {
+        lost = len(committed.keys());
+    } else {
+        for ck in committed.keys() {
+            if string(ldr_f.kv_get(ck)) != string(committed[ck]) {
+                lost = lost + 1;
+            }
+        }
+    }
+    let digest = nm_fz.fz_fnv1a_str(trace.join("|"));
+    return map(
+        "ok", saf["ok"] == true and lost == 0,
+        "seed", seed,
+        "digest", digest,
+        "ops", ops,
+        "faults", faults,
+        "lost", lost,
+        "safety_ok", saf["ok"] == true
+    );
+}
+
+// Negative controls: prove safety checkers catch injected bugs.
+public fn nemesis_negative_control(kind: string) {
+    if kind == "elle_dirty_read" {
+        let bad = [
+            map("tx", 1, "proc", 0, "iso", "RR", "appends", [99], "has_read", false, "read", [], "committed", false, "start", 1, "end", 2),
+            map("tx", 2, "proc", 1, "iso", "RR", "appends", [], "has_read", true, "read", [99], "committed", true, "start", 3, "end", 4)
+        ];
+        let er = nm_elle.elle_check(bad);
+        return map("ok", er["ok"] == false and int(er["g1a"]) > 0, "kind", kind);
+    }
+    if kind == "raft_corrupt_snap" {
+        let nd = nm_raft.raft_node_new("n1", 1, ["n1"], [], false);
+        let chunk = map("type", "install_snap", "range_id", 1, "from", "n2", "to", "n1", "term", 2, "snap_index", 1, "snap_term", 2, "offset", 0, "done", true, "crc32c", 12345, "data", "{\"kv\":{},\"voters\":[\"n1\"],\"learners\":[]}");
+        let res = nd.handle_install_snapshot(chunk);
+        return map("ok", res["ok"] == false, "kind", kind);
+    }
+    if kind == "fence_stale_epoch" {
+        let w = nm_fence.witness_lease_new("n1", 1, 500);
+        let _p = w.promote_leader("n2", 500, 100);
+        let bad = w.check_write_lease("n1", 1, 110);
+        return map("ok", bad.is_err(), "kind", kind);
+    }
+    return map("ok", false, "kind", kind);
+}

@@ -1,0 +1,9 @@
+{
+  "schema": "ysbase.national_registry_bench/1",
+  "generated_at_utc": "2026-12-28T20:46:54Z",
+  "scale": "host-smoke",
+  "disk_free_gib": 55.88,
+  "bare_metal_200m_audited": false,
+  "summary_line": "P10_SUMMARY committed=60 elapsed_ms=22 ranges=3 nodes=9 failover=az1_blackout safety_ok=true",
+  "verdict": "PASS"
+}

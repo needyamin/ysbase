@@ -1,0 +1,63 @@
+// tests/test_phase7_nemesis.matrix
+// Phase 7 (p7-t4 & bug-seed regression archive) AOT verification suite.
+
+import "sim/nemesis" as nm;
+
+fn main() -> int {
+    let r1 = nm.nemesis_asymmetric_partition();
+    assert(r1["ok"] == true, "asymmetric_partition failed: " + json_stringify(r1));
+    println("PASS: nemesis asymmetric_partition " + json_stringify(r1));
+
+    let r2 = nm.nemesis_packet_loss_reorder(7001);
+    assert(r2["ok"] == true, "packet_loss_reorder failed: " + json_stringify(r2));
+    println("PASS: nemesis packet_loss_reorder " + json_stringify(r2));
+
+    let r3 = nm.nemesis_ntp_clock_jump();
+    assert(r3["ok"] == true, "ntp_clock_jump failed: " + json_stringify(r3));
+    println("PASS: nemesis ntp_clock_jump " + json_stringify(r3));
+
+    let r4 = nm.nemesis_slow_disk_gray_failure();
+    assert(r4["ok"] == true, "slow_disk_gray_failure failed: " + json_stringify(r4));
+    println("PASS: nemesis slow_disk_gray_failure " + json_stringify(r4));
+
+    let r5 = nm.nemesis_torn_nvme_write();
+    assert(r5["ok"] == true, "torn_nvme_write failed: " + json_stringify(r5));
+    println("PASS: nemesis torn_nvme_write " + json_stringify(r5));
+
+    let r6 = nm.nemesis_silent_bitrot();
+    assert(r6["ok"] == true, "silent_bitrot failed: " + json_stringify(r6));
+    println("PASS: nemesis silent_bitrot " + json_stringify(r6));
+
+    let r7 = nm.nemesis_enospc_disk_full();
+    assert(r7["ok"] == true, "enospc_disk_full failed: " + json_stringify(r7));
+    println("PASS: nemesis enospc_disk_full " + json_stringify(r7));
+
+    let r8 = nm.nemesis_rolling_kills_elle();
+    assert(r8["ok"] == true, "rolling_kills_elle failed: " + json_stringify(r8));
+    println("PASS: nemesis rolling_kills_elle " + json_stringify(r8));
+
+    // Negative controls (teeth proofs)
+    let negs = ["elle_dirty_read", "raft_corrupt_snap", "fence_stale_epoch"];
+    let ni = 0;
+    while ni < len(negs) {
+        let nr = nm.nemesis_negative_control(string(negs[ni]));
+        assert(nr["ok"] == true, "negative_control failed: " + string(negs[ni]));
+        println("PASS: neg_control " + string(negs[ni]));
+        ni = ni + 1;
+    }
+
+    // 12 combined deterministic multi-fault schedules + byte-identical replay check
+    let s = 101;
+    while s <= 112 {
+        let a = nm.nemesis_run_seed(s, 36);
+        let b = nm.nemesis_run_seed(s, 36);
+        assert(a["ok"] == true, "seed failed: " + string(s));
+        assert(b["ok"] == true, "replay failed: " + string(s));
+        assert_eq(string(a["digest"]), string(b["digest"]), "non-deterministic seed: " + string(s));
+        println("SEED_ARCHIVE " + string(s) + " " + string(a["digest"]) + " " + string(a["ops"]) + " " + string(a["faults"]));
+        s = s + 1;
+    }
+
+    println("TEST_PHASE7_NEMESIS_OK");
+    return 0;
+}

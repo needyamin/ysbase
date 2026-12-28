@@ -1,0 +1,37 @@
+{
+  "schema": "ysbase.phase9_gate/1",
+  "generated_at_utc": "2026-12-28T20:44:37Z",
+  "checks": [
+    {
+      "name": "aot_test_phase9",
+      "pass": true,
+      "detail": "P9_GC_SLA {\"ok\":true,\"max_stw_us\":0,\"budget_us\":1000,\"minor_collections\":0,\"full_collections\":0,\"live_cells\":78} | PASS: p9-g1 Sustained 5,000-Op Write Workload GC Pause < 1 ms | TEST_PHASE9_RUNTIME_ECOSYSTEM_OK"
+    },
+    {
+      "name": "unsafe_ffi_audit",
+      "pass": true,
+      "detail": "[unsafe-audit] ysbase_boundary=True spid3r_checked=True spid3r_ok=True -> artifacts/ecosystem/unsafe_ffi_audit.json"
+    },
+    {
+      "name": "lts_signed_release",
+      "pass": true,
+      "detail": "[lts] built track=1.8-lts version=1.8.0-lts.1 src_files=159 bin_sha256=1c44ae56da73b852... sbom_ok=True | [lts] verify sig=True bin=True src=True cve=True eol=True sbom=True | LTS_RELEASE_VERIFIED_OK"
+    },
+    {
+      "name": "official_integrations",
+      "pass": true,
+      "detail": "INTEGRATIONS_TEST_OK"
+    },
+    {
+      "name": "platform_boundary",
+      "pass": true,
+      "detail": "Platform boundary check PASSED (214 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "name": "static_gate",
+      "pass": true,
+      "detail": "[static] gate=PASS blocking=0"
+    }
+  ],
+  "overall": "PASS"
+}

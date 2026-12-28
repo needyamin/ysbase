@@ -1,0 +1,648 @@
+// src/plan/stats.matrix
+// Phase 3 (p3-t1): Column and multi-column statistics collection (ANALYZE),
+// equi-depth histograms, top-K MCVs, null fraction, NDV estimation,
+// physical correlation, and selectivity estimators for the CBO.
+
+import "sql/types" as st_types;
+
+public let STATS_DEFAULT_SAMPLE = 10000;
+public let STATS_MAX_MCV = 16;
+public let STATS_MAX_HIST = 32;
+
+fn st_is_numeric(v) -> bool {
+    let t = type_of(v);
+    return t == "int" or t == "float";
+}
+
+fn st_val_key(v) -> string {
+    if v == null { return "\u0000NULL"; }
+    let t = type_of(v);
+    if t == "int" or t == "float" {
+        return "N:" + string(float(v));
+    }
+    if t == "bool" {
+        if v { return "B:1"; }
+        return "B:0";
+    }
+    return "S:" + string(v);
+}
+
+fn st_cmp(a, b) -> int {
+    if a == null and b == null { return 0; }
+    if a == null { return -1; }
+    if b == null { return 1; }
+    if st_is_numeric(a) and st_is_numeric(b) {
+        let fa = float(a);
+        let fb = float(b);
+        if fa < fb { return -1; }
+        if fa > fb { return 1; }
+        return 0;
+    }
+    let sa = string(a);
+    let sb = string(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+fn st_quicksort_pairs(arr, lo: int, hi: int) {
+    if lo >= hi { return; }
+    let l = lo;
+    let r = hi;
+    let pivot = arr[(lo + hi) / 2][0];
+    while l <= r {
+        while st_cmp(arr[l][0], pivot) < 0 { l = l + 1; }
+        while st_cmp(arr[r][0], pivot) > 0 { r = r - 1; }
+        if l <= r {
+            let tmp = arr[l];
+            arr[l] = arr[r];
+            arr[r] = tmp;
+            l = l + 1;
+            r = r - 1;
+        }
+    }
+    if lo < r { st_quicksort_pairs(arr, lo, r); }
+    if l < hi { st_quicksort_pairs(arr, l, hi); }
+}
+
+fn st_sort_freq_desc(items) {
+    // Simple insertion/selection sort on small unique frequency list (capped or top-K).
+    let n = len(items);
+    let i = 0;
+    while i < n and i < STATS_MAX_MCV {
+        let best = i;
+        let j = i + 1;
+        while j < n {
+            if int(items[j][1]) > int(items[best][1]) {
+                best = j;
+            }
+            j = j + 1;
+        }
+        if best != i {
+            let tmp = items[i];
+            items[i] = items[best];
+            items[best] = tmp;
+        }
+        i = i + 1;
+    }
+}
+
+fn st_compute_correlation(sorted_pairs) -> float {
+    let n = len(sorted_pairs);
+    if n <= 1 { return 1.0; }
+    // Pearson correlation between physical rank (stored in pair[1]) and sorted rank (0..n-1).
+    let mean = float(n - 1) / 2.0;
+    let cov = 0.0;
+    let var_x = 0.0;
+    let i = 0;
+    while i < n {
+        let dx = float(i) - mean;
+        let dy = float(sorted_pairs[i][1]) - mean;
+        cov = cov + dx * dy;
+        var_x = var_x + dx * dx;
+        i = i + 1;
+    }
+    if var_x <= 0.0 { return 1.0; }
+    let r = cov / var_x;
+    if r > 1.0 { return 1.0; }
+    if r < -1.0 { return -1.0; }
+    return r;
+}
+
+fn st_val_width(v, oid: int) -> int {
+    if v == null { return 0; }
+    if oid == st_types.OID_BOOL { return 1; }
+    if oid == st_types.OID_INT2 { return 2; }
+    if oid == st_types.OID_INT4 or oid == st_types.OID_FLOAT4 or oid == st_types.OID_DATE { return 4; }
+    if oid == st_types.OID_INT8 or oid == st_types.OID_FLOAT8 or oid == st_types.OID_TIMESTAMP or oid == st_types.OID_TIMESTAMPTZ { return 8; }
+    if oid == st_types.OID_UUID { return 16; }
+    let l = len(string(v));
+    if l < 1 { return 1; }
+    return l + 4;
+}
+
+fn st_collect_sample_rows(tbl, sample_limit: int) {
+    let cap = tbl.row_capacity();
+    let live = tbl.live_count();
+    if sample_limit <= 0 { sample_limit = STATS_DEFAULT_SAMPLE; }
+    let stride = 1;
+    if live > sample_limit and sample_limit > 0 {
+        stride = (live + sample_limit - 1) / sample_limit;
+    }
+    let sample = [];
+    let seen = 0;
+    let s = 0;
+    while s < cap {
+        if tbl.is_alive(s) {
+            if stride == 1 or (seen % stride) == 0 {
+                sample.push(tbl.row_at(s));
+                if len(sample) >= sample_limit { break; }
+            }
+            seen = seen + 1;
+        }
+        s = s + 1;
+    }
+    return sample;
+}
+
+fn st_analyze_column(col_meta, attnum: int, ci: int, sample_rows, row_count: int) {
+    let cname = string(col_meta["name"]);
+    let oid = int(col_meta["oid"]);
+    let sn = len(sample_rows);
+    if sn == 0 {
+        return map(
+            "attname", cname, "attnum", attnum, "oid", oid,
+            "row_count", row_count, "sample_rows", 0,
+            "null_frac", 0.0, "ndv", 0, "n_distinct", 0.0,
+            "mcv_vals", [], "mcv_freqs", [], "hist_bounds", [],
+            "avg_width", 8, "correlation", 1.0,
+            "min_val", null, "max_val", null
+        );
+    }
+
+    let nulls = 0;
+    let total_w = 0;
+    let non_null_pairs = [];
+    let freq_map = map();
+    let val_map = map();
+    let i = 0;
+    let phys_idx = 0;
+    while i < sn {
+        let v = sample_rows[i][ci];
+        if v == null {
+            nulls = nulls + 1;
+        } else {
+            total_w = total_w + st_val_width(v, oid);
+            non_null_pairs.push([v, phys_idx]);
+            phys_idx = phys_idx + 1;
+            let vk = st_val_key(v);
+            if freq_map.has(vk) {
+                freq_map.set(vk, int(freq_map[vk]) + 1);
+            } else {
+                freq_map.set(vk, 1);
+                val_map.set(vk, v);
+            }
+        }
+        i = i + 1;
+    }
+
+    let null_frac = float(nulls) / float(sn);
+    let non_null_n = len(non_null_pairs);
+    let avg_width = 0;
+    if non_null_n > 0 { avg_width = total_w / non_null_n; }
+    if avg_width <= 0 { avg_width = 4; }
+
+    let sample_ndv = len(freq_map.keys());
+    let est_ndv = sample_ndv;
+    if sn < row_count and sn > 0 and sample_ndv > 0 {
+        // Scaled Chao-like estimator clamped to [sample_ndv, row_count].
+        let f1 = 0;
+        for fk in freq_map.keys() {
+            if int(freq_map[fk]) == 1 { f1 = f1 + 1; }
+        }
+        if f1 > 0 {
+            let ratio = float(row_count) / float(sn);
+            let scaled = float(sample_ndv) + float(f1) * (ratio - 1.0) * 0.5;
+            est_ndv = int(scaled);
+            if est_ndv < sample_ndv { est_ndv = sample_ndv; }
+            if est_ndv > row_count { est_ndv = row_count; }
+        }
+    }
+    let n_distinct = float(est_ndv);
+    if row_count > 0 and est_ndv >= row_count {
+        n_distinct = -1.0;
+    } else if row_count > 0 and float(est_ndv) > float(row_count) * 0.5 {
+        n_distinct = -(float(est_ndv) / float(row_count));
+    }
+
+    // Top-K MCVs: values appearing > 1 time (or all values when NDV is tiny).
+    let freq_items = [];
+    for fk2 in freq_map.keys() {
+        let cnt = int(freq_map[fk2]);
+        if cnt > 1 or sample_ndv <= STATS_MAX_MCV {
+            freq_items.push([val_map[fk2], cnt, fk2]);
+        }
+    }
+    st_sort_freq_desc(freq_items);
+
+    let mcv_vals = [];
+    let mcv_freqs = [];
+    let mcv_keys = map();
+    let fi = 0;
+    while fi < len(freq_items) and fi < STATS_MAX_MCV {
+        let cnt2 = int(freq_items[fi][1]);
+        let freq = float(cnt2) / float(sn);
+        if cnt2 > 1 or sample_ndv <= STATS_MAX_MCV {
+            mcv_vals.push(freq_items[fi][0]);
+            mcv_freqs.push(freq);
+            mcv_keys.set(string(freq_items[fi][2]), true);
+        }
+        fi = fi + 1;
+    }
+
+    let corr = 1.0;
+    let min_val = null;
+    let max_val = null;
+    let hist_bounds = [];
+    if non_null_n > 0 {
+        st_quicksort_pairs(non_null_pairs, 0, non_null_n - 1);
+        min_val = non_null_pairs[0][0];
+        max_val = non_null_pairs[non_null_n - 1][0];
+        corr = st_compute_correlation(non_null_pairs);
+
+        // Build equi-depth histogram from non-MCV values (or all sorted values if MCV covers all).
+        let hvals = [];
+        let hi = 0;
+        while hi < non_null_n {
+            let hv = non_null_pairs[hi][0];
+            if not mcv_keys.has(st_val_key(hv)) {
+                hvals.push(hv);
+            }
+            hi = hi + 1;
+        }
+        if len(hvals) == 0 {
+            let hi2 = 0;
+            while hi2 < non_null_n {
+                hvals.push(non_null_pairs[hi2][0]);
+                hi2 = hi2 + 1;
+            }
+        }
+        let hn = len(hvals);
+        if hn >= 2 {
+            let buckets = STATS_MAX_HIST;
+            if hn < buckets { buckets = hn; }
+            let bi = 0;
+            while bi <= buckets {
+                let idx = (bi * (hn - 1)) / buckets;
+                hist_bounds.push(hvals[idx]);
+                bi = bi + 1;
+            }
+        }
+    }
+
+    return map(
+        "attname", cname, "attnum", attnum, "oid", oid,
+        "row_count", row_count, "sample_rows", sn,
+        "null_frac", null_frac, "ndv", est_ndv, "n_distinct", n_distinct,
+        "mcv_vals", mcv_vals, "mcv_freqs", mcv_freqs,
+        "hist_bounds", hist_bounds, "avg_width", avg_width,
+        "correlation", corr, "min_val", min_val, "max_val", max_val
+    );
+}
+
+fn st_compute_mc_stats(cols_meta, col_stats, sample_rows) {
+    let mc = map();
+    let sn = len(sample_rows);
+    if sn < 2 { return mc; }
+    let n_cols = len(cols_meta);
+    let max_cols = n_cols;
+    if max_cols > 8 { max_cols = 8; }
+    let a = 0;
+    while a < max_cols {
+        let ca = string(cols_meta[a]["name"]);
+        let sa = col_stats[ca];
+        let ndv_a = int(sa["ndv"]);
+        if ndv_a > 1 and ndv_a < sn {
+            let b = a + 1;
+            while b < max_cols {
+                let cb = string(cols_meta[b]["name"]);
+                let sb = col_stats[cb];
+                let ndv_b = int(sb["ndv"]);
+                if ndv_b > 1 and ndv_b < sn {
+                    let pairs = map();
+                    let ri = 0;
+                    while ri < sn {
+                        let pk = st_val_key(sample_rows[ri][a]) + "|" + st_val_key(sample_rows[ri][b]);
+                        pairs.set(pk, true);
+                        ri = ri + 1;
+                    }
+                    let obs_pairs = len(pairs.keys());
+                    let indep = float(ndv_a) * float(ndv_b);
+                    if indep > float(sn) { indep = float(sn); }
+                    let corr_ratio = 1.0;
+                    if indep > 0.0 {
+                        corr_ratio = float(obs_pairs) / indep;
+                    }
+                    if corr_ratio > 1.0 { corr_ratio = 1.0; }
+                    if corr_ratio < 0.01 { corr_ratio = 0.01; }
+                    let key_ab = ca + ":" + cb;
+                    let key_ba = cb + ":" + ca;
+                    mc.set(key_ab, corr_ratio);
+                    mc.set(key_ba, corr_ratio);
+                }
+                b = b + 1;
+            }
+        }
+        a = a + 1;
+    }
+    return mc;
+}
+
+public fn stats_analyze_table(tbl, sample_limit: int) {
+    let row_count = tbl.live_count();
+    let sample_rows = st_collect_sample_rows(tbl, sample_limit);
+    let cols = tbl.cols();
+    let col_stats = map();
+    let col_order = [];
+    let ci = 0;
+    while ci < len(cols) {
+        let cs = st_analyze_column(cols[ci], ci + 1, ci, sample_rows, row_count);
+        let cname = string(cols[ci]["name"]);
+        col_stats.set(cname, cs);
+        col_order.push(cname);
+        ci = ci + 1;
+    }
+    let mc_stats = st_compute_mc_stats(cols, col_stats, sample_rows);
+    let pages = (row_count + 63) / 64;
+    if pages < 1 { pages = 1; }
+    return map(
+        "table", tbl.name(),
+        "oid", tbl.oid(),
+        "row_count", row_count,
+        "sample_rows", len(sample_rows),
+        "pages", pages,
+        "col_stats", col_stats,
+        "col_order", col_order,
+        "mc_stats", mc_stats
+    );
+}
+
+public fn stats_selectivity_eq(col_stat, val) -> float {
+    if col_stat == null { return 0.1; }
+    if val == null { return float(col_stat["null_frac"]); }
+    let null_f = float(col_stat["null_frac"]);
+    let mcv_vals = col_stat["mcv_vals"];
+    let mcv_freqs = col_stat["mcv_freqs"];
+    let mcv_sum = 0.0;
+    let i = 0;
+    while i < len(mcv_vals) {
+        mcv_sum = mcv_sum + float(mcv_freqs[i]);
+        if st_cmp(mcv_vals[i], val) == 0 {
+            return float(mcv_freqs[i]);
+        }
+        i = i + 1;
+    }
+    let ndv = int(col_stat["ndv"]);
+    let rem_ndv = ndv - len(mcv_vals);
+    if rem_ndv < 1 { rem_ndv = 1; }
+    let rem_freq = 1.0 - null_f - mcv_sum;
+    if rem_freq < 0.0 { rem_freq = 0.0; }
+    let sel = rem_freq / float(rem_ndv);
+    if sel <= 0.0 {
+        let rc = int(col_stat["row_count"]);
+        if rc > 0 { return 1.0 / float(rc); }
+        return 0.01;
+    }
+    if sel > 1.0 { return 1.0; }
+    return sel;
+}
+
+fn st_hist_le_frac(col_stat, val) -> float {
+    let hb = col_stat["hist_bounds"];
+    let hn = len(hb);
+    if hn < 2 {
+        let mn = col_stat["min_val"];
+        let mx = col_stat["max_val"];
+        if mn == null or mx == null { return 0.5; }
+        if st_cmp(val, mn) < 0 { return 0.0; }
+        if st_cmp(val, mx) >= 0 { return 1.0; }
+        if st_is_numeric(val) and st_is_numeric(mn) and st_is_numeric(mx) {
+            let span = float(mx) - float(mn);
+            if span > 0.0 { return (float(val) - float(mn)) / span; }
+        }
+        return 0.5;
+    }
+    if st_cmp(val, hb[0]) < 0 { return 0.0; }
+    if st_cmp(val, hb[hn - 1]) >= 0 { return 1.0; }
+    let buckets = hn - 1;
+    let i = 0;
+    while i < buckets {
+        let lo = hb[i];
+        let hi = hb[i + 1];
+        if st_cmp(val, hi) <= 0 {
+            let frac = 0.5;
+            if st_is_numeric(val) and st_is_numeric(lo) and st_is_numeric(hi) {
+                let d = float(hi) - float(lo);
+                if d > 0.0 {
+                    frac = (float(val) - float(lo)) / d;
+                    if frac < 0.0 { frac = 0.0; }
+                    if frac > 1.0 { frac = 1.0; }
+                }
+            }
+            return (float(i) + frac) / float(buckets);
+        }
+        i = i + 1;
+    }
+    return 1.0;
+}
+
+public fn stats_selectivity_range(col_stat, op: string, val) -> float {
+    if col_stat == null or val == null { return 0.33; }
+    let null_f = float(col_stat["null_frac"]);
+    let mcv_vals = col_stat["mcv_vals"];
+    let mcv_freqs = col_stat["mcv_freqs"];
+    let mcv_sum = 0.0;
+    let mcv_match = 0.0;
+    let i = 0;
+    while i < len(mcv_vals) {
+        let mf = float(mcv_freqs[i]);
+        mcv_sum = mcv_sum + mf;
+        let c = st_cmp(mcv_vals[i], val);
+        if (op == "<" and c < 0) or (op == "<=" and c <= 0) or (op == ">" and c > 0) or (op == ">=" and c >= 0) {
+            mcv_match = mcv_match + mf;
+        }
+        i = i + 1;
+    }
+    let hist_mass = 1.0 - null_f - mcv_sum;
+    if hist_mass < 0.0 { hist_mass = 0.0; }
+    let hf = st_hist_le_frac(col_stat, val);
+    let h_sel = hf;
+    if op == ">" or op == ">=" { h_sel = 1.0 - hf; }
+    let sel = mcv_match + hist_mass * h_sel;
+    if sel < 0.0001 { return 0.0001; }
+    if sel > 1.0 { return 1.0; }
+    return sel;
+}
+
+fn st_resolve_lit_or_param(expr, params) {
+    if expr == null { return [false, null]; }
+    let nd = expr["node"];
+    if nd == "lit" { return [true, expr["val"]]; }
+    if nd == "param" and params != null {
+        let idx = int(expr["index"]) - 1;
+        if idx >= 0 and idx < len(params) {
+            return [true, params[idx]];
+        }
+    }
+    return [false, null];
+}
+
+fn st_flip_op(op: string) -> string {
+    if op == "<" { return ">"; }
+    if op == "<=" { return ">="; }
+    if op == ">" { return "<"; }
+    if op == ">=" { return "<="; }
+    return op;
+}
+
+fn st_extract_single_col(expr) -> string {
+    if expr == null { return ""; }
+    let nd = expr["node"];
+    if nd == "binop" {
+        if expr["left"]["node"] == "col" { return string(expr["left"]["name"]).lower(); }
+        if expr["right"]["node"] == "col" { return string(expr["right"]["name"]).lower(); }
+    }
+    if nd == "in_list" and expr["expr"]["node"] == "col" { return string(expr["expr"]["name"]).lower(); }
+    if nd == "between" and expr["expr"]["node"] == "col" { return string(expr["expr"]["name"]).lower(); }
+    if nd == "is_null" and expr["expr"]["node"] == "col" { return string(expr["expr"]["name"]).lower(); }
+    return "";
+}
+
+public fn stats_selectivity_where(tbl_stats, where_expr, params) -> float {
+    if where_expr == null { return 1.0; }
+    if tbl_stats == null { return 0.3; }
+    let cstats = tbl_stats["col_stats"];
+    let nd = where_expr["node"];
+    if nd == "not" {
+        let inner = stats_selectivity_where(tbl_stats, where_expr["expr"], params);
+        let s = 1.0 - inner;
+        if s < 0.0001 { return 0.0001; }
+        return s;
+    }
+    if nd == "is_null" {
+        let e = where_expr["expr"];
+        if e["node"] == "col" {
+            let cn = string(e["name"]).lower();
+            if cstats.has(cn) {
+                let nf = float(cstats[cn]["null_frac"]);
+                if where_expr["negated"] { return 1.0 - nf; }
+                return nf;
+            }
+        }
+        return 0.5;
+    }
+    if nd == "in_list" {
+        let e2 = where_expr["expr"];
+        let items = where_expr["items"];
+        if e2["node"] == "col" {
+            let cn2 = string(e2["name"]).lower();
+            if cstats.has(cn2) {
+                let cs2 = cstats[cn2];
+                let sum = 0.0;
+                let ii = 0;
+                while ii < len(items) {
+                    let lr = st_resolve_lit_or_param(items[ii], params);
+                    if lr[0] { sum = sum + stats_selectivity_eq(cs2, lr[1]); }
+                    else { sum = sum + 0.05; }
+                    ii = ii + 1;
+                }
+                if sum > 1.0 { sum = 1.0; }
+                if where_expr.has("negated") and where_expr["negated"] { return 1.0 - sum; }
+                return sum;
+            }
+        }
+        let s_in = float(len(items)) * 0.05;
+        if s_in > 0.8 { s_in = 0.8; }
+        return s_in;
+    }
+    if nd == "between" {
+        let eb = where_expr["expr"];
+        if eb["node"] == "col" {
+            let cnb = string(eb["name"]).lower();
+            if cstats.has(cnb) {
+                let csb = cstats[cnb];
+                let llo = st_resolve_lit_or_param(where_expr["low"], params);
+                let lhi = st_resolve_lit_or_param(where_expr["high"], params);
+                if llo[0] and lhi[0] {
+                    let s1 = stats_selectivity_range(csb, "<=", lhi[1]);
+                    let s2 = stats_selectivity_range(csb, "<", llo[1]);
+                    let d = s1 - s2;
+                    if d < 0.0001 { d = 0.0001; }
+                    if where_expr.has("negated") and where_expr["negated"] { return 1.0 - d; }
+                    return d;
+                }
+            }
+        }
+        return 0.25;
+    }
+    if nd == "like" {
+        let pat_r = st_resolve_lit_or_param(where_expr["pattern"], params);
+        if pat_r[0] and pat_r[1] != null {
+            let ps = string(pat_r[1]);
+            if not ps.starts_with("%") and len(ps) >= 3 { return 0.05; }
+        }
+        return 0.2;
+    }
+    if nd == "binop" {
+        let op = string(where_expr["op"]);
+        let l = where_expr["left"];
+        let r = where_expr["right"];
+        if op == "AND" {
+            let sl = stats_selectivity_where(tbl_stats, l, params);
+            let sr = stats_selectivity_where(tbl_stats, r, params);
+            let ca = st_extract_single_col(l);
+            let cb = st_extract_single_col(r);
+            let prod = sl * sr;
+            if ca != "" and cb != "" and ca != cb and tbl_stats.has("mc_stats") {
+                let mc = tbl_stats["mc_stats"];
+                let mk = ca + ":" + cb;
+                if mc.has(mk) {
+                    // Correlated columns are more selective-overlapping than independence assumes.
+                    let mcv = float(mc[mk]);
+                    let min_s = sl;
+                    if sr < min_s { min_s = sr; }
+                    prod = min_s * (1.0 - mcv) + prod * mcv;
+                }
+            }
+            if prod < 0.0001 { return 0.0001; }
+            return prod;
+        }
+        if op == "OR" {
+            let ol = stats_selectivity_where(tbl_stats, l, params);
+            let or_s = stats_selectivity_where(tbl_stats, r, params);
+            let comb = ol + or_s - ol * or_s;
+            if comb > 1.0 { comb = 1.0; }
+            return comb;
+        }
+        let col_name = "";
+        let val_expr = null;
+        let cmp_op = op;
+        if l["node"] == "col" {
+            col_name = string(l["name"]).lower();
+            val_expr = r;
+        } else if r["node"] == "col" {
+            col_name = string(r["name"]).lower();
+            val_expr = l;
+            cmp_op = st_flip_op(op);
+        }
+        if col_name != "" and cstats.has(col_name) {
+            let cs = cstats[col_name];
+            let vr = st_resolve_lit_or_param(val_expr, params);
+            if cmp_op == "=" {
+                if vr[0] { return stats_selectivity_eq(cs, vr[1]); }
+                let ndv_u = int(cs["ndv"]);
+                if ndv_u > 0 { return 1.0 / float(ndv_u); }
+                return 0.05;
+            }
+            if cmp_op == "!=" or cmp_op == "<>" {
+                if vr[0] {
+                    let eqs = stats_selectivity_eq(cs, vr[1]);
+                    let s_ne = 1.0 - eqs - float(cs["null_frac"]);
+                    if s_ne < 0.0001 { return 0.0001; }
+                    return s_ne;
+                }
+                return 0.9;
+            }
+            if cmp_op == "<" or cmp_op == "<=" or cmp_op == ">" or cmp_op == ">=" {
+                if vr[0] { return stats_selectivity_range(cs, cmp_op, vr[1]); }
+                return 0.33;
+            }
+            if cmp_op == "@@" {
+                return 0.05;
+            }
+        }
+        if op == "=" { return 0.05; }
+        if op == "<" or op == "<=" or op == ">" or op == ">=" { return 0.33; }
+    }
+    return 0.3;
+}

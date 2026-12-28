@@ -25,7 +25,7 @@ spec:
                 replicas:
                   type: integer
                   minimum: 1
-                  maximum: 9
+                  maximum: 100
                 version:
                   type: string
                 storageSize:
@@ -35,13 +35,42 @@ spec:
                   enum: [STRICT, TURBO, CACHE]
                 tlsSecretName:
                   type: string
+                certRotationLeadPct:
+                  type: integer
+                  minimum: 10
+                  maximum: 50
+                  default: 30
                 backupSchedule:
                   type: string
+                  default: "0 * * * *"
                 backupObjectStoreUri:
                   type: string
+                backupWormRetentionDays:
+                  type: integer
+                  minimum: 1
+                  default: 365
                 witnessQuorum:
                   type: boolean
                   default: true
+                upgradeStrategy:
+                  type: object
+                  properties:
+                    maxUnavailable:
+                      type: integer
+                      minimum: 1
+                      default: 1
+                    twoPhaseFormatActivation:
+                      type: boolean
+                      default: true
+                selfHealing:
+                  type: object
+                  properties:
+                    quarantineSlowDiskMs:
+                      type: integer
+                      default: 200
+                    emergencyReadOnlyFreePct:
+                      type: number
+                      default: 5.0
             status:
               type: object
               properties:
@@ -53,5 +82,17 @@ spec:
                   type: integer
                 leaderPod:
                   type: string
+                activeFormatVersion:
+                  type: integer
+                upgradePhase:
+                  type: string
+                certExpiresInDays:
+                  type: integer
+                lastBackupUtc:
+                  type: string
+                quarantinedNodes:
+                  type: array
+                  items:
+                    type: string
       subresources:
         status: {}

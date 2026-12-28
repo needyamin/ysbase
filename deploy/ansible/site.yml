@@ -1,0 +1,30 @@
+---
+- name: YSBASE Zero-Downtime Rolling Deploy / Upgrade (9-node / 3-AZ)
+  hosts: ysbase
+  become: true
+  serial: 1
+  any_errors_fatal: true
+
+  pre_tasks:
+    - name: Transfer Raft leadership away before maintenance
+      ansible.builtin.command: "ysbase-admin raft transfer-leadership --self {{ inventory_hostname }}"
+      changed_when: true
+
+    - name: Drain active client connections cleanly
+      ansible.builtin.command: "ysbase-admin drain --timeout 30s"
+      changed_when: true
+
+  roles:
+    - ysbase
+
+  post_tasks:
+    - name: Wait for node readiness probe after restart
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ysbase_metrics_port }}/readyz"
+        status_code: 200
+      retries: 30
+      delay: 2
+
+    - name: Verify Raft quorum health and replication catch-up
+      ansible.builtin.command: "ysbase-admin cluster health --require-caught-up"
+      changed_when: false

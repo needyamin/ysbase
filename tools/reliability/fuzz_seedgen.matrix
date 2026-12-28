@@ -16,6 +16,8 @@ import "platform/mod" as platform;
 import "storage/wal" as wal_mod;
 import "storage/segment" as seg_mod;
 import "storage/bloom" as bloom_mod;
+import "storage/columnar_disk" as cdisk_mod;
+import "sql/types" as sqltypes;
 
 fn sg_str_bytes(s: string) {
     let b = bytes(s);
@@ -414,6 +416,54 @@ fn sg_resp(out_root: string) {
     }
 }
 
+fn sg_columnar(out_root: string) {
+    let tmpdir = "bench_tmp/p7_seedgen_col";
+    let _mk = platform.dir_create("bench_tmp");
+    let _mk2 = platform.dir_create(tmpdir);
+    let sr = cdisk_mod.disk_columnar_open(tmpdir);
+    if sr.is_ok() {
+        let st = sr.unwrap();
+        let cols = [
+            map("name", "id", "oid", sqltypes.OID_INT8),
+            map("name", "grp", "oid", sqltypes.OID_TEXT),
+            map("name", "amt", "oid", sqltypes.OID_INT8)
+        ];
+        let rids1 = [1, 2, 3, 4, 5, 6];
+        let rows1 = [[1, "a", 10], [2, "a", 20], [3, "b", 30], [4, "b", 40], [5, "c", 50], [6, "c", 60]];
+        let a1 = st.append_batch(cols, rids1, rows1);
+        if a1.is_ok() {
+            let f1 = tmpdir + "/" + string(a1.unwrap()["file"]);
+            let b1 = platform.read_bytes(f1);
+            if b1.is_ok() { sg_write(out_root, "columnar/seed_col_00.cseg", b1.unwrap()); }
+        }
+        let rids2 = [10, 11, 12, 13];
+        let rows2 = [[10, "x", 99], [11, "x", 99], [12, "x", 99], [13, "y", 100]];
+        let a2 = st.append_batch(cols, rids2, rows2);
+        if a2.is_ok() {
+            let f2 = tmpdir + "/" + string(a2.unwrap()["file"]);
+            let b2 = platform.read_bytes(f2);
+            if b2.is_ok() { sg_write(out_root, "columnar/seed_col_01.cseg", b2.unwrap()); }
+        }
+    }
+}
+
+fn sg_raft(out_root: string) {
+    let seeds = [
+        "{\"type\":\"pre_vote\",\"from\":\"n2\",\"next_term\":1,\"last_log_index\":0,\"last_log_term\":0}",
+        "{\"type\":\"vote\",\"from\":\"n2\",\"term\":2,\"last_log_index\":0,\"last_log_term\":0}",
+        "{\"type\":\"append\",\"from\":\"n2\",\"term\":2,\"prev_index\":0,\"prev_term\":0,\"entries\":[{\"index\":1,\"term\":2,\"kind\":\"noop\",\"data\":{}}],\"leader_commit\":0,\"lease_until_ms\":1500,\"safe_read_index\":0}",
+        "{\"type\":\"append_resp\",\"from\":\"n2\",\"term\":1,\"success\":true,\"match_index\":1,\"conflict_index\":0}",
+        "{\"type\":\"install_snap\",\"from\":\"n2\",\"term\":3,\"snap_index\":2,\"snap_term\":3,\"offset\":0,\"done\":true,\"crc32c\":0,\"data\":\"{}\"}",
+        "{\"type\":\"append\",\"from\":\"n2\",\"term\":3,\"prev_index\":0,\"prev_term\":0,\"entries\":[{\"index\":1,\"term\":3,\"kind\":\"conf_joint\",\"data\":{\"old_voters\":[\"n1\",\"n2\",\"n3\"],\"new_voters\":[\"n1\",\"n2\"],\"learners\":[\"n3\"]}}],\"leader_commit\":0,\"lease_until_ms\":1500,\"safe_read_index\":0}"
+    ];
+    let i = 0;
+    while i < len(seeds) {
+        let name = "seed_raft_0" + string(i) + ".json";
+        sg_write_text(out_root, "raft/" + name, string(seeds[i]));
+        i = i + 1;
+    }
+}
+
 fn main() -> int {
     let argv = args();
     if len(argv) < 1 {
@@ -427,6 +477,8 @@ fn main() -> int {
     sg_bloom(out_root);
     sg_pgwire(out_root);
     sg_resp(out_root);
+    sg_columnar(out_root);
+    sg_raft(out_root);
     println("M5_FUZZ_SEEDGEN_OK root=" + out_root);
     return 0;
 }

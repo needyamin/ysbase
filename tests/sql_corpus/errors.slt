@@ -78,24 +78,6 @@ CREATE FUNCTION f_pl() RETURNS INT LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END; $
 statement error 0A000
 SELECT 'x'::geometry
 
-# case: err_daterange_boundary
-# baseline: ysbase
-# reason: daterange/tsrange are outside the declared subset (int4range/int8range/numrange only); PostgreSQL accepts daterange
-statement error 0A000
-SELECT '[2020-01-01,2020-02-01)'::daterange
-
-# case: err_distinct_aggregate_boundary
-# baseline: ysbase
-# reason: DISTINCT aggregates are rejected 0A000 (documented M4-T4 limit); PostgreSQL accepts COUNT(DISTINCT)
-statement error 0A000
-SELECT COUNT(DISTINCT id) FROM dup
-
-# case: err_intersect_boundary
-# baseline: ysbase
-# reason: INTERSECT/EXCEPT are outside the declared subset (UNION [ALL] only); PostgreSQL accepts INTERSECT
-statement error 42601
-SELECT 1 INTERSECT SELECT 1
-
 # case: err_update_missing_table
 statement error 42P01
 UPDATE no_such_table SET x = 1

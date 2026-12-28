@@ -141,8 +141,14 @@ fn cseg_write_segment_file(path: string, level: int, seg_id: int, cols, row_ids,
 }
 
 fn cseg_read_col_blob(fd: int, cmeta) {
+    if type_of(cmeta) != "map" { return err("cseg_bad_col_meta"); }
+    if not cmeta.has("off") or not cmeta.has("len") or not cmeta.has("ci") or not cmeta.has("oid") or not cmeta.has("enc") {
+        return err("cseg_col_meta_missing_key");
+    }
     let off = int(cmeta["off"]);
     let blen = int(cmeta["len"]);
+    if off < CSEG_HDR_SIZE or off > 134217728 { return err("cseg_blob_bad_off"); }
+    if blen < 0 or blen > 16777216 { return err("cseg_blob_bad_len"); }
     let bbuf = platform.alloc_iobuf(8 + blen);
     let rr = platform.file_pread(fd, off, bbuf, 0, 8 + blen);
     if rr.is_err() or int(rr.unwrap()) != (8 + blen) {
@@ -178,6 +184,8 @@ fn cseg_read_meta(fd: int) {
     }
     let meta_off = hbuf.read_i64_le(24);
     let meta_len = hbuf.read_u32_le(32);
+    if meta_off < CSEG_HDR_SIZE or meta_off > 134217728 { return err("cseg_meta_bad_off"); }
+    if meta_len <= 0 or meta_len > 16777216 { return err("cseg_meta_bad_len"); }
     let mbuf = platform.alloc_iobuf(meta_len + 4);
     let mr = platform.file_pread(fd, meta_off, mbuf, 0, meta_len + 4);
     if mr.is_err() or int(mr.unwrap()) != (meta_len + 4) {
@@ -186,8 +194,68 @@ fn cseg_read_meta(fd: int) {
     if platform.crc32c(mbuf, 0, meta_len) != mbuf.read_u32_le(meta_len) {
         return err("cseg_meta_crc_mismatch");
     }
-    let txt = mbuf.slice(0, meta_len).to_bytes().utf8();
-    return ok(map("meta", json_parse(txt), "bytes_read", CSEG_HDR_SIZE + meta_len + 4));
+    let tb = mbuf.slice(0, meta_len).to_bytes();
+    let tbi = 0;
+    while tbi < len(tb) {
+        if (tb.get(tbi) & 128) != 0 {
+            return err("cseg_meta_non_ascii");
+        }
+        tbi = tbi + 1;
+    }
+    let txt = "";
+    try {
+        txt = tb.utf8();
+    } catch (e1) {
+        let _e1 = e1;
+        return err("cseg_meta_bad_utf8");
+    }
+    let parsed = null;
+    try {
+        parsed = json_parse(txt);
+    } catch (e2) {
+        let _e2 = e2;
+        return err("cseg_meta_bad_json");
+    }
+    if type_of(parsed) != "map" or not parsed.has("cols") or not parsed.has("row_ids") {
+        return err("cseg_meta_bad_shape");
+    }
+    if type_of(parsed["cols"]) != "list" or type_of(parsed["row_ids"]) != "list" {
+        return err("cseg_meta_bad_types");
+    }
+    return ok(map("meta", parsed, "bytes_read", CSEG_HDR_SIZE + meta_len + 4));
+}
+
+public fn cseg_verify_and_decode_file(path: string) {
+    let fr = platform.file_open(path, "r");
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+    let mr = cseg_read_meta(fd);
+    if mr.is_err() {
+        let _c = platform.file_close(fd);
+        return mr;
+    }
+    let meta = mr.unwrap()["meta"];
+    let cmetas = meta["cols"];
+    let rids = meta["row_ids"];
+    let ncols = len(cmetas);
+    if ncols > 32 {
+        let _c = platform.file_close(fd);
+        return err("cseg_too_many_cols");
+    }
+    let decoded = 0;
+    let total_rows = len(rids);
+    let ci = 0;
+    while ci < ncols {
+        let dr = cseg_read_col_blob(fd, cmetas[ci]);
+        if dr.is_err() {
+            let _c = platform.file_close(fd);
+            return dr;
+        }
+        decoded = decoded + 1;
+        ci = ci + 1;
+    }
+    let _c = platform.file_close(fd);
+    return ok(map("cols", decoded, "rows", total_rows));
 }
 
 public class DiskColumnarStore {

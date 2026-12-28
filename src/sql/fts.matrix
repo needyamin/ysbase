@@ -93,18 +93,84 @@ fn fts_escape_lexeme(lx: string) -> string {
     return lx.replace("'", "''");
 }
 
+fn fts_is_stopword(w: string) -> bool {
+    let sw = [
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from",
+        "had", "has", "have", "he", "her", "his", "if", "in", "into", "is", "it",
+        "its", "no", "not", "of", "on", "or", "our", "out", "she", "so", "some",
+        "such", "than", "that", "the", "their", "them", "then", "there", "these",
+        "they", "this", "to", "up", "was", "we", "were", "what", "when", "which",
+        "who", "will", "with", "you", "your"
+    ];
+    let i = 0;
+    while i < len(sw) {
+        if sw[i] == w { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Deterministic Porter-style English stemmer (Phase 3 p3-t5).
+fn fts_stem_english(w: string) -> string {
+    let s = w;
+    let n = len(s);
+    if n <= 3 { return s; }
+    // Plurals & -ies / -es / -s
+    if s.ends_with("sses") { s = s.slice(0, n - 2); }
+    else if s.ends_with("ies") and n > 4 { s = s.slice(0, n - 3) + "i"; }
+    else if s.ends_with("ss") { }
+    else if s.ends_with("s") and n > 3 { s = s.slice(0, n - 1); }
+    n = len(s);
+    // -ing / -ed
+    if s.ends_with("ing") and n > 5 {
+        s = s.slice(0, n - 3);
+        let m = len(s);
+        if m >= 3 and s.slice(m - 1, m) == s.slice(m - 2, m - 1) and s.slice(m - 1, m) != "l" and s.slice(m - 1, m) != "s" and s.slice(m - 1, m) != "z" {
+            s = s.slice(0, m - 1);
+        }
+    } else if s.ends_with("ed") and n > 4 {
+        s = s.slice(0, n - 2);
+        let m2 = len(s);
+        if m2 >= 3 and s.slice(m2 - 1, m2) == s.slice(m2 - 2, m2 - 1) and s.slice(m2 - 1, m2) != "l" and s.slice(m2 - 1, m2) != "s" and s.slice(m2 - 1, m2) != "z" {
+            s = s.slice(0, m2 - 1);
+        }
+    }
+    n = len(s);
+    // Trailing -ly / -y / -e normalization for common database/search vocabulary
+    if s.ends_with("ily") and n > 5 { s = s.slice(0, n - 3) + "i"; }
+    else if s.ends_with("ly") and n > 4 { s = s.slice(0, n - 2); }
+    else if s.ends_with("ation") and n > 7 { s = s.slice(0, n - 5) + "at"; }
+    else if s.ends_with("y") and n > 3 { s = s.slice(0, n - 1) + "i"; }
+    else if s.ends_with("e") and n > 4 { s = s.slice(0, n - 1); }
+    return s;
+}
+
+fn fts_is_english_cfg(config: string) -> bool {
+    let c = string(config).trim().lower();
+    return c == "english" or c == "pg_catalog.english";
+}
+
+fn fts_normalize_token(config: string, tok: string) -> string {
+    if fts_is_english_cfg(config) {
+        if fts_is_stopword(tok) { return ""; }
+        return fts_stem_english(tok);
+    }
+    return tok;
+}
+
 public fn to_tsvector(config: string, text: string) -> string {
-    let _cfg = config;
     let toks = fts_tokens(text);
     let posmap = map();
     let i = 0;
     while i < len(toks) {
-        let t = toks[i];
-        if not posmap.has(t) {
-            posmap.set(t, [i + 1]);
-        } else {
-            let l = posmap[t];
-            l.push(i + 1);
+        let t = fts_normalize_token(config, toks[i]);
+        if t != "" {
+            if not posmap.has(t) {
+                posmap.set(t, [i + 1]);
+            } else {
+                let l = posmap[t];
+                l.push(i + 1);
+            }
         }
         i = i + 1;
     }
@@ -333,8 +399,17 @@ fn tq_parse_primary(st) {
             }
         }
         if not closed { return tq_err(); }
+        let is_pfx = false;
+        if i < n and b[i] == 58 {
+            if i + 1 < n and b[i + 1] == 42 {
+                is_pfx = true;
+                i = i + 2;
+            } else {
+                return tq_err();
+            }
+        }
         st.set("i", i);
-        return ok(map("k", "term", "lex", buf.join("").lower()));
+        return ok(map("k", "term", "lex", buf.join("").lower(), "prefix", is_pfx));
     }
     let start = i;
     let buf2 = [];
@@ -349,9 +424,17 @@ fn tq_parse_primary(st) {
         }
     }
     if i == start { return tq_err(); }
-    if i < n and b[i] == 58 { return tq_err(); }
+    let is_pfx2 = false;
+    if i < n and b[i] == 58 {
+        if i + 1 < n and b[i + 1] == 42 {
+            is_pfx2 = true;
+            i = i + 2;
+        } else {
+            return tq_err();
+        }
+    }
     st.set("i", i);
-    return ok(map("k", "term", "lex", buf2.join("")));
+    return ok(map("k", "term", "lex", buf2.join(""), "prefix", is_pfx2));
 }
 
 // Parse a tsquery string. Empty input -> ok(null).
@@ -377,7 +460,11 @@ fn tq_prec(k: string) -> int {
 fn tq_format(node, parent_prec: int) -> string {
     let k = node["k"];
     if k == "term" {
-        return "'" + fts_escape_lexeme(node["lex"]) + "'";
+        let out_t = "'" + fts_escape_lexeme(node["lex"]) + "'";
+        if node.has("prefix") and node["prefix"] == true {
+            out_t = out_t + ":*";
+        }
+        return out_t;
     }
     if k == "not" {
         let inner = tq_format(node["arg"], 4);
@@ -396,12 +483,32 @@ fn tq_format(node, parent_prec: int) -> string {
     return s;
 }
 
+fn tq_apply_cfg(node, config: string) {
+    if node == null { return null; }
+    let k = node["k"];
+    if k == "term" {
+        let is_pfx = node.has("prefix") and node["prefix"] == true;
+        let lx = string(node["lex"]);
+        if fts_is_english_cfg(config) and not is_pfx {
+            let st = fts_stem_english(lx);
+            if st != "" { lx = st; }
+        }
+        return map("k", "term", "lex", lx, "prefix", is_pfx);
+    }
+    if k == "not" {
+        return map("k", "not", "arg", tq_apply_cfg(node["arg"], config));
+    }
+    return map("k", k, "l", tq_apply_cfg(node["l"], config), "r", tq_apply_cfg(node["r"], config));
+}
+
 public fn to_tsquery(config: string, qtext: string) {
-    let _cfg = config;
     let pr = tsquery_parse(qtext);
     if pr.is_err() { return pr; }
     let ast = pr.unwrap();
     if ast == null { return ok(""); }
+    if fts_is_english_cfg(config) {
+        ast = tq_apply_cfg(ast, config);
+    }
     return ok(tq_format(ast, 0));
 }
 
@@ -410,24 +517,28 @@ public fn canonical_tsquery(s: string) {
 }
 
 public fn plainto_tsquery(config: string, text: string) -> string {
-    let _cfg = config;
     let toks = fts_tokens(text);
     let parts = [];
     let i = 0;
     while i < len(toks) {
-        parts.push("'" + fts_escape_lexeme(toks[i]) + "'");
+        let t = fts_normalize_token(config, toks[i]);
+        if t != "" {
+            parts.push("'" + fts_escape_lexeme(t) + "'");
+        }
         i = i + 1;
     }
     return parts.join(" & ");
 }
 
 public fn phraseto_tsquery(config: string, text: string) -> string {
-    let _cfg = config;
     let toks = fts_tokens(text);
     let parts = [];
     let i = 0;
     while i < len(toks) {
-        parts.push("'" + fts_escape_lexeme(toks[i]) + "'");
+        let t = fts_normalize_token(config, toks[i]);
+        if t != "" {
+            parts.push("'" + fts_escape_lexeme(t) + "'");
+        }
         i = i + 1;
     }
     return parts.join(" <-> ");
@@ -469,6 +580,23 @@ fn tq_eval(node, lexmap) {
     let k = node["k"];
     if k == "term" {
         let lx = node["lex"];
+        let is_pfx = node.has("prefix") and node["prefix"] == true;
+        if is_pfx {
+            let pos_all = [];
+            let matched = false;
+            for lk in lexmap.keys() {
+                if string(lk).starts_with(lx) {
+                    matched = true;
+                    let pl = lexmap[lk];
+                    let pi = 0;
+                    while pi < len(pl) {
+                        pos_all.push(int(pl[pi]));
+                        pi = pi + 1;
+                    }
+                }
+            }
+            return map("bool", matched, "pos", fts_sort_ints(pos_all));
+        }
         if lexmap.has(lx) {
             return map("bool", true, "pos", lexmap[lx]);
         }
@@ -522,7 +650,26 @@ fn idx_eval(node, gin) {
     let k = node["k"];
     if k == "term" {
         let lx = node["lex"];
+        let is_pfx = node.has("prefix") and node["prefix"] == true;
         let out = [];
+        if is_pfx {
+            let seen = map();
+            for gk in gin.keys() {
+                if string(gk).starts_with(lx) {
+                    let lstp = gin[gk];
+                    let ip = 0;
+                    while ip < len(lstp) {
+                        let skp = string(lstp[ip]);
+                        if not seen.has(skp) {
+                            seen.set(skp, true);
+                            out.push(int(lstp[ip]));
+                        }
+                        ip = ip + 1;
+                    }
+                }
+            }
+            return ok(map("usable", true, "slots", fts_sort_ints(out)));
+        }
         if gin.has(lx) {
             let lst = gin[lx];
             let i = 0;
@@ -559,6 +706,154 @@ public fn index_candidates(gin, qtext: string) {
     return idx_eval(ast, gin);
 }
 
+fn tq_collect_terms(node, out) {
+    if node == null { return; }
+    let k = node["k"];
+    if k == "term" { out.push(node); return; }
+    if k == "not" { return; }
+    tq_collect_terms(node["l"], out);
+    tq_collect_terms(node["r"], out);
+}
+
+// Phase 3 (p3-t5): PostgreSQL-style ts_rank(tsvector, tsquery [, normalization]).
+public fn ts_rank(vtext: string, qtext: string, norm: int) -> float {
+    let qr = tsquery_parse(qtext);
+    if qr.is_err() { return 0.0; }
+    let ast = qr.unwrap();
+    if ast == null { return 0.0; }
+    let lexmap = parse_tsvector(vtext);
+    let e = tq_eval(ast, lexmap);
+    if e["bool"] != true { return 0.0; }
+    let terms = [];
+    tq_collect_terms(ast, terms);
+    let n_terms = len(terms);
+    if n_terms == 0 { return 0.0; }
+    let total_hits = 0;
+    let unique_hits = 0;
+    let doc_len = 0;
+    for dk in lexmap.keys() { doc_len = doc_len + len(lexmap[dk]); }
+    let ti = 0;
+    while ti < n_terms {
+        let tn = terms[ti];
+        let lx = string(tn["lex"]);
+        let is_pfx = tn.has("prefix") and tn["prefix"] == true;
+        let cnt = 0;
+        if is_pfx {
+            for lk in lexmap.keys() {
+                if string(lk).starts_with(lx) { cnt = cnt + len(lexmap[lk]); }
+            }
+        } else if lexmap.has(lx) {
+            cnt = len(lexmap[lx]);
+        }
+        if cnt > 0 {
+            unique_hits = unique_hits + 1;
+            total_hits = total_hits + cnt;
+        }
+        ti = ti + 1;
+    }
+    let score = (float(total_hits) * 0.1 + float(unique_hits) * 0.05) / float(n_terms);
+    if doc_len > 0 {
+        if (norm % 4) >= 2 { score = score / float(doc_len); }
+        else if (norm % 2) == 1 {
+            // crude log-length normalization without requiring math.log
+            let lg = 1.0;
+            let d = doc_len;
+            while d > 2 { d = d / 2; lg = lg + 1.0; }
+            score = score / (1.0 + lg * 0.5);
+        }
+    }
+    if (norm % 64) >= 32 {
+        score = score / (score + 1.0);
+    }
+    return score;
+}
+
+fn fts_parse_hl_opts(opts: string) {
+    let start_sel = "<b>";
+    let stop_sel = "</b>";
+    let max_words = 35;
+    let hl_all = false;
+    let parts = opts.split(",");
+    let i = 0;
+    while i < len(parts) {
+        let kv = parts[i].split("=");
+        if len(kv) == 2 {
+            let k = kv[0].trim().lower();
+            let v = kv[1].trim();
+            if k == "startsel" { start_sel = v; }
+            else if k == "stopsel" { stop_sel = v; }
+            else if k == "maxwords" { try { max_words = int(v); } catch (e) { let _e = e; } }
+            else if k == "highlightall" { hl_all = (v.lower() == "true" or v == "1"); }
+        }
+        i = i + 1;
+    }
+    return map("start", start_sel, "stop", stop_sel, "max_words", max_words, "hl_all", hl_all);
+}
+
+fn fts_token_matches_terms(raw_tok: string, config: string, terms) -> bool {
+    let low = raw_tok.lower();
+    let norm_tok = fts_normalize_token(config, low);
+    let i = 0;
+    while i < len(terms) {
+        let tn = terms[i];
+        let lx = string(tn["lex"]);
+        let is_pfx = tn.has("prefix") and tn["prefix"] == true;
+        if is_pfx {
+            if low.starts_with(lx) or (norm_tok != "" and norm_tok.starts_with(lx)) {
+                return true;
+            }
+        } else {
+            if low == lx or (norm_tok != "" and norm_tok == lx) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Phase 3 (p3-t5): PostgreSQL-compatible ts_headline([config,] doc, tsquery [, options]).
+public fn ts_headline(config: string, doc: string, qtext: string, opts: string) -> string {
+    let cfg = config;
+    let o = fts_parse_hl_opts(opts);
+    let qr = tsquery_parse(qtext);
+    if qr.is_err() or qr.unwrap() == null { return doc; }
+    let qast = qr.unwrap();
+    if fts_is_english_cfg(cfg) { qast = tq_apply_cfg(qast, cfg); }
+    let terms = [];
+    tq_collect_terms(qast, terms);
+    let b = bytes(doc);
+    let n = len(b);
+    let out = [];
+    let word_cnt = 0;
+    let max_w = int(o["max_words"]);
+    let hl_all = o["hl_all"] == true;
+    let i = 0;
+    while i < n {
+        if fts_is_word_byte(b[i]) {
+            let cur = [];
+            while i < n and fts_is_word_byte(b[i]) {
+                cur.push(chr(b[i]));
+                i = i + 1;
+            }
+            let w = cur.join("");
+            word_cnt = word_cnt + 1;
+            if fts_token_matches_terms(w, cfg, terms) {
+                out.push(string(o["start"]) + w + string(o["stop"]));
+            } else {
+                out.push(w);
+            }
+            if not hl_all and max_w > 0 and word_cnt >= max_w {
+                break;
+            }
+        } else {
+            out.push(chr(b[i]));
+            i = i + 1;
+        }
+    }
+    return out.join("");
+}
+
 // Returns ok(map("handled", bool, "value", v)) or err.
 public fn eval_func(name: string, vals) {
     if name == "to_tsvector" {
@@ -574,24 +869,55 @@ public fn eval_func(name: string, vals) {
     }
     if name == "to_tsquery" {
         let q = null;
+        let cfg_q = "simple";
         if len(vals) == 1 { q = vals[0]; }
-        else if len(vals) == 2 { q = vals[1]; }
+        else if len(vals) == 2 { cfg_q = string(vals[0]); q = vals[1]; }
         else { return ok(map("handled", false, "value", null)); }
         if q == null { return ok(map("handled", true, "value", null)); }
-        let tr = to_tsquery("simple", string(q));
+        let tr = to_tsquery(cfg_q, string(q));
         if tr.is_err() { return tr; }
         return ok(map("handled", true, "value", tr.unwrap()));
     }
     if name == "plainto_tsquery" or name == "phraseto_tsquery" {
         let q2 = null;
+        let cfg2 = "simple";
         if len(vals) == 1 { q2 = vals[0]; }
-        else if len(vals) == 2 { q2 = vals[1]; }
+        else if len(vals) == 2 { cfg2 = string(vals[0]); q2 = vals[1]; }
         else { return ok(map("handled", false, "value", null)); }
         if q2 == null { return ok(map("handled", true, "value", null)); }
         if name == "plainto_tsquery" {
-            return ok(map("handled", true, "value", plainto_tsquery("simple", string(q2))));
+            return ok(map("handled", true, "value", plainto_tsquery(cfg2, string(q2))));
         }
-        return ok(map("handled", true, "value", phraseto_tsquery("simple", string(q2))));
+        return ok(map("handled", true, "value", phraseto_tsquery(cfg2, string(q2))));
+    }
+    if name == "ts_rank" {
+        if len(vals) < 2 or vals[0] == null or vals[1] == null {
+            return ok(map("handled", true, "value", 0.0));
+        }
+        let norm = 0;
+        if len(vals) >= 3 and vals[2] != null { norm = int(vals[2]); }
+        return ok(map("handled", true, "value", ts_rank(string(vals[0]), string(vals[1]), norm)));
+    }
+    if name == "ts_headline" {
+        if len(vals) == 2 {
+            if vals[0] == null or vals[1] == null { return ok(map("handled", true, "value", null)); }
+            return ok(map("handled", true, "value", ts_headline("simple", string(vals[0]), string(vals[1]), "")));
+        }
+        if len(vals) == 3 {
+            if vals[0] == null or vals[1] == null or vals[2] == null { return ok(map("handled", true, "value", null)); }
+            let s2 = string(vals[2]);
+            if s2.contains("=") {
+                return ok(map("handled", true, "value", ts_headline("simple", string(vals[0]), string(vals[1]), s2)));
+            }
+            return ok(map("handled", true, "value", ts_headline(string(vals[0]), string(vals[1]), s2, "")));
+        }
+        if len(vals) >= 4 {
+            if vals[1] == null or vals[2] == null { return ok(map("handled", true, "value", null)); }
+            let opts4 = "";
+            if vals[3] != null { opts4 = string(vals[3]); }
+            return ok(map("handled", true, "value", ts_headline(string(vals[0]), string(vals[1]), string(vals[2]), opts4)));
+        }
+        return ok(map("handled", false, "value", null));
     }
     return ok(map("handled", false, "value", null));
 }

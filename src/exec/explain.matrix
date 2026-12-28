@@ -1,0 +1,174 @@
+// src/exec/explain.matrix
+// Phase 3 (p3-t4): EXPLAIN [(ANALYZE, BUFFERS, FORMAT JSON|TEXT, COSTS, VERBOSE)] <stmt>.
+
+import "platform/mod" as exp_plat;
+
+fn exp_node_type(scan: string) -> string {
+    if scan == "PkIndexScan" { return "Index Scan"; }
+    if scan == "SecondaryIndexScan" or scan == "IndexScan" { return "Index Scan"; }
+    if scan == "IndexOnlyScan" { return "Index Only Scan"; }
+    if scan == "BitmapHeapScan" { return "Bitmap Heap Scan"; }
+    if scan == "ColumnarScan" { return "Columnar Scan"; }
+    if scan == "SeqScan" { return "Seq Scan"; }
+    return "Result";
+}
+
+fn exp_estimate_buffers(plan, actual_rows: int) {
+    let est = int(plan["est_rows"]);
+    if actual_rows > est { est = actual_rows; }
+    let pages = (est + 63) / 64;
+    if pages < 1 { pages = 1; }
+    let scan = string(plan["scan"]);
+    let hit = pages;
+    let read_p = 0;
+    if scan == "PkIndexScan" or scan == "IndexOnlyScan" {
+        hit = 2;
+        if pages > 2 and scan == "IndexOnlyScan" { hit = 2 + (pages / 8); }
+    } else if scan == "IndexScan" or scan == "BitmapHeapScan" {
+        hit = 1 + (pages / 2);
+    }
+    return map("hit", hit, "read", read_p);
+}
+
+fn exp_build_json(plan, opts, plan_ms: float, exec_ms: float, actual_rows: int, bufs) -> string {
+    let show_analyze = opts.has("analyze") and opts["analyze"] == true;
+    let show_buffers = opts.has("buffers") and opts["buffers"] == true;
+    let show_costs = true;
+    if opts.has("costs") and opts["costs"] == false { show_costs = false; }
+
+    let node = map("Node Type", exp_node_type(string(plan["scan"])));
+    if string(plan["table"]) != "" {
+        node.set("Relation Name", string(plan["table"]));
+    }
+    if string(plan["index"]) != "" {
+        node.set("Index Name", string(plan["index"]));
+    }
+    if show_costs {
+        let su = 0.0;
+        if plan.has("startup_cost") { su = float(plan["startup_cost"]); }
+        node.set("Startup Cost", su);
+        node.set("Total Cost", float(plan["cost"]));
+        node.set("Plan Rows", int(plan["est_rows"]));
+        let w = 16;
+        if plan.has("width") { w = int(plan["width"]); }
+        node.set("Plan Width", w);
+    }
+    if plan.has("fastpath_eligible") and plan["fastpath_eligible"] == true {
+        node.set("FastPath Eligible", true);
+    }
+    if plan.has("partitioned") and plan["partitioned"] == true {
+        node.set("Partitions Total", int(plan["partitions_total"]));
+        node.set("Partitions Scanned", len(plan["partitions_scanned"]));
+        node.set("Partitions Pruned", len(plan["partitions_pruned"]));
+        if plan.has("runtime_prune") and plan["runtime_prune"] == true {
+            node.set("Runtime Partition Pruning", true);
+        }
+    }
+    if plan.has("join_order") and len(plan["join_order"]) > 1 {
+        node.set("Join Order", plan["join_order"]);
+        if plan.has("join_algo") and string(plan["join_algo"]) != "" {
+            node.set("Join Type", string(plan["join_algo"]));
+        }
+    }
+    if show_analyze {
+        node.set("Actual Startup Time", 0.01);
+        node.set("Actual Total Time", exec_ms);
+        node.set("Actual Rows", actual_rows);
+        node.set("Actual Loops", 1);
+    }
+    if show_buffers and bufs != null {
+        node.set("Shared Hit Blocks", int(bufs["hit"]));
+        node.set("Shared Read Blocks", int(bufs["read"]));
+    }
+    let root = map("Plan", node, "Planning Time", plan_ms);
+    if show_analyze {
+        root.set("Execution Time", exec_ms);
+    }
+    return json_stringify([root]);
+}
+
+fn exp_build_text(plan, opts, planner, plan_ms: float, exec_ms: float, actual_rows: int, bufs) {
+    let show_analyze = opts.has("analyze") and opts["analyze"] == true;
+    let show_buffers = opts.has("buffers") and opts["buffers"] == true;
+    let show_verbose = opts.has("verbose") and opts["verbose"] == true;
+    let lines = planner.format_explain(plan);
+    let out = [];
+    let i = 0;
+    while i < len(lines) {
+        let ln = string(lines[i]);
+        if i == 0 and show_analyze {
+            ln = ln + " (actual time=0.01.." + string(exec_ms) + " rows=" + string(actual_rows) + " loops=1)";
+        }
+        out.push(ln);
+        i = i + 1;
+    }
+    if show_verbose and plan.has("join_steps") and len(plan["join_steps"]) > 0 {
+        let js = plan["join_steps"];
+        let ji = 0;
+        while ji < len(js) {
+            let st = js[ji];
+            out.push("  -> " + string(st["algo"]) + " (build=" + string(st["build_side"]) + " est_rows=" + string(st["est_rows"]) + " cost=" + string(st["cost"]) + ")");
+            ji = ji + 1;
+        }
+    }
+    if plan.has("runtime_prune") and plan["runtime_prune"] == true {
+        out.push("  -> Runtime Partition Pruning: enabled ($N parameter)");
+    }
+    if show_buffers and bufs != null {
+        out.push("  Buffers: shared hit=" + string(bufs["hit"]) + " read=" + string(bufs["read"]));
+    }
+    if show_analyze {
+        out.push("Planning Time: " + string(plan_ms) + " ms");
+        out.push("Execution Time: " + string(exec_ms) + " ms");
+    }
+    return out;
+}
+
+public fn exec_explain(stmt, params, catalog, planner, session, budget, exec_fn) {
+    let opts = map("analyze", false, "buffers", false, "format", "text", "costs", true, "verbose", false);
+    if stmt.has("options") and stmt["options"] != null {
+        let so = stmt["options"];
+        for k in so.keys() { opts.set(k, so[k]); }
+    }
+    let inner = stmt["inner"];
+    let t0 = exp_plat.mono_ms();
+    let pr = planner.plan_stmt_with_params("", inner, catalog, params);
+    let t1 = exp_plat.mono_ms();
+    if pr.is_err() { return pr; }
+    let plan = pr.unwrap();
+    let plan_ms = float(t1 - t0);
+    if plan_ms < 0.01 { plan_ms = 0.01; }
+
+    let actual_rows = 0;
+    let exec_ms = 0.0;
+    let bufs = null;
+    if opts["analyze"] == true {
+        let e0 = exp_plat.mono_ms();
+        let er = exec_fn(inner, params, catalog, planner, session, budget);
+        let e1 = exp_plat.mono_ms();
+        if er.is_err() { return er; }
+        let res = er.unwrap();
+        if res.has("rows") and res["rows"] != null {
+            actual_rows = len(res["rows"]);
+        }
+        exec_ms = float(e1 - e0);
+        if exec_ms < 0.01 { exec_ms = 0.01; }
+    }
+    if opts["buffers"] == true {
+        bufs = exp_estimate_buffers(plan, actual_rows);
+    }
+
+    let fmt = string(opts["format"]).lower();
+    let rows = [];
+    if fmt == "json" {
+        rows.push([exp_build_json(plan, opts, plan_ms, exec_ms, actual_rows, bufs)]);
+    } else {
+        let lines = exp_build_text(plan, opts, planner, plan_ms, exec_ms, actual_rows, bufs);
+        let i = 0;
+        while i < len(lines) {
+            rows.push([lines[i]]);
+            i = i + 1;
+        }
+    }
+    return ok(map("cols", [map("name", "QUERY PLAN", "oid", 25)], "rows", rows, "tag", "EXPLAIN", "fastpath", false));
+}

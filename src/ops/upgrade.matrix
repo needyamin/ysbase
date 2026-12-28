@@ -1,0 +1,281 @@
+// src/ops/upgrade.matrix
+// Phase 8 (p8-t2): N-1 / N-2 mixed-version rolling upgrades & two-phase
+// schema/format activation with safe pre-finalization rollback.
+
+import "repl/raft" as up_raft;
+
+public let UP_STATE_IDLE = "IDLE";
+public let UP_STATE_ROLLING = "ROLLING_BINARY";
+public let UP_STATE_AWAITING_FINALIZE = "AWAITING_FINALIZE";
+public let UP_STATE_FINALIZED = "FINALIZED";
+public let UP_STATE_ROLLED_BACK = "ROLLED_BACK";
+
+public fn parse_semver(v: string) {
+    let clean = v.trim();
+    if clean.starts_with("v") { clean = clean.slice(1, len(clean)); }
+    let parts = clean.split(".");
+    if len(parts) < 3 { return err("invalid_semver:" + v); }
+    let maj = int(parts[0]);
+    let min = int(parts[1]);
+    let pat_s = string(parts[2]).split("-")[0];
+    let pat = int(pat_s);
+    return ok(map("major", maj, "minor", min, "patch", pat, "raw", clean));
+}
+
+public fn semver_minor_delta(older_v: string, newer_v: string) {
+    let po = parse_semver(older_v);
+    if po.is_err() { return po; }
+    let pn = parse_semver(newer_v);
+    if pn.is_err() { return pn; }
+    let a = po.unwrap();
+    let b = pn.unwrap();
+    if int(a["major"]) != int(b["major"]) {
+        return err("major_version_jump_unsupported");
+    }
+    return ok(int(b["minor"]) - int(a["minor"]));
+}
+
+public class RollingUpgradeCoordinator {
+    private let _cluster;
+    private let _dir;
+    private let _state: string;
+    private let _base_version: string;
+    private let _target_version: string;
+    private let _active_format: int;
+    private let _pending_format: int;
+    private let _node_versions;
+    private let _transfers: int;
+    private let _restarts: int;
+    private let _rollbacks: int;
+
+    fn new(cluster, range_dir, initial_version: string, initial_format: int) {
+        self._cluster = cluster;
+        self._dir = range_dir;
+        self._state = UP_STATE_IDLE;
+        self._base_version = initial_version;
+        self._target_version = initial_version;
+        self._active_format = initial_format;
+        self._pending_format = initial_format;
+        self._node_versions = map();
+        let nids = cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            self._node_versions.set(string(nids[i]), initial_version);
+            i = i + 1;
+        }
+        self._transfers = 0;
+        self._restarts = 0;
+        self._rollbacks = 0;
+    }
+
+    public fn state(self) -> string { return self._state; }
+    public fn active_format(self) -> int { return self._active_format; }
+    public fn pending_format(self) -> int { return self._pending_format; }
+    public fn base_version(self) -> string { return self._base_version; }
+    public fn target_version(self) -> string { return self._target_version; }
+    public fn node_version(self, node_id: string) -> string {
+        if self._node_versions.has(node_id) { return string(self._node_versions[node_id]); }
+        return "";
+    }
+    public fn stats(self) {
+        return map(
+            "state", self._state,
+            "base_version", self._base_version,
+            "target_version", self._target_version,
+            "active_format", self._active_format,
+            "pending_format", self._pending_format,
+            "transfers", self._transfers,
+            "restarts", self._restarts,
+            "rollbacks", self._rollbacks
+        );
+    }
+
+    public fn set_node_version_raw(self, node_id: string, ver: string) {
+        self._node_versions.set(node_id, ver);
+    }
+
+    public fn check_mixed_compat(self, candidate_version: string) {
+        let pn = parse_semver(candidate_version);
+        if pn.is_err() { return pn; }
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            let nv = self.node_version(string(nids[i]));
+            let dr = semver_minor_delta(nv, candidate_version);
+            if dr.is_err() { return dr; }
+            let delta = int(dr.unwrap());
+            if delta > 2 {
+                return err("version_skew_unsupported:node=" + string(nids[i]) + ",from=" + nv + ",to=" + candidate_version);
+            }
+            i = i + 1;
+        }
+        return ok(true);
+    }
+
+    // Transfers Raft leadership for every range led by node_id to a healthy peer.
+    public fn transfer_leadership_away(self, node_id: string, now_ms: int) {
+        let rids = self._cluster.range_ids();
+        let moved = 0;
+        let i = 0;
+        while i < len(rids) {
+            let rid = int(rids[i]);
+            let ldr = self._cluster.find_leader(rid);
+            if ldr != null and ldr.id() == node_id {
+                let _rep = self._cluster.replicate_all(rid, now_ms);
+                let mems = self._cluster.range_members(rid);
+                let peer = "";
+                let eff_ms = now_ms + up_raft.RAFT_LEASE_MS + 20;
+                let mi = 0;
+                while mi < len(mems) {
+                    let mid = string(mems[mi]);
+                    let rn = self._cluster.get_replica(rid, mid);
+                    if rn != null and rn.follower_lease_until_ms() >= eff_ms {
+                        eff_ms = rn.follower_lease_until_ms() + 20;
+                    }
+                    if peer == "" and mid != node_id and self._cluster.is_alive(mid) and rn != null and rn.is_voter(mid) {
+                        peer = mid;
+                    }
+                    mi = mi + 1;
+                }
+                if peer == "" {
+                    return err("no_peer_for_leadership_transfer:range=" + string(rid));
+                }
+                let el = self._cluster.elect_leader(rid, peer, eff_ms);
+                if el.is_err() {
+                    return err("leadership_transfer_failed:range=" + string(rid));
+                }
+                self._transfers = self._transfers + 1;
+                moved = moved + 1;
+            }
+            i = i + 1;
+        }
+        return ok(moved);
+    }
+
+    // Phase 1 of two-phase activation: keep active_format pinned until all nodes upgraded.
+    public fn begin_upgrade(self, target_version: string, target_format: int) {
+        if self._state != UP_STATE_IDLE and self._state != UP_STATE_ROLLED_BACK and self._state != UP_STATE_FINALIZED {
+            return err("upgrade_already_in_progress");
+        }
+        let cr = self.check_mixed_compat(target_version);
+        if cr.is_err() { return cr; }
+        if target_format < self._active_format {
+            return err("target_format_downgrade_unsupported");
+        }
+        self._base_version = self.node_version(string(self._cluster.node_ids()[0]));
+        self._target_version = target_version;
+        self._pending_format = target_format;
+        self._state = UP_STATE_ROLLING;
+        return ok(map("state", self._state, "active_format", self._active_format, "pending_format", self._pending_format));
+    }
+
+    fn _all_nodes_at(self, ver: string) -> bool {
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            if self.node_version(string(nids[i])) != ver { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    public fn upgrade_node(self, node_id: string, now_ms: int) {
+        if self._state != UP_STATE_ROLLING {
+            return err("not_in_rolling_state");
+        }
+        let tr = self.transfer_leadership_away(node_id, now_ms);
+        if tr.is_err() { return tr; }
+        self._cluster.kill_node(node_id);
+        self._cluster.revive_node(node_id);
+        self._node_versions.set(node_id, self._target_version);
+        self._restarts = self._restarts + 1;
+        let rids = self._cluster.range_ids();
+        let ri = 0;
+        while ri < len(rids) {
+            let _rep = self._cluster.replicate_all(int(rids[ri]), now_ms + up_raft.RAFT_LEASE_MS + 30);
+            ri = ri + 1;
+        }
+        if self._all_nodes_at(self._target_version) {
+            self._state = UP_STATE_AWAITING_FINALIZE;
+        }
+        return ok(map("node", node_id, "version", self._target_version, "state", self._state, "transferred", tr.unwrap()));
+    }
+
+    public fn rollback_node(self, node_id: string, now_ms: int) {
+        if self._state == UP_STATE_FINALIZED {
+            return err("upgrade_already_finalized");
+        }
+        if self._state != UP_STATE_ROLLING and self._state != UP_STATE_AWAITING_FINALIZE {
+            return err("no_upgrade_to_rollback");
+        }
+        let tr = self.transfer_leadership_away(node_id, now_ms);
+        if tr.is_err() { return tr; }
+        self._cluster.kill_node(node_id);
+        self._cluster.revive_node(node_id);
+        self._node_versions.set(node_id, self._base_version);
+        self._rollbacks = self._rollbacks + 1;
+        let rids = self._cluster.range_ids();
+        let ri = 0;
+        while ri < len(rids) {
+            let _rep = self._cluster.replicate_all(int(rids[ri]), now_ms + up_raft.RAFT_LEASE_MS + 30);
+            ri = ri + 1;
+        }
+        if self._all_nodes_at(self._base_version) {
+            self._state = UP_STATE_ROLLED_BACK;
+            self._pending_format = self._active_format;
+        }
+        return ok(map("node", node_id, "version", self._base_version, "state", self._state));
+    }
+
+    public fn abort_and_rollback(self, now_ms: int) {
+        if self._state == UP_STATE_FINALIZED {
+            return err("upgrade_already_finalized");
+        }
+        let nids = self._cluster.node_ids();
+        let rolled = 0;
+        let t = now_ms;
+        let i = 0;
+        while i < len(nids) {
+            let nid = string(nids[i]);
+            if self.node_version(nid) != self._base_version {
+                let rr = self.rollback_node(nid, t);
+                if rr.is_err() { return rr; }
+                rolled = rolled + 1;
+                t = t + up_raft.RAFT_LEASE_MS + 40;
+            }
+            i = i + 1;
+        }
+        self._state = UP_STATE_ROLLED_BACK;
+        self._pending_format = self._active_format;
+        return ok(map("rolled_back_nodes", rolled, "active_format", self._active_format, "state", self._state));
+    }
+
+    // Phase 2 of two-phase activation: atomically flips cluster format via Raft.
+    public fn finalize_upgrade(self, now_ms: int) {
+        if self._state != UP_STATE_AWAITING_FINALIZE {
+            return err("cannot_finalize_until_all_nodes_upgraded");
+        }
+        if not self._all_nodes_at(self._target_version) {
+            return err("mixed_versions_remaining");
+        }
+        let rids = self._cluster.range_ids();
+        if len(rids) > 0 {
+            let rid0 = int(rids[0]);
+            let pr = self._cluster.propose_to_range(rid0, map(
+                "op", "put",
+                "key", "_meta:cluster_format",
+                "val", json_stringify(map("version", self._target_version, "format", self._pending_format))
+            ), now_ms);
+            if pr.is_err() { return pr; }
+            let _rep = self._cluster.replicate_all(rid0, now_ms + 10);
+        }
+        self._active_format = self._pending_format;
+        self._base_version = self._target_version;
+        self._state = UP_STATE_FINALIZED;
+        return ok(map("state", self._state, "version", self._target_version, "active_format", self._active_format));
+    }
+}
+
+public fn rolling_upgrade_coordinator_new(cluster, range_dir, initial_version: string, initial_format: int) {
+    return RollingUpgradeCoordinator(cluster, range_dir, initial_version, initial_format);
+}

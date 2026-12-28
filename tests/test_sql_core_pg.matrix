@@ -153,8 +153,11 @@ fn main() -> int {
     let w6 = run_q("SELECT emp, ROW_NUMBER() OVER (ORDER BY emp) AS rn FROM m4_w ORDER BY rn", [], c, pl, sess).unwrap();
     assert_eq(w6["rows"][0][0], "e1");
     assert_eq(w6["rows"][5][1], 6);
-    // window over aggregate query -> deterministic 0A000
-    assert_sqlstate(run_q("SELECT dept, SUM(sal), RANK() OVER (ORDER BY SUM(sal)) FROM m4_w GROUP BY dept", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    // window over aggregate query (Phase 3 p3-t4)
+    let w_agg = run_q("SELECT dept, SUM(sal), RANK() OVER (ORDER BY SUM(sal)) AS rk FROM m4_w GROUP BY dept ORDER BY rk", [], c, pl, sess).unwrap();
+    assert_eq(len(w_agg["rows"]), 2);
+    assert_eq(int(w_agg["rows"][0][2]), 1);
+    assert_eq(int(w_agg["rows"][1][2]), 2);
 
     // ---------------------------------------------------------------- LATERAL
     let lat = run_q("SELECT d.dept, x.emp FROM (SELECT DISTINCT dept FROM m4_w) d, LATERAL (SELECT emp FROM m4_w w WHERE w.dept = d.dept ORDER BY sal DESC, emp LIMIT 1) x ORDER BY d.dept", [], c, pl, sess).unwrap();

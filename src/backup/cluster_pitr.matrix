@@ -1,0 +1,293 @@
+// src/backup/cluster_pitr.matrix
+// Phase 5 (p5-t2): Cluster-wide consistent distributed backups and continuous
+// microsecond WAL/changefeed PITR without stopping cluster traffic.
+
+import "platform/mod" as cp_plat;
+
+fn cp_crc32c_str(s: string) -> int {
+    let raw = bytes(s);
+    let n = len(raw);
+    let buf = cp_plat.alloc_iobuf(n + 1);
+    if n > 0 {
+        buf.copy_from(raw, 0, 0, n);
+        return cp_plat.crc32c(buf, 0, n);
+    }
+    buf.set(0, 0);
+    return cp_plat.crc32c(buf, 0, 0);
+}
+
+fn cp_sort_events(events) {
+    let out = [];
+    let i = 0;
+    while i < len(events) { out.push(events[i]); i = i + 1; }
+    let a = 1;
+    while a < len(out) {
+        let key = out[a];
+        let kt = int(key["ts_us"]);
+        let ks = int(key["seq"]);
+        let j = a - 1;
+        while j >= 0 and (int(out[j]["ts_us"]) > kt or (int(out[j]["ts_us"]) == kt and int(out[j]["seq"]) > ks)) {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn cp_sort_str(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) { out.push(string(arr[i])); i = i + 1; }
+    let a = 1;
+    while a < len(out) {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 and out[j] > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+public fn compute_global_checksum(state_by_shard) -> string {
+    let parts = [];
+    let rids = cp_sort_str(state_by_shard.keys());
+    let i = 0;
+    while i < len(rids) {
+        let rid = rids[i];
+        let kv = state_by_shard[rid];
+        let ks = cp_sort_str(kv.keys());
+        let j = 0;
+        while j < len(ks) {
+            let k = ks[j];
+            parts.push(rid + ":" + k + "=" + string(kv[k]));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return sha256(parts.join("|"));
+}
+
+public class ClusterPitrEngine {
+    private let _dir;
+    private let _pending_events;
+    private let _seq: int;
+
+    fn new(range_dir) {
+        self._dir = range_dir;
+        self._pending_events = [];
+        self._seq = 1;
+    }
+
+    public fn record_change(self, range_id: int, key: string, val, ts_us: int, op: string) {
+        let seq = self._seq;
+        self._seq = seq + 1;
+        let body = json_stringify(map(
+            "seq", seq, "range_id", range_id, "key", key,
+            "val", val, "ts_us", ts_us, "op", op
+        ));
+        let ev = map(
+            "seq", seq, "range_id", range_id, "key", key,
+            "val", val, "ts_us", ts_us, "op", op,
+            "crc32c", cp_crc32c_str(body)
+        );
+        self._pending_events.push(ev);
+        return ev;
+    }
+
+    public fn flush_changefeed_segment(self, seg_id: string, now_ms: int) {
+        let evs = cp_sort_events(self._pending_events);
+        self._pending_events = [];
+        let min_ts = 0;
+        let max_ts = 0;
+        if len(evs) > 0 {
+            min_ts = int(evs[0]["ts_us"]);
+            max_ts = int(evs[len(evs) - 1]["ts_us"]);
+        }
+        let body = json_stringify(evs);
+        return map(
+            "seg_id", seg_id,
+            "min_ts_us", min_ts,
+            "max_ts_us", max_ts,
+            "count", len(evs),
+            "created_ms", now_ms,
+            "events_json", body,
+            "sha256", sha256(body)
+        );
+    }
+
+    // Non-blocking cluster-wide consistent snapshot as of exact microsecond as_of_ts_us.
+    // Filters MVCC timestamped entries {"ts_us": N, "val": V} so concurrent writes at
+    // > as_of_ts_us never break cross-shard consistency.
+    public fn take_consistent_backup(self, backup_id: string, as_of_ts_us: int, now_ms: int) {
+        let cl = self._dir.cluster();
+        let rs = self._dir.ranges();
+        let shards = [];
+        let shard_digests = [];
+        let total_keys = 0;
+        let i = 0;
+        while i < len(rs) {
+            let rm = rs[i];
+            let rid = int(rm["range_id"]);
+            let _el = cl.ensure_leader(rid, now_ms);
+            let ldr = cl.find_healthy_leader(rid, now_ms);
+            if ldr == null { return err("no_quorum_range_" + string(rid)); }
+            let raw_kv = ldr.kv_snapshot();
+            let kv_as_of = map();
+            for k in raw_kv.keys() {
+                let ks = string(k);
+                let v = raw_kv[k];
+                if ks.starts_with("mvcc:") {
+                    let vers = json_parse(string(v));
+                    let j = 0;
+                    while j < len(vers) {
+                        let vt = vers[j];
+                        let vts_us = 0;
+                        if vt.has("ts_us") { vts_us = int(vt["ts_us"]); }
+                        else if vt.has("ts") { vts_us = int(vt["ts"][0]) * 1000; }
+                        if vts_us <= as_of_ts_us {
+                            kv_as_of.set(ks, string(vt["val"]));
+                            total_keys = total_keys + 1;
+                            break;
+                        }
+                        j = j + 1;
+                    }
+                } else if ks.starts_with("pit:") {
+                    let parsed = json_parse(string(v));
+                    let pts = int(parsed["ts_us"]);
+                    if pts <= as_of_ts_us {
+                        kv_as_of.set(ks, string(parsed["val"]));
+                        total_keys = total_keys + 1;
+                    }
+                } else if not ks.starts_with("intent:") {
+                    kv_as_of.set(ks, string(v));
+                    total_keys = total_keys + 1;
+                }
+            }
+            let s_json = json_stringify(kv_as_of);
+            let s_sha = sha256(s_json);
+            shard_digests.push(string(rid) + ":" + s_sha);
+            shards.push(map(
+                "range_id", rid,
+                "start_key", string(rm["start_key"]),
+                "end_key", string(rm["end_key"]),
+                "kv_json", s_json,
+                "sha256", s_sha
+            ));
+            i = i + 1;
+        }
+        let manifest_sha = sha256(backup_id + "|" + string(as_of_ts_us) + "|" + shard_digests.join("|"));
+        let manifest = map(
+            "backup_id", backup_id,
+            "as_of_ts_us", as_of_ts_us,
+            "created_ms", now_ms,
+            "shard_count", len(shards),
+            "total_keys", total_keys,
+            "manifest_sha256", manifest_sha
+        );
+        return ok(map("manifest", manifest, "shards", shards));
+    }
+}
+
+public fn restore_to_microsecond(backup_bundle, changefeed_segments, target_ts_us: int) {
+    let man = backup_bundle["manifest"];
+    let shards = backup_bundle["shards"];
+    let as_of = int(man["as_of_ts_us"]);
+    if target_ts_us < as_of {
+        return err("target_ts_before_backup_snapshot");
+    }
+
+    // 1. Verify every shard digest + cluster manifest SHA-256.
+    let state_by_shard = map();
+    let digests = [];
+    let i = 0;
+    while i < len(shards) {
+        let sh = shards[i];
+        let sjson = string(sh["kv_json"]);
+        let actual_sha = sha256(sjson);
+        if actual_sha != string(sh["sha256"]) {
+            return err("shard_sha256_mismatch: range " + string(sh["range_id"]));
+        }
+        digests.push(string(sh["range_id"]) + ":" + actual_sha);
+        let parsed = json_parse(sjson);
+        let skv = map();
+        for k in parsed.keys() { skv.set(string(k), parsed[k]); }
+        state_by_shard.set(string(sh["range_id"]), skv);
+        i = i + 1;
+    }
+    let expect_man_sha = sha256(string(man["backup_id"]) + "|" + string(as_of) + "|" + digests.join("|"));
+    if expect_man_sha != string(man["manifest_sha256"]) {
+        return err("manifest_sha256_mismatch");
+    }
+
+    // 2. Verify all changefeed segments & CRC32Cs, collect events in (as_of, target_ts_us].
+    let replay = [];
+    let si = 0;
+    while si < len(changefeed_segments) {
+        let seg = changefeed_segments[si];
+        let ej = string(seg["events_json"]);
+        if sha256(ej) != string(seg["sha256"]) {
+            return err("changefeed_segment_sha256_mismatch: " + string(seg["seg_id"]));
+        }
+        let evs = json_parse(ej);
+        let ei = 0;
+        while ei < len(evs) {
+            let ev = evs[ei];
+            let body = json_stringify(map(
+                "seq", int(ev["seq"]), "range_id", int(ev["range_id"]), "key", string(ev["key"]),
+                "val", ev["val"], "ts_us", int(ev["ts_us"]), "op", string(ev["op"])
+            ));
+            if cp_crc32c_str(body) != int(ev["crc32c"]) {
+                return err("changefeed_event_crc32c_mismatch: seq=" + string(ev["seq"]));
+            }
+            let ets = int(ev["ts_us"]);
+            if ets > as_of and ets <= target_ts_us {
+                replay.push(ev);
+            }
+            ei = ei + 1;
+        }
+        si = si + 1;
+    }
+
+    // 3. Replay strictly in ascending (ts_us, seq) order across all shards.
+    let ordered = cp_sort_events(replay);
+    let replayed = 0;
+    let ri = 0;
+    while ri < len(ordered) {
+        let ev2 = ordered[ri];
+        let rkey = string(ev2["range_id"]);
+        if not state_by_shard.has(rkey) { state_by_shard.set(rkey, map()); }
+        let kv2 = state_by_shard[rkey];
+        let ek = string(ev2["key"]);
+        if string(ev2["op"]) == "del" {
+            if kv2.has(ek) { kv2.remove(ek); }
+        } else {
+            kv2.set(ek, string(ev2["val"]));
+        }
+        replayed = replayed + 1;
+        ri = ri + 1;
+    }
+
+    let total_keys = 0;
+    for rkey2 in state_by_shard.keys() {
+        total_keys = total_keys + len(state_by_shard[rkey2].keys());
+    }
+    return ok(map(
+        "ok", true,
+        "restored_shards", len(state_by_shard.keys()),
+        "restored_keys", total_keys,
+        "replayed_events", replayed,
+        "target_ts_us", target_ts_us,
+        "state_by_shard", state_by_shard,
+        "global_checksum", compute_global_checksum(state_by_shard)
+    ));
+}
+
+public fn cluster_pitr_engine_new(range_dir) {
+    return ClusterPitrEngine(range_dir);
+}

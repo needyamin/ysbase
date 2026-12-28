@@ -1,0 +1,16 @@
+{
+  "name": "ysbase-cdc-source",
+  "config": {
+    "connector.class": "dev.ysbase.connect.YsbaseDebeziumSourceConnector",
+    "tasks.max": "1",
+    "database.hostname": "ysbase-prod-raft.ysbase-prod.svc",
+    "database.port": "5432",
+    "database.user": "ys_cdc_repl",
+    "database.dbname": "ysbase",
+    "publication.name": "ys_pub_all",
+    "topic.prefix": "ysbase",
+    "snapshot.mode": "initial",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter"
+  }
+}

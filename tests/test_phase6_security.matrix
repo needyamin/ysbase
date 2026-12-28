@@ -1,0 +1,222 @@
+// tests/test_phase6_security.matrix
+// Phase 6 comprehensive AOT verification suite:
+//   p6-t1: FIPS 140-3 crypto gate & NIST/RFC KAT POST (blocks un-audited in-tree primitives)
+//   p6-t2: HSM/PKCS#11 & Enterprise KMS (Vault/AWS/GCP/Azure/HSM), KEK/DEK rotation,
+//          per-citizen crypto-shredding + signed Certificate of Cryptographic Erasure
+//   p6-t3: Enterprise identity federation (mTLS + CRL + zero-downtime dual-CA cert rotation,
+//          OIDC JWT, SAML2 + replay guard, LDAP/AD + LDAPS, Kerberos/GSSAPI + skew/replay)
+//   p6-t4: Dynamic column masking, PII tagging, ABAC DENY-overrides-ALLOW,
+//          immutable WORM query audit sink, signed tamper-proof exports
+
+import "platform/mod" as p6_plat;
+import "crypto/fips" as p6_fips;
+import "crypto/keystore" as p6_ks;
+import "crypto/hsm_kms" as p6_hk;
+import "auth/federation" as p6_fed;
+import "audit/privacy_abac" as p6_pa;
+
+fn test_p6_t1_fips_gate() {
+    let g = p6_fips.fips_crypto_gate_new(p6_fips.CRYPTO_MODE_FIPS_STRICT, "cng_fips", "CMVP-PENDING");
+    // Fails closed before POST runs
+    assert(g.check_primitive("aes_256_gcm", 256).is_err());
+
+    let post = g.run_power_on_self_tests().unwrap();
+    assert(post["sha256_kat"] == true);
+    assert(post["hmac_sha256_kat"] == true);
+    assert(post["aes_256_gcm_kat"] == true);
+    assert(post["constant_time_eq_kat"] == true);
+    assert(g.post_passed());
+
+    // Approved OS FIPS primitives allowed
+    assert(g.check_primitive("aes_256_gcm", 256).is_ok());
+    assert(g.check_primitive("sha256", 256).is_ok());
+    assert(g.check_primitive("hmac_sha256", 256).is_ok());
+    assert(g.check_primitive("hkdf_sha256", 256).is_ok());
+    assert(g.check_primitive("tls_aes_256_gcm_sha384", 256).is_ok());
+
+    // Key strength < 256 rejected
+    assert(g.check_primitive("aes_256_gcm", 128).is_err());
+
+    // Un-audited in-tree & weak primitives blocked
+    let blocked = ["in_tree_ed25519", "in_tree_argon2id", "in_tree_bcrypt", "md5", "sha1", "chacha20_poly1305", "rc4", "des"];
+    let i = 0;
+    while i < len(blocked) {
+        assert(g.check_primitive(blocked[i], 256).is_err());
+        i = i + 1;
+    }
+    let ciphers = g.approved_tls13_ciphers();
+    assert_eq(len(ciphers), 2);
+    assert(string(ciphers[0]) == "TLS_AES_256_GCM_SHA384");
+    println("PASS: p6-t1 FIPS 140-3 Gate & NIST KATs");
+}
+
+fn test_p6_t2_hsm_kms_shred() {
+    let fg = p6_fips.fips_crypto_gate_new(p6_fips.CRYPTO_MODE_FIPS_STRICT, "cng_fips", "CMVP-PENDING");
+    assert(fg.run_power_on_self_tests().is_ok());
+
+    let kek = p6_plat.csprng_bytes(32).unwrap();
+    let wrap1 = p6_plat.csprng_bytes(32).unwrap();
+    let wrap2 = p6_plat.csprng_bytes(32).unwrap();
+
+    // Verify all 5 enterprise providers seal & unseal cleanly
+    let provs = ["vault", "aws_kms", "gcp_kms", "azure_kv", "pkcs11_hsm"];
+    let pi = 0;
+    while pi < len(provs) {
+        let km = p6_hk.enterprise_kms_hsm_new(provs[pi], "slot-0", "master-key-1", wrap1, fg);
+        let env = km.seal_tde_kek(kek).unwrap();
+        let kr_u = km.unseal_tde_keyring(env).unwrap();
+        assert(p6_plat.constant_time_eq(kr_u.kek_copy(), kek));
+        pi = pi + 1;
+    }
+
+    // Zero-downtime KEK rotation (old wrap key fails on rotated envelope)
+    let km_v = p6_hk.enterprise_kms_hsm_new("vault", "https://vault.internal:8200", "ysbase-kek", wrap1, fg);
+    let env1 = km_v.seal_tde_kek(kek).unwrap();
+    let env2 = km_v.rotate_kek(wrap2, env1, 1000).unwrap();
+    assert_eq(km_v.kek_version(), 2);
+    assert(km_v.unseal_tde_keyring(env2).is_ok());
+    let km_old = p6_hk.enterprise_kms_hsm_new("vault", "https://vault.internal:8200", "ysbase-kek", wrap1, fg);
+    assert(km_old.unseal_tde_keyring(env2).is_err());
+
+    // Zero-downtime TDE DEK rotation (v1 -> v2, pages decrypt cleanly, v1 retired)
+    let kr = p6_ks.keyring_from_bytes(kek).unwrap();
+    let p0 = km_v.tde_encrypt_page(kr, 10, 0, bytes("page-zero-secret")).unwrap();
+    let p1 = km_v.tde_encrypt_page(kr, 10, 1, bytes("page-one-secret")).unwrap();
+    let rot = km_v.rotate_dek_and_rewrap_pages(kr, 10, [p0, p1], 2000).unwrap();
+    assert_eq(int(rot["old_version"]), 1);
+    assert_eq(int(rot["new_version"]), 2);
+    assert_eq(km_v.tde_decrypt_page(kr, 10, 0, rot["pages"][0]).unwrap()["plaintext"].utf8(), "page-zero-secret");
+    assert_eq(km_v.tde_decrypt_page(kr, 10, 1, rot["pages"][1]).unwrap()["plaintext"].utf8(), "page-one-secret");
+    assert(km_v.tde_decrypt_page(kr, 10, 0, p0).is_err()); // v1 retired!
+
+    // Verifiable per-citizen crypto-shredding
+    let shred = p6_hk.citizen_crypto_shredder_new(kr, fg, "erasure-seal-key-v1");
+    assert(shred.provision_citizen("CIT-1001").is_ok());
+    let ct_ssn = shred.encrypt_citizen_field("CIT-1001", "ssn", "123-45-6789").unwrap();
+    assert_eq(string(shred.decrypt_citizen_field("CIT-1001", "ssn", ct_ssn).unwrap()), "123-45-6789");
+    let cert = shred.shred_citizen("CIT-1001", "GDPR_ART17", "dpo-officer", 3000).unwrap();
+    assert(shred.verify_erasure_cert(cert));
+    assert(shred.decrypt_citizen_field("CIT-1001", "ssn", ct_ssn).is_err());
+    println("PASS: p6-t2 HSM/KMS, KEK/DEK Rotation & Citizen Crypto-Shredding");
+}
+
+fn test_p6_t3_identity_federation() {
+    let fg = p6_fips.fips_crypto_gate_new(p6_fips.CRYPTO_MODE_FIPS_STRICT, "cng_fips", "CMVP-PENDING");
+    assert(fg.run_power_on_self_tests().is_ok());
+
+    // Zero-downtime dual-CA cert rotation + mTLS + CRL revocation
+    let rot = p6_fed.live_cert_rotator_new("srv_fp_v1", "ca_fp_v1");
+    let rmap = map("svc-app", "ys_app");
+    let c_old = map("cn", "svc-app", "serial", "AA01", "issuer_ca_fp", "ca_fp_v1", "not_before_ms", 0, "not_after_ms", 99999);
+    let c_new = map("cn", "svc-app", "serial", "BB02", "issuer_ca_fp", "ca_fp_v2", "not_before_ms", 0, "not_after_ms", 99999);
+    assert(rot.verify_mtls_client_cert(c_old, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).is_ok());
+    // Reject non-FIPS cipher
+    assert(rot.verify_mtls_client_cert(c_old, "TLS_CHACHA20_POLY1305_SHA256", fg, rmap, 500).is_err());
+    // Rotate CA -> BOTH old and new CA accepted during overlap!
+    rot.rotate_ca_bundle("ca_fp_v2");
+    rot.rotate_server_cert("srv_fp_v2");
+    assert(rot.verify_mtls_client_cert(c_old, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).unwrap()["ca_overlap"] == true);
+    assert(rot.verify_mtls_client_cert(c_new, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).is_ok());
+    // Retire old CA -> old cert rejected, new cert still valid!
+    rot.retire_previous_ca();
+    assert(rot.verify_mtls_client_cert(c_old, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).is_err());
+    assert(rot.verify_mtls_client_cert(c_new, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).is_ok());
+    // CRL revocation rejects BB02 immediately
+    rot.revoke_serial("BB02");
+    assert(rot.verify_mtls_client_cert(c_new, "TLS_AES_256_GCM_SHA384", fg, rmap, 500).is_err());
+
+    let fed = p6_fed.identity_federation_new(
+        "https://idp.gov.example", "ysbase-prod", bytes("oidc-secret-32-bytes-key-material"),
+        "https://saml.gov.example", "ysbase-sp", bytes("saml-secret-32-bytes-key-material"),
+        "GOV.EXAMPLE", "postgres/db.gov.example", 3, bytes("krb-keytab-32-bytes-key-material")
+    );
+
+    // OIDC JWT SSO
+    let jwt = fed.sign_oidc_jwt(map("iss", "https://idp.gov.example", "aud", "ysbase-prod", "sub", "alice", "role", "ys_analyst", "nonce", "n123", "exp", 2000));
+    assert_eq(string(fed.verify_oidc_jwt(jwt, "n123", 1000).unwrap()["role"]), "ys_analyst");
+    assert(fed.verify_oidc_jwt(jwt, "n123", 3000).is_err()); // expired
+    assert(fed.verify_oidc_jwt(jwt + "x", "n123", 1000).is_err()); // tampered
+
+    // SAML2 SSO + replay prevention
+    let s2 = map("assertion_id", "saml-1", "issuer", "https://saml.gov.example", "audience", "ysbase-sp", "name_id", "bob@gov", "roles", ["ys_admin"], "not_before_ms", 0, "not_on_or_after_ms", 5000);
+    s2.set("sig", fed.sign_saml2(s2));
+    assert_eq(string(fed.verify_saml2_assertion(s2, 1000).unwrap()["role"]), "ys_admin");
+    assert(fed.verify_saml2_assertion(s2, 1000).is_err()); // replay rejected!
+
+    // LDAP / Active Directory (LDAPS required + group mapping + locked check)
+    fed.map_ldap_group_role("CN=DB_Admins,DC=gov,DC=example", "ys_admin");
+    fed.register_ldap_user("CN=carol,DC=gov,DC=example", sha256("s3cr3t"), ["CN=DB_Admins,DC=gov,DC=example"], false);
+    fed.register_ldap_user("CN=locked,DC=gov,DC=example", sha256("s3cr3t"), [], true);
+    assert(fed.authenticate_ldap("CN=carol,DC=gov,DC=example", "s3cr3t", false).is_err()); // plaintext refused!
+    assert_eq(string(fed.authenticate_ldap("CN=carol,DC=gov,DC=example", "s3cr3t", true).unwrap()["role"]), "ys_admin");
+    assert(fed.authenticate_ldap("CN=locked,DC=gov,DC=example", "s3cr3t", true).is_err()); // locked!
+
+    // Kerberos v5 / GSSAPI (skew + replay prevention)
+    let kt = map("principal", "dave@GOV.EXAMPLE", "realm", "GOV.EXAMPLE", "spn", "postgres/db.gov.example", "kvno", 3, "auth_ts_ms", 10000, "expires_ms", 90000);
+    kt.set("mac", fed.sign_krb_ticket(kt));
+    let kmap = map("dave@GOV.EXAMPLE", "ys_ops");
+    assert(fed.verify_kerberos_ticket(kt, kmap, 500000).is_err()); // clock skew > 5m!
+    assert_eq(string(fed.verify_kerberos_ticket(kt, kmap, 12000).unwrap()["role"]), "ys_ops");
+    assert(fed.verify_kerberos_ticket(kt, kmap, 13000).is_err()); // replay!
+    println("PASS: p6-t3 Enterprise Identity Federation & Zero-Downtime Cert Rotation");
+}
+
+fn test_p6_t4_masking_abac_worm_export() {
+    let kek = p6_plat.csprng_bytes(32).unwrap();
+    let kr = p6_ks.keyring_from_bytes(kek).unwrap();
+    let pa = p6_pa.privacy_policy_engine_new("s3", "ysbase-audit-worm", "build/tmp_p6_audit_worm", kr, "export-hmac-key-v1");
+
+    // PII tags + dynamic column masking
+    pa.tag_column("citizens", "ssn", "PII_SSN", p6_pa.MASK_LAST4, 3);
+    pa.tag_column("citizens", "email", "PII_EMAIL", p6_pa.MASK_EMAIL, 2);
+    pa.tag_column("citizens", "national_id", "PII_NATIONAL_ID", p6_pa.MASK_HASH, 4);
+
+    let row = map("id", 1, "name", "Alice", "ssn", "123-45-6789", "email", "alice@example.com", "national_id", "NID-998877");
+    let low_subj = map("role", "ys_analyst", "clearance", 1, "region", "eu-central", "mfa", true, "purpose", "analytics");
+    let high_subj = map("role", "ys_auditor", "clearance", 5, "region", "eu-central", "mfa", true, "purpose", "compliance");
+
+    let masked = pa.mask_row("citizens", row, low_subj);
+    assert_eq(string(masked["ssn"]), "***-**-6789");
+    assert_eq(string(masked["email"]), "a***@example.com");
+    assert(string(masked["national_id"]).starts_with("sha256:"));
+    let clear = pa.mask_row("citizens", row, high_subj);
+    assert_eq(string(clear["ssn"]), "123-45-6789");
+    assert_eq(string(clear["email"]), "alice@example.com");
+
+    // ABAC DENY-overrides-ALLOW
+    pa.add_abac_rule(map("id", "allow-export", "effect", "ALLOW", "table", "citizens", "action", "EXPORT", "required_region", "eu-central", "require_mfa", true, "min_clearance", 1));
+    pa.add_abac_rule(map("id", "deny-temp", "effect", "DENY", "table", "citizens", "action", "EXPORT", "role", "ys_contractor"));
+    assert(pa.evaluate_abac(low_subj, "citizens", "EXPORT")["allowed"] == true);
+    let no_mfa = map("role", "ys_analyst", "clearance", 3, "region", "eu-central", "mfa", false, "purpose", "analytics");
+    assert(pa.evaluate_abac(no_mfa, "citizens", "EXPORT")["allowed"] == false);
+    let contractor = map("role", "ys_contractor", "clearance", 5, "region", "eu-central", "mfa", true, "purpose", "analytics");
+    assert_eq(string(pa.evaluate_abac(contractor, "citizens", "EXPORT")["effect"]), "DENY");
+
+    // Immutable WORM query audit sink (fingerprinted, hash-chained, 409 overwrite refusal)
+    let g0 = "0000000000000000000000000000000000000000000000000000000000000000";
+    let _a1 = pa.log_query_audit("ys_analyst", "t1", "req-1", "SELECT ssn FROM citizens WHERE id = 1", "ok");
+    let _a2 = pa.log_query_audit("ys_auditor", "t1", "req-2", "SELECT * FROM citizens WHERE email = 'alice@example.com'", "ok");
+    assert(pa.flush_audit_to_worm("batch-001").is_ok());
+    assert(pa.try_overwrite_audit_batch("batch-001", "[]").is_err()); // 409 immutable!
+    let vr = pa.verify_worm_audit_batch("batch-001", g0).unwrap();
+    assert(vr["ok"] == true and int(vr["entries_verified"]) == 2);
+
+    // Signed tamper-proof export (masked per clearance, 1-byte tamper rejected)
+    let pkg = pa.create_signed_export("exp-1", "citizens", [row], low_subj, 5000).unwrap();
+    assert(pa.verify_signed_export(pkg));
+    let exp_rows = json_parse(string(pkg["rows_json"]));
+    assert_eq(string(exp_rows[0]["ssn"]), "***-**-6789");
+    assert(pa.create_signed_export("exp-2", "citizens", [row], contractor, 5000).is_err());
+    pkg.set("rows_json", string(pkg["rows_json"]).replace("Alice", "Mallory"));
+    assert(not pa.verify_signed_export(pkg));
+    println("PASS: p6-t4 Dynamic Masking, ABAC, WORM Audit & Signed Exports");
+}
+
+fn main() -> int {
+    test_p6_t1_fips_gate();
+    test_p6_t2_hsm_kms_shred();
+    test_p6_t3_identity_federation();
+    test_p6_t4_masking_abac_worm_export();
+    println("TEST_PHASE6_SECURITY_OK");
+    return 0;
+}

@@ -37,7 +37,7 @@ import soak_runner as soakrun  # noqa: E402
 HARNESS = ROOT / "docs" / "benchmarks" / "results" / "reliability"
 FUZZ_DIR = HARNESS / "fuzz"
 CORPUS_DIR = FUZZ_DIR / "corpus"
-TARGETS = ["sql", "wal", "page", "bloom", "pgwire", "resp"]
+TARGETS = ["sql", "wal", "page", "bloom", "pgwire", "resp", "columnar", "raft"]
 RELEASE_S = 86400
 RSS_DRIFT_PCT_MAX = 10.0
 RSS_ABS_KIB_MAX = 8192.0

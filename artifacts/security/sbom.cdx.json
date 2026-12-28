@@ -1,0 +1,45 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-28T20:44:20.993737+00:00",
+    "component": {
+      "type": "application",
+      "name": "ysbased",
+      "version": "0.1.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1c44ae56da73b852aab2f220fce5bab62144721078f0b3b20f910d206d896806"
+        }
+      ]
+    },
+    "tools": [
+      {
+        "vendor": "Spid3r",
+        "name": "spid3r",
+        "version": "1.7.5"
+      }
+    ]
+  },
+  "components": [],
+  "properties": [
+    {
+      "name": "ysbase:external_deps_count",
+      "value": "0"
+    },
+    {
+      "name": "ysbase:source_files_count",
+      "value": "159"
+    },
+    {
+      "name": "ysbase:source_merkle_sha256",
+      "value": "120585704167419aa9d1cc20d462d5d6300ce6be0526a5de6a321b13f35f0b38"
+    },
+    {
+      "name": "ysbase:git_commit",
+      "value": "9ca232721215a0df1c19526838deaa4327d3e66c"
+    }
+  ]
+}

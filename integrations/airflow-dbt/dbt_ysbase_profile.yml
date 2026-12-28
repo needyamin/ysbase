@@ -1,0 +1,13 @@
+ysbase_analytics:
+  target: prod
+  outputs:
+    prod:
+      type: postgres
+      host: ysbase-prod.internal
+      port: 5432
+      user: "{{ env_var('YSBASE_USER') }}"
+      pass: "{{ env_var('YSBASE_PASSWORD') }}"
+      dbname: ysbase
+      schema: analytics
+      threads: 8
+      sslmode: require

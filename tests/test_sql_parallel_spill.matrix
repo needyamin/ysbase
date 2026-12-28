@@ -108,9 +108,9 @@ fn main() -> int {
     assert_eq(json_stringify(ag7), "[[0,null,null,null,null]]");
     let ag8 = rows_of("SELECT k, COUNT(*) FROM l WHERE v > 9999 GROUP BY k", c, pl, sess);
     assert_eq(len(ag8), 0);
-    // DISTINCT aggregates are rejected deterministically (never silently wrong)
-    assert_sqlstate(run_q("SELECT COUNT(DISTINCT k) FROM l", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
-    assert_sqlstate(run_q("SELECT k, COUNT(DISTINCT v) FROM l GROUP BY k", [], c, pl, sess), sqlerr.ERR_UNSUPPORTED);
+    // DISTINCT aggregates (Phase 3 p3-t4)
+    assert_eq(json_stringify(rows_of("SELECT COUNT(DISTINCT k) FROM l", c, pl, sess)), "[[3]]");
+    assert_eq(json_stringify(rows_of("SELECT k, COUNT(DISTINCT v) FROM l GROUP BY k ORDER BY k NULLS LAST", c, pl, sess)), "[[1,1],[2,2],[4,1],[null,1]]");
     // ROLLUP path unchanged
     let rl = rows_of("SELECT k, COUNT(*) FROM l GROUP BY ROLLUP(k) ORDER BY k NULLS LAST", c, pl, sess);
     assert_eq(len(rl), 5);

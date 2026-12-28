@@ -1,0 +1,15 @@
+{
+  "schema": "ysbase.unsafe_ffi_audit/1",
+  "generated_at_utc": "2026-12-28T20:44:20Z",
+  "ysbase_platform_boundary": {
+    "ok": true,
+    "detail": "Platform boundary check PASSED (214 files scanned outside src/platform/, 0 violations)"
+  },
+  "spid3r_unsafe_allowlist": {
+    "checked": true,
+    "ok": true,
+    "detail": "PASS: unsafe/SAFETY gate (16 allowlisted files, 687 unsafe blocks, 717 // SAFETY: comments)",
+    "note": "read-only automated check; formal independent third-party audit remains external"
+  },
+  "overall": "PASS"
+}

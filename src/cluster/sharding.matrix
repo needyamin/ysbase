@@ -1,0 +1,539 @@
+// src/cluster/sharding.matrix
+// Phase 4 (p4-t2): Automatic range-based horizontal sharding:
+//   - Contiguous ordered key ranges [start_key, end_key) ("" = unbounded)
+//   - Failure-domain-aware 3x / 5x replica placement across DC/AZ/rack
+//   - Automatic split for large or hot ranges (zero lost/duplicated keys)
+//   - Automatic merge for adjacent cold ranges
+//   - Auto-rebalancer repairing under-replicated ranges & spreading leaders/data
+
+fn sh_sort_strings(arr) {
+    let out = [];
+    let i = 0;
+    while i < len(arr) { out.push(string(arr[i])); i = i + 1; }
+    let a = 1;
+    while a < len(out) {
+        let key = out[a];
+        let j = a - 1;
+        while j >= 0 and out[j] > key {
+            out[j + 1] = out[j];
+            j = j - 1;
+        }
+        out[j + 1] = key;
+        a = a + 1;
+    }
+    return out;
+}
+
+fn sh_has_str(lst, target: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn sh_key_in_range(key: string, start_k: string, end_k: string) -> bool {
+    if start_k != "" and key < start_k { return false; }
+    if end_k != "" and key >= end_k { return false; }
+    return true;
+}
+
+public class RangeDirectory {
+    private let _cluster;
+    private let _ranges;
+    private let _rf: int;
+    private let _split_threshold_bytes: int;
+    private let _merge_threshold_bytes: int;
+    private let _hot_qps_threshold: int;
+    private let _dir_version: int;
+
+    fn new(cluster, rf: int, split_threshold_bytes: int, merge_threshold_bytes: int, hot_qps_threshold: int) {
+        self._cluster = cluster;
+        self._ranges = [];
+        let use_rf = rf;
+        if use_rf < 1 { use_rf = 3; }
+        self._rf = use_rf;
+        self._split_threshold_bytes = split_threshold_bytes;
+        self._merge_threshold_bytes = merge_threshold_bytes;
+        self._hot_qps_threshold = hot_qps_threshold;
+        self._dir_version = 1;
+    }
+
+    public fn cluster(self) { return self._cluster; }
+    public fn rf(self) -> int { return self._rf; }
+    public fn dir_version(self) -> int { return self._dir_version; }
+    public fn range_count(self) -> int { return len(self._ranges); }
+    public fn ranges(self) { return self._ranges; }
+
+    public fn get_range_meta(self, range_id: int) {
+        let i = 0;
+        while i < len(self._ranges) {
+            if int(self._ranges[i]["range_id"]) == range_id {
+                return self._ranges[i];
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    public fn locate_range(self, key: string) {
+        let i = 0;
+        while i < len(self._ranges) {
+            let rm = self._ranges[i];
+            if sh_key_in_range(key, string(rm["start_key"]), string(rm["end_key"])) {
+                return rm;
+            }
+            i = i + 1;
+        }
+        if len(self._ranges) > 0 { return self._ranges[0]; }
+        return null;
+    }
+
+    public fn record_op_stats(self, range_id: int, is_write: bool, delta_bytes: int) {
+        let rm = self.get_range_meta(range_id);
+        if rm == null { return; }
+        if is_write {
+            rm.set("write_qps", int(rm["write_qps"]) + 1);
+            let nb = int(rm["size_bytes"]) + delta_bytes;
+            if nb < 0 { nb = 0; }
+            rm.set("size_bytes", nb);
+        } else {
+            rm.set("read_qps", int(rm["read_qps"]) + 1);
+        }
+    }
+
+    public fn reset_qps(self) {
+        let i = 0;
+        while i < len(self._ranges) {
+            self._ranges[i].set("read_qps", 0);
+            self._ranges[i].set("write_qps", 0);
+            i = i + 1;
+        }
+    }
+
+    fn _node_replica_counts(self) {
+        let cnt = map();
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) { cnt.set(string(nids[i]), 0); i = i + 1; }
+        let r = 0;
+        while r < len(self._ranges) {
+            let vs = self._ranges[r]["voters"];
+            let j = 0;
+            while j < len(vs) {
+                let id = string(vs[j]);
+                if cnt.has(id) { cnt.set(id, int(cnt[id]) + 1); }
+                else { cnt.set(id, 1); }
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+        return cnt;
+    }
+
+    // Failure-domain-aware placement: maximize distinct AZs, then distinct racks,
+    // then lowest replica count per node.
+    public fn place_replicas(self, want_rf: int, exclude_ids) {
+        let nids = self._cluster.node_ids();
+        let counts = self._node_replica_counts();
+        let chosen = [];
+        let used_az = map();
+        let used_rack = map();
+        while len(chosen) < want_rf {
+            let best_id = "";
+            let best_score = 999999;
+            let i = 0;
+            while i < len(nids) {
+                let nid = string(nids[i]);
+                if self._cluster.is_alive(nid) and not sh_has_str(chosen, nid) and not sh_has_str(exclude_ids, nid) {
+                    let info = self._cluster.node_info(nid);
+                    let az = string(info["az"]);
+                    let rack = az + ":" + string(info["rack"]);
+                    let score = int(counts[nid]);
+                    if used_az.has(az) { score = score + 10000; }
+                    if used_rack.has(rack) { score = score + 100; }
+                    if score < best_score {
+                        best_score = score;
+                        best_id = nid;
+                    }
+                }
+                i = i + 1;
+            }
+            if best_id == "" { break; }
+            chosen.push(best_id);
+            let bi = self._cluster.node_info(best_id);
+            used_az.set(string(bi["az"]), true);
+            used_rack.set(string(bi["az"]) + ":" + string(bi["rack"]), true);
+        }
+        return chosen;
+    }
+
+    public fn bootstrap_initial_range(self, now_ms: int) {
+        let voters = self.place_replicas(self._rf, []);
+        let rid = self._cluster.alloc_range_id();
+        let _r = self._cluster.create_range_group(rid, voters, [], map());
+        let _el = self._cluster.ensure_leader(rid, now_ms);
+        let ldr = self._cluster.find_leader(rid);
+        let lh = "";
+        if ldr != null { lh = ldr.id(); }
+        let meta = map(
+            "range_id", rid, "start_key", "", "end_key", "",
+            "epoch", 1, "voters", voters, "learners", [],
+            "leaseholder", lh, "size_bytes", 0, "read_qps", 0, "write_qps", 0
+        );
+        self._ranges.push(meta);
+        self._dir_version = self._dir_version + 1;
+        return ok(meta);
+    }
+
+    public fn create_range(self, start_k: string, end_k: string, now_ms: int) {
+        let voters = self.place_replicas(self._rf, []);
+        let rid = self._cluster.alloc_range_id();
+        let _r = self._cluster.create_range_group(rid, voters, [], map());
+        let _el = self._cluster.ensure_leader(rid, now_ms);
+        let ldr = self._cluster.find_leader(rid);
+        let lh = "";
+        if ldr != null { lh = ldr.id(); }
+        let meta = map(
+            "range_id", rid, "start_key", start_k, "end_key", end_k,
+            "epoch", 1, "voters", voters, "learners", [],
+            "leaseholder", lh, "size_bytes", 0, "read_qps", 0, "write_qps", 0
+        );
+        // Insert in sorted start_key order.
+        let inserted = false;
+        let out = [];
+        let i = 0;
+        while i < len(self._ranges) {
+            if not inserted and string(self._ranges[i]["start_key"]) > start_k {
+                out.push(meta);
+                inserted = true;
+            }
+            out.push(self._ranges[i]);
+            i = i + 1;
+        }
+        if not inserted { out.push(meta); }
+        self._ranges = out;
+        self._dir_version = self._dir_version + 1;
+        return ok(meta);
+    }
+
+    public fn sync_leaseholders(self, now_ms: int) {
+        let i = 0;
+        while i < len(self._ranges) {
+            let rm = self._ranges[i];
+            let rid = int(rm["range_id"]);
+            let ldr = self._cluster.find_healthy_leader(rid, now_ms);
+            if ldr != null {
+                rm.set("leaseholder", ldr.id());
+                rm.set("voters", ldr.voters());
+                rm.set("learners", ldr.learners());
+            }
+            i = i + 1;
+        }
+    }
+
+    // ---- Range Splitting ----
+    public fn split_range(self, range_id: int, split_key: string, now_ms: int) {
+        let idx = -1;
+        let i = 0;
+        while i < len(self._ranges) {
+            if int(self._ranges[i]["range_id"]) == range_id { idx = i; break; }
+            i = i + 1;
+        }
+        if idx < 0 { return err("range_not_found"); }
+        let rm = self._ranges[idx];
+        let sk = string(rm["start_key"]);
+        let ek = string(rm["end_key"]);
+        if (sk != "" and split_key <= sk) or (ek != "" and split_key >= ek) {
+            return err("invalid_split_key");
+        }
+        let _el = self._cluster.ensure_leader(range_id, now_ms);
+        let ldr = self._cluster.find_healthy_leader(range_id, now_ms);
+        if ldr == null { return err("no_quorum"); }
+        let kv = ldr.kv_snapshot();
+        let upper_kv = map();
+        let lower_count = 0;
+        let upper_count = 0;
+        for k in kv.keys() {
+            let ks = string(k);
+            if ks >= split_key {
+                upper_kv.set(ks, kv[k]);
+                upper_count = upper_count + 1;
+            } else {
+                lower_count = lower_count + 1;
+            }
+        }
+        // Replicate trim_gte on lower range via Raft.
+        let pr = self._cluster.propose_to_range(range_id, map("op", "trim_below", "bound", split_key), now_ms);
+        if pr.is_err() { return pr; }
+        // Create upper range Raft group on same replica set with upper KV seed.
+        let voters = rm["voters"];
+        let new_rid = self._cluster.alloc_range_id();
+        let _cr = self._cluster.create_range_group(new_rid, voters, [], upper_kv);
+        let _el2 = self._cluster.ensure_leader(new_rid, now_ms);
+        let nldr = self._cluster.find_leader(new_rid);
+        let nlh = "";
+        if nldr != null { nlh = nldr.id(); }
+
+        let old_sz = int(rm["size_bytes"]);
+        let tot_k = lower_count + upper_count;
+        let lo_sz = old_sz / 2;
+        let hi_sz = old_sz - lo_sz;
+        if tot_k > 0 {
+            lo_sz = (old_sz * lower_count) / tot_k;
+            hi_sz = old_sz - lo_sz;
+        }
+        rm.set("end_key", split_key);
+        rm.set("epoch", int(rm["epoch"]) + 1);
+        rm.set("size_bytes", lo_sz);
+        rm.set("read_qps", 0);
+        rm.set("write_qps", 0);
+
+        let upper_meta = map(
+            "range_id", new_rid, "start_key", split_key, "end_key", ek,
+            "epoch", 1, "voters", voters, "learners", [],
+            "leaseholder", nlh, "size_bytes", hi_sz, "read_qps", 0, "write_qps", 0
+        );
+        let nr = [];
+        let j = 0;
+        while j < len(self._ranges) {
+            nr.push(self._ranges[j]);
+            if j == idx { nr.push(upper_meta); }
+            j = j + 1;
+        }
+        self._ranges = nr;
+        self._dir_version = self._dir_version + 1;
+        return ok(map("lower", rm, "upper", upper_meta, "split_key", split_key));
+    }
+
+    public fn auto_split_hot_or_large(self, now_ms: int) {
+        let splits = [];
+        let i = 0;
+        while i < len(self._ranges) {
+            let rm = self._ranges[i];
+            let large = self._split_threshold_bytes > 0 and int(rm["size_bytes"]) >= self._split_threshold_bytes;
+            let hot = self._hot_qps_threshold > 0 and (int(rm["read_qps"]) + int(rm["write_qps"])) >= self._hot_qps_threshold;
+            if large or hot {
+                let rid = int(rm["range_id"]);
+                let ldr = self._cluster.find_healthy_leader(rid, now_ms);
+                if ldr != null {
+                    let keys = sh_sort_strings(ldr.kv_keys());
+                    if len(keys) >= 2 {
+                        let sk = keys[len(keys) / 2];
+                        let sr = self.split_range(rid, sk, now_ms);
+                        if sr.is_ok() {
+                            splits.push(sr.unwrap());
+                            i = i + 1;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return splits;
+    }
+
+    // ---- Range Merging ----
+    public fn merge_ranges(self, low_id: int, high_id: int, now_ms: int) {
+        let li = -1;
+        let i = 0;
+        while i < len(self._ranges) {
+            if int(self._ranges[i]["range_id"]) == low_id { li = i; break; }
+            i = i + 1;
+        }
+        if li < 0 or li + 1 >= len(self._ranges) { return err("not_adjacent"); }
+        let lo_rm = self._ranges[li];
+        let hi_rm = self._ranges[li + 1];
+        if int(hi_rm["range_id"]) != high_id { return err("not_adjacent"); }
+        let _el1 = self._cluster.ensure_leader(low_id, now_ms);
+        let _el2 = self._cluster.ensure_leader(high_id, now_ms);
+        let hi_ldr = self._cluster.find_healthy_leader(high_id, now_ms);
+        if hi_ldr == null { return err("no_quorum_high"); }
+        let hi_kv = hi_ldr.kv_snapshot();
+        let batch_ops = [];
+        for hk in hi_kv.keys() {
+            batch_ops.push(map("op", "put", "key", string(hk), "val", hi_kv[hk]));
+        }
+        if len(batch_ops) > 0 {
+            let pr = self._cluster.propose_to_range(low_id, map("op", "batch", "ops", batch_ops), now_ms);
+            if pr.is_err() { return pr; }
+        }
+        lo_rm.set("end_key", string(hi_rm["end_key"]));
+        lo_rm.set("epoch", int(lo_rm["epoch"]) + 1);
+        lo_rm.set("size_bytes", int(lo_rm["size_bytes"]) + int(hi_rm["size_bytes"]));
+        self._cluster.remove_range_group(high_id);
+        let nr = [];
+        let j = 0;
+        while j < len(self._ranges) {
+            if j != li + 1 { nr.push(self._ranges[j]); }
+            j = j + 1;
+        }
+        self._ranges = nr;
+        self._dir_version = self._dir_version + 1;
+        return ok(lo_rm);
+    }
+
+    public fn auto_merge_cold(self, now_ms: int) {
+        let merged = [];
+        let i = 0;
+        while i + 1 < len(self._ranges) {
+            let a = self._ranges[i];
+            let b = self._ranges[i + 1];
+            let comb_sz = int(a["size_bytes"]) + int(b["size_bytes"]);
+            let cold = (int(a["read_qps"]) + int(a["write_qps"]) + int(b["read_qps"]) + int(b["write_qps"])) < 2;
+            if self._merge_threshold_bytes > 0 and comb_sz <= self._merge_threshold_bytes and cold {
+                let mr = self.merge_ranges(int(a["range_id"]), int(b["range_id"]), now_ms);
+                if mr.is_ok() {
+                    merged.push(mr.unwrap());
+                    continue;
+                }
+            }
+            i = i + 1;
+        }
+        return merged;
+    }
+
+    // ---- Auto-Rebalance & Under-Replication Repair ----
+    public fn rebalance(self, now_ms: int) {
+        let moves = [];
+        let nids = self._cluster.node_ids();
+        let alive_nodes = [];
+        let i = 0;
+        while i < len(nids) {
+            if self._cluster.is_alive(string(nids[i])) {
+                alive_nodes.push(string(nids[i]));
+            }
+            i = i + 1;
+        }
+        if len(alive_nodes) == 0 { return moves; }
+
+        // Pass 1: Repair ranges with dead voters using learner catch-up + Joint Consensus.
+        let r = 0;
+        while r < len(self._ranges) {
+            let rm = self._ranges[r];
+            let rid = int(rm["range_id"]);
+            let cur_v = rm["voters"];
+            let healthy_v = [];
+            let dead_v = [];
+            let vi = 0;
+            while vi < len(cur_v) {
+                let vid = string(cur_v[vi]);
+                if self._cluster.is_alive(vid) { healthy_v.push(vid); }
+                else { dead_v.push(vid); }
+                vi = vi + 1;
+            }
+            if len(dead_v) > 0 and len(healthy_v) * 2 > len(cur_v) {
+                let target_rf = self._rf;
+                if len(alive_nodes) < target_rf { target_rf = len(alive_nodes); }
+                let need = target_rf - len(healthy_v);
+                if need > 0 {
+                    let adds = self.place_replicas(need, healthy_v);
+                    if len(adds) > 0 {
+                        let new_v = [];
+                        let hi = 0;
+                        while hi < len(healthy_v) { new_v.push(healthy_v[hi]); hi = hi + 1; }
+                        let ai = 0;
+                        while ai < len(adds) {
+                            let add_id = string(adds[ai]);
+                            self._cluster.add_learner_replica(rid, add_id);
+                            new_v.push(add_id);
+                            ai = ai + 1;
+                        }
+                        let cr = self._cluster.propose_conf_change(rid, new_v, [], now_ms);
+                        if cr.is_ok() {
+                            let _rep = self._cluster.replicate_all(rid, now_ms);
+                            rm.set("voters", new_v);
+                            rm.set("epoch", int(rm["epoch"]) + 1);
+                            let di = 0;
+                            while di < len(dead_v) {
+                                self._cluster.remove_replica(rid, string(dead_v[di]));
+                                di = di + 1;
+                            }
+                            moves.push(map("range_id", rid, "kind", "repair", "new_voters", new_v));
+                        }
+                    }
+                }
+            }
+            r = r + 1;
+        }
+
+        // Pass 2: Spread replicas to under-loaded nodes (e.g. after adding 3 new nodes).
+        let target_avg = (len(self._ranges) * self._rf) / len(alive_nodes);
+        let counts = self._node_replica_counts();
+        let r2 = 0;
+        while r2 < len(self._ranges) {
+            let rm2 = self._ranges[r2];
+            let rid2 = int(rm2["range_id"]);
+            let cur_v2 = rm2["voters"];
+            // Find least loaded alive node not already hosting this range.
+            let min_nid = "";
+            let min_cnt = 999999;
+            let ni = 0;
+            while ni < len(alive_nodes) {
+                let cand = string(alive_nodes[ni]);
+                if not sh_has_str(cur_v2, cand) and int(counts[cand]) < min_cnt {
+                    min_cnt = int(counts[cand]);
+                    min_nid = cand;
+                }
+                ni = ni + 1;
+            }
+            // Find most loaded voter in this range (must be >= min_cnt + 2).
+            let max_idx = -1;
+            let max_cnt = -1;
+            let vj = 0;
+            while vj < len(cur_v2) {
+                let vn = string(cur_v2[vj]);
+                if counts.has(vn) and int(counts[vn]) > max_cnt {
+                    max_cnt = int(counts[vn]);
+                    max_idx = vj;
+                }
+                vj = vj + 1;
+            }
+            let _ta = target_avg;
+            if min_nid != "" and max_idx >= 0 and max_cnt >= min_cnt + 2 {
+                let drop_id = string(cur_v2[max_idx]);
+                let new_v2 = [];
+                let k = 0;
+                while k < len(cur_v2) {
+                    if k != max_idx { new_v2.push(string(cur_v2[k])); }
+                    k = k + 1;
+                }
+                new_v2.push(min_nid);
+                self._cluster.add_learner_replica(rid2, min_nid);
+                let cr2 = self._cluster.propose_conf_change(rid2, new_v2, [], now_ms);
+                if cr2.is_ok() {
+                    let _rep2 = self._cluster.replicate_all(rid2, now_ms);
+                    self._cluster.remove_replica(rid2, drop_id);
+                    rm2.set("voters", new_v2);
+                    rm2.set("epoch", int(rm2["epoch"]) + 1);
+                    counts.set(min_nid, int(counts[min_nid]) + 1);
+                    counts.set(drop_id, int(counts[drop_id]) - 1);
+                    moves.push(map("range_id", rid2, "kind", "balance", "from", drop_id, "to", min_nid));
+                }
+            }
+            r2 = r2 + 1;
+        }
+        self.sync_leaseholders(now_ms);
+        if len(moves) > 0 { self._dir_version = self._dir_version + 1; }
+        return moves;
+    }
+
+    public fn leader_distribution(self) {
+        let dist = map();
+        let i = 0;
+        while i < len(self._ranges) {
+            let lh = string(self._ranges[i]["leaseholder"]);
+            if lh != "" {
+                if dist.has(lh) { dist.set(lh, int(dist[lh]) + 1); }
+                else { dist.set(lh, 1); }
+            }
+            i = i + 1;
+        }
+        return dist;
+    }
+}
+
+public fn range_directory_new(cluster, rf: int, split_threshold_bytes: int, merge_threshold_bytes: int, hot_qps_threshold: int) {
+    return RangeDirectory(cluster, rf, split_threshold_bytes, merge_threshold_bytes, hot_qps_threshold);
+}

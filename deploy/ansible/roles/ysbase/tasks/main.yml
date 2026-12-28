@@ -1,0 +1,42 @@
+---
+- name: Apply kernel sysctl tuning for NVMe and high-concurrency TCP
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: true
+  loop:
+    - { key: "vm.swappiness", value: "1" }
+    - { key: "net.core.somaxconn", value: "65535" }
+    - { key: "net.ipv4.tcp_max_syn_backlog", value: "32768" }
+    - { key: "fs.file-max", value: "2097152" }
+
+- name: Ensure YSBASE data and TLS directories exist
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: ysbase
+    group: ysbase
+    mode: "0750"
+  loop:
+    - "{{ ysbase_data_dir }}"
+    - "{{ ysbase_tls_dir }}"
+
+- name: Install ysbased binary for target release
+  ansible.builtin.copy:
+    src: "artifacts/ysbased-{{ ysbase_version }}"
+    dest: /usr/local/bin/ysbased
+    mode: "0755"
+
+- name: Install hardened systemd unit
+  ansible.builtin.copy:
+    src: "../../systemd/ysbased.service"
+    dest: /etc/systemd/system/ysbased.service
+    mode: "0644"
+
+- name: Reload and restart ysbased service
+  ansible.builtin.systemd:
+    name: ysbased
+    daemon_reload: true
+    enabled: true
+    state: restarted

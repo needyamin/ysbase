@@ -1,0 +1,1 @@
+{"type":"append","from":"n2","term":3,"prev_index":0,"prev_term":0,"term":9,"entries":[{"index":1,"term":3,"kind":"conf_joint","data":{"old_voters":["n1","n2","n3"],"new_voters":["n1","n2"],"learners":["n3"]}}],"leader_commit":0,"lease_until_ms":1500,"safe_read_index":0}

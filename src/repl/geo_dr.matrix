@@ -1,0 +1,165 @@
+// src/repl/geo_dr.matrix
+// Phase 5 (p5-t4): Active-passive cross-region async DR with automated
+// replication lag alerts, fenced cutover, and clean reverse-replication failback.
+
+import "platform/mod" as gdr_plat;
+
+public class GeoDrPair {
+    private let _primary_region: string;
+    private let _dr_region: string;
+    private let _active_region: string;
+    private let _epoch: int;
+    private let _primary_fenced: bool;
+    private let _dr_fenced: bool;
+    private let _primary_kv;
+    private let _dr_kv;
+    private let _forward_log;
+    private let _forward_idx: int;
+    private let _reverse_log;
+    private let _reverse_idx: int;
+    private let _lsn: int;
+    private let _last_repl_ts_ms: int;
+    private let _alerts;
+
+    fn new(primary_region: string, dr_region: string, start_ms: int) {
+        self._primary_region = primary_region;
+        self._dr_region = dr_region;
+        self._active_region = primary_region;
+        self._epoch = 1;
+        self._primary_fenced = false;
+        self._dr_fenced = true;
+        self._primary_kv = map();
+        self._dr_kv = map();
+        self._forward_log = [];
+        self._forward_idx = 0;
+        self._reverse_log = [];
+        self._reverse_idx = 0;
+        self._lsn = 0;
+        self._last_repl_ts_ms = start_ms;
+        self._alerts = [];
+    }
+
+    public fn active_region(self) -> string { return self._active_region; }
+    public fn epoch(self) -> int { return self._epoch; }
+    public fn primary_fenced(self) -> bool { return self._primary_fenced; }
+    public fn dr_fenced(self) -> bool { return self._dr_fenced; }
+    public fn alerts(self) { return self._alerts; }
+    public fn primary_get(self, key: string) {
+        if self._primary_kv.has(key) { return self._primary_kv[key]; }
+        return null;
+    }
+    public fn dr_get(self, key: string) {
+        if self._dr_kv.has(key) { return self._dr_kv[key]; }
+        return null;
+    }
+
+    public fn write_primary(self, key: string, val: string, now_ms: int) {
+        if self._primary_fenced or self._active_region != self._primary_region {
+            return err("57P03: FENCED_STALE_PRIMARY");
+        }
+        self._lsn = self._lsn + 1;
+        self._primary_kv.set(key, val);
+        self._forward_log.push(map("lsn", self._lsn, "key", key, "val", val, "ts_ms", now_ms, "epoch", self._epoch));
+        return ok(self._lsn);
+    }
+
+    public fn write_active(self, key: string, val: string, now_ms: int) {
+        if self._active_region == self._primary_region {
+            return self.write_primary(key, val, now_ms);
+        }
+        if self._dr_fenced {
+            return err("57P03: FENCED_STALE_DR");
+        }
+        self._lsn = self._lsn + 1;
+        self._dr_kv.set(key, val);
+        self._reverse_log.push(map("lsn", self._lsn, "key", key, "val", val, "ts_ms", now_ms, "epoch", self._epoch));
+        return ok(self._lsn);
+    }
+
+    public fn ship_async_batch(self, max_ops: int, now_ms: int) -> int {
+        let shipped = 0;
+        while self._forward_idx < len(self._forward_log) and shipped < max_ops {
+            let rec = self._forward_log[self._forward_idx];
+            self._dr_kv.set(string(rec["key"]), string(rec["val"]));
+            self._last_repl_ts_ms = int(rec["ts_ms"]);
+            self._forward_idx = self._forward_idx + 1;
+            shipped = shipped + 1;
+        }
+        if self._forward_idx >= len(self._forward_log) and shipped > 0 {
+            self._last_repl_ts_ms = now_ms;
+        }
+        return shipped;
+    }
+
+    public fn lag_ops(self) -> int {
+        if self._active_region == self._primary_region {
+            return len(self._forward_log) - self._forward_idx;
+        }
+        return len(self._reverse_log) - self._reverse_idx;
+    }
+
+    public fn check_lag_alerts(self, warn_ms: int, crit_ms: int, now_ms: int) {
+        let pending = self.lag_ops();
+        let lag_ms = 0;
+        if pending > 0 {
+            lag_ms = now_ms - self._last_repl_ts_ms;
+            if lag_ms < 0 { lag_ms = 0; }
+        }
+        let level = "OK";
+        if pending > 0 and lag_ms >= crit_ms { level = "CRITICAL"; }
+        else if pending > 0 and lag_ms >= warn_ms { level = "WARN"; }
+        let rec = map("level", level, "lag_ops", pending, "lag_ms", lag_ms, "ts_ms", now_ms);
+        if level != "OK" { self._alerts.push(rec); }
+        return rec;
+    }
+
+    public fn fenced_cutover_to_dr(self, now_ms: int, rto_sla_ms: int) {
+        let t0 = gdr_plat.mono_ms();
+        let rpo_ops = len(self._forward_log) - self._forward_idx;
+        self._epoch = self._epoch + 1;
+        self._primary_fenced = true;
+        self._dr_fenced = false;
+        self._active_region = self._dr_region;
+        self._last_repl_ts_ms = now_ms;
+        let rto_ms = gdr_plat.mono_ms() - t0;
+        return ok(map(
+            "promoted_region", self._dr_region,
+            "new_epoch", self._epoch,
+            "rpo_ops", rpo_ops,
+            "rto_ms", rto_ms,
+            "within_sla", rto_ms <= rto_sla_ms
+        ));
+    }
+
+    // Re-enroll original primary, drain reverse-replication log until lag_ops == 0,
+    // and execute clean fenced switchback (RPO = 0).
+    public fn reverse_replicate_and_failback(self, now_ms: int) {
+        if self._active_region != self._dr_region {
+            return err("dr_not_active");
+        }
+        // Catch up recovered primary with all DR writes (reverse replication).
+        let replayed = 0;
+        while self._reverse_idx < len(self._reverse_log) {
+            let rec = self._reverse_log[self._reverse_idx];
+            self._primary_kv.set(string(rec["key"]), string(rec["val"]));
+            self._reverse_idx = self._reverse_idx + 1;
+            replayed = replayed + 1;
+        }
+        // Fenced switchback back to primary region with RPO = 0.
+        self._epoch = self._epoch + 1;
+        self._dr_fenced = true;
+        self._primary_fenced = false;
+        self._active_region = self._primary_region;
+        self._last_repl_ts_ms = now_ms;
+        return ok(map(
+            "active_region", self._primary_region,
+            "new_epoch", self._epoch,
+            "reverse_replayed_ops", replayed,
+            "rpo_ops", 0
+        ));
+    }
+}
+
+public fn geo_dr_pair_new(primary_region: string, dr_region: string, start_ms: int) {
+    return GeoDrPair(primary_region, dr_region, start_ms);
+}

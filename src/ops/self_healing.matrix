@@ -1,0 +1,150 @@
+// src/ops/self_healing.matrix
+// Phase 8 (p8-t4): Automated self-healing diagnostics & SRE multi-burn-rate SLO alerts.
+//   - Quarantines slow/degraded nodes after consecutive gray-failure probes
+//   - Evicts Raft/Witness leases on quarantined nodes (57P03 fencing)
+//   - Engages emergency read-only mode when disk free drops below threshold
+//     (53100 blocks writes; allows SELECT/VACUUM/TRUNCATE/CHECKPOINT/SHOW)
+//   - Evaluates Google SRE 99.95% multi-window burn-rate alerts (14.4x / 6.0x)
+
+public class SelfHealingController {
+    private let _slow_disk_ms: int;
+    private let _bad_threshold: int;
+    private let _good_threshold: int;
+    private let _ro_enter_pct: float;
+    private let _ro_exit_pct: float;
+    private let _bad_streak;
+    private let _good_streak;
+    private let _quarantined;
+    private let _emergency_ro: bool;
+
+    fn new(slow_disk_ms: int, bad_threshold: int, good_threshold: int, ro_enter_pct: float, ro_exit_pct: float) {
+        self._slow_disk_ms = slow_disk_ms;
+        self._bad_threshold = bad_threshold;
+        self._good_threshold = good_threshold;
+        self._ro_enter_pct = ro_enter_pct;
+        self._ro_exit_pct = ro_exit_pct;
+        self._bad_streak = map();
+        self._good_streak = map();
+        self._quarantined = map();
+        self._emergency_ro = false;
+    }
+
+    public fn is_quarantined(self, node_id: string) -> bool {
+        return self._quarantined.has(node_id) and self._quarantined[node_id] == true;
+    }
+
+    public fn is_emergency_readonly(self) -> bool {
+        return self._emergency_ro;
+    }
+
+    public fn quarantined_nodes(self) {
+        let out = [];
+        for nid in self._quarantined.keys() {
+            if self._quarantined[nid] == true { out.push(string(nid)); }
+        }
+        return out;
+    }
+
+    public fn ingest_probe(self, node_id: string, fsync_ms: int, error_rate: float) {
+        let degraded = fsync_ms >= self._slow_disk_ms or error_rate >= 0.05;
+        let action = "none";
+        if degraded {
+            let bs = 1;
+            if self._bad_streak.has(node_id) { bs = int(self._bad_streak[node_id]) + 1; }
+            self._bad_streak.set(node_id, bs);
+            self._good_streak.set(node_id, 0);
+            if bs >= self._bad_threshold and not self.is_quarantined(node_id) {
+                self._quarantined.set(node_id, true);
+                action = "quarantine";
+            }
+        } else {
+            let gs = 1;
+            if self._good_streak.has(node_id) { gs = int(self._good_streak[node_id]) + 1; }
+            self._good_streak.set(node_id, gs);
+            self._bad_streak.set(node_id, 0);
+            if gs >= self._good_threshold and self.is_quarantined(node_id) {
+                self._quarantined.set(node_id, false);
+                action = "unquarantine";
+            }
+        }
+        return map("node", node_id, "degraded", degraded, "quarantined", self.is_quarantined(node_id), "action", action);
+    }
+
+    // Evicts quarantined node from WitnessLease & promotes healthy standby.
+    public fn evict_witness_lease(self, witness, bad_node: string, healthy_node: string, ttl_ms: int, now_ms: int) {
+        if not self.is_quarantined(bad_node) {
+            return err("node_not_quarantined");
+        }
+        witness.partition_node(bad_node, true);
+        return witness.promote_leader(healthy_node, ttl_ms, now_ms);
+    }
+
+    public fn evaluate_disk_free(self, disk_free_pct: float) {
+        let action = "none";
+        if not self._emergency_ro and disk_free_pct < self._ro_enter_pct {
+            self._emergency_ro = true;
+            action = "enter_emergency_readonly";
+        } else if self._emergency_ro and disk_free_pct >= self._ro_exit_pct {
+            self._emergency_ro = false;
+            action = "exit_emergency_readonly";
+        }
+        return map("emergency_readonly", self._emergency_ro, "disk_free_pct", disk_free_pct, "action", action);
+    }
+
+    public fn check_write_allowed(self, stmt_kind: string) {
+        if not self._emergency_ro { return ok(true); }
+        let sk = stmt_kind.trim().upper();
+        if sk == "SELECT" or sk == "SHOW" or sk == "EXPLAIN" or sk == "VACUUM" or sk == "TRUNCATE" or sk == "CHECKPOINT" {
+            return ok(true);
+        }
+        return err("53100: disk_full — emergency read-only mode active (stmt=" + sk + ")");
+    }
+}
+
+public fn self_healing_controller_new(slow_disk_ms: int, bad_threshold: int, good_threshold: int, ro_enter_pct: float, ro_exit_pct: float) {
+    return SelfHealingController(slow_disk_ms, bad_threshold, good_threshold, ro_enter_pct, ro_exit_pct);
+}
+
+// ------------------------------------------------------------------ Google SRE multi-window burn-rate alerts
+
+public class SloBurnRateEvaluator {
+    private let _error_budget: float;
+
+    fn new(slo_target: float) {
+        let eb = 1.0 - slo_target;
+        if eb <= 0.0 { eb = 0.0005; }
+        self._error_budget = eb;
+    }
+
+    public fn burn_rate(self, err_ratio: float) -> float {
+        return err_ratio / self._error_budget;
+    }
+
+    public fn evaluate(self, err_5m: float, err_30m: float, err_1h: float, err_6h: float) {
+        let b5m = self.burn_rate(err_5m);
+        let b30m = self.burn_rate(err_30m);
+        let b1h = self.burn_rate(err_1h);
+        let b6h = self.burn_rate(err_6h);
+
+        let fast_firing = b5m >= 14.4 and b1h >= 14.4;
+        let slow_firing = b30m >= 6.0 and b6h >= 6.0;
+        let fast_state = "RESOLVED";
+        if fast_firing { fast_state = "FIRING"; }
+        let slow_state = "RESOLVED";
+        if slow_firing { slow_state = "FIRING"; }
+
+        return map(
+            "burn_5m", b5m,
+            "burn_30m", b30m,
+            "burn_1h", b1h,
+            "burn_6h", b6h,
+            "fast_burn_critical", fast_state,
+            "slow_burn_warning", slow_state,
+            "page_oncall", fast_firing
+        );
+    }
+}
+
+public fn slo_burn_rate_evaluator_new(slo_target: float) {
+    return SloBurnRateEvaluator(slo_target);
+}

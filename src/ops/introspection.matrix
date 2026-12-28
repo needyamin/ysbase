@@ -1,0 +1,349 @@
+// src/ops/introspection.matrix
+// Phase 8 (p8-t3): Deep runtime introspection views & distributed OTel traces:
+//   - YsStatStatements       (normalized SQL fingerprints, latency histograms, spill/IO)
+//   - LiveLockWaitGraph      (edges, blocking roots, DFS deadlock check, DOT export)
+//   - RangeHotspotVisualizer (per-range QPS, skew ratio, HOT tag)
+//   - BloatAutovacuumMonitor (dead tuples, bloat ratio, autovacuum trigger & tracking)
+//   - DistributedTraceCollector (W3C multi-hop spans -> OTLP/JSON resourceSpans)
+
+import "audit/chain" as intr_audit;
+import "ops/soak" as intr_soak;
+import "ops/otel" as intr_otel;
+import "platform/mod" as intr_plat;
+
+// ------------------------------------------------------------------ ys_stat_statements
+
+public class YsStatStatements {
+    private let _entries;
+
+    fn new() {
+        self._entries = map();
+    }
+
+    public fn record(self, raw_sql: string, elapsed_us: int, rows: int, spill_bytes: int, blks_hit: int, blks_read: int, io_read_b: int, io_write_b: int) {
+        let fpm = intr_audit.fingerprint_sql(raw_sql);
+        let fp = string(fpm["skeleton"]);
+        let fp_key = string(fpm["fingerprint"]);
+        if not self._entries.has(fp_key) {
+            self._entries.set(fp_key, map(
+                "fingerprint", fp,
+                "fingerprint_hash", fp_key,
+                "calls", 0,
+                "total_us", 0,
+                "min_us", elapsed_us,
+                "max_us", elapsed_us,
+                "rows", 0,
+                "spill_bytes", 0,
+                "shared_blks_hit", 0,
+                "shared_blks_read", 0,
+                "io_read_bytes", 0,
+                "io_write_bytes", 0,
+                "hist", intr_soak.SoakHist()
+            ));
+        }
+        let e = self._entries[fp_key];
+        e.set("calls", int(e["calls"]) + 1);
+        e.set("total_us", int(e["total_us"]) + elapsed_us);
+        if elapsed_us < int(e["min_us"]) { e.set("min_us", elapsed_us); }
+        if elapsed_us > int(e["max_us"]) { e.set("max_us", elapsed_us); }
+        e.set("rows", int(e["rows"]) + rows);
+        e.set("spill_bytes", int(e["spill_bytes"]) + spill_bytes);
+        e.set("shared_blks_hit", int(e["shared_blks_hit"]) + blks_hit);
+        e.set("shared_blks_read", int(e["shared_blks_read"]) + blks_read);
+        e.set("io_read_bytes", int(e["io_read_bytes"]) + io_read_b);
+        e.set("io_write_bytes", int(e["io_write_bytes"]) + io_write_b);
+        e["hist"].record(elapsed_us);
+    }
+
+    public fn rows(self) {
+        let out = [];
+        for fp in self._entries.keys() {
+            let e = self._entries[fp];
+            let calls = int(e["calls"]);
+            let mean = 0.0;
+            if calls > 0 { mean = float(e["total_us"]) / float(calls); }
+            let h = e["hist"];
+            out.push(map(
+                "fingerprint", string(e["fingerprint"]),
+                "calls", calls,
+                "total_us", int(e["total_us"]),
+                "min_us", int(e["min_us"]),
+                "max_us", int(e["max_us"]),
+                "mean_us", mean,
+                "p50_us", h.percentile_us(0.50),
+                "p95_us", h.percentile_us(0.95),
+                "p99_us", h.percentile_us(0.99),
+                "rows", int(e["rows"]),
+                "spill_bytes", int(e["spill_bytes"]),
+                "shared_blks_hit", int(e["shared_blks_hit"]),
+                "shared_blks_read", int(e["shared_blks_read"]),
+                "io_read_bytes", int(e["io_read_bytes"]),
+                "io_write_bytes", int(e["io_write_bytes"])
+            ));
+        }
+        return out;
+    }
+
+    public fn top_by_total_time(self, limit: int) {
+        let all = self.rows();
+        // Selection sort descending by total_us (bounded introspection table)
+        let n = len(all);
+        let i = 0;
+        while i < n {
+            let best = i;
+            let j = i + 1;
+            while j < n {
+                if int(all[j]["total_us"]) > int(all[best]["total_us"]) { best = j; }
+                j = j + 1;
+            }
+            if best != i {
+                let tmp = all[i];
+                all[i] = all[best];
+                all[best] = tmp;
+            }
+            i = i + 1;
+        }
+        let out = [];
+        let k = 0;
+        while k < len(all) and k < limit {
+            out.push(all[k]);
+            k = k + 1;
+        }
+        return out;
+    }
+}
+
+public fn ys_stat_statements_new() { return YsStatStatements(); }
+
+// ------------------------------------------------------------------ live lock-wait graph
+
+public class LiveLockWaitGraph {
+    private let _holders;
+    private let _waits;
+
+    fn new() {
+        self._holders = map();
+        self._waits = map();
+    }
+
+    public fn acquire(self, resource: string, txn_id: string) {
+        self._holders.set(resource, txn_id);
+    }
+
+    public fn wait_on(self, waiter_txn: string, resource: string) {
+        if not self._holders.has(resource) { return; }
+        let holder = string(self._holders[resource]);
+        if holder == waiter_txn { return; }
+        self._waits.set(waiter_txn, map("holder", holder, "resource", resource));
+    }
+
+    public fn release(self, resource: string, txn_id: string) {
+        if self._holders.has(resource) and string(self._holders[resource]) == txn_id {
+            self._holders.remove(resource);
+        }
+        let to_del = [];
+        for wk in self._waits.keys() {
+            let info = self._waits[wk];
+            if string(info["resource"]) == resource and string(info["holder"]) == txn_id {
+                to_del.push(wk);
+            }
+        }
+        let i = 0;
+        while i < len(to_del) {
+            self._waits.remove(string(to_del[i]));
+            i = i + 1;
+        }
+    }
+
+    public fn edges(self) {
+        let out = [];
+        for wk in self._waits.keys() {
+            let info = self._waits[wk];
+            out.push(map("waiter", string(wk), "holder", string(info["holder"]), "resource", string(info["resource"])));
+        }
+        return out;
+    }
+
+    public fn blocking_roots(self) {
+        let roots = [];
+        let seen = map();
+        for wk in self._waits.keys() {
+            let h = string(self._waits[wk]["holder"]);
+            if not self._waits.has(h) and not seen.has(h) {
+                seen.set(h, true);
+                roots.push(h);
+            }
+        }
+        return roots;
+    }
+
+    public fn has_deadlock(self) -> bool {
+        for start in self._waits.keys() {
+            let cur = string(start);
+            let visited = map();
+            while self._waits.has(cur) {
+                if visited.has(cur) { return true; }
+                visited.set(cur, true);
+                cur = string(self._waits[cur]["holder"]);
+            }
+        }
+        return false;
+    }
+
+    public fn to_dot(self) -> string {
+        let parts = ["digraph lock_waits {"];
+        let es = self.edges();
+        let i = 0;
+        while i < len(es) {
+            let e = es[i];
+            parts.push("  \"" + string(e["waiter"]) + "\" -> \"" + string(e["holder"]) + "\" [label=\"" + string(e["resource"]) + "\"];");
+            i = i + 1;
+        }
+        parts.push("}");
+        return parts.join("\n");
+    }
+}
+
+public fn live_lock_wait_graph_new() { return LiveLockWaitGraph(); }
+
+// ------------------------------------------------------------------ range/hotspot visualizer
+
+public fn analyze_range_hotspots(range_stats) {
+    let n = len(range_stats);
+    if n == 0 {
+        return map("avg_qps", 0.0, "max_qps", 0.0, "skew_ratio", 0.0, "hot_count", 0, "ranges", []);
+    }
+    let total = 0.0;
+    let mx = 0.0;
+    let i = 0;
+    while i < n {
+        let q = float(range_stats[i]["qps"]);
+        total = total + q;
+        if q > mx { mx = q; }
+        i = i + 1;
+    }
+    let avg = total / float(n);
+    let skew = 0.0;
+    if avg > 0.0 { skew = mx / avg; }
+    let hot_count = 0;
+    let out = [];
+    i = 0;
+    while i < n {
+        let rs = range_stats[i];
+        let q = float(rs["qps"]);
+        let hot = avg > 0.0 and q >= avg * 2.0;
+        if hot { hot_count = hot_count + 1; }
+        let tag = "OK";
+        if hot { tag = "HOT"; }
+        out.push(map(
+            "range_id", int(rs["range_id"]),
+            "qps", q,
+            "size_bytes", int(rs["size_bytes"]),
+            "leader", string(rs["leader"]),
+            "status", tag
+        ));
+        i = i + 1;
+    }
+    return map("avg_qps", avg, "max_qps", mx, "skew_ratio", skew, "hot_count", hot_count, "ranges", out);
+}
+
+// ------------------------------------------------------------------ bloat & autovacuum monitor
+
+public class BloatAutovacuumMonitor {
+    private let _tables;
+
+    fn new() {
+        self._tables = map();
+    }
+
+    public fn update_table(self, name: string, live_tuples: int, dead_tuples: int, table_bytes: int, now_ms: int) {
+        let total = live_tuples + dead_tuples;
+        let bloat = 0.0;
+        if total > 0 { bloat = float(dead_tuples) / float(total); }
+        let thresh = 50.0 + 0.2 * float(live_tuples);
+        let due = float(dead_tuples) >= thresh;
+        let last_vac = 0;
+        if self._tables.has(name) { last_vac = int(self._tables[name]["last_vacuum_ms"]); }
+        self._tables.set(name, map(
+            "table", name,
+            "live_tuples", live_tuples,
+            "dead_tuples", dead_tuples,
+            "table_bytes", table_bytes,
+            "bloat_ratio", bloat,
+            "autovacuum_threshold", thresh,
+            "autovacuum_due", due,
+            "last_vacuum_ms", last_vac,
+            "updated_ms", now_ms
+        ));
+    }
+
+    public fn record_vacuum(self, name: string, reclaimed_tuples: int, now_ms: int) {
+        if not self._tables.has(name) { return; }
+        let t = self._tables[name];
+        let rem = int(t["dead_tuples"]) - reclaimed_tuples;
+        if rem < 0 { rem = 0; }
+        self.update_table(name, int(t["live_tuples"]), rem, int(t["table_bytes"]), now_ms);
+        self._tables[name].set("last_vacuum_ms", now_ms);
+    }
+
+    public fn due_tables(self) {
+        let out = [];
+        for nm in self._tables.keys() {
+            if self._tables[nm]["autovacuum_due"] == true {
+                out.push(self._tables[nm]);
+            }
+        }
+        return out;
+    }
+
+    public fn table_info(self, name: string) {
+        if self._tables.has(name) { return self._tables[name]; }
+        return null;
+    }
+}
+
+public fn bloat_autovacuum_monitor_new() { return BloatAutovacuumMonitor(); }
+
+// ------------------------------------------------------------------ distributed OTel trace collector
+
+public class DistributedTraceCollector {
+    private let _spans;
+
+    fn new() {
+        self._spans = [];
+    }
+
+    public fn start_root(self, op_name: string) {
+        let ctx = intr_otel.make_trace_context("", "");
+        let t0 = intr_plat.mono_ms();
+        return map("ctx", ctx, "op", op_name, "start_ms", t0);
+    }
+
+    public fn start_child(self, parent_span, op_name: string) {
+        let pctx = parent_span["ctx"];
+        let cctx = intr_otel.make_trace_context(string(pctx["trace_id"]), string(pctx["span_id"]));
+        let t0 = intr_plat.mono_ms();
+        return map("ctx", cctx, "op", op_name, "start_ms", t0);
+    }
+
+    public fn finish(self, span_tok, status_code: string, attrs) {
+        let finished = intr_otel.span_finish(span_tok["ctx"], string(span_tok["op"]), int(span_tok["start_ms"]), status_code, attrs);
+        self._spans.push(finished);
+        return finished;
+    }
+
+    public fn span_count(self) -> int { return len(self._spans); }
+
+    public fn export_otlp_traces(self, service_name: string) {
+        return map(
+            "resourceSpans", [
+                map(
+                    "resource", map("attributes", [map("key", "service.name", "value", map("stringValue", service_name))]),
+                    "scopeSpans", [map("scope", map("name", "ysbase.dist_trace"), "spans", self._spans)]
+                )
+            ]
+        );
+    }
+}
+
+public fn distributed_trace_collector_new() { return DistributedTraceCollector(); }

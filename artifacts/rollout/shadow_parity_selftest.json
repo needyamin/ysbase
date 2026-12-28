@@ -1,0 +1,21 @@
+{
+  "schema": "ysbase.shadow_parity_daemon/1",
+  "generated_at_utc": "2026-12-28T20:46:54Z",
+  "clean_parity": {
+    "ok": true,
+    "incumbent_sha256": "6ecb2414b64bcbd64e7a5508d58ec3a0e72ba1e3555c82d9b62f227c3168a5de",
+    "shadow_sha256": "6ecb2414b64bcbd64e7a5508d58ec3a0e72ba1e3555c82d9b62f227c3168a5de",
+    "diff_keys": []
+  },
+  "drift_negative_control": {
+    "ok": false,
+    "incumbent_sha256": "6ecb2414b64bcbd64e7a5508d58ec3a0e72ba1e3555c82d9b62f227c3168a5de",
+    "shadow_sha256": "662cdb29ebf0b4c1c70e59a9b2efd25f7c545641717e4b26bf3346d993551aa9",
+    "diff_keys": [
+      "cid:000042"
+    ]
+  },
+  "days_observed_live": 0,
+  "live_90_180d_complete": false,
+  "overall": "PASS"
+}

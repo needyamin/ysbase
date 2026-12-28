@@ -1,0 +1,327 @@
+// tests/test_phase8_ops_upgrades.matrix
+// Phase 8 comprehensive AOT verification suite:
+//   p8-t2: N-1 / N-2 mixed-version rolling upgrades, N-3 rejection, two-phase
+//          format activation, safe pre-finalization rollback, post-finalization lock
+//   p8-t3: ys_stat_statements, live lock-wait graph, range/hotspot visualizer,
+//          bloat/autovacuum monitor, distributed OTel 4-hop trace collector
+//   p8-t4: Self-healing quarantine + Raft/Witness lease eviction (57P03),
+//          emergency read-only mode (53100) + hysteresis recovery
+//   p8-g1: 9-node / 3-AZ live rolling upgrade -> rollback -> rolling upgrade ->
+//          finalize under continuous Serializable OLTP + Elle check + SLO burn-rate Game Day
+
+import "cluster/multiraft" as p8_mr;
+import "cluster/sharding" as p8_sh;
+import "txn/dist_txn" as p8_dt;
+import "repl/fencing" as p8_fence;
+import "sim/elle" as p8_elle;
+import "ops/upgrade" as p8_up;
+import "ops/introspection" as p8_intr;
+import "ops/self_healing" as p8_shl;
+
+fn p8_make_9node_cluster() {
+    let cl = p8_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-1", "r2", "dc-1");
+    cl.add_node("n3", "az-1", "r3", "dc-1");
+    cl.add_node("n4", "az-2", "r1", "dc-1");
+    cl.add_node("n5", "az-2", "r2", "dc-1");
+    cl.add_node("n6", "az-2", "r3", "dc-1");
+    cl.add_node("n7", "az-3", "r1", "dc-1");
+    cl.add_node("n8", "az-3", "r2", "dc-1");
+    cl.add_node("n9", "az-3", "r3", "dc-1");
+    return cl;
+}
+
+fn test_p8_t2_mixed_version_upgrade() {
+    let cl = p8_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-2", "r1", "dc-1");
+    cl.add_node("n3", "az-3", "r1", "dc-1");
+    let dir = p8_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let up = p8_up.rolling_upgrade_coordinator_new(cl, dir, "1.7.0", 2);
+
+    // N-1 compatible
+    assert(up.check_mixed_compat("1.8.0").is_ok());
+    // N-2 compatible
+    up.set_node_version_raw("n3", "1.6.0");
+    assert(up.check_mixed_compat("1.8.0").is_ok());
+    // N-3 rejected
+    up.set_node_version_raw("n3", "1.5.0");
+    assert(up.check_mixed_compat("1.8.0").is_err());
+    // Restore to 1.7.0 and verify two-phase activation + pre-finalization rollback
+    up.set_node_version_raw("n3", "1.7.0");
+    assert(up.begin_upgrade("1.8.0", 3).is_ok());
+    assert_eq(up.active_format(), 2); // pinned during rolling phase!
+    assert(up.finalize_upgrade(200).is_err()); // cannot finalize early
+    assert(up.upgrade_node("n1", 200).is_ok());
+    assert(up.upgrade_node("n2", 500).is_ok());
+    // Abort & rollback before finalization
+    let rb = up.abort_and_rollback(800);
+    assert(rb.is_ok());
+    assert_eq(int(rb.unwrap()["rolled_back_nodes"]), 2);
+    assert_eq(up.state(), p8_up.UP_STATE_ROLLED_BACK);
+    assert_eq(up.active_format(), 2);
+
+    // Complete full upgrade & finalize
+    assert(up.begin_upgrade("1.8.0", 3).is_ok());
+    assert(up.upgrade_node("n1", 1500).is_ok());
+    assert(up.upgrade_node("n2", 1800).is_ok());
+    assert(up.upgrade_node("n3", 2100).is_ok());
+    assert_eq(up.state(), p8_up.UP_STATE_AWAITING_FINALIZE);
+    assert_eq(up.active_format(), 2); // still pinned until finalize!
+    let fin = up.finalize_upgrade(2400);
+    assert(fin.is_ok());
+    assert_eq(up.active_format(), 3);
+    assert_eq(up.state(), p8_up.UP_STATE_FINALIZED);
+    // Rollback after finalization MUST be rejected
+    assert(up.abort_and_rollback(2500).is_err());
+    assert(up.rollback_node("n1", 2500).is_err());
+    assert(cl.verify_safety()["ok"] == true);
+    println("PASS: p8-t2 Mixed-Version Upgrade & Two-Phase Format Activation");
+}
+
+fn test_p8_t3_introspection_otel() {
+    // 1. ys_stat_statements (fingerprinting + histogram + spill/IO)
+    let st = p8_intr.ys_stat_statements_new();
+    st.record("SELECT * FROM citizens WHERE id = 101", 400, 1, 0, 4, 1, 4096, 0);
+    st.record("SELECT * FROM citizens WHERE id = 202", 600, 1, 0, 5, 0, 0, 0);
+    st.record("SELECT * FROM citizens WHERE id = 303", 900, 1, 1024, 3, 2, 8192, 512);
+    st.record("SELECT count(*) FROM ledger WHERE amt > 5000", 12000, 1, 65536, 10, 40, 163840, 0);
+    let top = st.top_by_total_time(2);
+    assert_eq(len(top), 2);
+    assert(int(top[0]["total_us"]) == 12000);
+    let rows = st.rows();
+    assert_eq(len(rows), 2); // 3 parameterized citizens queries collapsed into 1 fingerprint!
+    let found_fp = false;
+    let i = 0;
+    while i < len(rows) {
+        if int(rows[i]["calls"]) == 3 {
+            found_fp = true;
+            assert(int(rows[i]["p99_us"]) >= 800);
+            assert(int(rows[i]["spill_bytes"]) == 1024);
+            assert(not string(rows[i]["fingerprint"]).contains("202")); // no raw literal leakage!
+        }
+        i = i + 1;
+    }
+    assert(found_fp);
+
+    // 2. Live lock-wait graph + deadlock detection + DOT export
+    let lg = p8_intr.live_lock_wait_graph_new();
+    lg.acquire("row:1", "tx1");
+    lg.acquire("row:2", "tx2");
+    lg.wait_on("tx2", "row:1");
+    lg.wait_on("tx3", "row:2");
+    assert_eq(len(lg.blocking_roots()), 1);
+    assert_eq(string(lg.blocking_roots()[0]), "tx1");
+    assert(not lg.has_deadlock());
+    assert(lg.to_dot().contains("digraph lock_waits"));
+    lg.wait_on("tx1", "row:2");
+    assert(lg.has_deadlock());
+    lg.release("row:1", "tx1");
+    assert(not lg.has_deadlock());
+
+    // 3. Range hotspot visualizer
+    let hv = p8_intr.analyze_range_hotspots([
+        map("range_id", 1, "qps", 100.0, "size_bytes", 1024, "leader", "n1"),
+        map("range_id", 2, "qps", 120.0, "size_bytes", 2048, "leader", "n4"),
+        map("range_id", 3, "qps", 980.0, "size_bytes", 4096, "leader", "n7")
+    ]);
+    assert_eq(int(hv["hot_count"]), 1);
+    assert(float(hv["skew_ratio"]) > 2.0);
+    assert_eq(string(hv["ranges"][2]["status"]), "HOT");
+
+    // 4. Bloat / autovacuum monitor
+    let bm = p8_intr.bloat_autovacuum_monitor_new();
+    bm.update_table("orders", 100, 80, 65536, 1000); // threshold = 50 + 20 = 70 -> DUE!
+    assert_eq(len(bm.due_tables()), 1);
+    bm.record_vacuum("orders", 75, 1100);
+    assert_eq(len(bm.due_tables()), 0);
+    assert_eq(int(bm.table_info("orders")["last_vacuum_ms"]), 1100);
+
+    // 5. Distributed 4-hop OpenTelemetry trace sharing one W3C traceId
+    let tc = p8_intr.distributed_trace_collector_new();
+    let s1 = tc.start_root("gateway.query");
+    let s2 = tc.start_child(s1, "dist_sql.plan");
+    let s3 = tc.start_child(s2, "raft.propose");
+    let s4 = tc.start_child(s3, "wal.fdatasync");
+    let _f4 = tc.finish(s4, "OK", map("bytes", 256));
+    let _f3 = tc.finish(s3, "OK", map("range_id", 1));
+    let _f2 = tc.finish(s2, "OK", map("node", "n1"));
+    let f1 = tc.finish(s1, "OK", map("rows", 1));
+    assert_eq(tc.span_count(), 4);
+    let otlp = tc.export_otlp_traces("ysbased");
+    let spans = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"];
+    let tid = string(f1["traceId"]);
+    assert(len(tid) == 32);
+    let si = 0;
+    while si < len(spans) {
+        assert_eq(string(spans[si]["traceId"]), tid);
+        si = si + 1;
+    }
+    println("PASS: p8-t3 Introspection Views & Distributed OTel Traces");
+}
+
+fn test_p8_t4_self_healing() {
+    let sh = p8_shl.self_healing_controller_new(200, 3, 2, 5.0, 10.0);
+    let w = p8_fence.witness_lease_new("n1", 1, 1000);
+
+    // Two bad probes do not quarantine yet; 3rd triggers quarantine
+    assert_eq(string(sh.ingest_probe("n1", 250, 0.0)["action"]), "none");
+    assert_eq(string(sh.ingest_probe("n1", 310, 0.0)["action"]), "none");
+    let q3 = sh.ingest_probe("n1", 280, 0.0);
+    assert_eq(string(q3["action"]), "quarantine");
+    assert(sh.is_quarantined("n1"));
+
+    // Evict witness lease -> 57P03 fences gray node, healthy peer promoted
+    let ev = sh.evict_witness_lease(w, "n1", "n2", 500, 1200);
+    assert(ev.is_ok());
+    assert(w.check_write_lease("n1", 1, 1210).is_err());
+    assert(w.check_write_lease("n2", 2, 1210).is_ok());
+
+    // Two consecutive healthy probes unquarantine
+    assert_eq(string(sh.ingest_probe("n1", 5, 0.0)["action"]), "none");
+    assert_eq(string(sh.ingest_probe("n1", 4, 0.0)["action"]), "unquarantine");
+    assert(not sh.is_quarantined("n1"));
+
+    // Emergency read-only mode (< 5% free enters; >= 10% hysteresis exits)
+    assert_eq(string(sh.evaluate_disk_free(4.2)["action"]), "enter_emergency_readonly");
+    assert(sh.is_emergency_readonly());
+    assert(sh.check_write_allowed("INSERT").is_err());
+    assert(string(sh.check_write_allowed("UPDATE").unwrap_err()).contains("53100"));
+    assert(sh.check_write_allowed("DELETE").is_err());
+    assert(sh.check_write_allowed("SELECT").is_ok());
+    assert(sh.check_write_allowed("VACUUM").is_ok());
+    assert(sh.check_write_allowed("CHECKPOINT").is_ok());
+    assert(sh.check_write_allowed("SHOW").is_ok());
+    // 7.5% stays in RO (hysteresis!)
+    assert(sh.evaluate_disk_free(7.5)["emergency_readonly"] == true);
+    // 12.0% exits cleanly
+    assert_eq(string(sh.evaluate_disk_free(12.0)["action"]), "exit_emergency_readonly");
+    assert(sh.check_write_allowed("INSERT").is_ok());
+    println("PASS: p8-t4 Self-Healing Quarantine, Lease Eviction & Emergency RO");
+}
+
+fn p8_oltp_append(txm, key: string, seq: int, now_ms: int, proc_id: int) {
+    let tx = txm.begin(p8_dt.ISO_SERIALIZABLE, now_ms);
+    let cr = txm.read(tx, key, now_ms);
+    assert(cr.is_ok());
+    let before = [];
+    if cr.unwrap() != null and string(cr.unwrap()) != "" {
+        let p = json_parse(string(cr.unwrap()));
+        if type_of(p) == "list" { before = p; }
+    }
+    let after = [];
+    let i = 0;
+    while i < len(before) { after.push(before[i]); i = i + 1; }
+    after.push(seq);
+    assert(txm.write(tx, key, json_stringify(after), now_ms + 1).is_ok());
+    assert(txm.commit(tx, now_ms + 2, -1).is_ok());
+    return map(
+        "tx", seq, "proc", proc_id, "iso", "RR",
+        "appends", [seq], "has_read", true,
+        "read", before, "committed", true,
+        "start", now_ms, "end", now_ms + 2
+    );
+}
+
+fn test_p8_g1_9node_live_upgrade_rollback_gameday() {
+    let cl = p8_make_9node_cluster();
+    let dir = p8_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s1 = dir.split_range(1, "acct:05", 110);
+    let _s2 = dir.split_range(2, "acct:10", 120);
+    assert_eq(dir.range_count(), 3);
+    let txm = p8_dt.dist_txn_manager_new(dir, 50);
+    let up = p8_up.rolling_upgrade_coordinator_new(cl, dir, "1.7.0", 2);
+
+    let keys = ["acct:01", "acct:07", "acct:12"];
+    let elle_by_key = map("acct:01", [], "acct:07", [], "acct:12", []);
+    let seq = 1;
+    let now_ms = 200;
+    let nodes = cl.node_ids();
+
+    // Wave 1: upgrade 5 of 9 nodes while running live Serializable OLTP on every step
+    assert(up.begin_upgrade("1.8.0", 3).is_ok());
+    let i = 0;
+    while i < 5 {
+        let nid = string(nodes[i]);
+        assert(up.upgrade_node(nid, now_ms).is_ok());
+        now_ms = now_ms + 300;
+        let k = string(keys[i % 3]);
+        elle_by_key[k].push(p8_oltp_append(txm, k, seq, now_ms, i % 3));
+        seq = seq + 1;
+        now_ms = now_ms + 10;
+        i = i + 1;
+    }
+
+    // Wave 2: live pre-finalization rollback across those 5 nodes under live OLTP load
+    let rb = up.abort_and_rollback(now_ms);
+    assert(rb.is_ok());
+    assert_eq(int(rb.unwrap()["rolled_back_nodes"]), 5);
+    now_ms = now_ms + 2000;
+    let j = 0;
+    while j < 3 {
+        let k2 = string(keys[j]);
+        elle_by_key[k2].push(p8_oltp_append(txm, k2, seq, now_ms, j));
+        seq = seq + 1;
+        now_ms = now_ms + 10;
+        j = j + 1;
+    }
+
+    // Wave 3: full 9-node live rolling upgrade (1.7.0 -> 1.8.0) + atomic format activation
+    assert(up.begin_upgrade("1.8.0", 3).is_ok());
+    i = 0;
+    while i < len(nodes) {
+        let nid2 = string(nodes[i]);
+        assert(up.upgrade_node(nid2, now_ms).is_ok());
+        now_ms = now_ms + 300;
+        let k3 = string(keys[i % 3]);
+        elle_by_key[k3].push(p8_oltp_append(txm, k3, seq, now_ms, i % 3));
+        seq = seq + 1;
+        now_ms = now_ms + 10;
+        i = i + 1;
+    }
+    let fin = up.finalize_upgrade(now_ms + 50);
+    assert(fin.is_ok());
+    assert_eq(up.active_format(), 3);
+    assert(cl.verify_safety()["ok"] == true);
+
+    // Check Elle Serializable across all 3 shards (zero lost commits, zero anomalies)
+    let total_txs = 0;
+    let ki = 0;
+    while ki < len(keys) {
+        let ek = string(keys[ki]);
+        let er = p8_elle.elle_check(elle_by_key[ek]);
+        assert(er["ok"] == true and er["si_ok"] == true and er["serializable_ok"] == true);
+        total_txs = total_txs + int(er["txs"]);
+        ki = ki + 1;
+    }
+
+    // Wave 4: SLO burn-rate paging Game Day (99.95% SLO)
+    let slo = p8_shl.slo_burn_rate_evaluator_new(0.9995);
+    let g_idle = slo.evaluate(0.0, 0.0, 0.0, 0.0);
+    assert_eq(string(g_idle["fast_burn_critical"]), "RESOLVED");
+    assert_eq(string(g_idle["slow_burn_warning"]), "RESOLVED");
+    let g_fast = slo.evaluate(0.01, 0.008, 0.008, 0.002); // 5m=20x, 1h=16x -> CRITICAL page!
+    assert_eq(string(g_fast["fast_burn_critical"]), "FIRING");
+    assert(g_fast["page_oncall"] == true);
+    let g_slow = slo.evaluate(0.003, 0.0035, 0.0032, 0.0031); // 30m=7x, 6h=6.2x -> WARNING!
+    assert_eq(string(g_slow["fast_burn_critical"]), "RESOLVED");
+    assert_eq(string(g_slow["slow_burn_warning"]), "FIRING");
+    let g_clear = slo.evaluate(0.0001, 0.0001, 0.0001, 0.0001);
+    assert_eq(string(g_clear["fast_burn_critical"]), "RESOLVED");
+    assert_eq(string(g_clear["slow_burn_warning"]), "RESOLVED");
+
+    println("P8_G1_SUMMARY nodes=9 live_txs=" + string(total_txs) + " committed=" + string(total_txs) + " transfers=" + string(up.stats()["transfers"]) + " restarts=" + string(up.stats()["restarts"]) + " rollbacks=" + string(up.stats()["rollbacks"]) + " active_format=" + string(up.active_format()) + " slo_gameday=PASS");
+    println("PASS: p8-g1 9-Node Live Rolling Upgrade, Rollback & SLO Game Day");
+}
+
+fn main() -> int {
+    test_p8_t2_mixed_version_upgrade();
+    test_p8_t3_introspection_otel();
+    test_p8_t4_self_healing();
+    test_p8_g1_9node_live_upgrade_rollback_gameday();
+    println("TEST_PHASE8_OPS_UPGRADES_OK");
+    return 0;
+}

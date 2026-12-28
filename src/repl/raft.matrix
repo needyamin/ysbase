@@ -1,0 +1,1041 @@
+// src/repl/raft.matrix
+// Phase 4 (p4-t1): Production Multi-Raft Consensus Engine.
+// Supports:
+//   - Pre-Vote protocol (prevents disruptive term inflation by isolated nodes)
+//   - Leader election with Raft log up-to-date rule & single vote per term
+//   - Log replication with conflict-term/index rollback & Figure 8 commit rule
+//   - Joint-Consensus membership changes (C_old,new -> C_new) & non-voting learners
+//   - Log compaction & CRC32C-verified streaming range snapshots
+//   - Leader & follower read leases (bounded linearizable local reads)
+
+import "platform/mod" as rf_plat;
+
+public let ROLE_FOLLOWER = "follower";
+public let ROLE_PRE_CANDIDATE = "pre_candidate";
+public let ROLE_CANDIDATE = "candidate";
+public let ROLE_LEADER = "leader";
+public let ROLE_LEARNER = "learner";
+
+public let RAFT_LEASE_MS = 200;
+public let RAFT_ELECTION_TIMEOUT_MS = 300;
+public let RAFT_SNAP_CHUNK_BYTES = 128;
+
+fn rf_str_list_has(lst, target: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn rf_str_list_copy(lst) {
+    let out = [];
+    let i = 0;
+    while i < len(lst) {
+        out.push(string(lst[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rf_str_list_unique(lst) {
+    let out = [];
+    let seen = map();
+    let i = 0;
+    while i < len(lst) {
+        let s = string(lst[i]);
+        if not seen.has(s) {
+            seen.set(s, true);
+            out.push(s);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn rf_map_copy(m) {
+    let out = map();
+    if m == null { return out; }
+    for k in m.keys() {
+        out.set(k, m[k]);
+    }
+    return out;
+}
+
+fn rf_crc32c_str(s: string) -> int {
+    let raw = bytes(s);
+    let n = len(raw);
+    let buf = rf_plat.alloc_iobuf(n + 1);
+    if n > 0 {
+        buf.copy_from(raw, 0, 0, n);
+        return rf_plat.crc32c(buf, 0, n);
+    }
+    buf.set(0, 0);
+    return rf_plat.crc32c(buf, 0, 0);
+}
+
+fn rf_log_up_to_date(cand_last_term: int, cand_last_idx: int, my_last_term: int, my_last_idx: int) -> bool {
+    if cand_last_term != my_last_term {
+        return cand_last_term > my_last_term;
+    }
+    return cand_last_idx >= my_last_idx;
+}
+
+fn rf_has_majority(ids, yes_map) -> bool {
+    let n = len(ids);
+    if n == 0 { return false; }
+    let cnt = 0;
+    let i = 0;
+    while i < n {
+        let id = string(ids[i]);
+        if yes_map.has(id) and yes_map[id] == true {
+            cnt = cnt + 1;
+        }
+        i = i + 1;
+    }
+    return cnt * 2 > n;
+}
+
+public class RaftNode {
+    private let _id: string;
+    private let _range_id: int;
+    private let _role: string;
+    private let _term: int;
+    private let _voted_for: string;
+    private let _log;
+    private let _commit_index: int;
+    private let _last_applied: int;
+    private let _snap_index: int;
+    private let _snap_term: int;
+    private let _kv;
+    private let _voters;
+    private let _old_voters;
+    private let _in_joint: bool;
+    private let _learners;
+    private let _next_index;
+    private let _match_index;
+    private let _lease_until_ms: int;
+    private let _follower_lease_until_ms: int;
+    private let _safe_read_index: int;
+    private let _leader_id: string;
+    private let _pre_votes;
+    private let _votes;
+    private let _hb_acks;
+    private let _snap_rx;
+    private let _pending_conf_final: bool;
+    private let _pending_new_voters;
+    private let _pending_new_learners;
+    private let _term_leader_history;
+    private let _election_timeout_ms: int;
+
+    fn new(node_id: string, range_id: int, voters, learners, is_learner: bool) {
+        self._id = node_id;
+        self._range_id = range_id;
+        self._role = ROLE_FOLLOWER;
+        if is_learner { self._role = ROLE_LEARNER; }
+        self._term = 0;
+        self._voted_for = "";
+        self._log = [];
+        self._commit_index = 0;
+        self._last_applied = 0;
+        self._snap_index = 0;
+        self._snap_term = 0;
+        self._kv = map();
+        self._voters = rf_str_list_unique(voters);
+        self._old_voters = [];
+        self._in_joint = false;
+        self._learners = rf_str_list_unique(learners);
+        self._next_index = map();
+        self._match_index = map();
+        self._lease_until_ms = 0;
+        self._follower_lease_until_ms = 0;
+        self._safe_read_index = 0;
+        self._leader_id = "";
+        self._pre_votes = map();
+        self._votes = map();
+        self._hb_acks = map();
+        self._snap_rx = map();
+        self._pending_conf_final = false;
+        self._pending_new_voters = [];
+        self._pending_new_learners = [];
+        self._term_leader_history = map();
+        self._election_timeout_ms = RAFT_ELECTION_TIMEOUT_MS;
+    }
+
+    // ---- Accessors ----
+    public fn id(self) -> string { return self._id; }
+    public fn range_id(self) -> int { return self._range_id; }
+    public fn role(self) -> string { return self._role; }
+    public fn term(self) -> int { return self._term; }
+    public fn leader_id(self) -> string { return self._leader_id; }
+    public fn commit_index(self) -> int { return self._commit_index; }
+    public fn last_applied(self) -> int { return self._last_applied; }
+    public fn snap_index(self) -> int { return self._snap_index; }
+    public fn snap_term(self) -> int { return self._snap_term; }
+    public fn in_joint(self) -> bool { return self._in_joint; }
+    public fn voters(self) { return rf_str_list_copy(self._voters); }
+    public fn old_voters(self) { return rf_str_list_copy(self._old_voters); }
+    public fn learners(self) { return rf_str_list_copy(self._learners); }
+    public fn lease_until_ms(self) -> int { return self._lease_until_ms; }
+    public fn follower_lease_until_ms(self) -> int { return self._follower_lease_until_ms; }
+    public fn safe_read_index(self) -> int { return self._safe_read_index; }
+    public fn log_len(self) -> int { return len(self._log); }
+    public fn kv_snapshot(self) { return rf_map_copy(self._kv); }
+    public fn kv_get(self, key: string) {
+        if self._kv.has(key) { return self._kv[key]; }
+        return null;
+    }
+    public fn kv_has(self, key: string) -> bool { return self._kv.has(key); }
+    public fn kv_keys(self) { return self._kv.keys(); }
+
+    public fn seed_kv(self, kv_map) {
+        self._kv = rf_map_copy(kv_map);
+    }
+
+    public fn register_learner(self, nid: string) {
+        if not rf_str_list_has(self._learners, nid) and not rf_str_list_has(self._voters, nid) {
+            self._learners.push(nid);
+        }
+        if not self._next_index.has(nid) {
+            self._next_index.set(nid, 1);
+            self._match_index.set(nid, 0);
+        }
+    }
+
+    public fn is_voter(self, nid: string) -> bool {
+        if rf_str_list_has(self._voters, nid) { return true; }
+        if self._in_joint and rf_str_list_has(self._old_voters, nid) { return true; }
+        return false;
+    }
+
+    public fn all_peers(self) {
+        let all = [];
+        let i = 0;
+        while i < len(self._voters) { all.push(self._voters[i]); i = i + 1; }
+        if self._in_joint {
+            i = 0;
+            while i < len(self._old_voters) { all.push(self._old_voters[i]); i = i + 1; }
+        }
+        i = 0;
+        while i < len(self._learners) { all.push(self._learners[i]); i = i + 1; }
+        let uniq = rf_str_list_unique(all);
+        let out = [];
+        i = 0;
+        while i < len(uniq) {
+            if uniq[i] != self._id { out.push(uniq[i]); }
+            i = i + 1;
+        }
+        return out;
+    }
+
+    public fn last_log_index(self) -> int {
+        if len(self._log) == 0 { return self._snap_index; }
+        return int(self._log[len(self._log) - 1]["index"]);
+    }
+
+    public fn last_log_term(self) -> int {
+        if len(self._log) == 0 { return self._snap_term; }
+        return int(self._log[len(self._log) - 1]["term"]);
+    }
+
+    public fn term_at(self, idx: int) -> int {
+        if idx == self._snap_index { return self._snap_term; }
+        if idx < self._snap_index { return -1; }
+        let off = idx - self._snap_index - 1;
+        if off < 0 or off >= len(self._log) { return -1; }
+        return int(self._log[off]["term"]);
+    }
+
+    public fn entry_at(self, idx: int) {
+        let off = idx - self._snap_index - 1;
+        if off < 0 or off >= len(self._log) { return null; }
+        return self._log[off];
+    }
+
+    fn _quorum_met(self, yes_map) -> bool {
+        if not rf_has_majority(self._voters, yes_map) {
+            return false;
+        }
+        if self._in_joint {
+            return rf_has_majority(self._old_voters, yes_map);
+        }
+        return true;
+    }
+
+    fn _become_follower(self, new_term: int, leader_id: string) {
+        if new_term > self._term {
+            self._term = new_term;
+            self._voted_for = "";
+        }
+        if rf_str_list_has(self._voters, self._id) or (self._in_joint and rf_str_list_has(self._old_voters, self._id)) {
+            self._role = ROLE_FOLLOWER;
+        } else {
+            self._role = ROLE_LEARNER;
+        }
+        self._leader_id = leader_id;
+        self._pre_votes = map();
+        self._votes = map();
+        self._hb_acks = map();
+        self._pending_conf_final = false;
+    }
+
+    fn _become_leader(self, now_ms: int) {
+        self._role = ROLE_LEADER;
+        self._leader_id = self._id;
+        self._term_leader_history.set(string(self._term), self._id);
+        self._next_index = map();
+        self._match_index = map();
+        let last = self.last_log_index();
+        let peers = self.all_peers();
+        let i = 0;
+        while i < len(peers) {
+            let p = string(peers[i]);
+            self._next_index.set(p, last + 1);
+            self._match_index.set(p, 0);
+            i = i + 1;
+        }
+        self._match_index.set(self._id, last);
+        self._hb_acks = map();
+        self._hb_acks.set(self._id, true);
+        self._lease_until_ms = now_ms + RAFT_LEASE_MS;
+        // Append leader no-op to commit entries from previous terms (Figure 8).
+        let _idx = self._append_entry("noop", map());
+        // Single-voter group commits immediately.
+        self._advance_commit_index();
+    }
+
+    fn _append_entry(self, kind: string, data) -> int {
+        let idx = self.last_log_index() + 1;
+        self._log.push(map("index", idx, "term", self._term, "kind", kind, "data", data));
+        self._match_index.set(self._id, idx);
+        return idx;
+    }
+
+    // ---- Pre-Vote Protocol ----
+    public fn start_pre_vote(self, now_ms: int) {
+        if not self.is_voter(self._id) { return []; }
+        if self._role == ROLE_LEADER { return []; }
+        let _n = now_ms;
+        self._role = ROLE_PRE_CANDIDATE;
+        self._pre_votes = map();
+        self._pre_votes.set(self._id, true);
+        let msgs = [];
+        let peers = self.all_peers();
+        let next_term = self._term + 1;
+        let li = self.last_log_index();
+        let lt = self.last_log_term();
+        let i = 0;
+        while i < len(peers) {
+            let to = string(peers[i]);
+            if self.is_voter(to) {
+                msgs.push(map(
+                    "type", "pre_vote", "range_id", self._range_id,
+                    "from", self._id, "to", to, "next_term", next_term,
+                    "last_log_index", li, "last_log_term", lt
+                ));
+            }
+            i = i + 1;
+        }
+        // Single-voter quorum passes pre-vote immediately.
+        if self._quorum_met(self._pre_votes) {
+            return self.start_election(now_ms);
+        }
+        return msgs;
+    }
+
+    public fn handle_pre_vote(self, msg, now_ms: int) {
+        let from = string(msg["from"]);
+        let next_term = int(msg["next_term"]);
+        let cli = int(msg["last_log_index"]);
+        let clt = int(msg["last_log_term"]);
+        let lease_active = (self._role == ROLE_LEADER and now_ms < self._lease_until_ms) or (self._role == ROLE_FOLLOWER and self._leader_id != "" and now_ms < self._follower_lease_until_ms);
+        let ok_term = next_term > self._term;
+        let ok_log = rf_log_up_to_date(clt, cli, self.last_log_term(), self.last_log_index());
+        let granted = ok_term and ok_log and (not lease_active);
+        return map(
+            "type", "pre_vote_resp", "range_id", self._range_id,
+            "from", self._id, "to", from, "term", self._term, "granted", granted
+        );
+    }
+
+    public fn handle_pre_vote_resp(self, msg, now_ms: int) {
+        if self._role != ROLE_PRE_CANDIDATE { return []; }
+        let mterm = int(msg["term"]);
+        if mterm > self._term {
+            self._become_follower(mterm, "");
+            return [];
+        }
+        if msg["granted"] == true {
+            self._pre_votes.set(string(msg["from"]), true);
+            if self._quorum_met(self._pre_votes) {
+                return self.start_election(now_ms);
+            }
+        }
+        return [];
+    }
+
+    // ---- Leader Election ----
+    public fn start_election(self, now_ms: int) {
+        if not self.is_voter(self._id) { return []; }
+        self._term = self._term + 1;
+        self._role = ROLE_CANDIDATE;
+        self._voted_for = self._id;
+        self._leader_id = "";
+        self._votes = map();
+        self._votes.set(self._id, true);
+        if self._quorum_met(self._votes) {
+            self._become_leader(now_ms);
+            return self.build_all_append_entries(now_ms);
+        }
+        let msgs = [];
+        let li = self.last_log_index();
+        let lt = self.last_log_term();
+        let peers = self.all_peers();
+        let i = 0;
+        while i < len(peers) {
+            let to = string(peers[i]);
+            if self.is_voter(to) {
+                msgs.push(map(
+                    "type", "vote", "range_id", self._range_id,
+                    "from", self._id, "to", to, "term", self._term,
+                    "last_log_index", li, "last_log_term", lt
+                ));
+            }
+            i = i + 1;
+        }
+        return msgs;
+    }
+
+    public fn handle_request_vote(self, msg, now_ms: int) {
+        let from = string(msg["from"]);
+        let mterm = int(msg["term"]);
+        let _n = now_ms;
+        if mterm < self._term {
+            return map("type", "vote_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "granted", false);
+        }
+        if mterm > self._term {
+            self._become_follower(mterm, "");
+        }
+        let can_vote = (self._voted_for == "" or self._voted_for == from) and self.is_voter(self._id);
+        let ok_log = rf_log_up_to_date(int(msg["last_log_term"]), int(msg["last_log_index"]), self.last_log_term(), self.last_log_index());
+        let granted = can_vote and ok_log;
+        if granted {
+            self._voted_for = from;
+        }
+        return map("type", "vote_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "granted", granted);
+    }
+
+    public fn handle_request_vote_resp(self, msg, now_ms: int) {
+        if self._role != ROLE_CANDIDATE { return []; }
+        let mterm = int(msg["term"]);
+        if mterm > self._term {
+            self._become_follower(mterm, "");
+            return [];
+        }
+        if mterm < self._term { return []; }
+        if msg["granted"] == true {
+            self._votes.set(string(msg["from"]), true);
+            if self._quorum_met(self._votes) {
+                self._become_leader(now_ms);
+                return self.build_all_append_entries(now_ms);
+            }
+        }
+        return [];
+    }
+
+    // ---- Propose Commands & Joint Consensus Membership Changes ----
+    public fn propose(self, data) {
+        if self._role != ROLE_LEADER {
+            return err("not_leader:" + self._leader_id);
+        }
+        let idx = self._append_entry("cmd", data);
+        self._advance_commit_index();
+        return ok(idx);
+    }
+
+    public fn propose_conf_change(self, new_voters, new_learners) {
+        if self._role != ROLE_LEADER {
+            return err("not_leader:" + self._leader_id);
+        }
+        if self._in_joint {
+            return err("conf_change_in_progress");
+        }
+        let nv = rf_str_list_unique(new_voters);
+        if len(nv) == 0 {
+            return err("empty_voter_set");
+        }
+        let nl = rf_str_list_unique(new_learners);
+        // Remove any promoted voters from learners list.
+        let clean_l = [];
+        let li = 0;
+        while li < len(nl) {
+            if not rf_str_list_has(nv, nl[li]) { clean_l.push(nl[li]); }
+            li = li + 1;
+        }
+        let old_v = rf_str_list_copy(self._voters);
+        let data = map("old_voters", old_v, "new_voters", nv, "learners", clean_l);
+        // Apply C_old,new immediately on leader as required by Raft §6.
+        self._old_voters = old_v;
+        self._voters = nv;
+        self._learners = clean_l;
+        self._in_joint = true;
+        self._pending_conf_final = true;
+        self._pending_new_voters = nv;
+        self._pending_new_learners = clean_l;
+        // Initialize replication state for any newly added nodes.
+        let last = self.last_log_index();
+        let peers = self.all_peers();
+        let pi = 0;
+        while pi < len(peers) {
+            let p = string(peers[pi]);
+            if not self._next_index.has(p) {
+                self._next_index.set(p, last + 1);
+                self._match_index.set(p, 0);
+            }
+            pi = pi + 1;
+        }
+        let idx = self._append_entry("conf_joint", data);
+        self._advance_commit_index();
+        return ok(idx);
+    }
+
+    // ---- AppendEntries & Commit ----
+    public fn build_append_entries(self, peer_id: string, now_ms: int) {
+        if self._role != ROLE_LEADER { return null; }
+        let ni = self.last_log_index() + 1;
+        if self._next_index.has(peer_id) { ni = int(self._next_index[peer_id]); }
+        if ni <= self._snap_index {
+            return self.build_snapshot_chunk(peer_id, 0, RAFT_SNAP_CHUNK_BYTES);
+        }
+        let prev_idx = ni - 1;
+        let prev_term = self.term_at(prev_idx);
+        if prev_term < 0 {
+            return self.build_snapshot_chunk(peer_id, 0, RAFT_SNAP_CHUNK_BYTES);
+        }
+        let entries = [];
+        let max_idx = self.last_log_index();
+        let idx = ni;
+        while idx <= max_idx and len(entries) < 64 {
+            let e = self.entry_at(idx);
+            if e != null { entries.push(e); }
+            idx = idx + 1;
+        }
+        let lease_grant = 0;
+        if now_ms < self._lease_until_ms {
+            lease_grant = self._lease_until_ms;
+        }
+        return map(
+            "type", "append", "range_id", self._range_id,
+            "from", self._id, "to", peer_id, "term", self._term,
+            "prev_index", prev_idx, "prev_term", prev_term,
+            "entries", entries, "leader_commit", self._commit_index,
+            "lease_until_ms", lease_grant, "safe_read_index", self._commit_index
+        );
+    }
+
+    public fn build_all_append_entries(self, now_ms: int) {
+        if self._role != ROLE_LEADER { return []; }
+        let msgs = [];
+        let peers = self.all_peers();
+        let i = 0;
+        while i < len(peers) {
+            let m = self.build_append_entries(string(peers[i]), now_ms);
+            if m != null { msgs.push(m); }
+            i = i + 1;
+        }
+        return msgs;
+    }
+
+    public fn handle_append_entries(self, msg, now_ms: int) {
+        let from = string(msg["from"]);
+        let mterm = int(msg["term"]);
+        let _n = now_ms;
+        if mterm < self._term {
+            return map("type", "append_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "success", false, "match_index", 0, "conflict_index", 0, "conflict_term", 0);
+        }
+        if mterm > self._term or self._role == ROLE_CANDIDATE or self._role == ROLE_PRE_CANDIDATE or self._leader_id != from {
+            self._become_follower(mterm, from);
+        }
+        let prev_idx = int(msg["prev_index"]);
+        let prev_term = int(msg["prev_term"]);
+        if prev_idx > self.last_log_index() {
+            return map("type", "append_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "success", false, "match_index", 0, "conflict_index", self.last_log_index() + 1, "conflict_term", 0);
+        }
+        let my_prev_term = self.term_at(prev_idx);
+        if prev_idx >= self._snap_index and my_prev_term != prev_term {
+            let cidx = prev_idx;
+            while cidx > self._snap_index and self.term_at(cidx - 1) == my_prev_term {
+                cidx = cidx - 1;
+            }
+            return map("type", "append_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "success", false, "match_index", 0, "conflict_index", cidx, "conflict_term", my_prev_term);
+        }
+        let entries = msg["entries"];
+        let ei = 0;
+        while ei < len(entries) {
+            let ent = entries[ei];
+            let eidx = int(ent["index"]);
+            let eterm = int(ent["term"]);
+            if eidx > self._snap_index {
+                let off = eidx - self._snap_index - 1;
+                if off < len(self._log) {
+                    if int(self._log[off]["term"]) != eterm {
+                        // Truncate conflicting suffix.
+                        let kept = [];
+                        let ki = 0;
+                        while ki < off { kept.push(self._log[ki]); ki = ki + 1; }
+                        self._log = kept;
+                        self._log.push(ent);
+                        self._maybe_apply_conf_on_append(ent);
+                    }
+                } else {
+                    self._log.push(ent);
+                    self._maybe_apply_conf_on_append(ent);
+                }
+            }
+            ei = ei + 1;
+        }
+        let lc = int(msg["leader_commit"]);
+        let li = self.last_log_index();
+        if lc > self._commit_index {
+            let new_c = lc;
+            if li < new_c { new_c = li; }
+            self._commit_index = new_c;
+        }
+        self._apply_committed();
+        // Update follower read lease when caught up with leader safe_read_index.
+        let sri = int(msg["safe_read_index"]);
+        if int(msg["lease_until_ms"]) > 0 and self._last_applied >= sri {
+            self._follower_lease_until_ms = int(msg["lease_until_ms"]);
+            self._safe_read_index = sri;
+        }
+        return map("type", "append_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "success", true, "match_index", li, "conflict_index", 0, "conflict_term", 0);
+    }
+
+    fn _maybe_apply_conf_on_append(self, ent) {
+        let kind = string(ent["kind"]);
+        if kind == "conf_joint" {
+            let d = ent["data"];
+            self._old_voters = rf_str_list_copy(d["old_voters"]);
+            self._voters = rf_str_list_copy(d["new_voters"]);
+            self._learners = rf_str_list_copy(d["learners"]);
+            self._in_joint = true;
+            if rf_str_list_has(self._voters, self._id) or rf_str_list_has(self._old_voters, self._id) {
+                if self._role == ROLE_LEARNER { self._role = ROLE_FOLLOWER; }
+            }
+        } else if kind == "conf_final" {
+            let d2 = ent["data"];
+            self._old_voters = [];
+            self._voters = rf_str_list_copy(d2["voters"]);
+            self._learners = rf_str_list_copy(d2["learners"]);
+            self._in_joint = false;
+            if not rf_str_list_has(self._voters, self._id) {
+                self._role = ROLE_LEARNER;
+            } else if self._role == ROLE_LEARNER {
+                self._role = ROLE_FOLLOWER;
+            }
+        }
+    }
+
+    public fn handle_append_entries_resp(self, msg, now_ms: int) {
+        if self._role != ROLE_LEADER { return []; }
+        let mterm = int(msg["term"]);
+        if mterm > self._term {
+            self._become_follower(mterm, "");
+            return [];
+        }
+        let from = string(msg["from"]);
+        if msg["success"] == true {
+            let mi = int(msg["match_index"]);
+            if not self._match_index.has(from) or mi > int(self._match_index[from]) {
+                self._match_index.set(from, mi);
+            }
+            self._next_index.set(from, int(self._match_index[from]) + 1);
+            self._hb_acks.set(from, true);
+            if self._quorum_met(self._hb_acks) {
+                self._lease_until_ms = now_ms + RAFT_LEASE_MS;
+            }
+            self._advance_commit_index();
+            // If joint entry committed, leader emits C_new final entry.
+            if self._pending_conf_final and not self._in_joint {
+                self._pending_conf_final = false;
+                return self.build_all_append_entries(now_ms);
+            }
+            return [];
+        }
+        let cidx = int(msg["conflict_index"]);
+        if cidx < 1 { cidx = 1; }
+        self._next_index.set(from, cidx);
+        let retry = self.build_append_entries(from, now_ms);
+        if retry != null { return [retry]; }
+        return [];
+    }
+
+    fn _advance_commit_index(self) {
+        let last = self.last_log_index();
+        let idx = last;
+        while idx > self._commit_index {
+            if self.term_at(idx) == self._term {
+                let rep = map();
+                rep.set(self._id, true);
+                for pk in self._match_index.keys() {
+                    if int(self._match_index[pk]) >= idx {
+                        rep.set(pk, true);
+                    }
+                }
+                if self._quorum_met(rep) {
+                    self._commit_index = idx;
+                    break;
+                }
+            }
+            idx = idx - 1;
+        }
+        self._apply_committed();
+    }
+
+    fn _apply_committed(self) {
+        while self._last_applied < self._commit_index {
+            let next_i = self._last_applied + 1;
+            let ent = self.entry_at(next_i);
+            if ent != null {
+                let kind = string(ent["kind"]);
+                if kind == "cmd" {
+                    self._apply_kv_cmd(ent["data"]);
+                } else if kind == "conf_joint" {
+                    if self._role == ROLE_LEADER and self._pending_conf_final {
+                        let d_j = ent["data"];
+                        self._pending_conf_final = false;
+                        self._old_voters = [];
+                        self._voters = rf_str_list_copy(d_j["new_voters"]);
+                        self._learners = rf_str_list_copy(d_j["learners"]);
+                        self._in_joint = false;
+                        let _fi = self._append_entry("conf_final", map("voters", rf_str_list_copy(self._voters), "learners", rf_str_list_copy(self._learners)));
+                        if not rf_str_list_has(self._voters, self._id) {
+                            self._last_applied = next_i;
+                            self._role = ROLE_FOLLOWER;
+                            self._leader_id = "";
+                            break;
+                        }
+                    }
+                } else if kind == "conf_final" {
+                    let d_f = ent["data"];
+                    self._old_voters = [];
+                    self._voters = rf_str_list_copy(d_f["voters"]);
+                    self._learners = rf_str_list_copy(d_f["learners"]);
+                    self._in_joint = false;
+                    if not rf_str_list_has(self._voters, self._id) {
+                        self._role = ROLE_LEARNER;
+                        if self._leader_id == self._id { self._leader_id = ""; }
+                    }
+                }
+            }
+            self._last_applied = next_i;
+        }
+    }
+
+    fn _apply_kv_cmd(self, data) {
+        if data == null or type_of(data) != "map" { return; }
+        let op = "";
+        if data.has("op") { op = string(data["op"]); }
+        if op == "put" {
+            self._kv.set(string(data["key"]), data["val"]);
+        } else if op == "del" {
+            let dk = string(data["key"]);
+            if self._kv.has(dk) { self._kv.remove(dk); }
+        } else if op == "batch" {
+            let ops = data["ops"];
+            let bi = 0;
+            while bi < len(ops) {
+                self._apply_kv_cmd(ops[bi]);
+                bi = bi + 1;
+            }
+        } else if op == "trim_below" {
+            let bound = string(data["bound"]);
+            let nk = map();
+            for k in self._kv.keys() {
+                if string(k) < bound { nk.set(k, self._kv[k]); }
+            }
+            self._kv = nk;
+        } else if op == "trim_gte" {
+            let bound2 = string(data["bound"]);
+            let nk2 = map();
+            for k2 in self._kv.keys() {
+                if string(k2) >= bound2 { nk2.set(k2, self._kv[k2]); }
+            }
+            self._kv = nk2;
+        }
+    }
+
+    // ---- Log Compaction & Streaming Range Snapshots ----
+    public fn compact_log(self, up_to_index: int) -> bool {
+        if up_to_index <= self._snap_index or up_to_index > self._last_applied {
+            return false;
+        }
+        let sterm = self.term_at(up_to_index);
+        if sterm < 0 { return false; }
+        let keep = [];
+        let i = 0;
+        while i < len(self._log) {
+            if int(self._log[i]["index"]) > up_to_index {
+                keep.push(self._log[i]);
+            }
+            i = i + 1;
+        }
+        self._snap_index = up_to_index;
+        self._snap_term = sterm;
+        self._log = keep;
+        return true;
+    }
+
+    public fn build_snapshot_chunk(self, peer_id: string, offset: int, chunk_size: int) {
+        let payload = json_stringify(map(
+            "kv", self._kv,
+            "voters", self._voters,
+            "learners", self._learners
+        ));
+        let total = len(payload);
+        let cs = chunk_size;
+        if cs <= 0 { cs = RAFT_SNAP_CHUNK_BYTES; }
+        let end_off = offset + cs;
+        if end_off > total { end_off = total; }
+        let piece = payload.slice(offset, end_off);
+        let done = end_off >= total;
+        let full_crc = rf_crc32c_str(payload);
+        return map(
+            "type", "install_snap", "range_id", self._range_id,
+            "from", self._id, "to", peer_id, "term", self._term,
+            "snap_index", self._last_applied, "snap_term", self.term_at(self._last_applied),
+            "offset", offset, "data", piece, "done", done,
+            "crc32c", full_crc, "total_len", total
+        );
+    }
+
+    public fn handle_install_snapshot(self, msg) {
+        let from = string(msg["from"]);
+        let mterm = int(msg["term"]);
+        if mterm < self._term {
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", 0);
+        }
+        if mterm > self._term or self._leader_id != from {
+            self._become_follower(mterm, from);
+        }
+        let sidx = int(msg["snap_index"]);
+        let sterm = int(msg["snap_term"]);
+        let off = int(msg["offset"]);
+        let rx_key = from + ":" + string(sidx);
+        if off == 0 or not self._snap_rx.has(rx_key) {
+            self._snap_rx.set(rx_key, []);
+        }
+        self._snap_rx[rx_key].push(string(msg["data"]));
+        let next_off = off + len(string(msg["data"]));
+        if msg["done"] != true {
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", true, "next_offset", next_off, "snap_index", sidx);
+        }
+        let full = self._snap_rx[rx_key].join("");
+        self._snap_rx.remove(rx_key);
+        if rf_crc32c_str(full) != int(msg["crc32c"]) {
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
+        }
+        let fbytes = bytes(full);
+        let fbi = 0;
+        while fbi < len(fbytes) {
+            if (fbytes.get(fbi) & 128) != 0 {
+                return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
+            }
+            fbi = fbi + 1;
+        }
+        let parsed = null;
+        try {
+            parsed = json_parse(full);
+        } catch (ep) {
+            let _ep = ep;
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
+        }
+        if type_of(parsed) != "map" or not parsed.has("kv") or not parsed.has("voters") or not parsed.has("learners") {
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
+        }
+        if type_of(parsed["kv"]) != "map" or type_of(parsed["voters"]) != "list" or type_of(parsed["learners"]) != "list" {
+            return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
+        }
+        self._kv = rf_map_copy(parsed["kv"]);
+        self._voters = rf_str_list_copy(parsed["voters"]);
+        self._learners = rf_str_list_copy(parsed["learners"]);
+        self._in_joint = false;
+        self._old_voters = [];
+        // Keep any suffix beyond snapshot index; drop stale prefix.
+        let keep = [];
+        let i = 0;
+        while i < len(self._log) {
+            if int(self._log[i]["index"]) > sidx { keep.push(self._log[i]); }
+            i = i + 1;
+        }
+        self._log = keep;
+        self._snap_index = sidx;
+        if sterm < 0 { sterm = mterm; }
+        self._snap_term = sterm;
+        if sidx > self._commit_index { self._commit_index = sidx; }
+        if sidx > self._last_applied { self._last_applied = sidx; }
+        return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", true, "next_offset", -1, "snap_index", sidx);
+    }
+
+    public fn handle_install_snapshot_resp(self, msg, now_ms: int) {
+        if self._role != ROLE_LEADER { return []; }
+        let mterm = int(msg["term"]);
+        if mterm > self._term {
+            self._become_follower(mterm, "");
+            return [];
+        }
+        let from = string(msg["from"]);
+        if msg["ok"] != true {
+            let retry = self.build_snapshot_chunk(from, 0, RAFT_SNAP_CHUNK_BYTES);
+            return [retry];
+        }
+        let next_off = int(msg["next_offset"]);
+        if next_off >= 0 {
+            let nxt = self.build_snapshot_chunk(from, next_off, RAFT_SNAP_CHUNK_BYTES);
+            return [nxt];
+        }
+        let sidx = int(msg["snap_index"]);
+        if not self._match_index.has(from) or sidx > int(self._match_index[from]) {
+            self._match_index.set(from, sidx);
+        }
+        self._next_index.set(from, sidx + 1);
+        let ae = self.build_append_entries(from, now_ms);
+        if ae != null { return [ae]; }
+        return [];
+    }
+
+    // ---- Follower Read Leases ----
+    public fn can_serve_local_read(self, now_ms: int) -> bool {
+        if self._role == ROLE_LEADER {
+            return now_ms < self._lease_until_ms;
+        }
+        if self._role == ROLE_FOLLOWER {
+            return self._leader_id != "" and now_ms < self._follower_lease_until_ms;
+        }
+        return false;
+    }
+
+    public fn read_local(self, key: string, now_ms: int) {
+        if not self.can_serve_local_read(now_ms) {
+            return err("lease_expired");
+        }
+        return ok(self.kv_get(key));
+    }
+
+    public fn reset_hb_acks(self) {
+        self._hb_acks = map();
+        self._hb_acks.set(self._id, true);
+    }
+
+    public fn term_leader_history(self) { return self._term_leader_history; }
+}
+
+public fn raft_node_new(node_id: string, range_id: int, voters, learners, is_learner: bool) {
+    return RaftNode(node_id, range_id, voters, learners, is_learner);
+}
+
+fn rf_has_int_keys(m, keys) -> bool {
+    let i = 0;
+    while i < len(keys) {
+        let k = string(keys[i]);
+        if not m.has(k) { return false; }
+        let tv = type_of(m[k]);
+        if tv != "int" { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rf_has_str_keys(m, keys) -> bool {
+    let i = 0;
+    while i < len(keys) {
+        let k = string(keys[i]);
+        if not m.has(k) { return false; }
+        if type_of(m[k]) != "string" { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rf_validate_append_entries(ents) -> bool {
+    if type_of(ents) != "list" or len(ents) > 64 { return false; }
+    let i = 0;
+    while i < len(ents) {
+        let e = ents[i];
+        if type_of(e) != "map" { return false; }
+        if not rf_has_int_keys(e, ["index", "term"]) { return false; }
+        if not rf_has_str_keys(e, ["kind"]) { return false; }
+        if not e.has("data") { return false; }
+        let kind = string(e["kind"]);
+        if kind == "conf_joint" {
+            let d = e["data"];
+            if type_of(d) != "map" or not d.has("old_voters") or not d.has("new_voters") or not d.has("learners") { return false; }
+            if type_of(d["old_voters"]) != "list" or type_of(d["new_voters"]) != "list" or type_of(d["learners"]) != "list" { return false; }
+        } else if kind == "conf_final" {
+            let d2 = e["data"];
+            if type_of(d2) != "map" or not d2.has("voters") or not d2.has("learners") { return false; }
+            if type_of(d2["voters"]) != "list" or type_of(d2["learners"]) != "list" { return false; }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Defensive JSON RPC decoder & dispatcher for Raft RPC fuzzing and wire ingress.
+// Workaround for upstream Spid3r json_parse UTF-8 char-boundary panic on malformed
+// non-ASCII JSON (logged in spid3r/bugs.html): reject non-ASCII bytes before parsing.
+public fn raft_dispatch_rpc_json(node, raw_json: string, now_ms: int) {
+    if len(raw_json) == 0 or len(raw_json) > 65536 {
+        return err("raft_bad_rpc:len");
+    }
+    let rb = bytes(raw_json);
+    let rbi = 0;
+    while rbi < len(rb) {
+        if (rb.get(rbi) & 128) != 0 {
+            return err("raft_bad_rpc:non_ascii");
+        }
+        rbi = rbi + 1;
+    }
+    let msg = null;
+    try {
+        msg = json_parse(raw_json);
+    } catch (e) {
+        let _e = e;
+        return err("raft_bad_rpc:json");
+    }
+    if type_of(msg) != "map" or not rf_has_str_keys(msg, ["type", "from"]) {
+        return err("raft_bad_rpc:shape");
+    }
+    let kind = string(msg["type"]);
+    if kind == "pre_vote" {
+        if not rf_has_int_keys(msg, ["next_term", "last_log_index", "last_log_term"]) { return err("raft_bad_rpc:pre_vote"); }
+        let _r = node.handle_pre_vote(msg, now_ms);
+    } else if kind == "pre_vote_resp" {
+        if not rf_has_int_keys(msg, ["term"]) or not msg.has("granted") { return err("raft_bad_rpc:pre_vote_resp"); }
+        let _r = node.handle_pre_vote_resp(msg, now_ms);
+    } else if kind == "vote" {
+        if not rf_has_int_keys(msg, ["term", "last_log_index", "last_log_term"]) { return err("raft_bad_rpc:vote"); }
+        let _r = node.handle_request_vote(msg, now_ms);
+    } else if kind == "vote_resp" {
+        if not rf_has_int_keys(msg, ["term"]) or not msg.has("granted") { return err("raft_bad_rpc:vote_resp"); }
+        let _r = node.handle_request_vote_resp(msg, now_ms);
+    } else if kind == "append" {
+        if not rf_has_int_keys(msg, ["term", "prev_index", "prev_term", "leader_commit", "lease_until_ms", "safe_read_index"]) { return err("raft_bad_rpc:append_hdr"); }
+        if not msg.has("entries") or not rf_validate_append_entries(msg["entries"]) { return err("raft_bad_rpc:append_entries"); }
+        let _r = node.handle_append_entries(msg, now_ms);
+    } else if kind == "append_resp" {
+        if not rf_has_int_keys(msg, ["term", "match_index", "conflict_index"]) or not msg.has("success") { return err("raft_bad_rpc:append_resp"); }
+        let _r = node.handle_append_entries_resp(msg, now_ms);
+    } else if kind == "install_snap" {
+        if not rf_has_int_keys(msg, ["term", "snap_index", "snap_term", "offset", "crc32c"]) or not rf_has_str_keys(msg, ["data"]) or not msg.has("done") { return err("raft_bad_rpc:install_snap"); }
+        if int(msg["offset"]) < 0 or len(string(msg["data"])) > 65536 { return err("raft_bad_rpc:snap_bounds"); }
+        let _r = node.handle_install_snapshot(msg);
+    } else if kind == "install_snap_resp" {
+        if not rf_has_int_keys(msg, ["term", "next_offset", "snap_index"]) or not msg.has("ok") { return err("raft_bad_rpc:install_snap_resp"); }
+        let _r = node.handle_install_snapshot_resp(msg, now_ms);
+    } else {
+        return err("raft_bad_rpc:unknown_type");
+    }
+    return ok(map("kind", kind, "term", node.term(), "role", node.role()));
+}

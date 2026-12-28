@@ -1,13 +1,13 @@
 {
   "schema": "ysbase.sql_corpus.report/1",
-  "generated_at_utc": "2026-12-28T17:12:42Z",
+  "generated_at_utc": "2026-12-28T19:52:49Z",
   "corpus_dir": "tests/sql_corpus",
   "summary": {
-    "cases": 459,
-    "pass": 457,
+    "cases": 488,
+    "pass": 486,
     "known_diff": 2,
     "fail": 0,
-    "strict_pass_rate": 0.995643,
+    "strict_pass_rate": 0.995902,
     "declared_pass_rate": 1.0,
     "stale_known_diffs": 0,
     "orphan_known_diffs": 0
@@ -50,8 +50,8 @@
       "fail": 0
     },
     "errors": {
-      "cases": 21,
-      "pass": 20,
+      "cases": 18,
+      "pass": 17,
       "known_diff": 1,
       "fail": 0
     },
@@ -82,6 +82,12 @@
     "merge": {
       "cases": 13,
       "pass": 13,
+      "known_diff": 0,
+      "fail": 0
+    },
+    "phase3_enterprise": {
+      "cases": 32,
+      "pass": 32,
       "known_diff": 0,
       "fail": 0
     },
@@ -4109,67 +4115,10 @@
       "known_diff": false
     },
     {
-      "id": "err_daterange_boundary",
-      "area": "errors",
-      "source": "errors.slt",
-      "lineno": 84,
-      "kind": "error",
-      "baseline": "ysbase",
-      "sql": "SELECT '[2020-01-01,2020-02-01)'::daterange",
-      "types": "",
-      "expected_rows": [],
-      "expected_code": "0A000",
-      "actual": {
-        "ok": false,
-        "code": "0A000",
-        "message": "type 'daterange' is not supported in YSBASE v1.0"
-      },
-      "status": "pass",
-      "known_diff": false
-    },
-    {
-      "id": "err_distinct_aggregate_boundary",
-      "area": "errors",
-      "source": "errors.slt",
-      "lineno": 90,
-      "kind": "error",
-      "baseline": "ysbase",
-      "sql": "SELECT COUNT(DISTINCT id) FROM dup",
-      "types": "",
-      "expected_rows": [],
-      "expected_code": "0A000",
-      "actual": {
-        "ok": false,
-        "code": "0A000",
-        "message": "DISTINCT aggregates are not supported in YSBASE"
-      },
-      "status": "pass",
-      "known_diff": false
-    },
-    {
-      "id": "err_intersect_boundary",
-      "area": "errors",
-      "source": "errors.slt",
-      "lineno": 96,
-      "kind": "error",
-      "baseline": "ysbase",
-      "sql": "SELECT 1 INTERSECT SELECT 1",
-      "types": "",
-      "expected_rows": [],
-      "expected_code": "42601",
-      "actual": {
-        "ok": false,
-        "code": "42601",
-        "message": "unexpected trailing token 'SELECT'"
-      },
-      "status": "pass",
-      "known_diff": false
-    },
-    {
       "id": "err_update_missing_table",
       "area": "errors",
       "source": "errors.slt",
-      "lineno": 100,
+      "lineno": 82,
       "kind": "error",
       "baseline": "pg16",
       "sql": "UPDATE no_such_table SET x = 1",
@@ -7001,6 +6950,868 @@
         "ok": false,
         "code": "21000",
         "message": "MERGE command cannot affect row a second time"
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "phase3_enterprise:1",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 5,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "CREATE TABLE p3_sales (id INT PRIMARY KEY, region TEXT, amount INT)",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "CREATE TABLE",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "phase3_enterprise:2",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 8,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "INSERT INTO p3_sales VALUES (1, 'east', 10), (2, 'east', 10), (3, 'east', 20), (4, 'west', 50), (5, 'west', 50), (6, 'north', NULL)",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "INSERT 0 6",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_distinct_aggs_whole",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 12,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT COUNT(DISTINCT region), COUNT(DISTINCT amount), SUM(DISTINCT amount) FROM p3_sales",
+      "types": "III",
+      "expected_rows": [
+        "3\t3\t80"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            3,
+            3,
+            80
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_distinct_aggs_avg",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 18,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT AVG(DISTINCT amount) FROM p3_sales WHERE region = 'east'",
+      "types": "R",
+      "expected_rows": [
+        "15"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            15.0
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_distinct_aggs_grouped",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 24,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT region, COUNT(DISTINCT amount), SUM(DISTINCT amount) FROM p3_sales WHERE amount IS NOT NULL GROUP BY region ORDER BY region",
+      "types": "TII",
+      "expected_rows": [
+        "east\t2\t30",
+        "west\t1\t50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 2",
+        "rows": [
+          [
+            "east",
+            2,
+            30
+          ],
+          [
+            "west",
+            1,
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_intersect_distinct",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 31,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT amount FROM p3_sales WHERE amount IS NOT NULL INTERSECT SELECT amount FROM p3_sales WHERE amount >= 20",
+      "types": "I",
+      "expected_rows": [
+        "20",
+        "50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 2",
+        "rows": [
+          [
+            20
+          ],
+          [
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_intersect_all",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 38,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT x FROM (SELECT amount AS x FROM p3_sales WHERE amount IS NOT NULL) a INTERSECT ALL SELECT x FROM (SELECT 10 AS x UNION ALL SELECT 10 UNION ALL SELECT 50) b",
+      "types": "I",
+      "expected_rows": [
+        "10",
+        "10",
+        "50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 3",
+        "rows": [
+          [
+            10
+          ],
+          [
+            10
+          ],
+          [
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_except_distinct",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 46,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT amount FROM p3_sales WHERE amount IS NOT NULL EXCEPT SELECT 50",
+      "types": "I",
+      "expected_rows": [
+        "10",
+        "20"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 2",
+        "rows": [
+          [
+            10
+          ],
+          [
+            20
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_except_all",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 53,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT amount FROM p3_sales WHERE amount IS NOT NULL EXCEPT ALL SELECT 10",
+      "types": "I",
+      "expected_rows": [
+        "10",
+        "20",
+        "50",
+        "50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 4",
+        "rows": [
+          [
+            10
+          ],
+          [
+            20
+          ],
+          [
+            50
+          ],
+          [
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_setop_precedence",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 62,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3",
+      "types": "I",
+      "expected_rows": [
+        "1"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            1
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_window_over_groupby",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 68,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT region, SUM(amount) AS total, RANK() OVER (ORDER BY SUM(amount) DESC) AS rk FROM p3_sales WHERE amount IS NOT NULL GROUP BY region ORDER BY rk",
+      "types": "TII",
+      "expected_rows": [
+        "west\t100\t1",
+        "east\t40\t2"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 2",
+        "rows": [
+          [
+            "west",
+            100,
+            1
+          ],
+          [
+            "east",
+            40,
+            2
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "phase3_enterprise:12",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 74,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "CREATE TABLE p3_win (id INT PRIMARY KEY, v INT)",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "CREATE TABLE",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "phase3_enterprise:13",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 77,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "INSERT INTO p3_win VALUES (1, 10), (2, 10), (3, 20), (4, 30), (5, 50)",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "INSERT 0 5",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_groups_frame",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 81,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT id, v, SUM(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p3_win ORDER BY id",
+      "types": "III",
+      "expected_rows": [
+        "1\t10\t20",
+        "2\t10\t20",
+        "3\t20\t40",
+        "4\t30\t50",
+        "5\t50\t80"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 5",
+        "rows": [
+          [
+            1,
+            10,
+            20
+          ],
+          [
+            2,
+            10,
+            20
+          ],
+          [
+            3,
+            20,
+            40
+          ],
+          [
+            4,
+            30,
+            50
+          ],
+          [
+            5,
+            50,
+            80
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_range_numeric_asc",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 91,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT id, v, SUM(v) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM p3_win ORDER BY id",
+      "types": "III",
+      "expected_rows": [
+        "1\t10\t40",
+        "2\t10\t40",
+        "3\t20\t70",
+        "4\t30\t50",
+        "5\t50\t50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 5",
+        "rows": [
+          [
+            1,
+            10,
+            40
+          ],
+          [
+            2,
+            10,
+            40
+          ],
+          [
+            3,
+            20,
+            70
+          ],
+          [
+            4,
+            30,
+            50
+          ],
+          [
+            5,
+            50,
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_range_numeric_desc",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 101,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT id, v, SUM(v) OVER (ORDER BY v DESC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM p3_win ORDER BY id",
+      "types": "III",
+      "expected_rows": [
+        "1\t10\t40",
+        "2\t10\t40",
+        "3\t20\t70",
+        "4\t30\t50",
+        "5\t50\t50"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 5",
+        "rows": [
+          [
+            1,
+            10,
+            40
+          ],
+          [
+            2,
+            10,
+            40
+          ],
+          [
+            3,
+            20,
+            70
+          ],
+          [
+            4,
+            30,
+            50
+          ],
+          [
+            5,
+            50,
+            50
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_range_negative_offset_err",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 111,
+      "kind": "error",
+      "baseline": "ysbase",
+      "sql": "SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN -5 PRECEDING AND CURRENT ROW) FROM p3_win",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "22023",
+      "actual": {
+        "ok": false,
+        "code": "22023",
+        "message": "frame starting offset must not be negative"
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_daterange_canon",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 115,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT daterange('2025-01-01', '2025-01-10', '[]')",
+      "types": "T",
+      "expected_rows": [
+        "[2025-01-01,2025-01-11)"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            "[2025-01-01,2025-01-11)"
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_daterange_contains",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 121,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT '[2025-01-01,2025-01-31)'::daterange @> '2025-01-15'",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_tsrange_overlap",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 127,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT tsrange('2025-01-01 08:00:00', '2025-01-01 12:00:00', '[)') && tsrange('2025-01-01 11:00:00', '2025-01-01 15:00:00', '[)')",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_tstzrange_tz_cmp",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 133,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT tstzrange('2025-01-01 10:00:00+02:00', '2025-01-01 12:00:00+02:00', '[)') && tstzrange('2025-01-01 09:00:00Z', '2025-01-01 11:00:00Z', '[)')",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_fts_english_stem",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 139,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT to_tsvector('english', 'The quick databases are running queries') @@ to_tsquery('english', 'database & run & query')",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_fts_prefix_match",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 145,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT to_tsvector('simple', 'postgresql enterprise storage') @@ to_tsquery('simple', 'post:* & enter:*')",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_fts_rank_positive",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 151,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT ts_rank(to_tsvector('simple', 'alpha beta alpha gamma'), to_tsquery('simple', 'alpha')) > 0",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_fts_headline",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 157,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT ts_headline('english', 'The databases are running fast', 'database & run')",
+      "types": "T",
+      "expected_rows": [
+        "The <b>databases</b> are <b>running</b> fast"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            "The <b>databases</b> are <b>running</b> fast"
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_analyze_ok",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 163,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "ANALYZE p3_sales",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "ANALYZE",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_pg_stats_populated",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 167,
+      "kind": "query",
+      "baseline": "ysbase",
+      "sql": "SELECT COUNT(*) >= 3 FROM pg_catalog.pg_stats WHERE tablename = 'p3_sales'",
+      "types": "B",
+      "expected_rows": [
+        "true"
+      ],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "SELECT 1",
+        "rows": [
+          [
+            true
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_explain_json_ok",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 173,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM p3_sales WHERE id = 1",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "EXPLAIN",
+        "rows": [
+          [
+            "[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"p3_sales\",\"Index Name\":\"id_pkey\",\"Startup Cost\":0.1,\"Total Cost\":1.01,\"Plan Rows\":1,\"Plan Width\":16,\"FastPath Eligible\":true,\"Actual Startup Time\":0.01,\"Actual Total Time\":0.01,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":2,\"Shared Read Blocks\":0},\"Planning Time\":0.01,\"Execution Time\":0.01}]"
+          ]
+        ]
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_create_index_concurrently",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 177,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "CREATE INDEX CONCURRENTLY idx_p3_sales_region ON p3_sales (region)",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "CREATE INDEX",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_drop_index_concurrently",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 181,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "DROP INDEX CONCURRENTLY idx_p3_sales_region",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "DROP INDEX",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_not_valid_and_validate",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 185,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "ALTER TABLE p3_sales ADD CONSTRAINT chk_p3_pos CHECK (amount IS NULL OR amount > 0) NOT VALID",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "ALTER TABLE",
+        "rows": []
+      },
+      "status": "pass",
+      "known_diff": false
+    },
+    {
+      "id": "p3_validate_constraint_ok",
+      "area": "phase3_enterprise",
+      "source": "phase3_enterprise.slt",
+      "lineno": 189,
+      "kind": "ok",
+      "baseline": "ysbase",
+      "sql": "ALTER TABLE p3_sales VALIDATE CONSTRAINT chk_p3_pos",
+      "types": "",
+      "expected_rows": [],
+      "expected_code": "",
+      "actual": {
+        "ok": true,
+        "tag": "ALTER TABLE",
+        "rows": []
       },
       "status": "pass",
       "known_diff": false

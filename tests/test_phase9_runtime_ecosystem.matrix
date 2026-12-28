@@ -1,0 +1,87 @@
+// tests/test_phase9_runtime_ecosystem.matrix
+// Phase 9 (p9-t1 / p9-g1): Deterministic memory governor, arena isolation,
+// cgroup hard OOM guard (53200), memctrl pressure escalation, and < 1 ms
+// GC pause SLA verification under sustained StorageEngine write load.
+
+import "platform/mod" as p9_plat;
+import "platform/memctrl" as p9_mc;
+import "ops/mem_governor" as p9_mg;
+import "storage/engine" as p9_eng;
+import "txn/shard" as p9_shard;
+
+fn test_memory_governor() {
+    // 10 MiB cgroup limit, soft=70%, hard=90%, GC pause SLA < 1000 us (1 ms)
+    let gov = p9_mg.deterministic_memory_governor_new(10485760, 70.0, 90.0, 1000);
+    let l1 = gov.acquire_arena("buffer_pool", 4194304).unwrap(); // 4 MiB (40%)
+    let p0 = gov.evaluate_pressure(0, 0);
+    assert_eq(int(p0["effective_level"]), p9_mc.PRESSURE_NORMAL);
+
+    let l2 = gov.acquire_arena("query_work_mem", 3145728).unwrap(); // +3 MiB = 7 MiB (70% WARN)
+    let p1 = gov.evaluate_pressure(0, 0);
+    assert_eq(int(p1["effective_level"]), p9_mc.PRESSURE_WARN);
+    assert_eq(int(p1["shrink_pct"]), 25);
+
+    let l3 = gov.acquire_arena("raft_log", 1572864).unwrap(); // +1.5 MiB = 8.5 MiB (85% HIGH)
+    let p2 = gov.evaluate_pressure(0, 0);
+    assert_eq(int(p2["effective_level"]), p9_mc.PRESSURE_HIGH);
+    assert_eq(int(p2["shrink_pct"]), 50);
+
+    // Exceeding hard limit (9 MiB) MUST fail closed with SQLSTATE 53200
+    let oom = gov.acquire_arena("wal_buf", 1048576);
+    assert(oom.is_err());
+    assert(string(oom.unwrap_err()).contains("53200"));
+    assert_eq(gov.oom_rejects(), 1);
+
+    // PSI stall escalates pressure to CRITICAL
+    let p3 = gov.evaluate_pressure(60000, 30000);
+    assert_eq(int(p3["effective_level"]), p9_mc.PRESSURE_CRITICAL);
+    assert(p3["madvise_drop"] == true);
+    assert(p3["psi_io_stall"] == true);
+
+    // Release all arena leases -> zero leaked bytes or leases
+    assert(gov.release_arena(l1).is_ok());
+    assert(gov.release_arena(l2).is_ok());
+    assert(gov.release_arena(l3).is_ok());
+    assert_eq(gov.used_bytes(), 0);
+    assert_eq(gov.active_leases(), 0);
+    assert_eq(gov.subsystem_bytes("buffer_pool"), 0);
+    println("PASS: p9-t1 DeterministicMemoryGovernor & Cgroup OOM Safety");
+}
+
+fn test_sustained_write_gc_sla() {
+    let dir = "bench_tmp/p9_gc_sla";
+    let _m1 = p9_plat.dir_create("bench_tmp");
+    let _m2 = p9_plat.dir_create(dir);
+    let e = p9_eng.storage_engine_open(dir, p9_shard.MODE_STRICT, 2, 64).unwrap();
+    let gov = p9_mg.deterministic_memory_governor_new(268435456, 70.0, 90.0, 1000);
+
+    let i = 1;
+    while i <= 5000 {
+        let lid = gov.acquire_arena("wal_buf", 4096).unwrap();
+        let pk = (i % 128) + 1;
+        let pr = e.put(pk, i * 17, pk % 7, i, 1000 + i);
+        assert(pr.is_ok());
+        assert(gov.release_arena(lid).is_ok());
+        if i % 500 == 0 {
+            let _cp = e.checkpoint(false);
+            let _cm = e.compact(e.commit_seq(), 8388608, false);
+        }
+        i = i + 1;
+    }
+    let _cp_f = e.checkpoint(false);
+    let _cl = e.close();
+    assert_eq(gov.used_bytes(), 0);
+    assert_eq(gov.active_leases(), 0);
+
+    let sla = gov.check_gc_pause_sla();
+    println("P9_GC_SLA " + json_stringify(sla));
+    assert(sla["ok"] == true, "GC STW pause exceeded 1 ms budget: " + json_stringify(sla));
+    println("PASS: p9-g1 Sustained 5,000-Op Write Workload GC Pause < 1 ms");
+}
+
+fn main() -> int {
+    test_memory_governor();
+    test_sustained_write_gc_sla();
+    println("TEST_PHASE9_RUNTIME_ECOSYSTEM_OK");
+    return 0;
+}

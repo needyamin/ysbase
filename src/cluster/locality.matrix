@@ -1,0 +1,299 @@
+// src/cluster/locality.matrix
+// Phase 5 (p5-t1): Declarative locality & sovereign data-residency pinning.
+// Enforces REGIONAL BY TABLE, REGIONAL BY ROW, GLOBAL read-replica tables,
+// and survival goals (ZONE | REGION) strictly inside Raft placement constraints.
+
+public let LOC_REGIONAL_TABLE = "REGIONAL_BY_TABLE";
+public let LOC_REGIONAL_ROW = "REGIONAL_BY_ROW";
+public let LOC_GLOBAL = "GLOBAL";
+public let SURVIVE_ZONE = "ZONE";
+public let SURVIVE_REGION = "REGION";
+
+fn loc_has_str(lst, target: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class LocalityController {
+    private let _cluster;
+    private let _dir;
+    private let _node_regions;
+    private let _table_policies;
+    private let _range_pins;
+
+    fn new(cluster, range_dir) {
+        self._cluster = cluster;
+        self._dir = range_dir;
+        self._node_regions = map();
+        self._table_policies = map();
+        self._range_pins = map();
+    }
+
+    public fn set_node_region(self, node_id: string, region: string) {
+        self._node_regions.set(node_id, region);
+    }
+
+    public fn node_region(self, node_id: string) -> string {
+        if self._node_regions.has(node_id) { return string(self._node_regions[node_id]); }
+        let info = self._cluster.node_info(node_id);
+        if info != null { return string(info["dc"]); }
+        return "";
+    }
+
+    public fn kill_region(self, region: string) {
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            let nid = string(nids[i]);
+            if self.node_region(nid) == region {
+                self._cluster.kill_node(nid);
+            }
+            i = i + 1;
+        }
+    }
+
+    public fn revive_region(self, region: string) {
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            let nid = string(nids[i]);
+            if self.node_region(nid) == region {
+                self._cluster.revive_node(nid);
+            }
+            i = i + 1;
+        }
+    }
+
+    // ---- Policy Declarations ----
+    public fn declare_regional_by_table(self, table: string, home_region: string, survival_goal: string) {
+        let pol = map(
+            "table", table,
+            "mode", LOC_REGIONAL_TABLE,
+            "home_region", home_region,
+            "allowed_regions", [home_region],
+            "survival_goal", survival_goal,
+            "rf", 3
+        );
+        self._table_policies.set(table, pol);
+        return ok(pol);
+    }
+
+    public fn declare_regional_by_row(self, table: string, regions, survival_goal: string) {
+        let pol = map(
+            "table", table,
+            "mode", LOC_REGIONAL_ROW,
+            "home_region", "",
+            "allowed_regions", regions,
+            "survival_goal", survival_goal,
+            "rf", 3
+        );
+        self._table_policies.set(table, pol);
+        return ok(pol);
+    }
+
+    public fn declare_global_table(self, table: string, regions, survival_goal: string) {
+        let want_rf = 5;
+        if survival_goal == SURVIVE_ZONE { want_rf = 3; }
+        let pol = map(
+            "table", table,
+            "mode", LOC_GLOBAL,
+            "home_region", "",
+            "allowed_regions", regions,
+            "survival_goal", survival_goal,
+            "rf", want_rf
+        );
+        self._table_policies.set(table, pol);
+        return ok(pol);
+    }
+
+    public fn table_policy(self, table: string) {
+        if self._table_policies.has(table) { return self._table_policies[table]; }
+        return null;
+    }
+
+    // ---- Strictly Constrained Raft Placement ----
+    public fn place_for_policy(self, table: string, row_region: string) {
+        let pol = self.table_policy(table);
+        if pol == null { return err("unknown_table_policy: " + table); }
+        let mode = string(pol["mode"]);
+        let allowed = pol["allowed_regions"];
+        if mode == LOC_REGIONAL_ROW {
+            if row_region == "" or not loc_has_str(allowed, row_region) {
+                return err("invalid_row_region: " + row_region);
+            }
+            allowed = [row_region];
+        }
+        let want_rf = int(pol["rf"]);
+        let survive = string(pol["survival_goal"]);
+        let nids = self._cluster.node_ids();
+
+        // Collect alive candidates strictly inside allowed_regions.
+        let voters = [];
+        let used_az = map();
+        let reg_counts = map();
+        let max_per_reg = want_rf;
+        if mode == LOC_GLOBAL and survive == SURVIVE_REGION {
+            max_per_reg = 2; // guarantees quorum survives loss of any single region!
+        }
+
+        while len(voters) < want_rf {
+            let best_id = "";
+            let best_score = 999999;
+            let i = 0;
+            while i < len(nids) {
+                let nid = string(nids[i]);
+                if self._cluster.is_alive(nid) and not loc_has_str(voters, nid) {
+                    let reg = self.node_region(nid);
+                    if loc_has_str(allowed, reg) {
+                        let rcnt = 0;
+                        if reg_counts.has(reg) { rcnt = int(reg_counts[reg]); }
+                        if rcnt < max_per_reg {
+                            let info = self._cluster.node_info(nid);
+                            let azk = reg + ":" + string(info["az"]);
+                            let score = rcnt * 100;
+                            if used_az.has(azk) { score = score + 1000; }
+                            if score < best_score {
+                                best_score = score;
+                                best_id = nid;
+                            }
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+            if best_id == "" { break; }
+            voters.push(best_id);
+            let breg = self.node_region(best_id);
+            let bi = self._cluster.node_info(best_id);
+            used_az.set(breg + ":" + string(bi["az"]), true);
+            if reg_counts.has(breg) { reg_counts.set(breg, int(reg_counts[breg]) + 1); }
+            else { reg_counts.set(breg, 1); }
+        }
+        if len(voters) < want_rf {
+            return err("insufficient_nodes_in_allowed_regions: need " + string(want_rf) + ", found " + string(len(voters)));
+        }
+
+        // For GLOBAL tables, place non-voting read-replica learners in regions
+        // that want local low-latency reads.
+        let learners = [];
+        if mode == LOC_GLOBAL {
+            let ri = 0;
+            while ri < len(allowed) {
+                let rg = string(allowed[ri]);
+                let nj = 0;
+                while nj < len(nids) {
+                    let cid = string(nids[nj]);
+                    if self._cluster.is_alive(cid) and self.node_region(cid) == rg and not loc_has_str(voters, cid) {
+                        learners.push(cid);
+                        break;
+                    }
+                    nj = nj + 1;
+                }
+                ri = ri + 1;
+            }
+        }
+        return ok(map("voters", voters, "learners", learners, "allowed_regions", allowed));
+    }
+
+    public fn create_pinned_range(self, table: string, row_region: string, start_key: string, end_key: string, now_ms: int) {
+        let pr = self.place_for_policy(table, row_region);
+        if pr.is_err() { return pr; }
+        let pl = pr.unwrap();
+        let rid = self._cluster.alloc_range_id();
+        let _cr = self._cluster.create_range_group(rid, pl["voters"], pl["learners"], map());
+        let _el = self._cluster.ensure_leader(rid, now_ms);
+        let ldr = self._cluster.find_leader(rid);
+        let lh = "";
+        if ldr != null { lh = ldr.id(); }
+        self._range_pins.set(string(rid), map(
+            "range_id", rid,
+            "table", table,
+            "row_region", row_region,
+            "allowed_regions", pl["allowed_regions"]
+        ));
+        let meta = map(
+            "range_id", rid, "start_key", start_key, "end_key", end_key,
+            "epoch", 1, "voters", pl["voters"], "learners", pl["learners"],
+            "leaseholder", lh, "size_bytes", 0, "read_qps", 0, "write_qps", 0
+        );
+        self._dir.ranges().push(meta);
+        return ok(meta);
+    }
+
+    // Strict guard invoked before any Raft membership change.
+    public fn validate_conf_change(self, range_id: int, new_voters, new_learners) {
+        let rk = string(range_id);
+        if not self._range_pins.has(rk) { return ok(true); }
+        let allowed = self._range_pins[rk]["allowed_regions"];
+        let i = 0;
+        while i < len(new_voters) {
+            let vid = string(new_voters[i]);
+            let vreg = self.node_region(vid);
+            if not loc_has_str(allowed, vreg) {
+                return err("residency_violation: voter " + vid + " in region " + vreg + " outside allowed " + json_stringify(allowed));
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(new_learners) {
+            let lid = string(new_learners[i]);
+            let lreg = self.node_region(lid);
+            if not loc_has_str(allowed, lreg) {
+                return err("residency_violation: learner " + lid + " in region " + lreg + " outside allowed " + json_stringify(allowed));
+            }
+            i = i + 1;
+        }
+        return ok(true);
+    }
+
+    // Mathematical residency audit across EVERY node and EVERY key in the cluster.
+    public fn audit_residency(self) {
+        let nids = self._cluster.node_ids();
+        let checked_nodes = 0;
+        let checked_keys = 0;
+        let violations = [];
+        let i = 0;
+        while i < len(nids) {
+            let nid = string(nids[i]);
+            let nreg = self.node_region(nid);
+            checked_nodes = checked_nodes + 1;
+            for rk in self._range_pins.keys() {
+                let pin = self._range_pins[rk];
+                let rid = int(pin["range_id"]);
+                let rn = self._cluster.get_replica(rid, nid);
+                if rn != null {
+                    let allowed = pin["allowed_regions"];
+                    let kcnt = len(rn.kv_keys());
+                    checked_keys = checked_keys + kcnt;
+                    if not loc_has_str(allowed, nreg) {
+                        violations.push(map(
+                            "node", nid, "node_region", nreg, "range_id", rid,
+                            "table", pin["table"], "allowed_regions", allowed, "keys_leaked", kcnt
+                        ));
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return map(
+            "ok", len(violations) == 0,
+            "checked_nodes", checked_nodes,
+            "checked_keys", checked_keys,
+            "violations", violations
+        );
+    }
+
+    public fn range_pin(self, range_id: int) {
+        let rk = string(range_id);
+        if self._range_pins.has(rk) { return self._range_pins[rk]; }
+        return null;
+    }
+}
+
+public fn locality_controller_new(cluster, range_dir) {
+    return LocalityController(cluster, range_dir);
+}

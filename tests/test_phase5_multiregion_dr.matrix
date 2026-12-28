@@ -1,0 +1,304 @@
+// tests/test_phase5_multiregion_dr.matrix
+// Phase 5 comprehensive AOT verification suite:
+//   p5-t1: Declarative locality & data-residency pinning (REGIONAL BY TABLE,
+//          REGIONAL BY ROW, GLOBAL read-replica learners, SURVIVE_ZONE / SURVIVE_REGION,
+//          strict Raft conf-change guard, mathematical residency audit)
+//   p5-t2: Cluster-wide non-blocking consistent backup + microsecond changefeed PITR
+//   p5-t3: WORM immutable vault (S3 Object Lock COMPLIANCE + AES-256-GCM),
+//          409 overwrite/delete refusal, air-gapped export/import, tamper rejection,
+//          automated weekly sandbox restore drill
+//   p5-t4: Active-passive cross-region async DR, automated lag alerts,
+//          fenced cutover (57P03), and clean reverse-replication failback (RPO = 0)
+//   p5-g1: Full simulated primary-DC blackout + DR promotion within RTO/RPO SLA +
+//          WORM PITR restore + mathematical proof pinned rows never left region
+
+import "platform/mod" as p5_plat;
+import "crypto/keystore" as p5_ks;
+import "cluster/multiraft" as p5_mr;
+import "cluster/sharding" as p5_sh;
+import "cluster/locality" as p5_loc;
+import "backup/cluster_pitr" as p5_cp;
+import "backup/worm_dr" as p5_wdr;
+import "repl/geo_dr" as p5_gdr;
+
+fn p5_make_3region_cluster() {
+    let cl = p5_mr.multiraft_cluster_new();
+    let dir = p5_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let loc = p5_loc.locality_controller_new(cl, dir);
+    let regions = ["eu-central", "us-east", "ap-south"];
+    let ri = 0;
+    while ri < len(regions) {
+        let reg = regions[ri];
+        let zi = 1;
+        while zi <= 3 {
+            let nid = reg + "-n" + string(zi);
+            cl.add_node(nid, "az-" + string(zi), "r" + string(zi), reg);
+            loc.set_node_region(nid, reg);
+            zi = zi + 1;
+        }
+        ri = ri + 1;
+    }
+    return map("cluster", cl, "dir", dir, "loc", loc);
+}
+
+fn test_p5_t1_locality_residency() {
+    let env = p5_make_3region_cluster();
+    let cl = env["cluster"];
+    let loc = env["loc"];
+
+    // 1) REGIONAL BY TABLE pinned strictly to eu-central
+    assert(loc.declare_regional_by_table("eu_citizens", "eu-central", p5_loc.SURVIVE_ZONE).is_ok());
+    let eu_rm = loc.create_pinned_range("eu_citizens", "", "rbt:eu:", "rbt:eu:\u007f", 100).unwrap();
+    let eu_rid = int(eu_rm["range_id"]);
+    assert_eq(len(eu_rm["voters"]), 3);
+    let i = 0;
+    while i < len(eu_rm["voters"]) {
+        assert_eq(loc.node_region(string(eu_rm["voters"][i])), "eu-central");
+        i = i + 1;
+    }
+    assert(cl.propose_to_range(eu_rid, map("op", "put", "key", "rbt:eu:alice", "val", "eu-data-1"), 110).is_ok());
+
+    // Strict Raft conf-change guard MUST reject adding a US voter/learner to EU-pinned range!
+    let bad_cc = loc.validate_conf_change(eu_rid, ["eu-central-n1", "eu-central-n2", "us-east-n1"], []);
+    assert(bad_cc.is_err());
+    let bad_lrn = loc.validate_conf_change(eu_rid, ["eu-central-n1", "eu-central-n2", "eu-central-n3"], ["ap-south-n1"]);
+    assert(bad_lrn.is_err());
+
+    // 2) REGIONAL BY ROW across all 3 sovereign regions
+    assert(loc.declare_regional_by_row("profiles", ["eu-central", "us-east", "ap-south"], p5_loc.SURVIVE_ZONE).is_ok());
+    let r_eu = loc.create_pinned_range("profiles", "eu-central", "rbr:eu:", "rbr:eu:\u007f", 120).unwrap();
+    let r_us = loc.create_pinned_range("profiles", "us-east", "rbr:us:", "rbr:us:\u007f", 125).unwrap();
+    let r_ap = loc.create_pinned_range("profiles", "ap-south", "rbr:ap:", "rbr:ap:\u007f", 130).unwrap();
+    assert(cl.propose_to_range(int(r_eu["range_id"]), map("op", "put", "key", "rbr:eu:1", "val", "DE"), 135).is_ok());
+    assert(cl.propose_to_range(int(r_us["range_id"]), map("op", "put", "key", "rbr:us:1", "val", "US"), 136).is_ok());
+    assert(cl.propose_to_range(int(r_ap["range_id"]), map("op", "put", "key", "rbr:ap:1", "val", "BD"), 137).is_ok());
+
+    // 3) GLOBAL table with SURVIVE_REGION (RF=5, max 2 per region) + read-replica learners
+    assert(loc.declare_global_table("ledger", ["eu-central", "us-east", "ap-south"], p5_loc.SURVIVE_REGION).is_ok());
+    let g_rm = loc.create_pinned_range("ledger", "", "glb:", "glb:\u007f", 140).unwrap();
+    assert_eq(len(g_rm["voters"]), 5);
+    assert(len(g_rm["learners"]) >= 1);
+    assert(cl.propose_to_range(int(g_rm["range_id"]), map("op", "put", "key", "glb:rate", "val", "1.08"), 145).is_ok());
+
+    // Audit residency mathematically across EVERY node and key
+    let aud = loc.audit_residency();
+    assert(aud["ok"] == true);
+    assert_eq(int(aud["checked_nodes"]), 9);
+    assert_eq(len(aud["violations"]), 0);
+    println("PASS: p5-t1 Locality & Data Residency (nodes=" + string(aud["checked_nodes"]) + " keys=" + string(aud["checked_keys"]) + " violations=0)");
+}
+
+fn test_p5_t2_cluster_pitr() {
+    let env = p5_make_3region_cluster();
+    let cl = env["cluster"];
+    let dir = env["dir"];
+    let _b = dir.bootstrap_initial_range(100);
+    let _s = dir.split_range(1, "m", 110);
+    let r1 = int(dir.ranges()[0]["range_id"]);
+    let r2 = int(dir.ranges()[1]["range_id"]);
+
+    let pitr = p5_cp.cluster_pitr_engine_new(dir);
+
+    // Base state at t = 1000 us across both shards
+    assert(cl.propose_to_range(r1, map("op", "put", "key", "pit:a1", "val", json_stringify(map("ts_us", 1000, "val", "init_a"))), 120).is_ok());
+    assert(cl.propose_to_range(r2, map("op", "put", "key", "pit:z1", "val", json_stringify(map("ts_us", 1000, "val", "init_z"))), 121).is_ok());
+    // Concurrent write at t = 1050 us MUST NOT leak into snapshot taken as_of = 1000 us!
+    assert(cl.propose_to_range(r1, map("op", "put", "key", "pit:a2", "val", json_stringify(map("ts_us", 1050, "val", "after_snap"))), 122).is_ok());
+
+    let bundle = pitr.take_consistent_backup("bk-p5-1", 1000, 125).unwrap();
+    assert_eq(int(bundle["manifest"]["shard_count"]), 2);
+    assert_eq(int(bundle["manifest"]["total_keys"]), 2); // pit:a2 excluded!
+
+    // Continuous microsecond changefeed: good writes at t=1100, accidental drop/corrupt at t=1101!
+    let _e1 = pitr.record_change(r1, "pit:a2", "good_a2", 1050, "put");
+    let _e2 = pitr.record_change(r2, "pit:z2", "good_z2", 1100, "put");
+    let _e3 = pitr.record_change(r1, "pit:a1", "CORRUPTED", 1101, "put");
+    let _e4 = pitr.record_change(r2, "pit:z1", "", 1101, "del");
+    let seg1 = pitr.flush_changefeed_segment("seg-001", 130);
+
+    // Restore to EXACT microsecond 1100: includes good_a2 & good_z2, excludes t=1101 corruption!
+    let res = p5_cp.restore_to_microsecond(bundle, [seg1], 1100).unwrap();
+    assert(res["ok"] == true);
+    assert_eq(int(res["replayed_events"]), 2);
+    let sr1 = res["state_by_shard"][string(r1)];
+    let sr2 = res["state_by_shard"][string(r2)];
+    assert_eq(string(sr1["pit:a1"]), "init_a");
+    assert_eq(string(sr1["pit:a2"]), "good_a2");
+    assert_eq(string(sr2["pit:z1"]), "init_z");
+    assert_eq(string(sr2["pit:z2"]), "good_z2");
+
+    // 1-byte tamper in changefeed event CRC32C MUST be rejected
+    let bad_seg = map(
+        "seg_id", seg1["seg_id"], "min_ts_us", seg1["min_ts_us"], "max_ts_us", seg1["max_ts_us"],
+        "count", seg1["count"], "created_ms", seg1["created_ms"],
+        "events_json", string(seg1["events_json"]).replace("good_z2", "evil_z2"),
+        "sha256", seg1["sha256"]
+    );
+    assert(p5_cp.restore_to_microsecond(bundle, [bad_seg], 1100).is_err());
+    println("PASS: p5-t2 Cluster-Wide Consistent Backup & Microsecond PITR");
+}
+
+fn test_p5_t3_worm_and_drills() {
+    let env = p5_make_3region_cluster();
+    let dir = env["dir"];
+    let cl = env["cluster"];
+    let _b = dir.bootstrap_initial_range(100);
+    let pitr = p5_cp.cluster_pitr_engine_new(dir);
+    assert(cl.propose_to_range(1, map("op", "put", "key", "pit:k1", "val", json_stringify(map("ts_us", 1000, "val", "v1"))), 110).is_ok());
+    let bundle = pitr.take_consistent_backup("bk-worm-1", 1000, 120).unwrap();
+    let _e1 = pitr.record_change(1, "pit:k2", "v2", 1050, "put");
+    let seg1 = pitr.flush_changefeed_segment("seg-w1", 125);
+    let expect_res = p5_cp.restore_to_microsecond(bundle, [seg1], 1050).unwrap();
+    let expect_ck = string(expect_res["global_checksum"]);
+
+    let base_dir = "build/tmp_p5_worm_test";
+    let stage_dir = base_dir + "/obj";
+    let airgap_dir = base_dir + "/airgap";
+    let kek = p5_plat.csprng_bytes(32).unwrap();
+    let kr = p5_ks.keyring_from_bytes(kek).unwrap();
+    let vault = p5_wdr.worm_backup_vault_new("s3", "ysbase-sovereign-dr", "prod", stage_dir, kr, "seal-secret-v1");
+
+    // Store immutable WORM backup (90-day COMPLIANCE lock + legal hold)
+    let now_ms = 1700000000000;
+    let stored = vault.store_worm_backup(bundle, [seg1], 90, "COMPLIANCE", true, now_ms);
+    assert(stored.is_ok());
+
+    // Overwrite & premature delete MUST be refused (409)
+    assert(vault.try_overwrite_chunk("bk-worm-1", 0, "evil").is_err());
+    assert(vault.try_delete_backup("bk-worm-1", now_ms + 1000).is_err());
+
+    // Air-gapped export, verified import, and 1-byte tamper rejection
+    assert(vault.export_airgapped_archive("bk-worm-1", airgap_dir).is_ok());
+    let imp_ok = vault.verify_and_import_airgapped(airgap_dir);
+    assert(imp_ok.is_ok());
+    let orig_b = p5_plat.read_bytes(airgap_dir + "/bundle.enc.json").unwrap();
+    let _tb = p5_plat.write_bytes(airgap_dir + "/bundle.enc.json", bytes("TAMPERED" + orig_b.utf8()));
+    assert(vault.verify_and_import_airgapped(airgap_dir).is_err());
+
+    // Automated weekly sandbox restore drill verifies checksum & schedules next week (+7d)
+    let drill = vault.run_weekly_restore_drill("bk-worm-1", 1050, expect_ck, now_ms).unwrap();
+    assert(drill["verified_ok"] == true);
+    assert_eq(int(drill["restored_keys"]), 2);
+    assert_eq(int(drill["next_weekly_due_ms"]), now_ms + p5_wdr.WORM_WEEK_MS);
+    println("PASS: p5-t3 WORM Vault, Air-Gapped Archive & Weekly Restore Drill");
+}
+
+fn test_p5_t4_geo_async_dr() {
+    let dr = p5_gdr.geo_dr_pair_new("us-east", "eu-central", 1000);
+    assert(dr.write_primary("acct:1", "100", 1010).is_ok());
+    assert(dr.write_primary("acct:2", "200", 1020).is_ok());
+
+    // Lag alert escalates WARN -> CRITICAL when unshipped ops age
+    let a_warn = dr.check_lag_alerts(500, 2000, 1600);
+    assert_eq(string(a_warn["level"]), "WARN");
+    let a_crit = dr.check_lag_alerts(500, 2000, 3500);
+    assert_eq(string(a_crit["level"]), "CRITICAL");
+
+    // Ship async batch to drain lag
+    assert_eq(dr.ship_async_batch(10, 3510), 2);
+    assert_eq(string(dr.check_lag_alerts(500, 2000, 3520)["level"]), "OK");
+
+    // Fenced cutover to DR region (RPO = 0 since drained)
+    let cut = dr.fenced_cutover_to_dr(3600, 10000).unwrap();
+    assert_eq(string(cut["promoted_region"]), "eu-central");
+    assert_eq(int(cut["rpo_ops"]), 0);
+    assert(cut["within_sla"] == true);
+
+    // Stale primary writes MUST be rejected with 57P03!
+    let stale_w = dr.write_primary("acct:1", "STALE", 3610);
+    assert(stale_w.is_err());
+    assert(string(stale_w.unwrap_err()).starts_with("57P03"));
+
+    // Post-cutover writes on promoted DR region succeed
+    assert(dr.write_active("acct:3", "300", 3620).is_ok());
+    assert(dr.write_active("acct:1", "150", 3630).is_ok());
+
+    // Clean reverse-replication failback back to primary (RPO = 0)
+    let fb = dr.reverse_replicate_and_failback(3700).unwrap();
+    assert_eq(string(fb["active_region"]), "us-east");
+    assert_eq(int(fb["rpo_ops"]), 0);
+    assert_eq(int(fb["reverse_replayed_ops"]), 2);
+    assert_eq(string(dr.primary_get("acct:1")), "150");
+    assert_eq(string(dr.primary_get("acct:2")), "200");
+    assert_eq(string(dr.primary_get("acct:3")), "300");
+    println("PASS: p5-t4 Active-Passive Cross-Region Async DR & Failback");
+}
+
+fn test_p5_g1_primary_dc_blackout() {
+    let env = p5_make_3region_cluster();
+    let cl = env["cluster"];
+    let dir = env["dir"];
+    let loc = env["loc"];
+
+    assert(loc.declare_regional_by_row("citizen_docs", ["eu-central", "us-east", "ap-south"], p5_loc.SURVIVE_ZONE).is_ok());
+    assert(loc.declare_global_table("global_ledger", ["eu-central", "us-east", "ap-south"], p5_loc.SURVIVE_REGION).is_ok());
+
+    let r_eu = loc.create_pinned_range("citizen_docs", "eu-central", "rbr:eu:", "rbr:eu:\u007f", 100).unwrap();
+    let r_us = loc.create_pinned_range("citizen_docs", "us-east", "rbr:us:", "rbr:us:\u007f", 105).unwrap();
+    let r_ap = loc.create_pinned_range("citizen_docs", "ap-south", "rbr:ap:", "rbr:ap:\u007f", 110).unwrap();
+    let r_gl = loc.create_pinned_range("global_ledger", "", "glb:", "glb:\u007f", 115).unwrap();
+
+    assert(cl.propose_to_range(int(r_eu["range_id"]), map("op", "put", "key", "pit:eu1", "val", json_stringify(map("ts_us", 1000, "val", "eu_doc"))), 120).is_ok());
+    assert(cl.propose_to_range(int(r_us["range_id"]), map("op", "put", "key", "pit:us1", "val", json_stringify(map("ts_us", 1000, "val", "us_doc"))), 121).is_ok());
+    assert(cl.propose_to_range(int(r_ap["range_id"]), map("op", "put", "key", "pit:ap1", "val", json_stringify(map("ts_us", 1000, "val", "ap_doc"))), 122).is_ok());
+    assert(cl.propose_to_range(int(r_gl["range_id"]), map("op", "put", "key", "pit:gl1", "val", json_stringify(map("ts_us", 1000, "val", "gl_v1"))), 123).is_ok());
+
+    // Pre-blackout consistent snapshot + WORM encrypted vault backup
+    let pitr = p5_cp.cluster_pitr_engine_new(dir);
+    let bundle = pitr.take_consistent_backup("bk-g1-preblackout", 1000, 130).unwrap();
+    let seg = pitr.flush_changefeed_segment("seg-g1", 131);
+    let expected = p5_cp.restore_to_microsecond(bundle, [seg], 1000).unwrap();
+
+    let kek = p5_plat.csprng_bytes(32).unwrap();
+    let kr = p5_ks.keyring_from_bytes(kek).unwrap();
+    let vault = p5_wdr.worm_backup_vault_new("s3", "ysbase-g1-worm", "dr", "build/tmp_p5_g1_worm", kr, "g1-seal-v1");
+    assert(vault.store_worm_backup(bundle, [seg], 365, "COMPLIANCE", true, 1700000000000).is_ok());
+
+    // Active-passive DR pair primed
+    let gdr = p5_gdr.geo_dr_pair_new("us-east", "eu-central", 1000);
+    assert(gdr.write_primary("txn:1", "committed", 1010).is_ok());
+    assert_eq(gdr.ship_async_batch(10, 1020), 1);
+
+    // === FULL PRIMARY-DC BLACKOUT (us-east completely down!) ===
+    let t0 = p5_plat.mono_ms();
+    loc.kill_region("us-east");
+
+    // SURVIVE_REGION global ledger continues serving writes with RPO=0 across eu-central + ap-south!
+    assert(cl.ensure_leader(int(r_gl["range_id"]), 200).is_ok());
+    assert(cl.propose_to_range(int(r_gl["range_id"]), map("op", "put", "key", "pit:gl2", "val", json_stringify(map("ts_us", 2000, "val", "survived_blackout"))), 205).is_ok());
+
+    // Promote DR region via fenced cutover inside RTO/RPO SLA
+    let cut = gdr.fenced_cutover_to_dr(1050, 10000).unwrap();
+    assert(cut["within_sla"] == true and int(cut["rpo_ops"]) == 0);
+    assert(gdr.write_primary("txn:stale", "blocked", 1060).is_err());
+    assert(gdr.write_active("txn:2", "dr_ok", 1070).is_ok());
+
+    // Restore WORM encrypted consistent PITR snapshot into isolated sandbox
+    let drill = vault.run_weekly_restore_drill("bk-g1-preblackout", 1000, string(expected["global_checksum"]), 1700000001000).unwrap();
+    assert(drill["verified_ok"] == true);
+    let rto_total_ms = p5_plat.mono_ms() - t0;
+    assert(rto_total_ms < 10000);
+
+    // Recover us-east & complete clean reverse-replication failback (RPO = 0)
+    loc.revive_region("us-east");
+    let _rep = cl.replicate_all(int(r_gl["range_id"]), 250);
+    let fb = gdr.reverse_replicate_and_failback(1200).unwrap();
+    assert_eq(int(fb["rpo_ops"]), 0);
+    assert_eq(string(gdr.primary_get("txn:2")), "dr_ok");
+
+    // Prove ZERO split-brain and ZERO pinned rows ever left their declared region!
+    assert(cl.verify_safety()["ok"] == true);
+    let aud = loc.audit_residency();
+    assert(aud["ok"] == true and len(aud["violations"]) == 0);
+    println("PASS: p5-g1 Primary-DC Blackout rto_ms=" + string(rto_total_ms) + " rpo=0 residency_violations=0 restored_keys=" + string(drill["restored_keys"]));
+}
+
+fn main() -> int {
+    test_p5_t1_locality_residency();
+    test_p5_t2_cluster_pitr();
+    test_p5_t3_worm_and_drills();
+    test_p5_t4_geo_async_dr();
+    test_p5_g1_primary_dc_blackout();
+    println("TEST_PHASE5_MULTIREGION_DR_OK");
+    return 0;
+}

@@ -1,0 +1,39 @@
+{
+  "_type": "https://in-toto.io/Statement/v1",
+  "subject": [
+    {
+      "name": "ysbased.exe",
+      "digest": {
+        "sha256": "1c44ae56da73b852aab2f220fce5bab62144721078f0b3b20f910d206d896806"
+      }
+    }
+  ],
+  "predicateType": "https://slsa.dev/provenance/v1",
+  "predicate": {
+    "buildDefinition": {
+      "buildType": "https://ysbase.dev/build/spid3r-aot/v1",
+      "externalParameters": {
+        "entrypoint": "src/main.matrix",
+        "compiler": "spid3r v1.7.5",
+        "profile": "release"
+      },
+      "resolvedDependencies": [
+        {
+          "uri": "git+https://github.com/needyamin/YSBASE@9ca232721215a0df1c19526838deaa4327d3e66c",
+          "digest": {
+            "sha256": "120585704167419aa9d1cc20d462d5d6300ce6be0526a5de6a321b13f35f0b38"
+          }
+        }
+      ]
+    },
+    "runDetails": {
+      "builder": {
+        "id": "https://ysbase.dev/builder/local-verified"
+      },
+      "metadata": {
+        "startedOn": "2026-12-28T20:44:20.993737+00:00",
+        "finishedOn": "2026-12-28T20:44:20.993737+00:00"
+      }
+    }
+  }
+}

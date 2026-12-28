@@ -1,0 +1,164 @@
+// src/crypto/fips.matrix
+// Phase 6 (p6-t1): FIPS 140-3 crypto policy gate & Power-On Self-Tests (NIST KATs).
+// Gates un-audited in-tree primitives (Ed25519/Argon2id/bcrypt/MD5/SHA1/ChaCha20)
+// out of regulated strict-FIPS builds and routes approved ops to OS-vetted modules.
+
+import "platform/mod" as fp_plat;
+
+public let CRYPTO_MODE_STANDARD = "standard";
+public let CRYPTO_MODE_FIPS_STRICT = "fips_140_3_strict";
+
+public let NIST_SHA256_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+public let RFC4231_HMAC_TC2 = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+
+fn fp_in_list(lst, target: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class FipsCryptoGate {
+    private let _mode: string;
+    private let _provider: string;
+    private let _cert_id: string;
+    private let _post_passed: bool;
+    private let _post_results;
+    private let _blocked_calls: int;
+    private let _allowed_calls: int;
+
+    fn new(mode: string, provider: string, cert_id: string) {
+        self._mode = mode.trim().lower();
+        self._provider = provider.trim().lower();
+        self._cert_id = cert_id.trim();
+        self._post_passed = false;
+        self._post_results = map();
+        self._blocked_calls = 0;
+        self._allowed_calls = 0;
+    }
+
+    public fn mode(self) -> string { return self._mode; }
+    public fn provider(self) -> string { return self._provider; }
+    public fn post_passed(self) -> bool { return self._post_passed; }
+
+    public fn approved_tls13_ciphers(self) {
+        if self._mode == CRYPTO_MODE_FIPS_STRICT {
+            return ["TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"];
+        }
+        return [
+            "TLS_AES_256_GCM_SHA384",
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_CHACHA20_POLY1305_SHA256"
+        ];
+    }
+
+    public fn run_power_on_self_tests(self) {
+        // 1. NIST FIPS 180-4 SHA-256 KAT ("abc")
+        let sha_got = sha256("abc").lower();
+        let sha_ok = (sha_got == NIST_SHA256_ABC);
+
+        // 2. RFC 4231 HMAC-SHA256 Test Case 2
+        let hm_got = hmac_sha256(bytes("Jefe"), "what do ya want for nothing?").lower();
+        let hm_ok = (hm_got == RFC4231_HMAC_TC2);
+
+        // 3. OS-vetted AES-256-GCM roundtrip + 1-byte ciphertext tamper rejection
+        let key_r = fp_plat.csprng_bytes(32);
+        let non_r = fp_plat.csprng_bytes(12);
+        let gcm_ok = false;
+        if key_r.is_ok() and non_r.is_ok() {
+            let k = key_r.unwrap();
+            let n = non_r.unwrap();
+            let aad = bytes("ysbase-fips-kat-aad");
+            let pt = bytes("ysbase-fips-kat-plaintext-block");
+            let sr = fp_plat.aead_seal(k, n, aad, pt);
+            if sr.is_ok() {
+                let ct = sr.unwrap();
+                let opr = fp_plat.aead_open(k, n, aad, ct);
+                if opr.is_ok() and opr.unwrap().utf8() == "ysbase-fips-kat-plaintext-block" {
+                    // Corrupt first byte of ciphertext and confirm auth tag fails.
+                    let buf = fp_plat.alloc_iobuf(len(ct));
+                    buf.copy_from(ct, 0, 0, len(ct));
+                    let b0 = buf.get(0);
+                    let nb = (b0 + 1) % 256;
+                    buf.set(0, nb);
+                    let bad_ct = buf.slice(0, len(ct)).to_bytes();
+                    let bad_opr = fp_plat.aead_open(k, n, aad, bad_ct);
+                    if bad_opr.is_err() {
+                        gcm_ok = true;
+                    }
+                }
+            }
+        }
+
+        // 4. Constant-time comparison check
+        let ct_ok = fp_plat.constant_time_eq(bytes("alpha"), bytes("alpha")) and not fp_plat.constant_time_eq(bytes("alpha"), bytes("alphb"));
+
+        let all_ok = sha_ok and hm_ok and gcm_ok and ct_ok;
+        self._post_passed = all_ok;
+        self._post_results = map(
+            "sha256_kat", sha_ok,
+            "hmac_sha256_kat", hm_ok,
+            "aes_256_gcm_kat", gcm_ok,
+            "constant_time_eq_kat", ct_ok,
+            "all_passed", all_ok
+        );
+        if not all_ok {
+            return err("FIPS_POST_FAILED: " + json_stringify(self._post_results));
+        }
+        return ok(self._post_results);
+    }
+
+    public fn check_primitive(self, primitive: string, key_bits: int) {
+        let p = primitive.trim().lower();
+        if self._mode != CRYPTO_MODE_FIPS_STRICT {
+            self._allowed_calls = self._allowed_calls + 1;
+            return ok(map("allowed", true, "mode", self._mode, "primitive", p));
+        }
+        if not self._post_passed {
+            self._blocked_calls = self._blocked_calls + 1;
+            return err("FIPS_POST_NOT_PASSED: power-on self-tests must pass before crypto use");
+        }
+        let prohibited = [
+            "in_tree_ed25519", "in_tree_argon2id", "in_tree_bcrypt",
+            "md5", "sha1", "rc4", "des", "3des", "chacha20_poly1305", "tls_chacha20_poly1305_sha256"
+        ];
+        if fp_in_list(prohibited, p) {
+            self._blocked_calls = self._blocked_calls + 1;
+            return err("FIPS_PROHIBITED_PRIMITIVE: '" + p + "' blocked in fips_140_3_strict mode");
+        }
+        let approved = [
+            "aes_256_gcm", "sha256", "sha384", "sha512",
+            "hmac_sha256", "hkdf_sha256", "pbkdf2_hmac_sha256",
+            "tls_aes_256_gcm_sha384", "tls_aes_128_gcm_sha256"
+        ];
+        if not fp_in_list(approved, p) {
+            self._blocked_calls = self._blocked_calls + 1;
+            return err("FIPS_UNAPPROVED_PRIMITIVE: '" + p + "' not in FIPS allowlist");
+        }
+        if (p == "aes_256_gcm" or p == "hmac_sha256" or p == "hkdf_sha256") and key_bits < 256 {
+            self._blocked_calls = self._blocked_calls + 1;
+            return err("FIPS_KEY_STRENGTH_ERROR: '" + p + "' requires >= 256 bits, got " + string(key_bits));
+        }
+        self._allowed_calls = self._allowed_calls + 1;
+        return ok(map("allowed", true, "mode", self._mode, "provider", self._provider, "cert_id", self._cert_id));
+    }
+
+    public fn status(self) {
+        return map(
+            "mode", self._mode,
+            "provider", self._provider,
+            "fips_cert_id", self._cert_id,
+            "post_passed", self._post_passed,
+            "post_results", self._post_results,
+            "allowed_calls", self._allowed_calls,
+            "blocked_calls", self._blocked_calls,
+            "approved_tls13_ciphers", self.approved_tls13_ciphers()
+        );
+    }
+}
+
+public fn fips_crypto_gate_new(mode: string, provider: string, cert_id: string) {
+    return FipsCryptoGate(mode, provider, cert_id);
+}

@@ -1,7 +1,7 @@
 {
   "schema": "ysbase.m5_t3_gate/1",
   "gate": "M5-T3",
-  "generated_at_utc": "2026-12-28T16:22:53Z",
+  "generated_at_utc": "2026-12-28T20:32:57Z",
   "criteria": [
     "Chaos matrix with a declared expected outcome per fault, all rows passing",
     "kill -9 at every commit/WAL/checkpoint/compact step boundary (real OS processes) with 0 lost acked rows",
@@ -11,7 +11,7 @@
     "Asymmetric delay on data and ACK paths increases commit latency while preserving RPO 0",
     "Clock skew: witness lease uses monotonic time; expiry and stale epoch refused",
     "Memory pressure/OOM: memctrl policy, SQL work_mem 53200 with statement rollback and retry (in-process and pgwire)",
-    "AOT test suite tests/test_m5_t3.matrix passes"
+    "AOT test suite tests/test_chaos_faults.matrix passes"
   ],
   "overall": "PASS",
   "checks": [
@@ -23,7 +23,7 @@
     {
       "name": "aot_test_m5_t3",
       "pass": true,
-      "detail": "rc=0 exe=test_m5_t3.exe output=M5_T3_TESTS_OK"
+      "detail": "rc=0 exe=test_chaos_faults.exe output=M5_T3_TESTS_OK"
     }
   ],
   "details": {
@@ -126,13 +126,13 @@
       "failures": []
     },
     "aot_test_m5_t3": {
-      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_m5_t3.exe",
+      "exe": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/build/ci/test_chaos_faults.exe",
       "rc": 0,
       "output_tail": "M5_T3_TESTS_OK"
     }
   },
   "artifacts": {
-    "chaos_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/harness_m5/m5_t3_chaos.json",
-    "aot_test": "tests/test_m5_t3.matrix"
+    "chaos_report": "C:/Users/needyamin/OneDrive/Desktop/YSBASE/docs/benchmarks/results/reliability/m5_t3_chaos.json",
+    "aot_test": "tests/test_chaos_faults.matrix"
   }
 }

@@ -1,17 +1,56 @@
+# Build & native artifacts
 build/
 bench_tmp/
 .workbuddy-ai/
 data/
 *.exe
+*.elf
+*.lib
+*.dll
+*.so
+*.dylib
+*.a
+*.exp
+*.ilk
 *.obj
 *.o
 *.pdb
+*.dSYM/
 *.tmp
-*.wal
-*.seg
-__pycache__/
-*.pyc
 **/bin/
 **/obj/
 **/target/
+
+# Storage scratch files (preserve committed fuzz seeds)
+*.wal
+*.seg
+*.cseg
+!tests/fuzz_corpus/**/*.cseg
+*.bloom
+!tests/fuzz_corpus/**/*.bloom
+
+# Transient logs, fuzz crash scratch, and CI temp outputs
+*.log
+docs/benchmarks/results/reliability/fuzz/crashes/
+artifacts/ci/
+
+# Language / package manager caches
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+vendor/
 node_modules/
+
+# IaC & IDE / OS noise
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.retry
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

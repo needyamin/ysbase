@@ -59,9 +59,26 @@ jobs:
           curl -fsSL -o build/drv_cache/jdbc/postgresql.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar
           npm install --prefix build/drv_cache/node pg@^8.23.1
 
+      - name: Setup PHP 8.3 (pdo_pgsql)
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: pdo_pgsql, pgsql
+
       - name: Run mandatory gates
         shell: bash
-        run: python tools/ci_gate.py --build --artifacts-dir artifacts/ci
+        run: |
+          python tools/ci_gate.py --build --artifacts-dir artifacts/ci
+          python tools/sql_corpus_runner.py
+          python tools/gates/laravel_e2e_gate.py
+          python tools/gates/phase3_gate.py
+          python tools/gates/phase4_gate.py
+          python tools/gates/phase5_gate.py
+          python tools/gates/phase6_gate.py
+          python tools/gates/phase7_gate.py
+          python tools/gates/phase8_gate.py
+          python tools/gates/phase9_gate.py
+          python tools/gates/phase10_gate.py
 
       - name: Upload gate artifacts
         if: always()

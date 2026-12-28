@@ -1,6 +1,10 @@
 // src/cluster/mod.matrix
-// YSBASE Cluster Scale-Out Prototype (M7-T8, v2.x architecture RFC).
+// YSBASE Phase 4 distributed cluster layer:
+//   - multiraft.matrix : Multi-Raft cluster host & fault-injectable message bus
+//   - sharding.matrix  : Failure-domain-aware range directory, auto-split/merge, rebalance
+//   - dist_sql.matrix  : Distributed SQL pushdown, scatter-gather, shuffle hash join, Raft DDL
+//   - gossip.matrix    : Gossip protocol & bounded-staleness stateless gateway locator cache
 
 public fn module_info() {
-    return map("module", "cluster", "status", "prototype-v2");
+    return map("module", "cluster", "phase", 4, "status", "active");
 }

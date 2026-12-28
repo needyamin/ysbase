@@ -1,0 +1,246 @@
+// src/crypto/hsm_kms.matrix
+// Phase 6 (p6-t2): Enterprise HSM / PKCS#11 & KMS adapter (Vault, AWS KMS,
+// GCP KMS, Azure Key Vault, PKCS#11 HSM), zero-downtime KEK/DEK rotation,
+// TDE page encryption, and verifiable per-citizen crypto-shredding.
+
+import "platform/mod" as hk_plat;
+import "crypto/kms" as hk_kms;
+import "crypto/page_enc" as hk_pe;
+
+public let HSM_PROVIDERS = ["vault", "aws_kms", "gcp_kms", "azure_kv", "pkcs11_hsm"];
+
+fn hk_is_provider(p: string) -> bool {
+    let k = p.trim().lower();
+    let i = 0;
+    while i < len(HSM_PROVIDERS) {
+        if HSM_PROVIDERS[i] == k { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class EnterpriseKmsHsm {
+    private let _provider: string;
+    private let _endpoint_or_slot: string;
+    private let _key_id: string;
+    private let _kek_version: int;
+    private let _wrap_key;
+    private let _fips_gate;
+    private let _rotation_log;
+
+    fn new(provider: string, endpoint_or_slot: string, key_id: string, wrap_key, fips_gate) {
+        self._provider = provider.trim().lower();
+        self._endpoint_or_slot = endpoint_or_slot;
+        self._key_id = key_id;
+        self._kek_version = 1;
+        self._wrap_key = wrap_key;
+        self._fips_gate = fips_gate;
+        self._rotation_log = [];
+    }
+
+    public fn provider(self) -> string { return self._provider; }
+    public fn kek_version(self) -> int { return self._kek_version; }
+    public fn rotation_log(self) { return self._rotation_log; }
+
+    public fn validate(self) {
+        if not hk_is_provider(self._provider) {
+            return err("hsm_kms_unknown_provider: " + self._provider);
+        }
+        if self._endpoint_or_slot.trim() == "" or self._key_id.trim() == "" {
+            return err("hsm_kms_missing_endpoint_or_key_id");
+        }
+        if self._fips_gate != null {
+            let fg = self._fips_gate.check_primitive("aes_256_gcm", len(self._wrap_key) * 8);
+            if fg.is_err() { return fg; }
+        }
+        return ok(true);
+    }
+
+    public fn seal_tde_kek(self, kek_bytes) {
+        let vr = self.validate();
+        if vr.is_err() { return vr; }
+        let kms_prov = "external_kms";
+        if self._provider == "pkcs11_hsm" { kms_prov = "hsm_pkcs11"; }
+        let full_id = self._provider + ":" + self._endpoint_or_slot + ":" + self._key_id;
+        return hk_kms.kms_seal_kek(kms_prov, full_id, self._kek_version, self._wrap_key, kek_bytes, 0, "none");
+    }
+
+    public fn unseal_tde_keyring(self, envelope) {
+        let vr = self.validate();
+        if vr.is_err() { return vr; }
+        return hk_kms.kms_unseal_keyring(envelope, self._wrap_key, "none");
+    }
+
+    // Zero-downtime KEK rotation: unseals master KEK with old wrap key, re-seals
+    // under new wrap key with bumped kek_version (no data-page rewrite required).
+    public fn rotate_kek(self, new_wrap_key, old_envelope, now_ms: int) {
+        let old_kr = self.unseal_tde_keyring(old_envelope);
+        if old_kr.is_err() { return old_kr; }
+        let kek_raw = old_kr.unwrap().kek_copy();
+        let old_ver = self._kek_version;
+        self._wrap_key = new_wrap_key;
+        self._kek_version = old_ver + 1;
+        let nr = self.seal_tde_kek(kek_raw);
+        if nr.is_err() { return nr; }
+        let new_env = nr.unwrap();
+        self._rotation_log.push(map(
+            "kind", "kek_rotation", "provider", self._provider,
+            "old_version", old_ver, "new_version", self._kek_version, "ts_ms", now_ms
+        ));
+        return ok(new_env);
+    }
+
+    // TDE page encrypt/decrypt + zero-downtime DEK rotation helper.
+    public fn tde_encrypt_page(self, keyring, file_id: int, page_id: int, plaintext_bytes) {
+        if self._fips_gate != null {
+            let fg = self._fips_gate.check_primitive("aes_256_gcm", 256);
+            if fg.is_err() { return fg; }
+        }
+        return hk_pe.encrypt_page(keyring, file_id, page_id, plaintext_bytes);
+    }
+
+    public fn tde_decrypt_page(self, keyring, file_id: int, page_id: int, blob) {
+        if self._fips_gate != null {
+            let fg = self._fips_gate.check_primitive("aes_256_gcm", 256);
+            if fg.is_err() { return fg; }
+        }
+        return hk_pe.decrypt_page(keyring, file_id, page_id, blob);
+    }
+
+    public fn rotate_dek_and_rewrap_pages(self, keyring, file_id: int, pages, now_ms: int) {
+        let old_v = keyring.active_version();
+        let new_v = keyring.rotate_key();
+        let rewrapped = [];
+        let i = 0;
+        while i < len(pages) {
+            let dec = self.tde_decrypt_page(keyring, file_id, i, pages[i]);
+            if dec.is_err() { return dec; }
+            let enc = self.tde_encrypt_page(keyring, file_id, i, dec.unwrap()["plaintext"]);
+            if enc.is_err() { return enc; }
+            rewrapped.push(enc.unwrap());
+            i = i + 1;
+        }
+        let _ret = keyring.retire_version(old_v);
+        self._rotation_log.push(map(
+            "kind", "dek_rotation", "old_version", old_v, "new_version", new_v,
+            "pages_rewrapped", len(rewrapped), "ts_ms", now_ms
+        ));
+        return ok(map("old_version", old_v, "new_version", new_v, "pages", rewrapped));
+    }
+}
+
+public class CitizenCryptoShredder {
+    private let _keyring;
+    private let _fips_gate;
+    private let _seal_key: string;
+    private let _deks;
+    private let _certs;
+
+    fn new(keyring, fips_gate, seal_key: string) {
+        self._keyring = keyring;
+        self._fips_gate = fips_gate;
+        self._seal_key = seal_key;
+        self._deks = map();
+        self._certs = [];
+    }
+
+    public fn erasure_certs(self) { return self._certs; }
+
+    public fn provision_citizen(self, citizen_id: string) {
+        let cid = citizen_id.trim();
+        if cid == "" { return err("empty_citizen_id"); }
+        if self._fips_gate != null {
+            let fg = self._fips_gate.check_primitive("aes_256_gcm", 256);
+            if fg.is_err() { return fg; }
+        }
+        let dr = hk_plat.csprng_bytes(32);
+        if dr.is_err() { return dr; }
+        let nr = hk_plat.csprng_bytes(12);
+        if nr.is_err() { return nr; }
+        let dek = dr.unwrap();
+        let nonce = nr.unwrap();
+        let kek = self._keyring.kek_copy();
+        let aad = bytes("citizen-dek:" + cid);
+        let sr = hk_plat.aead_seal(kek, nonce, aad, dek);
+        if sr.is_err() { return sr; }
+        self._deks.set(cid, map("nonce_b64", nonce.to_base64(), "wrapped_b64", sr.unwrap().to_base64()));
+        return ok(true);
+    }
+
+    fn _unwrap_citizen_dek(self, citizen_id: string) {
+        let cid = citizen_id.trim();
+        if not self._deks.has(cid) {
+            return err("citizen_key_shredded_or_missing: " + cid);
+        }
+        let rec = self._deks[cid];
+        let kek = self._keyring.kek_copy();
+        let nonce = bytes().from_base64(string(rec["nonce_b64"]));
+        let wrapped = bytes().from_base64(string(rec["wrapped_b64"]));
+        return hk_plat.aead_open(kek, nonce, bytes("citizen-dek:" + cid), wrapped);
+    }
+
+    public fn encrypt_citizen_field(self, citizen_id: string, field: string, plaintext: string) {
+        let dr = self._unwrap_citizen_dek(citizen_id);
+        if dr.is_err() { return dr; }
+        let nr = hk_plat.csprng_bytes(12);
+        if nr.is_err() { return nr; }
+        let nonce = nr.unwrap();
+        let aad = bytes(citizen_id.trim() + ":" + field);
+        let sr = hk_plat.aead_seal(dr.unwrap(), nonce, aad, bytes(plaintext));
+        if sr.is_err() { return sr; }
+        return ok(json_stringify(map(
+            "cid", citizen_id.trim(), "alg", "AES-256-GCM",
+            "nonce", nonce.to_base64(), "ct", sr.unwrap().to_base64()
+        )));
+    }
+
+    public fn decrypt_citizen_field(self, citizen_id: string, field: string, env_json: string) {
+        let dr = self._unwrap_citizen_dek(citizen_id);
+        if dr.is_err() { return dr; }
+        let env = json_parse(env_json);
+        if string(env["cid"]) != citizen_id.trim() { return err("citizen_mismatch"); }
+        let nonce = bytes().from_base64(string(env["nonce"]));
+        let ct = bytes().from_base64(string(env["ct"]));
+        let aad = bytes(citizen_id.trim() + ":" + field);
+        let opr = hk_plat.aead_open(dr.unwrap(), nonce, aad, ct);
+        if opr.is_err() { return err("citizen_decrypt_failed"); }
+        return ok(opr.unwrap().utf8());
+    }
+
+    // Verifiable irreversible erasure emitting a signed Certificate of Cryptographic Erasure.
+    public fn shred_citizen(self, citizen_id: string, reason: string, actor: string, now_ms: int) {
+        let cid = citizen_id.trim();
+        if not self._deks.has(cid) {
+            return err("citizen_key_not_found: " + cid);
+        }
+        let destroyed_fp = sha256(json_stringify(self._deks[cid]));
+        self._deks.remove(cid);
+        let cert_body = cid + "|" + destroyed_fp + "|" + reason + "|" + actor + "|" + string(now_ms);
+        let cert_seal = hmac_sha256(bytes(self._seal_key), cert_body);
+        let cert = map(
+            "schema", "ysbase.erasure_cert/1",
+            "citizen_id", cid,
+            "destroyed_key_fp", destroyed_fp,
+            "reason", reason,
+            "actor", actor,
+            "ts_ms", now_ms,
+            "cert_seal", cert_seal
+        );
+        self._certs.push(cert);
+        return ok(cert);
+    }
+
+    public fn verify_erasure_cert(self, cert) -> bool {
+        let body = string(cert["citizen_id"]) + "|" + string(cert["destroyed_key_fp"]) + "|" + string(cert["reason"]) + "|" + string(cert["actor"]) + "|" + string(cert["ts_ms"]);
+        let expect = hmac_sha256(bytes(self._seal_key), body);
+        return hk_plat.constant_time_eq(bytes(expect), bytes(string(cert["cert_seal"])));
+    }
+}
+
+public fn enterprise_kms_hsm_new(provider: string, endpoint_or_slot: string, key_id: string, wrap_key, fips_gate) {
+    return EnterpriseKmsHsm(provider, endpoint_or_slot, key_id, wrap_key, fips_gate);
+}
+
+public fn citizen_crypto_shredder_new(keyring, fips_gate, seal_key: string) {
+    return CitizenCryptoShredder(keyring, fips_gate, seal_key);
+}

@@ -1,0 +1,198 @@
+// src/exec/online_ddl.matrix
+// Phase 3 (p3-t3): Online zero-downtime DDL operations:
+//   - CREATE [UNIQUE] INDEX CONCURRENTLY (3-phase shell -> chunked backfill -> valid)
+//   - DROP INDEX CONCURRENTLY (2-phase invalidate -> remove)
+//   - ALTER TABLE ... VALIDATE CONSTRAINT (chunked non-blocking validation)
+
+import "sql/error" as oddl_err;
+
+public let ONLINE_DDL_CHUNK = 256;
+
+fn oddl_lock_write(dlock) {
+    if dlock != null { dlock.write_lock(); }
+}
+
+fn oddl_unlock_write(dlock) {
+    if dlock != null { dlock.write_unlock(); }
+}
+
+fn oddl_lock_read(dlock) {
+    if dlock != null { dlock.read_lock(); }
+}
+
+fn oddl_unlock_read(dlock) {
+    if dlock != null { dlock.read_unlock(); }
+}
+
+public fn exec_create_index_concurrently(stmt, catalog, session, dlock) {
+    if session != null and session.in_tx() {
+        return err(oddl_err.sql_err("25001", "CREATE INDEX CONCURRENTLY cannot run inside a transaction block"));
+    }
+    let idx_name = string(stmt["index"]).lower();
+    let tbl_name = string(stmt["table"]).lower();
+    let cols = stmt["cols"];
+    let is_unique = stmt["unique"] == true;
+    let ine = stmt["if_not_exists"] == true;
+    let meth = "btree";
+    if stmt.has("method") { meth = string(stmt["method"]).lower(); }
+    let opclasses = [];
+    if stmt.has("opclasses") { opclasses = stmt["opclasses"]; }
+    let options = map();
+    if stmt.has("options") { options = stmt["options"]; }
+
+    // Phase 1: Install empty index shell (is_ready = true, is_valid = false).
+    // Concurrent writes from here on maintain the index automatically.
+    oddl_lock_write(dlock);
+    if catalog.index_owner_table(idx_name) != "" {
+        oddl_unlock_write(dlock);
+        if ine {
+            return ok(map("cols", [], "rows", [], "tag", "CREATE INDEX", "fastpath", false));
+        }
+        return err(oddl_err.sql_err(oddl_err.ERR_DUP_TABLE, "index '" + idx_name + "' already exists"));
+    }
+    let tbl = catalog.get_table(tbl_name);
+    if tbl == null {
+        oddl_unlock_write(dlock);
+        return err(oddl_err.sql_err(oddl_err.ERR_UNDEF_TABLE, "table '" + tbl_name + "' does not exist"));
+    }
+    let sr = tbl.register_index_shell(idx_name, cols, is_unique, meth, opclasses, options);
+    if sr.is_err() {
+        oddl_unlock_write(dlock);
+        return sr;
+    }
+    catalog.register_index_name(idx_name, tbl.name());
+    let total_slots = int(sr.unwrap());
+    oddl_unlock_write(dlock);
+
+    // Phase 2: Chunked non-blocking backfill releasing write lock between chunks
+    // so concurrent readers/writers execute with zero outage.
+    let slot = 0;
+    while slot < total_slots {
+        oddl_lock_write(dlock);
+        let br = tbl.backfill_index_chunk(idx_name, slot, ONLINE_DDL_CHUNK);
+        if br.is_err() {
+            oddl_unlock_write(dlock);
+            return br;
+        }
+        let info = br.unwrap();
+        let next_s = int(info["next_slot"]);
+        let is_done = info["done"] == true;
+        oddl_unlock_write(dlock);
+        if is_done or next_s <= slot { break; }
+        slot = next_s;
+    }
+
+    // Phase 3: Catch up any slots appended during backfill and mark is_valid = true.
+    oddl_lock_write(dlock);
+    let catchup = tbl.row_capacity();
+    if slot < catchup {
+        let cr = tbl.backfill_index_chunk(idx_name, slot, catchup - slot + 1);
+        if cr.is_err() {
+            oddl_unlock_write(dlock);
+            return cr;
+        }
+    }
+    let _fv = tbl.finalize_index_valid(idx_name);
+    catalog.bump_schema();
+    if stmt.has("raw_sql") { catalog.record_ddl("index", idx_name, stmt["raw_sql"]); }
+    oddl_unlock_write(dlock);
+    return ok(map("cols", [], "rows", [], "tag", "CREATE INDEX", "fastpath", false));
+}
+
+public fn exec_drop_index_concurrently(stmt, catalog, session, dlock) {
+    if session != null and session.in_tx() {
+        return err(oddl_err.sql_err("25001", "DROP INDEX CONCURRENTLY cannot run inside a transaction block"));
+    }
+    let idx_name = string(stmt["index"]).lower();
+    let if_exists = stmt["if_exists"] == true;
+
+    // Phase 1: Mark index invalid & not-ready so planner and writers stop using it.
+    oddl_lock_write(dlock);
+    let owner = catalog.index_owner_table(idx_name);
+    if owner == "" {
+        oddl_unlock_write(dlock);
+        if if_exists {
+            return ok(map("cols", [], "rows", [], "tag", "DROP INDEX", "fastpath", false));
+        }
+        return err(oddl_err.sql_err("42704", "index '" + idx_name + "' does not exist"));
+    }
+    let tbl = catalog.get_table(owner);
+    if tbl != null {
+        let _inv = tbl.invalidate_index_for_drop(idx_name);
+    }
+    catalog.bump_schema();
+    oddl_unlock_write(dlock);
+
+    // Phase 2: Physically remove index metadata.
+    oddl_lock_write(dlock);
+    let dr = catalog.drop_index(idx_name, true);
+    oddl_unlock_write(dlock);
+    if dr.is_err() { return dr; }
+    return ok(map("cols", [], "rows", [], "tag", "DROP INDEX", "fastpath", false));
+}
+
+public fn exec_validate_constraint_online(tbl_name: string, con_name: string, catalog, session, dlock, eval_check_fn, now_ms: int) {
+    oddl_lock_read(dlock);
+    let tbl = catalog.get_table(tbl_name);
+    if tbl == null {
+        oddl_unlock_read(dlock);
+        return err(oddl_err.sql_err(oddl_err.ERR_UNDEF_TABLE, "table '" + tbl_name + "' does not exist"));
+    }
+    let cm = tbl.get_constraint(con_name);
+    if cm == null {
+        oddl_unlock_read(dlock);
+        return err(oddl_err.sql_err("42704", "constraint '" + con_name + "' of relation '" + tbl_name + "' does not exist"));
+    }
+    if cm.has("valid") and cm["valid"] == true {
+        oddl_unlock_read(dlock);
+        return ok(true);
+    }
+    let kind = string(cm["kind"]);
+    let total = tbl.row_capacity();
+    oddl_unlock_read(dlock);
+
+    // Chunked read-locked validation releasing lock between chunks.
+    let slot = 0;
+    while slot < total {
+        oddl_lock_read(dlock);
+        let end_s = slot + ONLINE_DDL_CHUNK;
+        let cur_cap = tbl.row_capacity();
+        if end_s > cur_cap { end_s = cur_cap; }
+        let s = slot;
+        while s < end_s {
+            if tbl.is_alive(s) and not tbl.is_expired_at(s, now_ms) {
+                let row = tbl.row_at(s);
+                if kind == "check" {
+                    let chk_r = eval_check_fn(tbl, cm["expr"], row, catalog, session);
+                    if chk_r.is_err() {
+                        oddl_unlock_read(dlock);
+                        return chk_r;
+                    }
+                    if chk_r.unwrap() == false {
+                        oddl_unlock_read(dlock);
+                        return err(oddl_err.sql_err("23514", "check constraint \"" + con_name + "\" of relation \"" + tbl_name + "\" is violated by some row"));
+                    }
+                } else if kind == "foreign_key" {
+                    let fci = tbl.col_idx_of(string(cm["col"]));
+                    if fci >= 0 and row[fci] != null {
+                        let ref_tbl = catalog.get_table(string(cm["ref_table"]));
+                        if ref_tbl == null or not ref_tbl.has_value_in_col(string(cm["ref_col"]), row[fci], now_ms) {
+                            oddl_unlock_read(dlock);
+                            return err(oddl_err.sql_err("23503", "insert or update on table \"" + tbl_name + "\" violates foreign key constraint \"" + con_name + "\""));
+                        }
+                    }
+                }
+            }
+            s = s + 1;
+        }
+        oddl_unlock_read(dlock);
+        slot = end_s;
+        if slot >= cur_cap { break; }
+    }
+
+    oddl_lock_write(dlock);
+    let _mv = tbl.mark_constraint_valid(con_name);
+    catalog.bump_schema();
+    oddl_unlock_write(dlock);
+    return ok(true);
+}

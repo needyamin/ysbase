@@ -1,0 +1,478 @@
+// src/txn/dist_txn.matrix
+// Phase 4 (p4-t3): Distributed ACID Transactions across Multi-Raft ranges.
+// Features:
+//   - Hybrid Logical Clocks (HLC) & bounded uncertainty-interval restarts
+//   - Write-intent records replicated inside Raft state_kv
+//   - Parallel Commits (STAGING TxnRecord + parallel intents) & 2PC abort fallback
+//   - Distributed wait-for graph DFS deadlock detection (SQLSTATE 40P01)
+//   - Snapshot Isolation (SI) and full Serializable isolation (prevents write skew / G2-item)
+
+import "txn/hlc" as dt_hlc;
+
+public let ISO_SNAPSHOT = "SI";
+public let ISO_SERIALIZABLE = "SERIALIZABLE";
+
+fn dt_mvcc_key(key: string) -> string { return "mvcc:" + key; }
+fn dt_intent_key(key: string) -> string { return "intent:" + key; }
+fn dt_txnrec_key(txn_id: string) -> string { return "txnrec:" + txn_id; }
+
+fn dt_parse_versions(raw) {
+    if raw == null or string(raw) == "" { return []; }
+    let parsed = json_parse(string(raw));
+    if type_of(parsed) != "list" { return []; }
+    return parsed;
+}
+
+public class DistTxnManager {
+    private let _dir;
+    private let _clock;
+    private let _next_txn_id: int;
+    private let _read_ts_cache;
+    private let _wait_for;
+    private let _parallel_commits: int;
+    private let _two_pc_aborts: int;
+    private let _uncertainty_restarts: int;
+    private let _deadlocks_aborted: int;
+    private let _serial_aborts: int;
+    private let _elle_seq: int;
+
+    fn new(range_dir, max_offset_ms: int) {
+        self._dir = range_dir;
+        self._clock = dt_hlc.hlc_clock_new(max_offset_ms);
+        self._next_txn_id = 1;
+        self._read_ts_cache = map();
+        self._wait_for = map();
+        self._parallel_commits = 0;
+        self._two_pc_aborts = 0;
+        self._uncertainty_restarts = 0;
+        self._deadlocks_aborted = 0;
+        self._serial_aborts = 0;
+        self._elle_seq = 1;
+    }
+
+    public fn stats(self) {
+        return map(
+            "parallel_commits", self._parallel_commits,
+            "two_pc_aborts", self._two_pc_aborts,
+            "uncertainty_restarts", self._uncertainty_restarts,
+            "deadlocks_aborted", self._deadlocks_aborted,
+            "serial_aborts", self._serial_aborts
+        );
+    }
+
+    public fn clock(self) { return self._clock; }
+
+    fn _coord_range_id(self) -> int {
+        let rs = self._dir.ranges();
+        if len(rs) == 0 { return 1; }
+        return int(rs[0]["range_id"]);
+    }
+
+    fn _read_kv_from_range(self, range_id: int, kv_key: string, now_ms: int) {
+        let cl = self._dir.cluster();
+        let _el = cl.ensure_leader(range_id, now_ms);
+        let ldr = cl.find_healthy_leader(range_id, now_ms);
+        if ldr == null { return err("no_quorum"); }
+        return ok(ldr.kv_get(kv_key));
+    }
+
+    // ---- Distributed Deadlock Detection (DFS Cycle Finder) ----
+    public fn add_wait_edge(self, waiter_txn: string, holder_txn: string) {
+        if waiter_txn == holder_txn { return; }
+        if not self._wait_for.has(waiter_txn) {
+            self._wait_for.set(waiter_txn, []);
+        }
+        let lst = self._wait_for[waiter_txn];
+        let i = 0;
+        while i < len(lst) {
+            if string(lst[i]) == holder_txn { return; }
+            i = i + 1;
+        }
+        lst.push(holder_txn);
+    }
+
+    public fn remove_wait_edges(self, txn_id: string) {
+        if self._wait_for.has(txn_id) {
+            self._wait_for.remove(txn_id);
+        }
+        for wk in self._wait_for.keys() {
+            let lst = self._wait_for[wk];
+            let kept = [];
+            let i = 0;
+            while i < len(lst) {
+                if string(lst[i]) != txn_id { kept.push(lst[i]); }
+                i = i + 1;
+            }
+            self._wait_for.set(wk, kept);
+        }
+    }
+
+    public fn detect_deadlock_cycle(self, start_txn: string) -> bool {
+        let visited = map();
+        let stack = [start_txn];
+        while len(stack) > 0 {
+            let cur = string(stack.pop());
+            if self._wait_for.has(cur) {
+                let nbrs = self._wait_for[cur];
+                let i = 0;
+                while i < len(nbrs) {
+                    let nx = string(nbrs[i]);
+                    if nx == start_txn { return true; }
+                    if not visited.has(nx) {
+                        visited.set(nx, true);
+                        stack.push(nx);
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn _record_read_ts(self, key: string, ts) {
+        if self._read_ts_cache.has(key) {
+            let cur = self._read_ts_cache[key];
+            if dt_hlc.hlc_cmp(ts, cur) > 0 {
+                self._read_ts_cache.set(key, [int(ts[0]), int(ts[1])]);
+            }
+        } else {
+            self._read_ts_cache.set(key, [int(ts[0]), int(ts[1])]);
+        }
+    }
+
+    // ---- Transaction API ----
+    public fn begin(self, iso: string, now_ms: int) {
+        let tid = "tx-" + string(self._next_txn_id);
+        self._next_txn_id = self._next_txn_id + 1;
+        let rts = self._clock.now(now_ms);
+        return map(
+            "txn_id", tid,
+            "iso", iso,
+            "read_ts", rts,
+            "max_ts", [int(rts[0]) + self._clock.max_offset_ms(), 0],
+            "read_set", map(),
+            "writes", map(),
+            "write_order", [],
+            "uncertainty_restarted", false,
+            "status", "PENDING",
+            "commit_ts", null
+        );
+    }
+
+    public fn read(self, tx, key: string, now_ms: int) {
+        // Read-your-writes first.
+        if tx["writes"].has(key) {
+            return ok(tx["writes"][key]);
+        }
+        let rm = self._dir.locate_range(key);
+        if rm == null { return err("range_not_found"); }
+        let rid = int(rm["range_id"]);
+        self._dir.record_op_stats(rid, false, 0);
+
+        // Check foreign write intent.
+        let ir = self._read_kv_from_range(rid, dt_intent_key(key), now_ms);
+        if ir.is_err() { return ir; }
+        let iraw = ir.unwrap();
+        if iraw != null {
+            let intent = json_parse(string(iraw));
+            let holder = string(intent["txn_id"]);
+            if holder != string(tx["txn_id"]) {
+                self.add_wait_edge(string(tx["txn_id"]), holder);
+                if self.detect_deadlock_cycle(string(tx["txn_id"])) {
+                    self.remove_wait_edges(string(tx["txn_id"]));
+                    self._deadlocks_aborted = self._deadlocks_aborted + 1;
+                    return err("40P01: deadlock detected on key " + key);
+                }
+                self.remove_wait_edges(string(tx["txn_id"]));
+                return err("40001: write_intent_conflict on key " + key + " held by " + holder);
+            }
+        }
+
+        let vr = self._read_kv_from_range(rid, dt_mvcc_key(key), now_ms);
+        if vr.is_err() { return vr; }
+        let vers = dt_parse_versions(vr.unwrap());
+        let rts = tx["read_ts"];
+        let mo = self._clock.max_offset_ms();
+
+        // Uncertainty interval check: if a version falls in (read_ts, read_ts + max_offset_ms]
+        // and we have not yet restarted for uncertainty, bump read_ts past it.
+        if tx["uncertainty_restarted"] != true {
+            let ui = 0;
+            while ui < len(vers) {
+                let vts_u = vers[ui]["ts"];
+                if dt_hlc.hlc_in_uncertainty(vts_u, rts, mo) {
+                    let bumped = dt_hlc.hlc_next(vts_u);
+                    tx.set("read_ts", bumped);
+                    tx.set("uncertainty_restarted", true);
+                    self._uncertainty_restarts = self._uncertainty_restarts + 1;
+                    rts = bumped;
+                    break;
+                }
+                ui = ui + 1;
+            }
+        }
+
+        let val = null;
+        let obs_ts = [0, 0];
+        let i = 0;
+        while i < len(vers) {
+            let vt = vers[i]["ts"];
+            if dt_hlc.hlc_cmp(vt, rts) <= 0 {
+                val = vers[i]["val"];
+                obs_ts = [int(vt[0]), int(vt[1])];
+                break;
+            }
+            i = i + 1;
+        }
+        tx["read_set"].set(key, obs_ts);
+        self._record_read_ts(key, rts);
+        return ok(val);
+    }
+
+    public fn write(self, tx, key: string, val, now_ms: int) {
+        let rm = self._dir.locate_range(key);
+        if rm == null { return err("range_not_found"); }
+        let rid = int(rm["range_id"]);
+        // Fail fast on foreign pending intent + deadlock check.
+        let ir = self._read_kv_from_range(rid, dt_intent_key(key), now_ms);
+        if ir.is_err() { return ir; }
+        let iraw = ir.unwrap();
+        if iraw != null {
+            let intent = json_parse(string(iraw));
+            let holder = string(intent["txn_id"]);
+            if holder != string(tx["txn_id"]) {
+                self.add_wait_edge(string(tx["txn_id"]), holder);
+                if self.detect_deadlock_cycle(string(tx["txn_id"])) {
+                    self.remove_wait_edges(string(tx["txn_id"]));
+                    self._deadlocks_aborted = self._deadlocks_aborted + 1;
+                    return err("40P01: deadlock detected on key " + key);
+                }
+                self.remove_wait_edges(string(tx["txn_id"]));
+                return err("40001: write_intent_conflict on key " + key + " held by " + holder);
+            }
+        }
+        if not tx["writes"].has(key) {
+            tx["write_order"].push(key);
+        }
+        tx["writes"].set(key, val);
+        return ok(true);
+    }
+
+    fn _abort_intents(self, tid: string, written_keys, now_ms: int) {
+        let cl = self._dir.cluster();
+        let i = 0;
+        while i < len(written_keys) {
+            let wk = string(written_keys[i]);
+            let rm = self._dir.locate_range(wk);
+            if rm != null {
+                let _p = cl.propose_to_range(int(rm["range_id"]), map("op", "del", "key", dt_intent_key(wk)), now_ms);
+            }
+            i = i + 1;
+        }
+        let _tr = cl.propose_to_range(self._coord_range_id(), map("op", "batch", "ops", [
+            map("op", "put", "key", dt_txnrec_key(tid), "val", json_stringify(map("txn_id", tid, "status", "ABORTED"))),
+            map("op", "del", "key", dt_txnrec_key(tid))
+        ]), now_ms);
+        self.remove_wait_edges(tid);
+    }
+
+    public fn abort(self, tx, now_ms: int) {
+        self._abort_intents(string(tx["txn_id"]), tx["write_order"], now_ms);
+        tx.set("status", "ABORTED");
+    }
+
+    // Parallel Commits + 2PC fallback + Serializable read-set validation.
+    public fn commit(self, tx, now_ms: int, inject_fail_range: int) {
+        let tid = string(tx["txn_id"]);
+        let wkeys = tx["write_order"];
+        let rts = tx["read_ts"];
+        let cts = self._clock.now(now_ms);
+        if dt_hlc.hlc_cmp(rts, cts) > 0 { cts = [int(rts[0]), int(rts[1])]; }
+        // Advance commit_ts past any read_ts watermark on written keys (prevents anomalies).
+        let wi = 0;
+        while wi < len(wkeys) {
+            let wk = string(wkeys[wi]);
+            if self._read_ts_cache.has(wk) {
+                let wmk = self._read_ts_cache[wk];
+                if dt_hlc.hlc_cmp(wmk, cts) >= 0 {
+                    cts = dt_hlc.hlc_next(wmk);
+                }
+            }
+            wi = wi + 1;
+        }
+        // Keep commit_ts within clock bounds for future txns.
+        let _cu = self._clock.update(now_ms, cts);
+
+        // Serializable validation: reject if ANY key in read_set changed in (read_ts, commit_ts].
+        if string(tx["iso"]) == ISO_SERIALIZABLE {
+            let rset = tx["read_set"];
+            for rk in rset.keys() {
+                let rm = self._dir.locate_range(string(rk));
+                if rm == null { return err("range_not_found"); }
+                let vr = self._read_kv_from_range(int(rm["range_id"]), dt_mvcc_key(string(rk)), now_ms);
+                if vr.is_err() { return vr; }
+                let vers = dt_parse_versions(vr.unwrap());
+                let vi = 0;
+                while vi < len(vers) {
+                    let vts = vers[vi]["ts"];
+                    if dt_hlc.hlc_cmp(vts, rts) > 0 and dt_hlc.hlc_cmp(vts, cts) <= 0 {
+                        self._serial_aborts = self._serial_aborts + 1;
+                        tx.set("status", "ABORTED");
+                        return err("40001: serialization_failure on read key " + string(rk));
+                    }
+                    vi = vi + 1;
+                }
+            }
+        }
+
+        if len(wkeys) == 0 {
+            tx.set("status", "COMMITTED");
+            tx.set("commit_ts", cts);
+            return ok(cts);
+        }
+
+        // Phase 1 (Parallel Commits): stage write intents across all participant ranges
+        // AND write STAGING TxnRecord on coordinator range.
+        let cl = self._dir.cluster();
+        let staged = [];
+        let i = 0;
+        while i < len(wkeys) {
+            let key = string(wkeys[i]);
+            let rm2 = self._dir.locate_range(key);
+            if rm2 == null {
+                self._abort_intents(tid, staged, now_ms);
+                self._two_pc_aborts = self._two_pc_aborts + 1;
+                tx.set("status", "ABORTED");
+                return err("range_not_found");
+            }
+            let rid = int(rm2["range_id"]);
+            if inject_fail_range >= 0 and rid == inject_fail_range {
+                self._abort_intents(tid, staged, now_ms);
+                self._two_pc_aborts = self._two_pc_aborts + 1;
+                tx.set("status", "ABORTED");
+                return err("injected_2pc_abort_range_" + string(rid));
+            }
+            let intent_val = json_stringify(map("txn_id", tid, "ts", cts, "val", tx["writes"][key], "range_id", rid));
+            let pr = cl.propose_to_range(rid, map("op", "put", "key", dt_intent_key(key), "val", intent_val), now_ms);
+            if pr.is_err() {
+                self._abort_intents(tid, staged, now_ms);
+                self._two_pc_aborts = self._two_pc_aborts + 1;
+                tx.set("status", "ABORTED");
+                return pr;
+            }
+            staged.push(key);
+            i = i + 1;
+        }
+        let rec_s = json_stringify(map("txn_id", tid, "status", "STAGING", "commit_ts", cts, "write_keys", wkeys, "iso", tx["iso"]));
+        let sr = cl.propose_to_range(self._coord_range_id(), map("op", "put", "key", dt_txnrec_key(tid), "val", rec_s), now_ms);
+        if sr.is_err() {
+            self._abort_intents(tid, staged, now_ms);
+            self._two_pc_aborts = self._two_pc_aborts + 1;
+            tx.set("status", "ABORTED");
+            return sr;
+        }
+        self._parallel_commits = self._parallel_commits + 1;
+
+        // Phase 2: Resolve intents into committed MVCC versions at commit_ts & mark COMMITTED.
+        let j = 0;
+        while j < len(wkeys) {
+            let key2 = string(wkeys[j]);
+            let val2 = tx["writes"][key2];
+            let rm3 = self._dir.locate_range(key2);
+            let rid3 = int(rm3["range_id"]);
+            let vr2 = self._read_kv_from_range(rid3, dt_mvcc_key(key2), now_ms);
+            let vers2 = [];
+            if vr2.is_ok() { vers2 = dt_parse_versions(vr2.unwrap()); }
+            let nvers = [map("ts", cts, "val", val2, "txn_id", tid)];
+            let vi2 = 0;
+            while vi2 < len(vers2) and len(nvers) < 32 {
+                nvers.push(vers2[vi2]);
+                vi2 = vi2 + 1;
+            }
+            let bops = [
+                map("op", "put", "key", dt_mvcc_key(key2), "val", json_stringify(nvers)),
+                map("op", "del", "key", dt_intent_key(key2))
+            ];
+            let _rp = cl.propose_to_range(rid3, map("op", "batch", "ops", bops), now_ms);
+            self._dir.record_op_stats(rid3, true, len(key2) + len(string(val2)) + 16);
+            j = j + 1;
+        }
+        let rec_c = json_stringify(map("txn_id", tid, "status", "COMMITTED", "commit_ts", cts, "write_keys", wkeys, "iso", tx["iso"]));
+        let _cr = cl.propose_to_range(self._coord_range_id(), map("op", "batch", "ops", [
+            map("op", "put", "key", dt_txnrec_key(tid), "val", rec_c),
+            map("op", "del", "key", dt_txnrec_key(tid))
+        ]), now_ms);
+        self.remove_wait_edges(tid);
+        tx.set("status", "COMMITTED");
+        tx.set("commit_ts", cts);
+        return ok(cts);
+    }
+
+    // Convenience: atomic distributed list-append transaction returning an Elle record.
+    public fn exec_list_append_tx(self, read_keys, append_items, iso: string, now_ms: int, proc_id: int) {
+        let start_seq = self._elle_seq;
+        self._elle_seq = self._elle_seq + 1;
+        let tx = self.begin(iso, now_ms);
+        let read_list = [];
+        let ok_flag = true;
+        let i = 0;
+        while i < len(read_keys) {
+            let rk = string(read_keys[i]);
+            let rr = self.read(tx, rk, now_ms);
+            if rr.is_err() { ok_flag = false; break; }
+            let rv = rr.unwrap();
+            if rv != null {
+                let parsed = json_parse(string(rv));
+                if type_of(parsed) == "list" {
+                    let pi = 0;
+                    while pi < len(parsed) { read_list.push(int(parsed[pi])); pi = pi + 1; }
+                }
+            }
+            i = i + 1;
+        }
+        let appended = [];
+        if ok_flag {
+            let j = 0;
+            while j < len(append_items) {
+                let ak = string(append_items[j][0]);
+                let av = int(append_items[j][1]);
+                let cur_r = self.read(tx, ak, now_ms);
+                if cur_r.is_err() { ok_flag = false; break; }
+                let cur_l = [];
+                if cur_r.unwrap() != null {
+                    let pl = json_parse(string(cur_r.unwrap()));
+                    if type_of(pl) == "list" { cur_l = pl; }
+                }
+                cur_l.push(av);
+                let wr = self.write(tx, ak, json_stringify(cur_l), now_ms);
+                if wr.is_err() { ok_flag = false; break; }
+                appended.push(av);
+                j = j + 1;
+            }
+        }
+        let committed = false;
+        if ok_flag {
+            let cr = self.commit(tx, now_ms, -1);
+            committed = cr.is_ok();
+        } else {
+            self.abort(tx, now_ms);
+        }
+        let end_seq = self._elle_seq;
+        self._elle_seq = self._elle_seq + 1;
+        return map(
+            "tx", start_seq,
+            "proc", proc_id,
+            "iso", "RR",
+            "appends", appended,
+            "has_read", len(read_keys) > 0,
+            "read", read_list,
+            "committed", committed,
+            "start", start_seq,
+            "end", end_seq
+        );
+    }
+}
+
+public fn dist_txn_manager_new(range_dir, max_offset_ms: int) {
+    return DistTxnManager(range_dir, max_offset_ms);
+}

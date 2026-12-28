@@ -480,6 +480,26 @@ fn test_targets() {
     assert(r4["fault"] == false, "targets assert 63");
     assert(string(r4["sig"]).starts_with("rp:2:P1"), "targets assert 64");
     let _cl = platform.tcp_close(lr);
+
+    // ---- columnar .cseg (malformed + missing)
+    let cbad_path = "bench_tmp/m5_t5_test/garbage.cseg";
+    t_write(cbad_path, bytes("not_a_cseg_file"));
+    let c1 = fz.fuzz_exec_columnar(cbad_path);
+    assert(c1["fault"] == false, "targets assert col 1");
+    assert(string(c1["sig"]).starts_with("err:"), "targets assert col 2");
+
+    // ---- Raft RPC JSON
+    let rf1 = fz.fuzz_exec_raft(bytes("{\"type\":\"vote\",\"from\":\"n2\",\"term\":2,\"last_log_index\":0,\"last_log_term\":0}"));
+    assert(rf1["fault"] == false, "targets assert raft 1");
+    assert(string(rf1["sig"]).starts_with("ok:vote:"), "targets assert raft 2");
+    let rf2 = fz.fuzz_exec_raft(bytes("{not json"));
+    assert(rf2["fault"] == false, "targets assert raft 3");
+    assert(string(rf2["sig"]).starts_with("err:raft_bad_rpc:"), "targets assert raft 4");
+    // BUG-004 regression: malformed JSON with leading multi-byte UTF-8 MUST NOT panic
+    let b004 = bytes([123, 216, 168, 34, 116, 121, 112, 101, 34, 58, 34, 118, 111, 116, 101, 34, 125]);
+    let rf3 = fz.fuzz_exec_raft(b004);
+    assert(rf3["fault"] == false, "targets assert raft bug004");
+    assert_eq(string(rf3["sig"]), "err:raft_bad_rpc:non_ascii");
 }
 
 // ------------------------------------------------------------------ 5. mini-fuzz determinism
@@ -576,6 +596,22 @@ fn test_minifuzz() {
     assert(len(gp.split("|")) > 6);
     assert(len(rp.split("|")) > 6);
     assert(rp.contains("SET") or rp.contains("P1") or rp.contains("E"));
+
+    // Raft RPC mini-fuzz determinism
+    let base_rf = bytes("{\"type\":\"append\",\"from\":\"n2\",\"term\":2,\"prev_index\":0,\"prev_term\":0,\"entries\":[],\"leader_commit\":0,\"lease_until_ms\":1500,\"safe_read_index\":0}");
+    let rdict: list<bytes> = [bytes("\"term\":5,"), bytes("\"conf_joint\","), bytes("{}"), bytes("[]")];
+    let rff = 0;
+    let rfh = "";
+    let ri = 0;
+    while ri < 60 {
+        let mr = fz.fz_mutate_bytes(rng, base_rf, rdict, 512);
+        let rr = fz.fuzz_exec_raft(mr);
+        if rr["fault"] == true { rff = rff + 1; }
+        rfh = rfh + string(rr["sig"]) + "|";
+        ri = ri + 1;
+    }
+    assert_eq(rff, 0);
+    assert(len(rfh.split("|")) > 10);
 }
 
 fn t_group(name: string, f) {

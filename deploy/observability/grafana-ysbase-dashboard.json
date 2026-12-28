@@ -2,9 +2,9 @@
   "title": "YSBASE Operations & 99.95% SLO Dashboard",
   "uid": "ysbase-ops-slo",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "10s",
-  "tags": ["ysbase", "database", "slo"],
+  "tags": ["ysbase", "database", "slo", "self-healing"],
   "panels": [
     { "id": 1, "type": "stat", "title": "Active Connections", "targets": [{ "expr": "ysbase_active_connections" }], "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 } },
     { "id": 2, "type": "stat", "title": "Active Queries", "targets": [{ "expr": "ysbase_active_queries" }], "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 } },
@@ -13,6 +13,10 @@
     { "id": 5, "type": "timeseries", "title": "Throughput (SQL vs FastPath ops/s)", "targets": [{ "expr": "rate(ysbase_sql_execs_total[1m])", "legendFormat": "SQL" }, { "expr": "rate(ysbase_fastpath_execs_total[1m])", "legendFormat": "FastPath" }], "gridPos": { "x": 0, "y": 4, "w": 12, "h": 7 } },
     { "id": 6, "type": "timeseries", "title": "Admission Shedding Rate", "targets": [{ "expr": "rate(ysbase_shed_conn_cap_total[1m])", "legendFormat": "conn_cap" }, { "expr": "rate(ysbase_shed_queue_depth_total[1m])", "legendFormat": "queue" }, { "expr": "rate(ysbase_shed_tenant_qps_total[1m])", "legendFormat": "tenant_qps" }, { "expr": "rate(ysbase_shed_tenant_mem_total[1m])", "legendFormat": "tenant_mem" }], "gridPos": { "x": 12, "y": 4, "w": 12, "h": 7 } },
     { "id": 7, "type": "timeseries", "title": "WAL Bytes/s & Checkpoint Duration (ms)", "targets": [{ "expr": "rate(ysbase_wal_bytes_total[1m])", "legendFormat": "wal_bytes/s" }, { "expr": "ysbase_checkpoint_duration_ms", "legendFormat": "ckpt_ms" }], "gridPos": { "x": 0, "y": 11, "w": 12, "h": 7 } },
-    { "id": 8, "type": "timeseries", "title": "Page Cache Hit Ratio & RLS Denials/s", "targets": [{ "expr": "ysbase_page_cache_hit_ratio", "legendFormat": "cache_hit_ratio" }, { "expr": "rate(ysbase_rls_denials_total[1m])", "legendFormat": "rls_denies/s" }], "gridPos": { "x": 12, "y": 11, "w": 12, "h": 7 } }
+    { "id": 8, "type": "timeseries", "title": "Page Cache Hit Ratio & RLS Denials/s", "targets": [{ "expr": "ysbase_page_cache_hit_ratio", "legendFormat": "cache_hit_ratio" }, { "expr": "rate(ysbase_rls_denials_total[1m])", "legendFormat": "rls_denies/s" }], "gridPos": { "x": 12, "y": 11, "w": 12, "h": 7 } },
+    { "id": 9, "type": "timeseries", "title": "SLO 99.95% Error-Budget Burn Rate (14.4x / 6x)", "targets": [{ "expr": "ysbase_error_ratio_5m / 0.0005", "legendFormat": "burn_5m" }, { "expr": "ysbase_error_ratio_1h / 0.0005", "legendFormat": "burn_1h" }], "gridPos": { "x": 0, "y": 18, "w": 12, "h": 7 } },
+    { "id": 10, "type": "table", "title": "ys_stat_statements Top SQL Latency (p50/p99)", "targets": [{ "expr": "ysbase_stat_statements_p99_us" }], "gridPos": { "x": 12, "y": 18, "w": 12, "h": 7 } },
+    { "id": 11, "type": "timeseries", "title": "Range Hotspots & Table Bloat Ratio", "targets": [{ "expr": "ysbase_range_qps_skew_ratio", "legendFormat": "qps_skew" }, { "expr": "ysbase_table_bloat_ratio", "legendFormat": "bloat_ratio" }], "gridPos": { "x": 0, "y": 25, "w": 12, "h": 7 } },
+    { "id": 12, "type": "stat", "title": "Self-Healing Quarantine & Emergency RO Status", "targets": [{ "expr": "ysbase_node_quarantined", "legendFormat": "quarantined" }, { "expr": "ysbase_emergency_readonly", "legendFormat": "emergency_ro" }], "gridPos": { "x": 12, "y": 25, "w": 12, "h": 7 } }
   ]
 }

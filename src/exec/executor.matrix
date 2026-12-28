@@ -19,6 +19,10 @@ import "exec/batch" as batch;
 import "exec/spill" as spill;
 import "exec/budget" as budget_mod;
 import "storage/columnar" as colmod;
+import "plan/stats" as ex_stats;
+import "exec/explain" as ex_explain_mod;
+import "exec/online_ddl" as ex_oddl_mod;
+import "exec/cbo_exec" as ex_cbo_exec;
 
 public class Session {
     private let _pid: int;
@@ -335,6 +339,9 @@ fn ex_eval_func(name: string, vals, params, catalog, planner, session, budget, c
         else if fo == 3615 { fnm_t = "tsquery"; }
         else if fo == 3904 { fnm_t = "int4range"; }
         else if fo == 3906 { fnm_t = "numrange"; }
+        else if fo == 3908 { fnm_t = "tsrange"; }
+        else if fo == 3910 { fnm_t = "tstzrange"; }
+        else if fo == 3912 { fnm_t = "daterange"; }
         else if fo == 3926 { fnm_t = "int8range"; }
         else if fo == 1007 { fnm_t = "integer[]"; }
         else if fo == 1009 { fnm_t = "text[]"; }
@@ -474,13 +481,13 @@ fn ex_eval_m4_func(name: string, vals) {
     if ex_name_in(name, ["jsonb_typeof", "jsonb_array_length", "jsonb_extract_path", "jsonb_extract_path_text", "jsonb_build_object", "jsonb_build_array", "to_jsonb", "jsonb_path_exists", "jsonb_path_match", "jsonb_path_query_array", "jsonb_path_query_first", "jsonb_path_query", "jsonb_object_keys", "jsonb_array_elements", "jsonb_array_elements_text", "jsonb_pretty", "jsonb_strip_nulls", "jsonb_set", "jsonb_insert"]) {
         return jsonpath.eval_func(name, vals);
     }
-    if ex_name_in(name, ["to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery"]) {
+    if ex_name_in(name, ["to_tsvector", "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "ts_rank", "ts_headline"]) {
         return fts.eval_func(name, vals);
     }
     if ex_name_in(name, ["array_length", "array_upper", "array_lower", "cardinality", "array_dims", "array_position", "array_append", "array_prepend", "array_cat", "array_remove", "array_to_string", "string_to_array", "unnest"]) {
         return arrays.eval_func(name, vals);
     }
-    if ex_name_in(name, ["int4range", "int8range", "numrange", "range_merge", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf"]) {
+    if ex_name_in(name, ["int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange", "range_merge", "isempty", "lower_inc", "upper_inc", "lower_inf", "upper_inf"]) {
         return ranges.eval_func(name, vals);
     }
     if ex_name_in(name, ["vector_dims", "vector_norm", "l2_distance", "cosine_distance", "inner_product", "l1_distance"]) {
@@ -1105,12 +1112,22 @@ fn ex_expr_has_agg(expr) -> bool {
     return false;
 }
 
+fn ex_agg_val_key(v) -> string {
+    if v == null { return "\u0000N"; }
+    let t = type_of(v);
+    if t == "int" or t == "float" { return "N:" + string(float(v)); }
+    if t == "bool" {
+        if v { return "B:1"; }
+        return "B:0";
+    }
+    return t + ":" + string(v);
+}
+
 fn ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes) {
     let fname = expr["name"];
     let fargs = expr["args"];
-    if expr["distinct"] == true {
-        return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "DISTINCT aggregates are not supported in YSBASE"));
-    }
+    let is_distinct = (expr["distinct"] == true);
+    let seen_d = map();
     if fname == "count" {
         if len(fargs) == 0 or fargs[0]["node"] == "star" {
             return ok(len(group_envs));
@@ -1120,7 +1137,15 @@ fn ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes
         while i < len(group_envs) {
             let vr = ex_eval_expr(fargs[0], group_envs[i], params, catalog, planner, session, budget, ctes);
             if vr.is_err() { return vr; }
-            if vr.unwrap() != null { cnt = cnt + 1; }
+            let v0 = vr.unwrap();
+            if v0 != null {
+                if is_distinct {
+                    let dk = ex_agg_val_key(v0);
+                    if not seen_d.has(dk) { seen_d.set(dk, true); cnt = cnt + 1; }
+                } else {
+                    cnt = cnt + 1;
+                }
+            }
             i = i + 1;
         }
         return ok(cnt);
@@ -1135,7 +1160,14 @@ fn ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes
             let vr_a = ex_eval_expr(fargs[0], group_envs[ia], params, catalog, planner, session, budget, ctes);
             if vr_a.is_err() { return vr_a; }
             let va = vr_a.unwrap();
-            if va != null { items_a.push(va); }
+            if va != null {
+                if is_distinct {
+                    let dk_a = ex_agg_val_key(va);
+                    if not seen_d.has(dk_a) { seen_d.set(dk_a, true); items_a.push(va); }
+                } else {
+                    items_a.push(va);
+                }
+            }
             ia = ia + 1;
         }
         if len(items_a) == 0 { return ok(null); }
@@ -1151,6 +1183,14 @@ fn ex_eval_agg(expr, group_envs, params, catalog, planner, session, budget, ctes
         if vr.is_err() { return vr; }
         let v = vr.unwrap();
         if v != null {
+            if is_distinct {
+                let dk_s = ex_agg_val_key(v);
+                if seen_d.has(dk_s) {
+                    i = i + 1;
+                    continue;
+                }
+                seen_d.set(dk_s, true);
+            }
             if fname == "sum" or fname == "avg" {
                 sum_f = sum_f + float(v);
                 cnt = cnt + 1;
@@ -1410,29 +1450,134 @@ fn ex_win_peer_bounds(order_idx, pos: int, envs, order_by, params, catalog, plan
 fn ex_win_norm_frame(frame, params, catalog, planner, session, budget, ctes) {
     if frame == null { return ok(null); }
     let mode = frame["mode"];
-    if mode == "GROUPS" {
-        return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "GROUPS window frame mode is not supported in YSBASE"));
-    }
     let sb = frame["start"];
     let eb = frame["end"];
-    let sn = 0;
-    let en = 0;
+    let sn = 0.0;
+    let en = 0.0;
     if sb["kind"] == "preceding" or sb["kind"] == "following" {
         let r = ex_eval_expr(sb["n"], map(), params, catalog, planner, session, budget, ctes);
         if r.is_err() { return r; }
-        sn = int(r.unwrap());
-        if sn < 0 { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "window frame offset must not be negative")); }
+        sn = float(r.unwrap());
+        if sn < 0.0 { return err(sqlerr.sql_err("22023", "frame starting offset must not be negative")); }
     }
     if eb["kind"] == "preceding" or eb["kind"] == "following" {
         let r2 = ex_eval_expr(eb["n"], map(), params, catalog, planner, session, budget, ctes);
         if r2.is_err() { return r2; }
-        en = int(r2.unwrap());
-        if en < 0 { return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "window frame offset must not be negative")); }
-    }
-    if mode == "RANGE" and (sb["kind"] == "preceding" or sb["kind"] == "following" or eb["kind"] == "preceding" or eb["kind"] == "following") {
-        return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "RANGE window frames with numeric offsets are not supported in YSBASE (use ROWS)"));
+        en = float(r2.unwrap());
+        if en < 0.0 { return err(sqlerr.sql_err("22023", "frame ending offset must not be negative")); }
     }
     return ok(map("mode", mode, "sk", sb["kind"], "sn", sn, "ek", eb["kind"], "en", en));
+}
+
+fn ex_win_build_groups(order_idx, envs, order_by, params, catalog, planner, session, budget, ctes) {
+    let plen = len(order_idx);
+    let grp_starts = [];
+    let grp_ends = [];
+    let row_grp = [];
+    if plen == 0 { return ok(map("starts", grp_starts, "ends", grp_ends, "row_grp", row_grp)); }
+    let g = 0;
+    let start_p = 0;
+    grp_starts.push(0);
+    row_grp.push(0);
+    let p = 1;
+    while p < plen {
+        let cr = ex_win_cmp_env(envs[order_idx[p - 1]], envs[order_idx[p]], order_by, params, catalog, planner, session, budget, ctes);
+        if cr.is_err() { return cr; }
+        if cr.unwrap() != 0 {
+            grp_ends.push(p - 1);
+            g = g + 1;
+            start_p = p;
+            grp_starts.push(start_p);
+        }
+        row_grp.push(g);
+        p = p + 1;
+    }
+    grp_ends.push(plen - 1);
+    return ok(map("starts", grp_starts, "ends", grp_ends, "row_grp", row_grp));
+}
+
+fn ex_win_frame_bounds_full(p: int, plen: int, peer_s: int, peer_e: int, nf, order_idx, envs, order_by, grp_info, params, catalog, planner, session, budget, ctes) {
+    let mode = nf["mode"];
+    if mode == "GROUPS" and grp_info != null {
+        let gstarts = grp_info["starts"];
+        let gends = grp_info["ends"];
+        let ng = len(gstarts);
+        let cur_g = int(grp_info["row_grp"][p]);
+        let sk = nf["sk"];
+        let s = 0;
+        if sk == "unbounded_preceding" { s = 0; }
+        else if sk == "current" { s = int(gstarts[cur_g]); }
+        else if sk == "preceding" {
+            let tg = cur_g - int(nf["sn"]);
+            if tg < 0 { tg = 0; }
+            if tg >= ng { return ok([plen, -1]); }
+            s = int(gstarts[tg]);
+        } else if sk == "following" {
+            let tg2 = cur_g + int(nf["sn"]);
+            if tg2 >= ng { return ok([plen, -1]); }
+            s = int(gstarts[tg2]);
+        }
+        let ek = nf["ek"];
+        let e = plen - 1;
+        if ek == "unbounded_following" { e = plen - 1; }
+        else if ek == "current" { e = int(gends[cur_g]); }
+        else if ek == "preceding" {
+            let tg3 = cur_g - int(nf["en"]);
+            if tg3 < 0 { return ok([plen, -1]); }
+            e = int(gends[tg3]);
+        } else if ek == "following" {
+            let tg4 = cur_g + int(nf["en"]);
+            if tg4 >= ng { tg4 = ng - 1; }
+            e = int(gends[tg4]);
+        }
+        return ok([s, e]);
+    }
+    if mode == "RANGE" and (nf["sk"] == "preceding" or nf["sk"] == "following" or nf["ek"] == "preceding" or nf["ek"] == "following") {
+        if len(order_by) != 1 {
+            return err(sqlerr.sql_err("42P10", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"));
+        }
+        let ob0 = order_by[0];
+        let is_desc = ob0["desc"] == true;
+        let cur_r = ex_eval_expr(ob0["expr"], envs[order_idx[p]], params, catalog, planner, session, budget, ctes);
+        if cur_r.is_err() { return cur_r; }
+        let cur_v = cur_r.unwrap();
+        if cur_v == null {
+            return ok([peer_s, peer_e]);
+        }
+        let cf = float(cur_v);
+        let lo_v = null;
+        let hi_v = null;
+        let sk_r = nf["sk"];
+        let sn_r = float(nf["sn"]);
+        let ek_r = nf["ek"];
+        let en_r = float(nf["en"]);
+        if sk_r == "current" { if is_desc { hi_v = cf; } else { lo_v = cf; } }
+        else if sk_r == "preceding" { if is_desc { hi_v = cf + sn_r; } else { lo_v = cf - sn_r; } }
+        else if sk_r == "following" { if is_desc { hi_v = cf - sn_r; } else { lo_v = cf + sn_r; } }
+        if ek_r == "current" { if is_desc { lo_v = cf; } else { hi_v = cf; } }
+        else if ek_r == "preceding" { if is_desc { lo_v = cf + en_r; } else { hi_v = cf - en_r; } }
+        else if ek_r == "following" { if is_desc { lo_v = cf - en_r; } else { hi_v = cf + en_r; } }
+        let s_r = plen;
+        let e_r = -1;
+        let q = 0;
+        while q < plen {
+            let qr = ex_eval_expr(ob0["expr"], envs[order_idx[q]], params, catalog, planner, session, budget, ctes);
+            if qr.is_err() { return qr; }
+            let qv = qr.unwrap();
+            if qv != null {
+                let qf = float(qv);
+                let ok_lo = (lo_v == null or qf >= lo_v);
+                let ok_hi = (hi_v == null or qf <= hi_v);
+                if ok_lo and ok_hi {
+                    if q < s_r { s_r = q; }
+                    if q > e_r { e_r = q; }
+                }
+            }
+            q = q + 1;
+        }
+        return ok([s_r, e_r]);
+    }
+    return ok(ex_win_frame_bounds(p, plen, peer_s, peer_e, nf));
 }
 
 fn ex_win_frame_bounds(p: int, plen: int, peer_s: int, peer_e: int, nf) {
@@ -1505,6 +1650,12 @@ fn ex_compute_windows(wins, envs, params, catalog, planner, session, budget, cte
                 if sr.is_err() { return sr; }
             }
             let plen = len(order_idx);
+            let grp_info = null;
+            if nf != null and nf["mode"] == "GROUPS" {
+                let gr_b = ex_win_build_groups(order_idx, envs, order_by, params, catalog, planner, session, budget, ctes);
+                if gr_b.is_err() { return gr_b; }
+                grp_info = gr_b.unwrap();
+            }
             let pos = 0;
             while pos < plen {
                 let row_i = order_idx[pos];
@@ -1565,7 +1716,9 @@ fn ex_compute_windows(wins, envs, params, catalog, planner, session, budget, cte
                             peer_s = int(pbs2[0]);
                             peer_e = int(pbs2[1]);
                         }
-                        let fb = ex_win_frame_bounds(pos, plen, peer_s, peer_e, nf);
+                        let fbr = ex_win_frame_bounds_full(pos, plen, peer_s, peer_e, nf, order_idx, envs, order_by, grp_info, params, catalog, planner, session, budget, ctes);
+                        if fbr.is_err() { return fbr; }
+                        let fb = fbr.unwrap();
                         fs = int(fb[0]);
                         fe = int(fb[1]);
                     } else if len(order_by) > 0 {
@@ -3748,7 +3901,7 @@ fn ex_collect_aggs(expr, specs, seen) {
     }
 }
 
-// Collect aggregate calls from projections + HAVING; DISTINCT aggregates are rejected.
+// Collect aggregate calls from projections + HAVING (DISTINCT supported in Phase 3).
 fn ex_collect_stmt_aggs(projs, having_expr) {
     let hspecs = [];
     let hseen = map();
@@ -3758,13 +3911,6 @@ fn ex_collect_stmt_aggs(projs, having_expr) {
         hpi = hpi + 1;
     }
     if having_expr != null { ex_collect_aggs(having_expr, hspecs, hseen); }
-    let hdi = 0;
-    while hdi < len(hspecs) {
-        if hspecs[hdi]["distinct"] == true {
-            return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "DISTINCT aggregates are not supported in YSBASE"));
-        }
-        hdi = hdi + 1;
-    }
     return ok(hspecs);
 }
 
@@ -3845,7 +3991,7 @@ fn ex_rewrite_aggs(expr, specs, values) {
 }
 
 fn ex_agg_state_new() {
-    return map("cnt", 0, "sum", 0.0, "has", false, "best", null, "arr", []);
+    return map("cnt", 0, "sum", 0.0, "has", false, "best", null, "arr", [], "seen", map());
 }
 
 fn ex_agg_state_add(spec, st, env, params, catalog, planner, session, budget, ctes) {
@@ -3858,6 +4004,12 @@ fn ex_agg_state_add(spec, st, env, params, catalog, planner, session, budget, ct
     if ar.is_err() { return ar; }
     let v = ar.unwrap();
     if v == null { return ok(true); }
+    if spec.has("distinct") and spec["distinct"] == true {
+        let seen = st["seen"];
+        let dk = ex_agg_val_key(v);
+        if seen.has(dk) { return ok(true); }
+        seen.set(dk, v);
+    }
     if fname == "count" {
         st.set("cnt", int(st["cnt"]) + 1);
     } else if fname == "array_agg" {
@@ -3899,6 +4051,28 @@ fn ex_agg_state_final(spec, st) {
 
 fn ex_agg_state_merge(spec, a, b) {
     let fname = spec["name"];
+    if spec.has("distinct") and spec["distinct"] == true {
+        let sa = a["seen"];
+        let sb = b["seen"];
+        let added = [];
+        for sk in sb.keys() {
+            if not sa.has(sk) {
+                sa.set(sk, sb[sk]);
+                added.push(sb[sk]);
+            }
+        }
+        let ai = 0;
+        while ai < len(added) {
+            let av = added[ai];
+            if fname == "count" { a.set("cnt", int(a["cnt"]) + 1); }
+            else if fname == "array_agg" { a["arr"].push(av); a.set("has", true); }
+            else if fname == "sum" or fname == "avg" { a.set("sum", float(a["sum"]) + float(av)); a.set("cnt", int(a["cnt"]) + 1); a.set("has", true); }
+            else if fname == "min" { if a["has"] != true or ex_cmp_vals(av, a["best"]) < 0 { a.set("best", av); a.set("has", true); } }
+            else if fname == "max" { if a["has"] != true or ex_cmp_vals(av, a["best"]) > 0 { a.set("best", av); a.set("has", true); } }
+            ai = ai + 1;
+        }
+        return;
+    }
     if fname == "count" {
         a.set("cnt", int(a["cnt"]) + int(b["cnt"]));
         return;
@@ -4828,6 +5002,400 @@ fn ex_agg_order_key(oe2, projs, out_cols, row) {
     return map("resolved", false, "val", null);
 }
 
+// Phase 3 (p3-t4): UNION / INTERSECT / EXCEPT [ALL] with PostgreSQL multiset semantics.
+fn ex_exec_set_op(stmt, params, catalog, planner, session, budget, ctes) {
+    let op = string(stmt["stmt"]);
+    let lr = ex_exec_select(stmt["left"], params, catalog, planner, session, budget, ctes);
+    if lr.is_err() { return lr; }
+    let rr = ex_exec_select(stmt["right"], params, catalog, planner, session, budget, ctes);
+    if rr.is_err() { return rr; }
+    let lm = lr.unwrap();
+    let rm = rr.unwrap();
+    if len(lm["cols"]) != len(rm["cols"]) {
+        return err(sqlerr.sql_err("42601", "each " + op.upper() + " query must have the same number of columns"));
+    }
+    let is_all = stmt["all"] == true;
+    let out_rows = [];
+    if op == "union" {
+        let seen = map();
+        let i = 0;
+        while i < len(lm["rows"]) {
+            let r = lm["rows"][i];
+            if is_all { out_rows.push(r); }
+            else { let k = json_stringify(r); if not seen.has(k) { seen.set(k, true); out_rows.push(r); } }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(rm["rows"]) {
+            let r2 = rm["rows"][i];
+            if is_all { out_rows.push(r2); }
+            else { let k2 = json_stringify(r2); if not seen.has(k2) { seen.set(k2, true); out_rows.push(r2); } }
+            i = i + 1;
+        }
+    } else if op == "intersect" {
+        let rcnt = map();
+        let ri = 0;
+        while ri < len(rm["rows"]) {
+            let kr = json_stringify(rm["rows"][ri]);
+            if rcnt.has(kr) { rcnt.set(kr, int(rcnt[kr]) + 1); } else { rcnt.set(kr, 1); }
+            ri = ri + 1;
+        }
+        let emitted = map();
+        let li = 0;
+        while li < len(lm["rows"]) {
+            let rl = lm["rows"][li];
+            let kl = json_stringify(rl);
+            if rcnt.has(kl) and int(rcnt[kl]) > 0 {
+                if is_all {
+                    out_rows.push(rl);
+                    rcnt.set(kl, int(rcnt[kl]) - 1);
+                } else if not emitted.has(kl) {
+                    emitted.set(kl, true);
+                    out_rows.push(rl);
+                }
+            }
+            li = li + 1;
+        }
+    } else {
+        let rcnt2 = map();
+        let ri2 = 0;
+        while ri2 < len(rm["rows"]) {
+            let kr2 = json_stringify(rm["rows"][ri2]);
+            if rcnt2.has(kr2) { rcnt2.set(kr2, int(rcnt2[kr2]) + 1); } else { rcnt2.set(kr2, 1); }
+            ri2 = ri2 + 1;
+        }
+        let emitted2 = map();
+        let li2 = 0;
+        while li2 < len(lm["rows"]) {
+            let rl2 = lm["rows"][li2];
+            let kl2 = json_stringify(rl2);
+            if is_all {
+                if rcnt2.has(kl2) and int(rcnt2[kl2]) > 0 {
+                    rcnt2.set(kl2, int(rcnt2[kl2]) - 1);
+                } else {
+                    out_rows.push(rl2);
+                }
+            } else {
+                if not rcnt2.has(kl2) and not emitted2.has(kl2) {
+                    emitted2.set(kl2, true);
+                    out_rows.push(rl2);
+                }
+            }
+            li2 = li2 + 1;
+        }
+    }
+    let ustmt = map("order_by", stmt["order_by"], "limit", stmt["limit"], "offset", stmt["offset"]);
+    let uol = ex_order_limit_rows(out_rows, lm["cols"], ustmt, params, catalog, planner, session, budget, ctes);
+    if uol.is_err() { return uol; }
+    out_rows = uol.unwrap();
+    return ok(map("cols", lm["cols"], "rows", out_rows, "tag", "SELECT " + string(len(out_rows)), "fastpath", false));
+}
+
+// Phase 3 (p3-t4): Replace inner aggregate calls inside window expressions with precomputed group column refs.
+fn ex_rewrite_aggs_to_cols(expr, agg_col_map, agg_specs) {
+    if expr == null { return null; }
+    let nd = expr["node"];
+    if nd == "call" and ex_is_agg_name(expr["name"]) {
+        let key = json_stringify(expr);
+        if not agg_col_map.has(key) {
+            let cn = "__agw_" + string(len(agg_specs));
+            agg_col_map.set(key, cn);
+            agg_specs.push(map("col", cn, "expr", expr));
+        }
+        return map("node", "col", "table", "", "name", agg_col_map[key]);
+    }
+    if nd == "window" {
+        let nf = ex_rewrite_aggs_to_cols(expr["func"], agg_col_map, agg_specs);
+        let npb = [];
+        let pi = 0;
+        while pi < len(expr["partition_by"]) {
+            npb.push(ex_rewrite_aggs_to_cols(expr["partition_by"][pi], agg_col_map, agg_specs));
+            pi = pi + 1;
+        }
+        let nob = [];
+        let oi = 0;
+        while oi < len(expr["order_by"]) {
+            let o = expr["order_by"][oi];
+            nob.push(map("expr", ex_rewrite_aggs_to_cols(o["expr"], agg_col_map, agg_specs), "desc", o["desc"], "nulls", o["nulls"]));
+            oi = oi + 1;
+        }
+        return map("node", "window", "func", nf, "partition_by", npb, "order_by", nob, "frame", expr["frame"]);
+    }
+    if nd == "binop" {
+        return map("node", "binop", "op", expr["op"], "left", ex_rewrite_aggs_to_cols(expr["left"], agg_col_map, agg_specs), "right", ex_rewrite_aggs_to_cols(expr["right"], agg_col_map, agg_specs));
+    }
+    if nd == "neg" { return map("node", "neg", "expr", ex_rewrite_aggs_to_cols(expr["expr"], agg_col_map, agg_specs)); }
+    if nd == "not" { return map("node", "not", "expr", ex_rewrite_aggs_to_cols(expr["expr"], agg_col_map, agg_specs)); }
+    if nd == "cast" { return map("node", "cast", "expr", ex_rewrite_aggs_to_cols(expr["expr"], agg_col_map, agg_specs), "oid", expr["oid"]); }
+    if nd == "call" {
+        let nargs = [];
+        let ai = 0;
+        while ai < len(expr["args"]) {
+            nargs.push(ex_rewrite_aggs_to_cols(expr["args"][ai], agg_col_map, agg_specs));
+            ai = ai + 1;
+        }
+        return map("node", "call", "name", expr["name"], "args", nargs, "distinct", expr["distinct"]);
+    }
+    return expr;
+}
+
+fn ex_exec_agg_with_windows(stmt, projs, out_cols, envs, gby, params, catalog, planner, session, budget, ctes) {
+    let agg_col_map = map();
+    let agg_specs = [];
+    let rw_projs = [];
+    let pi = 0;
+    while pi < len(projs) {
+        rw_projs.push(ex_rewrite_aggs_to_cols(projs[pi]["expr"], agg_col_map, agg_specs));
+        pi = pi + 1;
+    }
+    let grp_envs_list = [];
+    if len(gby) == 0 {
+        grp_envs_list.push(envs);
+    } else {
+        let gmap = map();
+        let gkeys = [];
+        let ei = 0;
+        while ei < len(envs) {
+            let kp = [];
+            let gi = 0;
+            while gi < len(gby) {
+                let gr = ex_eval_expr(gby[gi], envs[ei], params, catalog, planner, session, budget, ctes);
+                if gr.is_err() { return gr; }
+                kp.push(json_stringify(gr.unwrap()));
+                gi = gi + 1;
+            }
+            let gk = kp.join("\u001f");
+            if not gmap.has(gk) { gmap.set(gk, [envs[ei]]); gkeys.push(gk); }
+            else { gmap[gk].push(envs[ei]); }
+            ei = ei + 1;
+        }
+        let ki = 0;
+        while ki < len(gkeys) { grp_envs_list.push(gmap[gkeys[ki]]); ki = ki + 1; }
+    }
+    let post_envs = [];
+    let gi2 = 0;
+    while gi2 < len(grp_envs_list) {
+        let ge = grp_envs_list[gi2];
+        if stmt["having"] != null {
+            let hr = ex_eval_proj_with_agg(stmt["having"], ge, params, catalog, planner, session, budget, ctes);
+            if hr.is_err() { return hr; }
+            if hr.unwrap() != true { gi2 = gi2 + 1; continue; }
+        }
+        let penv = map();
+        if len(ge) > 0 {
+            for ek in ge[0].keys() { penv.set(ek, ge[0][ek]); }
+        }
+        let ai = 0;
+        while ai < len(agg_specs) {
+            let sp = agg_specs[ai];
+            let ar = ex_eval_agg(sp["expr"], ge, params, catalog, planner, session, budget, ctes);
+            if ar.is_err() { return ar; }
+            let cn = string(sp["col"]);
+            penv.set(cn, ar.unwrap());
+            penv.set("." + cn, ar.unwrap());
+            ai = ai + 1;
+        }
+        post_envs.push(penv);
+        gi2 = gi2 + 1;
+    }
+    let wins = [];
+    let xi = 0;
+    while xi < len(rw_projs) {
+        if ex_expr_has_window(rw_projs[xi]) {
+            rw_projs[xi] = ex_extract_windows(rw_projs[xi], wins);
+        }
+        xi = xi + 1;
+    }
+    let ob = stmt["order_by"];
+    let ob_rw = [];
+    let obi = 0;
+    while obi < len(ob) {
+        let oe_raw = ob[obi]["expr"];
+        let oe = null;
+        if oe_raw["node"] == "lit" and type_of(oe_raw["val"]) == "int" {
+            let ord_i = int(oe_raw["val"]) - 1;
+            if ord_i >= 0 and ord_i < len(out_cols) {
+                oe = map("node", "col", "table", "", "name", string(out_cols[ord_i]["name"]));
+            } else {
+                oe = oe_raw;
+            }
+        } else if oe_raw["node"] == "col" {
+            let ocn = string(oe_raw["name"]);
+            let matched_oc = false;
+            let oci = 0;
+            while oci < len(out_cols) {
+                if string(out_cols[oci]["name"]) == ocn { matched_oc = true; break; }
+                oci = oci + 1;
+            }
+            if matched_oc {
+                oe = map("node", "col", "table", "", "name", ocn);
+            } else {
+                oe = ex_rewrite_aggs_to_cols(oe_raw, agg_col_map, agg_specs);
+            }
+        } else {
+            oe = ex_rewrite_aggs_to_cols(oe_raw, agg_col_map, agg_specs);
+            if ex_expr_has_window(oe) { oe = ex_extract_windows(oe, wins); }
+        }
+        ob_rw.push(map("expr", oe, "desc", ob[obi]["desc"], "nulls", ob[obi]["nulls"]));
+        obi = obi + 1;
+    }
+    let win_vals = [];
+    if len(wins) > 0 {
+        let wr = ex_compute_windows(wins, post_envs, params, catalog, planner, session, budget, ctes);
+        if wr.is_err() { return wr; }
+        win_vals = wr.unwrap();
+    }
+    let out_rows = [];
+    let ri = 0;
+    while ri < len(post_envs) {
+        let renv = post_envs[ri];
+        let wj = 0;
+        while wj < len(win_vals) {
+            renv.set("__win_" + string(wj), win_vals[wj][ri]);
+            renv.set(".__win_" + string(wj), win_vals[wj][ri]);
+            wj = wj + 1;
+        }
+        let rvals = [];
+        let pi2 = 0;
+        while pi2 < len(rw_projs) {
+            let vr = ex_eval_expr(rw_projs[pi2], renv, params, catalog, planner, session, budget, ctes);
+            if vr.is_err() { return vr; }
+            rvals.push(vr.unwrap());
+            pi2 = pi2 + 1;
+        }
+        out_rows.push(rvals);
+        ri = ri + 1;
+    }
+    let ustmt = map("order_by", ob_rw, "limit", stmt["limit"], "offset", stmt["offset"]);
+    if len(ob_rw) > 0 or stmt["limit"] != null or stmt["offset"] != null {
+        let uol = ex_order_limit_rows(out_rows, out_cols, ustmt, params, catalog, planner, session, budget, ctes);
+        if uol.is_err() { return uol; }
+        out_rows = uol.unwrap();
+    }
+    return ok(map("cols", out_cols, "rows", out_rows, "tag", "SELECT " + string(len(out_rows)), "fastpath", false));
+}
+
+// Phase 3 (p3-t1): ANALYZE [table] command handler.
+fn ex_exec_analyze(stmt, catalog) {
+    let tname = "";
+    if stmt.has("table") and stmt["table"] != null { tname = string(stmt["table"]).lower(); }
+    if tname != "" {
+        let tbl = catalog.get_table(tname);
+        if tbl == null {
+            return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_TABLE, "table '" + tname + "' does not exist"));
+        }
+        let st = ex_stats.stats_analyze_table(tbl, ex_stats.STATS_DEFAULT_SAMPLE);
+        catalog.set_table_stats(tbl.name(), st);
+        tbl.reset_mutations_since_analyze();
+    } else {
+        let tbs = catalog.tables();
+        for tk in tbs.keys() {
+            let tb = tbs[tk];
+            let st2 = ex_stats.stats_analyze_table(tb, ex_stats.STATS_DEFAULT_SAMPLE);
+            catalog.set_table_stats(tb.name(), st2);
+            tb.reset_mutations_since_analyze();
+        }
+    }
+    return ok(map("cols", [], "rows", [], "tag", "ANALYZE", "fastpath", false));
+}
+
+// Exported single-row CHECK evaluator for online_ddl.matrix VALIDATE CONSTRAINT.
+public fn eval_check_row(tbl, expr, row, catalog, session) {
+    let b = budget_mod.query_budget_new(0, 0, 0, null);
+    let cols = tbl.cols();
+    let cmap = [];
+    let i = 0;
+    while i < len(cols) {
+        cmap.push(map("name", cols[i]["name"], "oid", cols[i]["oid"]));
+        i = i + 1;
+    }
+    let env = ex_make_env_from_row(tbl.name(), cmap, row);
+    let er = ex_eval_expr(expr, env, [], catalog, null, session, b, map());
+    if er.is_err() { return er; }
+    let v = er.unwrap();
+    if v == null { return ok(true); }
+    return ok(v == true);
+}
+
+fn ex_exec_index_and_analyze_ddl(stmt, params, catalog, planner, session, budget) {
+    let sk = stmt["stmt"];
+    if sk == "explain" {
+        return ex_explain_mod.exec_explain(stmt, params, catalog, planner, session, budget, execute_stmt);
+    }
+    if sk == "analyze" {
+        return ex_exec_analyze(stmt, catalog);
+    }
+    if sk == "create_index" {
+        if stmt.has("concurrently") and stmt["concurrently"] == true {
+            return ex_oddl_mod.exec_create_index_concurrently(stmt, catalog, session, null);
+        }
+        let imeth = "btree";
+        if stmt.has("method") { imeth = stmt["method"]; }
+        let iopcs = [];
+        if stmt.has("opclasses") { iopcs = stmt["opclasses"]; }
+        let iopts = map();
+        if stmt.has("options") { iopts = stmt["options"]; }
+        let ir = catalog.create_index(stmt["index"], stmt["table"], stmt["cols"], stmt["unique"], stmt["if_not_exists"], imeth, iopcs, iopts);
+        if ir.is_err() { return ir; }
+        if stmt.has("raw_sql") { catalog.record_ddl("index", stmt["index"], stmt["raw_sql"]); }
+        return ok(map("cols", [], "rows", [], "tag", "CREATE INDEX", "fastpath", false));
+    }
+    if sk == "drop_index" {
+        if stmt.has("concurrently") and stmt["concurrently"] == true {
+            return ex_oddl_mod.exec_drop_index_concurrently(stmt, catalog, session, null);
+        }
+        let dr = catalog.drop_index(stmt["index"], stmt["if_exists"]);
+        if dr.is_err() { return dr; }
+        return ok(map("cols", [], "rows", [], "tag", "DROP INDEX", "fastpath", false));
+    }
+    return ok(null);
+}
+
+fn ex_maybe_auto_analyze(tbl, catalog) {
+    if tbl != null and tbl.needs_auto_analyze() {
+        let st = ex_stats.stats_analyze_table(tbl, ex_stats.STATS_DEFAULT_SAMPLE);
+        catalog.set_table_stats(tbl.name(), st);
+        tbl.reset_mutations_since_analyze();
+    }
+}
+
+fn ex_cbo_resolve_lit_param(expr, params) {
+    if expr == null { return [false, null]; }
+    if expr["node"] == "lit" { return [true, expr["val"]]; }
+    if expr["node"] == "param" and params != null {
+        let idx = int(expr["index"]) - 1;
+        if idx >= 0 and idx < len(params) { return [true, params[idx]]; }
+    }
+    return [false, null];
+}
+
+fn ex_try_cbo_index_scan(tbl, fr, where_expr, params, catalog, session) {
+    if tbl == null or tbl.is_partitioned() or ex_rls_applies(tbl, session, catalog) { return null; }
+    ex_maybe_auto_analyze(tbl, catalog);
+    let slots = ex_cbo_exec.cbo_exec_index_or_bitmap_slots(tbl, where_expr, params, ex_cbo_resolve_lit_param);
+    if slots == null { return null; }
+    let tcols = tbl.cols();
+    let src_cols = [];
+    let ci = 0;
+    while ci < len(tcols) {
+        src_cols.push(map("name", tcols[ci]["name"], "oid", tcols[ci]["oid"]));
+        ci = ci + 1;
+    }
+    let use_al = fr["alias"];
+    if use_al == "" { use_al = fr["table"]; }
+    let now_ms = platform.mono_ms();
+    let envs = [];
+    let si = 0;
+    while si < len(slots) {
+        let sl = int(slots[si]);
+        if tbl.is_alive(sl) and not tbl.is_expired_at(sl, now_ms) {
+            envs.push(ex_make_env_from_row(use_al, src_cols, tbl.row_at(sl)));
+        }
+        si = si + 1;
+    }
+    return map("envs", envs, "cols", src_cols);
+}
+
 fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) {
     let ctes = map();
     for k in parent_ctes.keys() { ctes.set(k, parent_ctes[k]); }
@@ -4862,44 +5430,8 @@ fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) 
         ci = ci + 1;
     }
 
-    if stmt["stmt"] == "union" {
-        let lr = ex_exec_select(stmt["left"], params, catalog, planner, session, budget, ctes);
-        if lr.is_err() { return lr; }
-        let rr = ex_exec_select(stmt["right"], params, catalog, planner, session, budget, ctes);
-        if rr.is_err() { return rr; }
-        let lm = lr.unwrap();
-        let rm = rr.unwrap();
-        let out_rows = [];
-        let seen = map();
-        let is_all = stmt["all"];
-        let i = 0;
-        while i < len(lm["rows"]) {
-            let r = lm["rows"][i];
-            if is_all {
-                out_rows.push(r);
-            } else {
-                let key = json_stringify(r);
-                if not seen.has(key) { seen.set(key, true); out_rows.push(r); }
-            }
-            i = i + 1;
-        }
-        i = 0;
-        while i < len(rm["rows"]) {
-            let r = rm["rows"][i];
-            if is_all {
-                out_rows.push(r);
-            } else {
-                let key = json_stringify(r);
-                if not seen.has(key) { seen.set(key, true); out_rows.push(r); }
-            }
-            i = i + 1;
-        }
-        // trailing ORDER BY / LIMIT / OFFSET of the UNION apply to the combined result
-        let ustmt = map("order_by", stmt["order_by"], "limit", stmt["limit"], "offset", stmt["offset"]);
-        let uol = ex_order_limit_rows(out_rows, lm["cols"], ustmt, params, catalog, planner, session, budget, ctes);
-        if uol.is_err() { return uol; }
-        out_rows = uol.unwrap();
-        return ok(map("cols", lm["cols"], "rows", out_rows, "tag", "SELECT " + string(len(out_rows)), "fastpath", false));
+    if stmt["stmt"] == "union" or stmt["stmt"] == "intersect" or stmt["stmt"] == "except" or stmt["stmt"] == "set_op" {
+        return ex_exec_set_op(stmt, params, catalog, planner, session, budget, ctes);
     }
 
     let w_used_total = 0;
@@ -4975,6 +5507,17 @@ fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) 
                         }
                         pk_hit_done = true;
                     }
+                }
+            }
+        }
+        if not pk_hit_done {
+            let ctbl_x = catalog.get_table(fr["table"]);
+            if ctbl_x != null and fr["schema"] == "" and len(stmt["joins"]) == 0 {
+                let cbo_res = ex_try_cbo_index_scan(ctbl_x, fr, stmt["where"], params, catalog, session);
+                if cbo_res != null {
+                    envs = cbo_res["envs"];
+                    src_cols = cbo_res["cols"];
+                    pk_hit_done = true;
                 }
             }
         }
@@ -5108,12 +5651,17 @@ fn ex_exec_select(stmt, params, catalog, planner, session, budget, parent_ctes) 
             out_cols.push(map("name", cn, "oid", ex_proj_oid(p["expr"], src_cols)));
             pi = pi + 1;
         }
+        let has_win_agg = false;
         let piw = 0;
         while piw < len(projs) {
             if ex_expr_has_window(projs[piw]["expr"]) {
-                return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "window functions over GROUP BY / aggregate queries are not supported in YSBASE"));
+                has_win_agg = true;
+                break;
             }
             piw = piw + 1;
+        }
+        if has_win_agg {
+            return ex_exec_agg_with_windows(stmt, projs, out_cols, envs, gby, params, catalog, planner, session, budget, ctes);
         }
         let gsets = [];
         if stmt.has("grouping_sets") { gsets = stmt["grouping_sets"]; }
@@ -5973,17 +6521,23 @@ fn ex_exec_alter_table(stmt, params, catalog, planner, session, budget, now_ms: 
                     let rcc = stmt["ref_cols"];
                     if len(rcc) > 0 { rc_c = rcc[0]; }
                 }
-                let acr = tbl.add_constraint(ck, cn_c, cols_c, ex_c, rt_c, rc_c);
+                let not_valid_c = stmt.has("not_valid") and stmt["not_valid"] == true;
+                let acr = tbl.add_constraint_ex(ck, cn_c, cols_c, ex_c, rt_c, rc_c, not_valid_c);
                 if acr.is_err() { return acr; }
-                let rc_cv = tbl.row_capacity();
-                let s_cv = 0;
-                while s_cv < rc_cv {
-                    if tbl.is_alive(s_cv) {
-                        let vr_c = ex_validate_row(tbl, tbl.row_at(s_cv), s_cv, catalog, params, planner, session, budget, now_ms);
-                        if vr_c.is_err() { return vr_c; }
+                if not not_valid_c {
+                    let rc_cv = tbl.row_capacity();
+                    let s_cv = 0;
+                    while s_cv < rc_cv {
+                        if tbl.is_alive(s_cv) {
+                            let vr_c = ex_validate_row(tbl, tbl.row_at(s_cv), s_cv, catalog, params, planner, session, budget, now_ms);
+                            if vr_c.is_err() { return vr_c; }
+                        }
+                        s_cv = s_cv + 1;
                     }
-                    s_cv = s_cv + 1;
                 }
+            } else if act == "validate_constraint" {
+                let vr_on = ex_oddl_mod.exec_validate_constraint_online(stmt["table"], stmt["constraint_name"], catalog, session, null, eval_check_row, now_ms);
+                if vr_on.is_err() { return vr_on; }
             } else if act == "drop_constraint" {
                 let dc = tbl.drop_constraint(stmt["cname"], stmt["if_exists"]);
                 if dc.is_err() { return dc; }
@@ -6237,7 +6791,8 @@ public fn execute_stmt(stmt, params, catalog, planner, session, budget) {
         return ok(map("cols", [], "rows", [], "tag", "", "fastpath", false));
     }
     let sk0 = stmt["stmt"];
-    if sk0 == "begin" or sk0 == "commit" or sk0 == "rollback" or sk0 == "savepoint" or sk0 == "release_savepoint" or sk0 == "rollback_to_savepoint" or sk0 == "set" or sk0 == "show" or sk0 == "deallocate" {
+    let is_conc_ddl = (sk0 == "create_index" or sk0 == "drop_index") and stmt.has("concurrently") and stmt["concurrently"] == true;
+    if is_conc_ddl or sk0 == "begin" or sk0 == "commit" or sk0 == "rollback" or sk0 == "savepoint" or sk0 == "release_savepoint" or sk0 == "rollback_to_savepoint" or sk0 == "set" or sk0 == "show" or sk0 == "deallocate" {
         return ex_execute_stmt_core(stmt, params, catalog, planner, session, budget);
     }
     let own_tx = not session.in_tx();
@@ -6352,15 +6907,9 @@ fn ex_execute_stmt_core(stmt, params, catalog, planner, session, budget) {
         let v = session.get_var(stmt["name"]);
         return ok(map("cols", [map("name", stmt["name"], "oid", sqltypes.OID_TEXT)], "rows", [[v]], "tag", "SHOW", "fastpath", false));
     }
-    if sk == "explain" {
-        let pr = planner.plan_stmt("", stmt["inner"], catalog);
-        if pr.is_err() { return pr; }
-        let lines = planner.format_explain(pr.unwrap());
-        let rows = [];
-        let i = 0;
-        while i < len(lines) { rows.push([lines[i]]); i = i + 1; }
-        return ok(map("cols", [map("name", "QUERY PLAN", "oid", sqltypes.OID_TEXT)], "rows", rows, "tag", "EXPLAIN", "fastpath", false));
-    }
+    let ia_r = ex_exec_index_and_analyze_ddl(stmt, params, catalog, planner, session, budget);
+    if ia_r.is_err() { return ia_r; }
+    if ia_r.unwrap() != null { return ia_r; }
     if sk == "create_table" {
         if stmt["mode"] == "COLUMN" and stmt.has("partition_by") and stmt["partition_by"] != null {
             return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "PARTITION BY is not supported with MODE COLUMN"));
@@ -6408,23 +6957,6 @@ fn ex_execute_stmt_core(stmt, params, catalog, planner, session, budget) {
         }
         return ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
     }
-    if sk == "create_index" {
-        let imeth = "btree";
-        if stmt.has("method") { imeth = stmt["method"]; }
-        let iopcs = [];
-        if stmt.has("opclasses") { iopcs = stmt["opclasses"]; }
-        let iopts = map();
-        if stmt.has("options") { iopts = stmt["options"]; }
-        let ir = catalog.create_index(stmt["index"], stmt["table"], stmt["cols"], stmt["unique"], stmt["if_not_exists"], imeth, iopcs, iopts);
-        if ir.is_err() { return ir; }
-        if stmt.has("raw_sql") { catalog.record_ddl("index", stmt["index"], stmt["raw_sql"]); }
-        return ok(map("cols", [], "rows", [], "tag", "CREATE INDEX", "fastpath", false));
-    }
-    if sk == "drop_index" {
-        let dr = catalog.drop_index(stmt["index"], stmt["if_exists"]);
-        if dr.is_err() { return dr; }
-        return ok(map("cols", [], "rows", [], "tag", "DROP INDEX", "fastpath", false));
-    }
     if sk == "create_view" {
         let vr = catalog.create_view(stmt["view"], stmt["query"], stmt["or_replace"], stmt["check_option"]);
         if vr.is_err() { return vr; }
@@ -6439,7 +6971,7 @@ fn ex_execute_stmt_core(stmt, params, catalog, planner, session, budget) {
     let pd_r = ex_exec_proc_ddl(stmt, params, catalog, planner, session, budget);
     if pd_r.is_err() { return pd_r; }
     if pd_r.unwrap() != null { return pd_r; }
-    if sk == "select" or sk == "union" {
+    if sk == "select" or sk == "union" or sk == "intersect" or sk == "except" or sk == "set_op" {
         return ex_exec_select(stmt, params, catalog, planner, session, budget, map());
     }
     if sk == "insert" {

@@ -1,0 +1,243 @@
+// src/auth/federation.matrix
+// Phase 6 (p6-t3): Enterprise Identity Federation & Zero-Downtime Cert Rotation.
+//   - LiveCertRotator (dual-CA overlap + zero-restart server/CA rotation)
+//   - Native mTLS client certificate verifier (CA anchor, validity, CRL, FIPS cipher)
+//   - OIDC / JWT SSO verifier (HS256/constant-time, iss/aud/exp/nbf/nonce, role mapping)
+//   - SAML 2.0 assertion verifier (signature, window, replay cache, role mapping)
+//   - LDAP / Active Directory authenticator (LDAPS enforced, lock check, group DN mapping)
+//   - Kerberos v5 / GSSAPI service ticket verifier (KVNO, clock skew, replay cache)
+
+import "platform/mod" as fed_plat;
+
+fn fed_list_has(lst, target: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == target { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class LiveCertRotator {
+    private let _active_server_cert_fp: string;
+    private let _active_ca_fp: string;
+    private let _prev_ca_fp: string;
+    private let _revoked_serials;
+    private let _rotations: int;
+
+    fn new(server_cert_fp: string, ca_fp: string) {
+        self._active_server_cert_fp = server_cert_fp.trim().lower();
+        self._active_ca_fp = ca_fp.trim().lower();
+        self._prev_ca_fp = "";
+        self._revoked_serials = map();
+        self._rotations = 0;
+    }
+
+    public fn active_server_cert_fp(self) -> string { return self._active_server_cert_fp; }
+    public fn active_ca_fp(self) -> string { return self._active_ca_fp; }
+    public fn prev_ca_fp(self) -> string { return self._prev_ca_fp; }
+    public fn rotations(self) -> int { return self._rotations; }
+
+    public fn rotate_server_cert(self, new_server_cert_fp: string) {
+        self._active_server_cert_fp = new_server_cert_fp.trim().lower();
+        self._rotations = self._rotations + 1;
+    }
+
+    public fn rotate_ca_bundle(self, new_ca_fp: string) {
+        self._prev_ca_fp = self._active_ca_fp;
+        self._active_ca_fp = new_ca_fp.trim().lower();
+        self._rotations = self._rotations + 1;
+    }
+
+    public fn retire_previous_ca(self) {
+        self._prev_ca_fp = "";
+    }
+
+    public fn revoke_serial(self, serial: string) {
+        self._revoked_serials.set(serial.trim().upper(), true);
+    }
+
+    public fn verify_mtls_client_cert(self, cert, cipher: string, fips_gate, role_map, now_ms: int) {
+        if fips_gate != null {
+            let allowed = fips_gate.approved_tls13_ciphers();
+            if not fed_list_has(allowed, cipher.trim().upper()) {
+                return err("28000: mTLS cipher rejected by FIPS policy: " + cipher);
+            }
+        }
+        let issuer_fp = string(cert["issuer_ca_fp"]).trim().lower();
+        let match_cur = fed_plat.constant_time_eq(bytes(issuer_fp), bytes(self._active_ca_fp));
+        let match_prev = (self._prev_ca_fp != "") and fed_plat.constant_time_eq(bytes(issuer_fp), bytes(self._prev_ca_fp));
+        if not match_cur and not match_prev {
+            return err("28000: mTLS client cert issuer CA untrusted");
+        }
+        let serial = string(cert["serial"]).trim().upper();
+        if self._revoked_serials.has(serial) {
+            return err("28000: mTLS client cert revoked (CRL): " + serial);
+        }
+        if now_ms < int(cert["not_before_ms"]) or now_ms > int(cert["not_after_ms"]) {
+            return err("28000: mTLS client cert expired or not yet valid");
+        }
+        let cn = string(cert["cn"]);
+        let role = "ys_readonly";
+        if role_map != null and role_map.has(cn) { role = string(role_map[cn]); }
+        return ok(map("auth", "mtls", "subject", cn, "role", role, "ca_overlap", match_prev and not match_cur));
+    }
+}
+
+public class IdentityFederation {
+    private let _oidc_iss: string;
+    private let _oidc_aud: string;
+    private let _oidc_secret;
+    private let _saml_iss: string;
+    private let _saml_aud: string;
+    private let _saml_secret;
+    private let _saml_seen;
+    private let _ldap_users;
+    private let _ldap_group_roles;
+    private let _krb_realm: string;
+    private let _krb_spn: string;
+    private let _krb_kvno: int;
+    private let _krb_key;
+    private let _krb_seen;
+
+    fn new(oidc_iss: string, oidc_aud: string, oidc_secret, saml_iss: string, saml_aud: string, saml_secret, krb_realm: string, krb_spn: string, krb_kvno: int, krb_key) {
+        self._oidc_iss = oidc_iss;
+        self._oidc_aud = oidc_aud;
+        self._oidc_secret = oidc_secret;
+        self._saml_iss = saml_iss;
+        self._saml_aud = saml_aud;
+        self._saml_secret = saml_secret;
+        self._saml_seen = map();
+        self._ldap_users = map();
+        self._ldap_group_roles = map();
+        self._krb_realm = krb_realm;
+        self._krb_spn = krb_spn;
+        self._krb_kvno = krb_kvno;
+        self._krb_key = krb_key;
+        self._krb_seen = map();
+    }
+
+    // ---- OIDC / JWT SSO ----
+    public fn sign_oidc_jwt(self, claims) -> string {
+        let hdr = bytes("{\"alg\":\"HS256\",\"typ\":\"JWT\"}").to_base64();
+        let pay = bytes(json_stringify(claims)).to_base64();
+        let sig = hmac_sha256(self._oidc_secret, hdr + "." + pay);
+        return hdr + "." + pay + "." + sig;
+    }
+
+    public fn verify_oidc_jwt(self, token: string, expected_nonce: string, now_s: int) {
+        let parts = token.split(".");
+        if len(parts) != 3 { return err("28000: malformed JWT"); }
+        let expect_sig = hmac_sha256(self._oidc_secret, parts[0] + "." + parts[1]);
+        if not fed_plat.constant_time_eq(bytes(expect_sig), bytes(parts[2])) {
+            return err("28000: invalid OIDC JWT signature");
+        }
+        let claims = json_parse(bytes().from_base64(parts[1]).utf8());
+        if string(claims["iss"]) != self._oidc_iss { return err("28000: OIDC issuer mismatch"); }
+        if string(claims["aud"]) != self._oidc_aud { return err("28000: OIDC audience mismatch"); }
+        if now_s > int(claims["exp"]) { return err("28000: OIDC token expired"); }
+        if claims.has("nbf") and now_s < int(claims["nbf"]) { return err("28000: OIDC token not yet valid"); }
+        if expected_nonce != "" and string(claims["nonce"]) != expected_nonce {
+            return err("28000: OIDC nonce mismatch");
+        }
+        let role = "ys_readonly";
+        if claims.has("role") { role = string(claims["role"]); }
+        return ok(map("auth", "oidc", "subject", string(claims["sub"]), "role", role));
+    }
+
+    // ---- SAML 2.0 Assertion SSO ----
+    public fn sign_saml2(self, assertion) -> string {
+        let body = string(assertion["assertion_id"]) + "|" + string(assertion["issuer"]) + "|" + string(assertion["audience"]) + "|" + string(assertion["name_id"]) + "|" + string(assertion["not_before_ms"]) + "|" + string(assertion["not_on_or_after_ms"]);
+        return hmac_sha256(self._saml_secret, body);
+    }
+
+    public fn verify_saml2_assertion(self, assertion, now_ms: int) {
+        let aid = string(assertion["assertion_id"]);
+        if self._saml_seen.has(aid) { return err("28000: SAML2 assertion replay detected"); }
+        let expect = self.sign_saml2(assertion);
+        if not fed_plat.constant_time_eq(bytes(expect), bytes(string(assertion["sig"]))) {
+            return err("28000: SAML2 invalid signature");
+        }
+        if string(assertion["issuer"]) != self._saml_iss or string(assertion["audience"]) != self._saml_aud {
+            return err("28000: SAML2 issuer/audience mismatch");
+        }
+        if now_ms < int(assertion["not_before_ms"]) or now_ms >= int(assertion["not_on_or_after_ms"]) {
+            return err("28000: SAML2 assertion outside validity window");
+        }
+        self._saml_seen.set(aid, true);
+        let role = "ys_readonly";
+        if assertion.has("roles") and len(assertion["roles"]) > 0 { role = string(assertion["roles"][0]); }
+        return ok(map("auth", "saml2", "subject", string(assertion["name_id"]), "role", role));
+    }
+
+    // ---- LDAP / Active Directory ----
+    public fn register_ldap_user(self, bind_dn: string, password_hash: string, group_dns, locked: bool) {
+        self._ldap_users.set(bind_dn, map("pw_hash", password_hash, "groups", group_dns, "locked", locked));
+    }
+
+    public fn map_ldap_group_role(self, group_dn: string, sql_role: string) {
+        self._ldap_group_roles.set(group_dn, sql_role);
+    }
+
+    public fn authenticate_ldap(self, bind_dn: string, password: string, over_tls: bool) {
+        if not over_tls { return err("28000: LDAP plaintext bind refused (LDAPS/StartTLS required)"); }
+        if not self._ldap_users.has(bind_dn) { return err("28P01: LDAP user not found"); }
+        let u = self._ldap_users[bind_dn];
+        if u["locked"] == true { return err("28000: LDAP/AD account locked"); }
+        let got = sha256(password);
+        if not fed_plat.constant_time_eq(bytes(got), bytes(string(u["pw_hash"]))) {
+            return err("28P01: LDAP invalid credentials");
+        }
+        let role = "ys_readonly";
+        let grps = u["groups"];
+        let i = 0;
+        while i < len(grps) {
+            let gdn = string(grps[i]);
+            if self._ldap_group_roles.has(gdn) {
+                role = string(self._ldap_group_roles[gdn]);
+                break;
+            }
+            i = i + 1;
+        }
+        return ok(map("auth", "ldap", "subject", bind_dn, "role", role));
+    }
+
+    // ---- Kerberos v5 / GSSAPI ----
+    public fn sign_krb_ticket(self, ticket) -> string {
+        let body = string(ticket["principal"]) + "|" + string(ticket["realm"]) + "|" + string(ticket["spn"]) + "|" + string(ticket["kvno"]) + "|" + string(ticket["auth_ts_ms"]) + "|" + string(ticket["expires_ms"]);
+        return hmac_sha256(self._krb_key, body);
+    }
+
+    public fn verify_kerberos_ticket(self, ticket, role_map, now_ms: int) {
+        if string(ticket["realm"]) != self._krb_realm or string(ticket["spn"]) != self._krb_spn {
+            return err("28000: Kerberos realm/SPN mismatch");
+        }
+        if int(ticket["kvno"]) != self._krb_kvno {
+            return err("28000: Kerberos keytab KVNO mismatch");
+        }
+        let expect = self.sign_krb_ticket(ticket);
+        if not fed_plat.constant_time_eq(bytes(expect), bytes(string(ticket["mac"]))) {
+            return err("28000: Kerberos ticket MAC verification failed");
+        }
+        let auth_ts = int(ticket["auth_ts_ms"]);
+        let skew = now_ms - auth_ts;
+        if skew < 0 { skew = -skew; }
+        if skew > 300000 { return err("28000: Kerberos clock skew > 5 min"); }
+        if now_ms >= int(ticket["expires_ms"]) { return err("28000: Kerberos ticket expired"); }
+        let rkey = string(ticket["principal"]) + ":" + string(auth_ts);
+        if self._krb_seen.has(rkey) { return err("28000: Kerberos AP-REQ replay detected"); }
+        self._krb_seen.set(rkey, true);
+        let princ = string(ticket["principal"]);
+        let role = "ys_readonly";
+        if role_map != null and role_map.has(princ) { role = string(role_map[princ]); }
+        return ok(map("auth", "kerberos", "subject", princ, "role", role));
+    }
+}
+
+public fn live_cert_rotator_new(server_cert_fp: string, ca_fp: string) {
+    return LiveCertRotator(server_cert_fp, ca_fp);
+}
+
+public fn identity_federation_new(oidc_iss: string, oidc_aud: string, oidc_secret, saml_iss: string, saml_aud: string, saml_secret, krb_realm: string, krb_spn: string, krb_kvno: int, krb_key) {
+    return IdentityFederation(oidc_iss, oidc_aud, oidc_secret, saml_iss, saml_aud, saml_secret, krb_realm, krb_spn, krb_kvno, krb_key);
+}

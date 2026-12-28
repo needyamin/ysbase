@@ -1,0 +1,1 @@
+SELECT CASE WHEN a > 0 THEN 'p' ELSE 'n 'EN,D, coalesce(b, 'none') FROM fz_t

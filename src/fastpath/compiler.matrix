@@ -230,7 +230,11 @@ public fn execute_fastpath(fplan, params, now_ms: int) {
     let tbl = fplan["table"];
 
     if op == FP_PK_SELECT {
-        let pk = int(fp_eval_arg(fplan["pk_spec"], params));
+        let pk_r = fp_eval_arg(fplan["pk_spec"], params);
+        if pk_r == null {
+            return ok(map("cols", fplan["cols"], "rows", [], "tag", "SELECT 0", "fastpath", true));
+        }
+        let pk = int(pk_r);
         let slot = tbl.pk_lookup_slot(pk, now_ms);
         if slot < 0 {
             return ok(map("cols", fplan["cols"], "rows", [], "tag", "SELECT 0", "fastpath", true));
@@ -288,7 +292,11 @@ public fn execute_fastpath(fplan, params, now_ms: int) {
     }
 
     if op == FP_PK_INSERT or op == FP_PK_UPSERT {
-        let pk = int(fp_eval_arg(fplan["val_specs"][fplan["pk_pos"]], params));
+        let pk_raw = fp_eval_arg(fplan["val_specs"][fplan["pk_pos"]], params);
+        if pk_raw == null {
+            return err(sqlerr.sql_err(sqlerr.ERR_NOT_NULL, "null value in primary key column violates not-null constraint"));
+        }
+        let pk = int(pk_raw);
         let existing = tbl.pk_lookup_slot(pk, now_ms);
         if existing >= 0 {
             if op == FP_PK_INSERT {

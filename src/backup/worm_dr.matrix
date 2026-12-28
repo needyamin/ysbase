@@ -1,0 +1,214 @@
+// src/backup/worm_dr.matrix
+// Phase 5 (p5-t3): WORM immutable backup vault (S3 Object Lock COMPLIANCE),
+// client-side AES-256-GCM encryption, cryptographic backup manifests,
+// air-gapped archive export/import, and automated weekly sandbox restore drills.
+
+import "platform/mod" as wdr_plat;
+import "backup/objstore" as wdr_obj;
+import "backup/cluster_pitr" as wdr_cp;
+
+public let WORM_WEEK_MS = 604800000;
+public let WORM_DAY_MS = 86400000;
+
+public class WormBackupVault {
+    private let _obj;
+    private let _seal_key: string;
+    private let _records;
+    private let _drills;
+
+    fn new(provider: string, bucket: string, prefix: string, stage_dir: string, keyring, seal_key: string) {
+        self._obj = wdr_obj.objstore_client_new(provider, bucket, prefix, stage_dir, keyring);
+        self._seal_key = seal_key;
+        self._records = map();
+        self._drills = [];
+    }
+
+    public fn drills(self) { return self._drills; }
+
+    public fn store_worm_backup(self, backup_bundle, changefeed_segments, retention_days: int, lock_mode: string, legal_hold: bool, now_ms: int) {
+        let lp = wdr_obj.objstore_lifecycle_policy("s3", 30, 90, retention_days);
+        if lp.is_err() and retention_days < 90 {
+            lp = wdr_obj.objstore_lifecycle_policy("s3", 1, 1, retention_days);
+        }
+        if lp.is_err() { return lp; }
+
+        let man = backup_bundle["manifest"];
+        let bid = string(man["backup_id"]);
+        let shards = backup_bundle["shards"];
+        let shard_keys = [];
+        let seg_keys = [];
+        let slot_seq = 1;
+
+        // Upload every shard encrypted & immutable.
+        let i = 0;
+        while i < len(shards) {
+            let obj_k = bid + "/shard_" + string(i) + ".bin";
+            let put_r = self._obj.put_encrypted_immutable(obj_k, slot_seq, bytes(json_stringify(shards[i])));
+            if put_r.is_err() { return put_r; }
+            shard_keys.push(obj_k);
+            slot_seq = slot_seq + 1;
+            i = i + 1;
+        }
+        // Upload every changefeed segment encrypted & immutable.
+        let j = 0;
+        while j < len(changefeed_segments) {
+            let seg_k = bid + "/cf_" + string(changefeed_segments[j]["seg_id"]) + ".bin";
+            let put_s = self._obj.put_encrypted_immutable(seg_k, slot_seq, bytes(json_stringify(changefeed_segments[j])));
+            if put_s.is_err() { return put_s; }
+            seg_keys.push(seg_k);
+            slot_seq = slot_seq + 1;
+            j = j + 1;
+        }
+        // Seal cryptographic manifest.
+        let man_json = json_stringify(man);
+        let seal = sha256(self._seal_key + "|" + man_json + "|" + shard_keys.join(",") + "|" + seg_keys.join(","));
+        let rec = map(
+            "backup_id", bid,
+            "manifest_json", man_json,
+            "shard_keys", shard_keys,
+            "seg_keys", seg_keys,
+            "lock_mode", lock_mode,
+            "legal_hold", legal_hold,
+            "retain_until_ms", now_ms + retention_days * WORM_DAY_MS,
+            "seal", seal,
+            "created_ms", now_ms
+        );
+        let _pm = self._obj.put_encrypted_immutable(bid + "/manifest.bin", slot_seq, bytes(json_stringify(rec)));
+        self._records.set(bid, rec);
+        return ok(rec);
+    }
+
+    public fn try_overwrite_chunk(self, backup_id: string, shard_idx: int, payload: string) {
+        let obj_k = backup_id + "/shard_" + string(shard_idx) + ".bin";
+        return self._obj.put_encrypted_immutable(obj_k, 999, bytes(payload));
+    }
+
+    public fn try_delete_backup(self, backup_id: string, now_ms: int) {
+        if not self._records.has(backup_id) {
+            return err("404: backup not found: " + backup_id);
+        }
+        let rec = self._records[backup_id];
+        if rec["legal_hold"] == true {
+            return err("409: WORM_LEGAL_HOLD active on " + backup_id);
+        }
+        if now_ms < int(rec["retain_until_ms"]) {
+            return err("409: WORM_COMPLIANCE_LOCKED until " + string(rec["retain_until_ms"]));
+        }
+        self._records.remove(backup_id);
+        return ok(true);
+    }
+
+    public fn load_verified_backup(self, backup_id: string) {
+        if not self._records.has(backup_id) {
+            return err("404: backup not found: " + backup_id);
+        }
+        let rec = self._records[backup_id];
+        let man_json = string(rec["manifest_json"]);
+        let shard_keys = rec["shard_keys"];
+        let seg_keys = rec["seg_keys"];
+        let expect_seal = sha256(self._seal_key + "|" + man_json + "|" + shard_keys.join(",") + "|" + seg_keys.join(","));
+        if expect_seal != string(rec["seal"]) {
+            return err("manifest_seal_mismatch");
+        }
+        let shards = [];
+        let i = 0;
+        while i < len(shard_keys) {
+            let dr = self._obj.get_and_decrypt(string(shard_keys[i]));
+            if dr.is_err() { return dr; }
+            shards.push(json_parse(dr.unwrap().utf8()));
+            i = i + 1;
+        }
+        let segs = [];
+        let j = 0;
+        while j < len(seg_keys) {
+            let sr = self._obj.get_and_decrypt(string(seg_keys[j]));
+            if sr.is_err() { return sr; }
+            segs.push(json_parse(sr.unwrap().utf8()));
+            j = j + 1;
+        }
+        return ok(map("bundle", map("manifest", json_parse(man_json), "shards", shards), "segments", segs));
+    }
+
+    // ---- Air-Gapped Export & Verified Import ----
+    public fn export_airgapped_archive(self, backup_id: string, export_dir: string) {
+        let lr = self.load_verified_backup(backup_id);
+        if lr.is_err() { return lr; }
+        let data = lr.unwrap();
+        let _mk = wdr_plat.dir_create(export_dir);
+        let bundle_b = bytes(json_stringify(data["bundle"]));
+        let segs_b = bytes(json_stringify(data["segments"]));
+        let b_sha = sha256(bundle_b);
+        let s_sha = sha256(segs_b);
+        let w1 = wdr_plat.write_bytes(export_dir + "/bundle.enc.json", bundle_b);
+        if w1.is_err() { return w1; }
+        let w2 = wdr_plat.write_bytes(export_dir + "/segments.enc.json", segs_b);
+        if w2.is_err() { return w2; }
+        let airgap_seal = sha256(self._seal_key + "|" + b_sha + "|" + s_sha);
+        let ledger = map(
+            "backup_id", backup_id,
+            "bundle_sha256", b_sha,
+            "segments_sha256", s_sha,
+            "seal", airgap_seal
+        );
+        let w3 = wdr_plat.write_atomic(export_dir + "/airgap_manifest.json", json_write(ledger));
+        if w3.is_err() { return w3; }
+        let _df = wdr_plat.dir_fsync(export_dir);
+        return ok(ledger);
+    }
+
+    public fn verify_and_import_airgapped(self, export_dir: string) {
+        let mp = export_dir + "/airgap_manifest.json";
+        if not wdr_plat.file_exists(mp) { return err("airgap_manifest_missing"); }
+        let mr = wdr_plat.read_bytes(mp);
+        if mr.is_err() { return mr; }
+        let ledger = json_parse(mr.unwrap().utf8());
+        let br = wdr_plat.read_bytes(export_dir + "/bundle.enc.json");
+        if br.is_err() { return br; }
+        let sr = wdr_plat.read_bytes(export_dir + "/segments.enc.json");
+        if sr.is_err() { return sr; }
+        let bb = br.unwrap();
+        let sb = sr.unwrap();
+        let b_sha = sha256(bb);
+        let s_sha = sha256(sb);
+        if b_sha != string(ledger["bundle_sha256"]) or s_sha != string(ledger["segments_sha256"]) {
+            return err("airgap_sha256_mismatch");
+        }
+        let expect_seal = sha256(self._seal_key + "|" + b_sha + "|" + s_sha);
+        if expect_seal != string(ledger["seal"]) {
+            return err("airgap_seal_mismatch");
+        }
+        return ok(map("bundle", json_parse(bb.utf8()), "segments", json_parse(sb.utf8())));
+    }
+
+    // ---- Automated Weekly Sandbox Restore Drill ----
+    public fn run_weekly_restore_drill(self, backup_id: string, target_ts_us: int, expected_checksum: string, now_ms: int) {
+        let t0 = wdr_plat.mono_ms();
+        let lr = self.load_verified_backup(backup_id);
+        if lr.is_err() { return lr; }
+        let data = lr.unwrap();
+        let rr = wdr_cp.restore_to_microsecond(data["bundle"], data["segments"], target_ts_us);
+        if rr.is_err() { return rr; }
+        let res = rr.unwrap();
+        let ck_ok = (expected_checksum == "") or (string(res["global_checksum"]) == expected_checksum);
+        let report = map(
+            "drill_id", "drill-" + string(len(self._drills) + 1),
+            "backup_id", backup_id,
+            "verified_ok", ck_ok and res["ok"] == true,
+            "restored_shards", res["restored_shards"],
+            "restored_keys", res["restored_keys"],
+            "replayed_events", res["replayed_events"],
+            "global_checksum", res["global_checksum"],
+            "rto_ms", wdr_plat.mono_ms() - t0,
+            "next_weekly_due_ms", now_ms + WORM_WEEK_MS
+        );
+        self._drills.push(report);
+        if not ck_ok {
+            return err("drill_checksum_mismatch");
+        }
+        return ok(report);
+    }
+}
+
+public fn worm_backup_vault_new(provider: string, bucket: string, prefix: string, stage_dir: string, keyring, seal_key: string) {
+    return WormBackupVault(provider, bucket, prefix, stage_dir, keyring, seal_key);
+}

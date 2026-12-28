@@ -1,0 +1,49 @@
+{
+  "schema": "ysbase.phase7_gate/1",
+  "generated_at_utc": "2026-12-28T20:33:15Z",
+  "checks": [
+    {
+      "name": "formal_tla_bfs",
+      "pass": true,
+      "detail": "PHASE7_FORMAL_MODEL_CHECK_OK"
+    },
+    {
+      "name": "nemesis_chaos_replay",
+      "pass": true,
+      "detail": "seeds=12 manifest=ed54868d3b838dae replay_match=True"
+    },
+    {
+      "name": "os_kill9_chaos_gate",
+      "pass": true,
+      "detail": "M5_T3_GATE_OK"
+    },
+    {
+      "name": "fuzz_8target_gate",
+      "pass": true,
+      "detail": "verdict=M5_T5_RELEASE_PENDING"
+    },
+    {
+      "name": "multinode_soak_smoke",
+      "pass": true,
+      "detail": "verdict=PASS ops=14394 rss_drift=2.662%"
+    },
+    {
+      "name": "platform_boundary",
+      "pass": true,
+      "detail": "Platform boundary check PASSED (208 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "name": "static_gate",
+      "pass": true,
+      "detail": "[static] gate=PASS blocking=0"
+    }
+  ],
+  "pending_wall_clock": {
+    "fuzz_24h": true,
+    "multinode_soak_24h": true,
+    "multinode_soak_72h": true,
+    "multinode_soak_7d": true,
+    "multinode_soak_30d": true
+  },
+  "overall": "PASS"
+}

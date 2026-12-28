@@ -1,0 +1,1 @@
+{"type":"append","from":"n2","term":2,"prev_index":0,"prev_term":0,"entries":[{"index":1,"term":2,"kind":"noop","data":{}}],"leader_commit":0,"lease_until_ms":1500,"safe_read_index":0}

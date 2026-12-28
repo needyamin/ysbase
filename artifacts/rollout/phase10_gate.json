@@ -1,0 +1,43 @@
+{
+  "schema": "ysbase.phase10_gate/1",
+  "generated_at_utc": "2026-12-28T20:47:06Z",
+  "checks": [
+    {
+      "name": "aot_test_phase10",
+      "pass": true,
+      "detail": "PASS: p10-t2 Shadow Mirror Checksums, Query Diff & Drift Detection | PASS: p10-t3 Risk-Tiered Migration & Automated Instant Cutback | TEST_PHASE10_ROLLOUT_OK"
+    },
+    {
+      "name": "national_registry_bench_smoke",
+      "pass": true,
+      "detail": "[p10-bench] scale=host-smoke disk_free_gib=55.88 bare_metal_200m_audited=False -> artifacts/rollout/national_registry_bench_smoke.json"
+    },
+    {
+      "name": "shadow_parity_daemon",
+      "pass": true,
+      "detail": "[shadow-daemon] clean_ok=True drift_caught=True diff_keys=['cid:000042']"
+    },
+    {
+      "name": "governance_accreditation_packs",
+      "pass": true,
+      "detail": "honestly marked PENDING EXTERNAL SIGN-OFF"
+    },
+    {
+      "name": "platform_boundary",
+      "pass": true,
+      "detail": "Platform boundary check PASSED (217 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "name": "static_gate",
+      "pass": true,
+      "detail": "[static] gate=PASS blocking=0"
+    }
+  ],
+  "external_pending": [
+    "p10-t1: bare-metal multi-TB 100M-200M citizen row audited benchmark",
+    "p10-t2: 90-180 days continuous live shadow traffic parity",
+    "p10-t4: 24/7 follow-the-sun SRE staffing & quarterly fire drills",
+    "p10-t5: formal legal, cybersecurity, and national-infrastructure sign-off"
+  ],
+  "overall": "PASS"
+}

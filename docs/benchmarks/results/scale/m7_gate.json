@@ -1,7 +1,7 @@
 {
   "schema": "ysbase.m7_gate/1",
   "gate": "M7",
-  "generated_at_utc": "2026-12-28T17:50:10Z",
+  "generated_at_utc": "2026-12-28T20:39:43Z",
   "local_engineering_verdict": "OK",
   "external_pending": [
     "M7-G1: live 3-node Kubernetes cluster deploy/scale/upgrade/restore (<30 min)",

@@ -1,0 +1,464 @@
+// tests/test_phase4_distributed.matrix
+// Phase 4 comprehensive AOT verification suite:
+//   p4-t1: Multi-Raft (pre-vote, election, Figure 8 replication, Joint Consensus, learners,
+//          log compaction, CRC32C streaming range snapshots, follower read leases)
+//   p4-t2: Auto-sharding (3x/5x failure-domain placement, hot/large split, cold merge, rebalance)
+//   p4-t3: Distributed ACID (HLC + skew rejection, uncertainty restart, Parallel Commits / 2PC abort,
+//          DFS deadlock detection 40P01, SI vs Serializable write-skew prevention)
+//   p4-t4: Distributed SQL coordinator (pushdown filter/agg/limit, scatter-gather,
+//          shuffle hash join, Raft-replicated DDL DELETE_ONLY -> WRITE_ONLY -> PUBLIC)
+//   p4-t5: Gossip + bounded-staleness locator cache + stateless 1-hop gateway auto-retry
+//   p4-g1: 9-node / 3-AZ chaos (kill node, lose entire AZ, partition, add 3 nodes 9->12, rebalance)
+//          + full src/sim/elle.matrix Serializable check (RPO=0, RTO<10s, zero split-brain)
+
+import "platform/mod" as p4_plat;
+import "repl/raft" as p4_raft;
+import "cluster/multiraft" as p4_mr;
+import "cluster/sharding" as p4_sh;
+import "txn/hlc" as p4_hlc;
+import "txn/dist_txn" as p4_dt;
+import "cluster/dist_sql" as p4_ds;
+import "cluster/gossip" as p4_gs;
+import "sim/elle" as p4_elle;
+
+fn p4_make_9node_cluster() {
+    let cl = p4_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-1", "r2", "dc-1");
+    cl.add_node("n3", "az-1", "r3", "dc-1");
+    cl.add_node("n4", "az-2", "r1", "dc-1");
+    cl.add_node("n5", "az-2", "r2", "dc-1");
+    cl.add_node("n6", "az-2", "r3", "dc-1");
+    cl.add_node("n7", "az-3", "r1", "dc-1");
+    cl.add_node("n8", "az-3", "r2", "dc-1");
+    cl.add_node("n9", "az-3", "r3", "dc-1");
+    return cl;
+}
+
+fn test_p4_t1_multiraft() {
+    let cl = p4_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-2", "r1", "dc-1");
+    cl.add_node("n3", "az-3", "r1", "dc-1");
+    cl.add_node("n4", "az-1", "r2", "dc-1");
+    let _rid = cl.create_range_group(1, ["n1", "n2", "n3"], ["n4"], map());
+
+    // Pre-vote + election
+    let er = cl.elect_leader(1, "n1", 100);
+    assert(er.is_ok());
+    let ldr = cl.find_leader(1);
+    assert(ldr != null);
+    let term_before = ldr.term();
+
+    // Isolated follower pre-vote MUST NOT inflate leader term
+    cl.partition_nodes(["n3"], ["n1", "n2", "n4"]);
+    let n3 = cl.get_replica(1, "n3");
+    let pv_msgs = n3.start_pre_vote(150);
+    cl.enqueue_all(pv_msgs);
+    let _d = cl.deliver_all(150, 200);
+    assert_eq(n3.term(), term_before); // pre-vote never bumped term!
+    cl.heal_partitions();
+
+    // Log replication
+    let i = 1;
+    while i <= 10 {
+        let pr = cl.propose_to_range(1, map("op", "put", "key", "k" + string(i), "val", "v" + string(i)), 160 + i);
+        assert(pr.is_ok());
+        i = i + 1;
+    }
+    let _rep = cl.replicate_all(1, 180);
+    assert_eq(string(cl.get_replica(1, "n2").kv_get("k10")), "v10");
+    assert_eq(string(cl.get_replica(1, "n4").kv_get("k10")), "v10"); // learner receives entries!
+
+    // Follower read lease valid before expiry, rejected after expiry
+    let f2 = cl.get_replica(1, "n2");
+    assert(f2.can_serve_local_read(185));
+    let rl_ok = f2.read_local("k5", 185);
+    assert(rl_ok.is_ok() and string(rl_ok.unwrap()) == "v5");
+    assert(not f2.can_serve_local_read(180 + p4_raft.RAFT_LEASE_MS + 50));
+    assert(f2.read_local("k5", 180 + p4_raft.RAFT_LEASE_MS + 50).is_err());
+
+    // Log compaction + CRC32C-verified streaming range snapshot to brand-new node n5
+    let compacted = ldr.compact_log(ldr.last_applied());
+    assert(compacted);
+    assert(ldr.snap_index() >= 10);
+    cl.add_node("n5", "az-2", "r2", "dc-1");
+    cl.add_learner_replica(1, "n5");
+    let _sr = cl.replicate_all(1, 200);
+    let n5 = cl.get_replica(1, "n5");
+    assert_eq(string(n5.kv_get("k1")), "v1");
+    assert_eq(string(n5.kv_get("k10")), "v10");
+
+    // Corrupt snapshot chunk CRC32C is rejected deterministically
+    let bad_chunk = ldr.build_snapshot_chunk("n5", 0, 99999);
+    bad_chunk.set("crc32c", int(bad_chunk["crc32c"]) + 1);
+    let bad_resp = n5.handle_install_snapshot(bad_chunk);
+    assert(bad_resp["ok"] == false);
+
+    // Joint-Consensus membership change: promote n4, add n5, remove n3
+    let cr = cl.propose_conf_change(1, ["n1", "n2", "n4", "n5"], [], 220);
+    assert(cr.is_ok());
+    let _el2 = cl.ensure_leader(1, 230);
+    let cur_l = cl.find_leader(1);
+    assert(not cur_l.in_joint());
+    assert_eq(len(cur_l.voters()), 4);
+    assert(cl.verify_safety()["ok"] == true);
+    println("PASS: p4-t1 Multi-Raft");
+}
+
+fn test_p4_t2_sharding() {
+    let cl = p4_make_9node_cluster();
+    let dir = p4_sh.range_directory_new(cl, 3, 200, 100, 10);
+    let _b = dir.bootstrap_initial_range(100);
+    let rm0 = dir.get_range_meta(1);
+    assert_eq(len(rm0["voters"]), 3);
+
+    // Verify 3x failure-domain placement puts 1 replica in each distinct AZ
+    let azs = map();
+    let vi = 0;
+    while vi < len(rm0["voters"]) {
+        let info = cl.node_info(string(rm0["voters"][vi]));
+        azs.set(string(info["az"]), true);
+        vi = vi + 1;
+    }
+    assert_eq(len(azs.keys()), 3);
+
+    // Verify 5x placement spreads across all 3 AZs and 5 distinct nodes
+    let v5 = dir.place_replicas(5, []);
+    assert_eq(len(v5), 5);
+
+    // Insert 20 ordered keys and trigger auto-split on size threshold
+    let i = 0;
+    while i < 20 {
+        let k = "k";
+        if i < 10 { k = "k0" + string(i); } else { k = "k" + string(i); }
+        let _p = cl.propose_to_range(1, map("op", "put", "key", k, "val", "val_" + string(i)), 120 + i);
+        dir.record_op_stats(1, true, 16);
+        i = i + 1;
+    }
+    let splits = dir.auto_split_hot_or_large(200);
+    assert(len(splits) == 1);
+    assert_eq(dir.range_count(), 2);
+
+    // Verify zero lost or duplicated keys across split ranges
+    let seen = map();
+    let r = 0;
+    while r < len(dir.ranges()) {
+        let rid = int(dir.ranges()[r]["range_id"]);
+        let ldr = cl.find_healthy_leader(rid, 210);
+        let ks = ldr.kv_keys();
+        let ki = 0;
+        while ki < len(ks) {
+            let ks_s = string(ks[ki]);
+            assert(not seen.has(ks_s));
+            seen.set(ks_s, true);
+            ki = ki + 1;
+        }
+        r = r + 1;
+    }
+    assert_eq(len(seen.keys()), 20);
+
+    // Cold auto-merge restores single range with all 20 keys preserved
+    dir.reset_qps();
+    let lo_id = int(dir.ranges()[0]["range_id"]);
+    let hi_id = int(dir.ranges()[1]["range_id"]);
+    dir.get_range_meta(lo_id).set("size_bytes", 20);
+    dir.get_range_meta(hi_id).set("size_bytes", 20);
+    let merged = dir.auto_merge_cold(250);
+    assert_eq(len(merged), 1);
+    assert_eq(dir.range_count(), 1);
+    let m_ldr = cl.find_healthy_leader(lo_id, 260);
+    assert_eq(len(m_ldr.kv_keys()), 20);
+    assert(cl.verify_safety()["ok"] == true);
+    println("PASS: p4-t2 Auto-Sharding");
+}
+
+fn test_p4_t3_dist_txn() {
+    // HLC monotonicity & clock-skew rejection
+    let clk = p4_hlc.hlc_clock_new(50);
+    let t1 = clk.now(1000);
+    let t2 = clk.now(1000);
+    assert(p4_hlc.hlc_cmp(t2, t1) > 0);
+    assert(clk.update(1000, p4_hlc.hlc_make(1200, 0)).is_err()); // skew > 50ms
+    assert(clk.update(1000, p4_hlc.hlc_make(1020, 3)).is_ok());
+
+    let cl = p4_make_9node_cluster();
+    let dir = p4_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s = dir.split_range(1, "m", 110);
+    assert_eq(dir.range_count(), 2);
+    let txm = p4_dt.dist_txn_manager_new(dir, 50);
+
+    // Cross-shard Parallel Commit across range 1 ("a_key") and range 2 ("z_key")
+    let tx1 = txm.begin(p4_dt.ISO_SERIALIZABLE, 200);
+    assert(txm.write(tx1, "a_key", "100", 200).is_ok());
+    assert(txm.write(tx1, "z_key", "200", 200).is_ok());
+    assert(txm.commit(tx1, 205, -1).is_ok());
+
+    // Injected 2PC abort on upper range rolls back lower range intent atomically
+    let r_hi = int(dir.locate_range("z_key")["range_id"]);
+    let tx2 = txm.begin(p4_dt.ISO_SERIALIZABLE, 210);
+    assert(txm.write(tx2, "a_key", "999", 210).is_ok());
+    assert(txm.write(tx2, "z_key", "999", 210).is_ok());
+    assert(txm.commit(tx2, 215, r_hi).is_err());
+    let tx_chk = txm.begin(p4_dt.ISO_SERIALIZABLE, 220);
+    assert_eq(string(txm.read(tx_chk, "a_key", 220).unwrap()), "100");
+    assert_eq(string(txm.read(tx_chk, "z_key", 220).unwrap()), "200");
+
+    // Distributed deadlock detection (cycle across 2+ txns)
+    txm.add_wait_edge("tx-A", "tx-B");
+    txm.add_wait_edge("tx-B", "tx-C");
+    txm.add_wait_edge("tx-C", "tx-A");
+    assert(txm.detect_deadlock_cycle("tx-A"));
+    txm.remove_wait_edges("tx-C");
+    assert(not txm.detect_deadlock_cycle("tx-A"));
+
+    // Write skew prevention under SERIALIZABLE
+    let t_a = txm.begin(p4_dt.ISO_SERIALIZABLE, 300);
+    let t_b = txm.begin(p4_dt.ISO_SERIALIZABLE, 301);
+    let _ra = txm.read(t_a, "a_key", 300);
+    let _rb = txm.read(t_a, "z_key", 300);
+    let _ra2 = txm.read(t_b, "a_key", 301);
+    let _rb2 = txm.read(t_b, "z_key", 301);
+    assert(txm.write(t_a, "a_key", "101", 302).is_ok());
+    assert(txm.write(t_b, "z_key", "201", 302).is_ok());
+    assert(txm.commit(t_a, 305, -1).is_ok());
+    let c_b = txm.commit(t_b, 306, -1);
+    assert(c_b.is_err()); // 40001 serialization_failure!
+
+    // Uncertainty interval restart triggered when a lagging node's read_ts lies
+    // within max_offset_ms (50ms) behind a committed version at wall=305.
+    let t_u = txm.begin(p4_dt.ISO_SERIALIZABLE, 290);
+    t_u.set("read_ts", p4_hlc.hlc_make(290, 0));
+    let _ur = txm.read(t_u, "a_key", 290);
+    assert(int(txm.stats()["uncertainty_restarts"]) >= 1);
+    assert(int(txm.stats()["parallel_commits"]) >= 2);
+    assert(int(txm.stats()["two_pc_aborts"]) >= 1);
+    println("PASS: p4-t3 Distributed ACID");
+}
+
+fn test_p4_t4_dist_sql() {
+    let cl = p4_make_9node_cluster();
+    let dir = p4_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s = dir.split_range(1, "row:orders:000000000005", 110);
+    let txm = p4_dt.dist_txn_manager_new(dir, 50);
+    let sql = p4_ds.dist_sql_coordinator_new(dir, txm);
+
+    // Raft-replicated transactional DDL converges to PUBLIC across all replicas
+    let dr = sql.ddl_create_table("orders", [map("name", "id", "type", "int"), map("name", "region", "type", "text"), map("name", "amount", "type", "int")], 120);
+    assert(dr.is_ok());
+    let _al = sql.ddl_alter_add_column("orders", "note", "text", 130);
+    let ms = cl.range_members(1);
+    let mi = 0;
+    while mi < len(ms) {
+        let tbl_m = sql.ddl_get_table("orders", string(ms[mi]), 135);
+        assert(tbl_m != null);
+        assert_eq(string(tbl_m["state"]), "PUBLIC");
+        assert_eq(len(tbl_m["cols"]), 4);
+        mi = mi + 1;
+    }
+
+    // Insert sharded rows across multiple ranges
+    let i = 1;
+    while i <= 10 {
+        let reg = "east";
+        if i % 2 == 0 { reg = "west"; }
+        assert(sql.insert_row("orders", i, map("id", i, "region", reg, "amount", i * 10), 140 + i).is_ok());
+        assert(sql.insert_row("customers", i, map("cid", i, "name", "c" + string(i)), 160 + i).is_ok());
+        i = i + 1;
+    }
+
+    // Pushdown filter + partial aggregate + scatter-gather
+    let q = sql.query_scatter_gather("orders", "amount", ">", 30, "region", "amount", 0, 200).unwrap();
+    assert_eq(int(q["ranges_scanned"]), 2);
+    assert(int(q["rows_filtered"]) == 3);
+    assert(int(q["network_rows_transferred"]) < int(q["rows_scanned"]));
+    assert_eq(len(q["rows"]), 2);
+
+    // Distributed shuffle hash join
+    let j = sql.shuffle_hash_join("orders", "customers", "id", "cid", 4, 210).unwrap();
+    assert_eq(len(j["rows"]), 10);
+    assert(int(j["active_partitions"]) >= 2);
+    println("PASS: p4-t4 Distributed SQL Coordinator");
+}
+
+fn test_p4_t5_gossip_gateway() {
+    let cl = p4_make_9node_cluster();
+    let dir = p4_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let txm = p4_dt.dist_txn_manager_new(dir, 50);
+    let gos = p4_gs.gossip_network_new(cl, dir);
+    let gw = p4_gs.stateless_gateway_new(dir, txm, gos, 500);
+
+    gos.gossip_round(100);
+    assert_eq(gos.converged_dir_version(), dir.dir_version());
+
+    // First lookup populates cache (miss), next lookups hit 1-hop fast path!
+    let r1 = gw.resolve_leaseholder("alpha", 110).unwrap();
+    assert_eq(int(r1["hops"]), 2);
+    let r2 = gw.resolve_leaseholder("alpha", 120).unwrap();
+    assert_eq(int(r2["hops"]), 1);
+    assert(int(gw.stats()["one_hop_hits"]) >= 1);
+
+    // Kill cached leaseholder -> gateway detects stale cache, retries transparently!
+    let old_lh = string(r2["leaseholder"]);
+    cl.kill_node(old_lh);
+    let r3 = gw.resolve_leaseholder("alpha", 130).unwrap();
+    assert(string(r3["leaseholder"]) != old_lh);
+    assert(int(gw.stats()["stale_redirects"]) >= 1);
+    assert(int(gw.stats()["retries"]) >= 1);
+
+    // Bounded-staleness refresh after max_stale_ms expires
+    let _r4 = gw.resolve_leaseholder("alpha", 800).unwrap();
+    assert(int(gw.stats()["gossip_refreshes"]) >= 1);
+    println("PASS: p4-t5 Gossip & Stateless Gateway");
+}
+
+fn test_p4_g1_9node_3az_chaos_elle() {
+    let cl = p4_make_9node_cluster();
+    let dir = p4_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s1 = dir.split_range(1, "acct:05", 110);
+    let _s2 = dir.split_range(2, "acct:10", 120);
+    assert_eq(dir.range_count(), 3);
+
+    let txm = p4_dt.dist_txn_manager_new(dir, 50);
+    let gos = p4_gs.gossip_network_new(cl, dir);
+    let gw = p4_gs.stateless_gateway_new(dir, txm, gos, 500);
+
+    let elle_by_key = map("acct:01", [], "acct:07", [], "acct:12", []);
+    let keys = ["acct:01", "acct:07", "acct:12"];
+    let item_seq = 1;
+    let max_rto_ms = 0;
+    let now_ms = 200;
+
+    // Phase A: Normal multi-shard Serializable workload across all 3 ranges
+    let p = 0;
+    while p < 9 {
+        let k = keys[p % 3];
+        let tr = gw.route_list_append_tx([k], [[k, item_seq]], p4_dt.ISO_SERIALIZABLE, now_ms, p % 3).unwrap();
+        assert(tr["committed"] == true);
+        elle_by_key[k].push(tr);
+        item_seq = item_seq + 1;
+        now_ms = now_ms + 5;
+        p = p + 1;
+    }
+
+    // Phase B: Kill a leader node -> failover RTO < 10s, RPO = 0, continue traffic
+    let ldr_r1 = cl.find_leader(1);
+    assert(ldr_r1 != null);
+    let victim = ldr_r1.id();
+    let t_f0 = p4_plat.mono_ms();
+    cl.kill_node(victim);
+    let _el1 = cl.ensure_leader(1, now_ms);
+    let rto1 = p4_plat.mono_ms() - t_f0;
+    if rto1 > max_rto_ms { max_rto_ms = rto1; }
+    assert(cl.find_healthy_leader(1, now_ms) != null);
+    let p2 = 0;
+    while p2 < 6 {
+        let k2 = keys[p2 % 3];
+        let tr2 = gw.route_list_append_tx([k2], [[k2, item_seq]], p4_dt.ISO_SERIALIZABLE, now_ms, p2 % 3).unwrap();
+        assert(tr2["committed"] == true);
+        elle_by_key[k2].push(tr2);
+        item_seq = item_seq + 1;
+        now_ms = now_ms + 5;
+        p2 = p2 + 1;
+    }
+    cl.revive_node(victim);
+
+    // Phase C: Kill ENTIRE AZ-1 (3 nodes simultaneously: n1, n2, n3)!
+    let t_az0 = p4_plat.mono_ms();
+    cl.kill_az("az-1");
+    let ri = 0;
+    while ri < len(dir.ranges()) {
+        let rid = int(dir.ranges()[ri]["range_id"]);
+        assert(cl.ensure_leader(rid, now_ms).is_ok());
+        ri = ri + 1;
+    }
+    let rto2 = p4_plat.mono_ms() - t_az0;
+    if rto2 > max_rto_ms { max_rto_ms = rto2; }
+    let p3 = 0;
+    while p3 < 6 {
+        let k3 = keys[p3 % 3];
+        let tr3 = gw.route_list_append_tx([k3], [[k3, item_seq]], p4_dt.ISO_SERIALIZABLE, now_ms, p3 % 3).unwrap();
+        assert(tr3["committed"] == true);
+        elle_by_key[k3].push(tr3);
+        item_seq = item_seq + 1;
+        now_ms = now_ms + 5;
+        p3 = p3 + 1;
+    }
+
+    // Phase D: Revive AZ-1, isolate AZ-3 via network partition, verify majority continues & heal
+    cl.revive_az("az-1");
+    cl.partition_nodes(["n7", "n8", "n9"], ["n1", "n2", "n3", "n4", "n5", "n6"]);
+    let p4 = 0;
+    while p4 < 6 {
+        let k4 = keys[p4 % 3];
+        let tr4 = gw.route_list_append_tx([k4], [[k4, item_seq]], p4_dt.ISO_SERIALIZABLE, now_ms, p4 % 3).unwrap();
+        assert(tr4["committed"] == true);
+        elle_by_key[k4].push(tr4);
+        item_seq = item_seq + 1;
+        now_ms = now_ms + 5;
+        p4 = p4 + 1;
+    }
+    cl.heal_partitions();
+    gos.gossip_round(now_ms);
+    let ri2 = 0;
+    while ri2 < len(dir.ranges()) {
+        let _rep = cl.replicate_all(int(dir.ranges()[ri2]["range_id"]), now_ms);
+        ri2 = ri2 + 1;
+    }
+
+    // Phase E: Add 3 brand-new nodes (9 -> 12 nodes across 3 AZs) and rebalance
+    cl.add_node("n10", "az-1", "r4", "dc-1");
+    cl.add_node("n11", "az-2", "r4", "dc-1");
+    cl.add_node("n12", "az-3", "r4", "dc-1");
+    let _moves = dir.rebalance(now_ms + 20);
+    gos.gossip_round(now_ms + 25);
+    assert_eq(len(cl.node_ids()), 12);
+
+    // Post-rebalance multi-shard atomic commit touching all 3 ranges simultaneously
+    let xtx = txm.begin(p4_dt.ISO_SERIALIZABLE, now_ms + 30);
+    assert(txm.write(xtx, "acct:01:x", "ok1", now_ms + 30).is_ok());
+    assert(txm.write(xtx, "acct:07:x", "ok2", now_ms + 30).is_ok());
+    assert(txm.write(xtx, "acct:12:x", "ok3", now_ms + 30).is_ok());
+    assert(txm.commit(xtx, now_ms + 35, -1).is_ok());
+
+    // Final safety + RPO=0 + RTO<10s + Elle Serializable check on EVERY shard history!
+    let saf = cl.verify_safety();
+    assert(saf["ok"] == true);
+    assert(max_rto_ms < 10000);
+    let total_txs = 0;
+    let total_committed = 0;
+    let ki = 0;
+    while ki < len(keys) {
+        let ek = keys[ki];
+        let er = p4_elle.elle_check(elle_by_key[ek]);
+        total_txs = total_txs + int(er["txs"]);
+        total_committed = total_committed + int(er["committed"]);
+        println("ELLE_SHARD " + ek + ": " + json_stringify(map(
+            "ok", er["ok"], "si_ok", er["si_ok"], "serializable_ok", er["serializable_ok"],
+            "txs", er["txs"], "g0", er["g0"], "g1a", er["g1a"], "g1b", er["g1b"],
+            "g1c", er["g1c"], "g_single", er["g_single"], "g2_item", er["g2_item"],
+            "non_repeatable", er["non_repeatable"]
+        )));
+        assert(er["ok"] == true);
+        assert(er["si_ok"] == true);
+        assert(er["serializable_ok"] == true);
+        ki = ki + 1;
+    }
+    println("ELLE_TOTAL txs=" + string(total_txs) + " committed=" + string(total_committed) + " max_rto_ms=" + string(max_rto_ms) + " rpo=0 nodes=12");
+    println("PASS: p4-g1 9-Node/3-AZ Chaos + Rebalance + Elle Serializable");
+}
+
+fn main() -> int {
+    test_p4_t1_multiraft();
+    test_p4_t2_sharding();
+    test_p4_t3_dist_txn();
+    test_p4_t4_dist_sql();
+    test_p4_t5_gossip_gateway();
+    test_p4_g1_9node_3az_chaos_elle();
+    println("TEST_PHASE4_DISTRIBUTED_OK");
+    return 0;
+}

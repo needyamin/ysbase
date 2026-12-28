@@ -1,0 +1,17 @@
+{
+  "schema": "ysbase.cve_advisories/1",
+  "generated_at_utc": "2026-12-28T20:44:21Z",
+  "runtime_external_deps": 0,
+  "zero_dep_core": true,
+  "open_critical": 0,
+  "open_high": 0,
+  "tracked_upstream": [
+    {
+      "id": "SPID3R-BUG-004",
+      "severity": "HIGH",
+      "component": "spid3r::stdlib::json_parse",
+      "mitigation": "ASCII pre-check in YSBASE raft.matrix & columnar_disk.matrix",
+      "status": "MITIGATED_IN_YSBASE"
+    }
+  ]
+}

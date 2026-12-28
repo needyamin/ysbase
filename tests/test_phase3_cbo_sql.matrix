@@ -1,0 +1,221 @@
+// tests/test_phase3_cbo_sql.matrix
+// Phase 3 comprehensive AOT test suite covering:
+//   p3-t1: ANALYZE, MCV/histograms/correlation/multi-column stats, auto-analyze, pg_statistic/pg_stats
+//   p3-t2: Full CBO (IndexOnlyScan/IndexScan/BitmapHeapScan/SeqScan/PkIndexScan, DP join ordering,
+//          runtime $N partition pruning, stats_epoch plan-cache invalidation, MergeJoin)
+//   p3-t3: Online DDL (CREATE/DROP INDEX CONCURRENTLY, 25001 tx-block rejection, NOT VALID + VALIDATE CONSTRAINT)
+//   p3-t4: DISTINCT aggregates, INTERSECT/EXCEPT [ALL] + precedence, window-over-GROUP BY,
+//          GROUPS & numeric RANGE frames (ASC/DESC, 22023 negative offset), EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+//   p3-t5: daterange/tsrange/tstzrange + FTS 'english' stemming/stopwords, :* prefix, ts_rank, ts_headline
+
+import "sql/error" as p3_err;
+import "sql/parser" as p3_parser;
+import "catalog/catalog" as p3_cat;
+import "plan/planner" as p3_planner;
+import "plan/cbo" as p3_cbo;
+import "exec/budget" as p3_budget;
+import "exec/executor" as p3_exec;
+import "exec/cbo_exec" as p3_cbo_exec;
+
+fn p3_run(sql_text: string, params, c, pl, sess) {
+    let pr = p3_parser.parse_sql(sql_text);
+    if pr.is_err() { return pr; }
+    let b = p3_budget.query_budget_new(sess.stmt_timeout_ms(), sess.lock_timeout_ms(), sess.work_mem_bytes(), sess.cancel_flag());
+    return p3_exec.execute_stmt(pr.unwrap(), params, c, pl, sess, b);
+}
+
+fn p3_ok(sql_text: string, params, c, pl, sess) {
+    let r = p3_run(sql_text, params, c, pl, sess);
+    if r.is_err() {
+        println("SQL FAILED: " + sql_text + " => " + string(r.unwrap_err()));
+    }
+    assert(r.is_ok());
+    return r.unwrap();
+}
+
+fn p3_expect_code(sql_text: string, code: string, c, pl, sess) {
+    let r = p3_run(sql_text, [], c, pl, sess);
+    assert(r.is_err());
+    let pe = p3_err.parse_sql_err(string(r.unwrap_err()));
+    assert_eq(pe["code"], code);
+}
+
+fn main() -> int {
+    let c = p3_cat.catalog_new();
+    let pl = p3_planner.planner_new();
+    let sess = p3_exec.session_new(1, 1);
+
+    // ---------------------------------------------------------------- p3-t1: ANALYZE, stats, pg_stats, auto-analyze
+    let _ = p3_ok("CREATE TABLE orders (id INT8 PRIMARY KEY, cust_id INT8, region TEXT, amount INT8, note TEXT)", [], c, pl, sess);
+    let i = 1;
+    while i <= 120 {
+        let reg = "east";
+        if i % 10 == 0 { reg = "west"; }
+        else if i % 5 == 0 { reg = "south"; }
+        let note = "'ok'";
+        if i % 6 == 0 { note = "NULL"; }
+        let _ins = p3_ok("INSERT INTO orders VALUES (" + string(i) + ", " + string((i % 12) + 1) + ", '" + reg + "', " + string(i * 10) + ", " + note + ")", [], c, pl, sess);
+        i = i + 1;
+    }
+    let ep_before = c.stats_epoch();
+    let _an = p3_ok("ANALYZE orders", [], c, pl, sess);
+    assert(c.stats_epoch() > ep_before);
+
+    let st = c.get_table_stats("orders");
+    assert(st != null);
+    assert_eq(int(st["row_count"]), 120);
+    assert(len(st["col_stats"]["amount"]["hist_bounds"]) >= 2);
+    assert(len(st["col_stats"]["region"]["mcv_vals"]) >= 2);
+    assert(float(st["col_stats"]["note"]["null_frac"]) > 0.1);
+    assert(float(st["col_stats"]["id"]["correlation"]) > 0.99);
+    assert(len(st["mc_stats"].keys()) > 0);
+
+    let psr = p3_ok("SELECT tablename, attname, null_frac, correlation FROM pg_catalog.pg_stats WHERE tablename = 'orders'", [], c, pl, sess);
+    assert_eq(len(psr["rows"]), 5);
+    let psr2 = p3_ok("SELECT starelid, staattnum, stacorrelation FROM pg_catalog.pg_statistic", [], c, pl, sess);
+    assert(len(psr2["rows"]) >= 5);
+
+    // Plan cache invalidates on stats_epoch change
+    let sel_ast = p3_parser.parse_sql("SELECT id, amount FROM orders WHERE region = 'east'").unwrap();
+    let _p1 = pl.plan_stmt("orders_q1", sel_ast, c).unwrap();
+    let h0 = pl.hits();
+    let _p2 = pl.plan_stmt("orders_q1", sel_ast, c).unwrap();
+    assert_eq(pl.hits(), h0 + 1);
+    c.bump_stats_epoch();
+    let _p3 = pl.plan_stmt("orders_q1", sel_ast, c).unwrap();
+    assert_eq(pl.hits(), h0 + 1); // invalidated by stats_epoch!
+
+    // ---------------------------------------------------------------- p3-t2: CBO access paths, DP join order, runtime partition prune, MergeJoin
+    let _ix = p3_ok("CREATE INDEX idx_orders_cust ON orders (cust_id)", [], c, pl, sess);
+    let _p_pk = pl.plan_stmt("", p3_parser.parse_sql("SELECT id, amount FROM orders WHERE id = 5").unwrap(), c).unwrap();
+    assert_eq(_p_pk["scan"], "PkIndexScan");
+    let _p_ios = pl.plan_stmt("", p3_parser.parse_sql("SELECT id FROM orders WHERE id = 5").unwrap(), c).unwrap();
+    assert_eq(_p_ios["scan"], "IndexOnlyScan");
+    let _p_ios2 = pl.plan_stmt("", p3_parser.parse_sql("SELECT cust_id FROM orders WHERE cust_id = 3").unwrap(), c).unwrap();
+    assert_eq(_p_ios2["scan"], "IndexOnlyScan");
+    let _p_bm = pl.plan_stmt("", p3_parser.parse_sql("SELECT id, amount FROM orders WHERE cust_id IN (1, 2, 3)").unwrap(), c).unwrap();
+    assert_eq(_p_bm["scan"], "BitmapHeapScan");
+    let bm_rows = p3_ok("SELECT id FROM orders WHERE cust_id IN (1, 2) ORDER BY id", [], c, pl, sess);
+    assert_eq(len(bm_rows["rows"]), 20);
+
+    // 3-way TPC-H style join DP reordering
+    let _c1 = p3_ok("CREATE TABLE dim_small (id INT8 PRIMARY KEY, label TEXT)", [], c, pl, sess);
+    let _c2 = p3_ok("CREATE TABLE dim_mid (id INT8 PRIMARY KEY, small_id INT8)", [], c, pl, sess);
+    let _c3 = p3_ok("CREATE TABLE fact_big (id INT8 PRIMARY KEY, mid_id INT8, val INT8)", [], c, pl, sess);
+    let _i1 = p3_ok("INSERT INTO dim_small VALUES (1, 'a'), (2, 'b')", [], c, pl, sess);
+    let j = 1;
+    while j <= 20 {
+        let _i2 = p3_ok("INSERT INTO dim_mid VALUES (" + string(j) + ", " + string((j % 2) + 1) + ")", [], c, pl, sess);
+        j = j + 1;
+    }
+    let k = 1;
+    while k <= 200 {
+        let _i3 = p3_ok("INSERT INTO fact_big VALUES (" + string(k) + ", " + string((k % 20) + 1) + ", " + string(k) + ")", [], c, pl, sess);
+        k = k + 1;
+    }
+    let _an2 = p3_ok("ANALYZE", [], c, pl, sess);
+    let jsql = "SELECT f.id, s.label FROM fact_big f INNER JOIN dim_mid m ON f.mid_id = m.id INNER JOIN dim_small s ON m.small_id = s.id";
+    let jplan = pl.plan_stmt("", p3_parser.parse_sql(jsql).unwrap(), c).unwrap();
+    assert(len(jplan["join_order"]) == 3);
+    assert(string(jplan["join_algo"]) != "");
+    let jres = p3_ok(jsql, [], c, pl, sess);
+    assert_eq(len(jres["rows"]), 200);
+
+    // Sort-MergeJoin unit verification (duplicate keys)
+    let le = [map("k", 2, "lv", "a"), map("k", 1, "lv", "b"), map("k", 2, "lv", "c")];
+    let re = [map("k", 2, "rv", 10), map("k", 2, "rv", 20), map("k", 3, "rv", 30)];
+    let mj = p3_cbo_exec.cbo_exec_merge_join(le, re, "k", "k");
+    assert_eq(len(mj), 4);
+
+    // Runtime partition pruning with $1 param
+    let _pt = p3_ok("CREATE TABLE events (id INT8, yr INT8) PARTITION BY RANGE (yr)", [], c, pl, sess);
+    let _pt1 = p3_ok("CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM (2024) TO (2025)", [], c, pl, sess);
+    let _pt2 = p3_ok("CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM (2025) TO (2026)", [], c, pl, sess);
+    let _pi1 = p3_ok("INSERT INTO events VALUES (1, 2024), (2, 2025)", [], c, pl, sess);
+    let pr_ast = p3_parser.parse_sql("SELECT id FROM events WHERE yr = $1").unwrap();
+    let pr_plan = pl.plan_stmt_with_params("", pr_ast, c, [2025]).unwrap();
+    assert(pr_plan["runtime_prune"] == true);
+    assert_eq(len(pr_plan["partitions_scanned"]), 1);
+    assert_eq(len(pr_plan["partitions_pruned"]), 1);
+    let pr_rows = p3_run("SELECT id FROM events WHERE yr = $1", [2025], c, pl, sess).unwrap();
+    assert_eq(json_stringify(pr_rows["rows"]), "[[2]]");
+
+    // Auto-analyze triggers after threshold mutations
+    let _aa = p3_ok("CREATE TABLE aa_tbl (id INT8 PRIMARY KEY, v INT8)", [], c, pl, sess);
+    let m = 1;
+    while m <= 70 {
+        let _ins_a = p3_ok("INSERT INTO aa_tbl VALUES (" + string(m) + ", " + string(m) + ")", [], c, pl, sess);
+        m = m + 1;
+    }
+    let aa_t = c.get_table("aa_tbl");
+    assert(aa_t.needs_auto_analyze());
+    let _ = p3_cbo.cbo_get_stats(aa_t, c);
+    assert(not aa_t.needs_auto_analyze());
+    assert(c.get_table_stats("aa_tbl") != null);
+
+    // ---------------------------------------------------------------- p3-t3: Online zero-downtime DDL
+    let _b = p3_ok("BEGIN", [], c, pl, sess);
+    p3_expect_code("CREATE INDEX CONCURRENTLY idx_bad ON orders (amount)", "25001", c, pl, sess);
+    p3_expect_code("DROP INDEX CONCURRENTLY idx_orders_cust", "25001", c, pl, sess);
+    let _rb = p3_ok("ROLLBACK", [], c, pl, sess);
+
+    let _ci = p3_ok("CREATE INDEX CONCURRENTLY idx_orders_amt ON orders (amount)", [], c, pl, sess);
+    let oidx = c.get_table("orders").indexes()["idx_orders_amt"];
+    assert(oidx["is_valid"] == true and oidx["is_ready"] == true);
+    let _di = p3_ok("DROP INDEX CONCURRENTLY idx_orders_amt", [], c, pl, sess);
+    assert(not c.get_table("orders").indexes().has("idx_orders_amt"));
+
+    // NOT VALID + VALIDATE CONSTRAINT (failure & pass)
+    let _nv = p3_ok("CREATE TABLE nv_t (id INT8 PRIMARY KEY, score INT8)", [], c, pl, sess);
+    let _nvi = p3_ok("INSERT INTO nv_t VALUES (1, -5)", [], c, pl, sess);
+    let _nva = p3_ok("ALTER TABLE nv_t ADD CONSTRAINT chk_pos CHECK (score > 0) NOT VALID", [], c, pl, sess);
+    // New writes still enforced immediately!
+    p3_expect_code("INSERT INTO nv_t VALUES (2, -1)", "23514", c, pl, sess);
+    // VALIDATE fails on existing bad row
+    p3_expect_code("ALTER TABLE nv_t VALIDATE CONSTRAINT chk_pos", "23514", c, pl, sess);
+    let _fix = p3_ok("UPDATE nv_t SET score = 10 WHERE id = 1", [], c, pl, sess);
+    let _val_ok = p3_ok("ALTER TABLE nv_t VALIDATE CONSTRAINT chk_pos", [], c, pl, sess);
+    assert(c.get_table("nv_t").get_constraint("chk_pos")["valid"] == true);
+
+    // ---------------------------------------------------------------- p3-t4: SQL gaps + EXPLAIN JSON
+    let _sg = p3_ok("CREATE TABLE sg (g TEXT, v INT8)", [], c, pl, sess);
+    let _sgi = p3_ok("INSERT INTO sg VALUES ('a', 10), ('a', 10), ('a', 20), ('b', 50), ('b', 50)", [], c, pl, sess);
+    assert_eq(json_stringify(p3_ok("SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM sg", [], c, pl, sess)["rows"]), "[[3,80,26.666666666666668]]");
+    assert_eq(json_stringify(p3_ok("SELECT g, SUM(v), RANK() OVER (ORDER BY SUM(v) DESC) FROM sg GROUP BY g ORDER BY 3", [], c, pl, sess)["rows"]), "[[\"b\",100,1],[\"a\",40,2]]");
+    assert_eq(json_stringify(p3_ok("SELECT 1 UNION SELECT 2 INTERSECT SELECT 3", [], c, pl, sess)["rows"]), "[[1]]");
+    assert_eq(json_stringify(p3_ok("SELECT v FROM sg INTERSECT ALL SELECT 10 UNION ALL SELECT 99 ORDER BY 1", [], c, pl, sess)["rows"]), "[[10],[99]]");
+    assert_eq(json_stringify(p3_ok("SELECT v FROM sg EXCEPT ALL SELECT 10 ORDER BY 1", [], c, pl, sess)["rows"]), "[[10],[20],[50],[50]]");
+
+    // GROUPS and numeric RANGE frames
+    let _wf = p3_ok("CREATE TABLE wf (id INT8 PRIMARY KEY, v INT8)", [], c, pl, sess);
+    let _wfi = p3_ok("INSERT INTO wf VALUES (1, 10), (2, 10), (3, 20), (4, 30), (5, 50)", [], c, pl, sess);
+    let gr_r = p3_ok("SELECT id, SUM(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM wf ORDER BY id", [], c, pl, sess);
+    assert_eq(json_stringify(gr_r["rows"]), "[[1,20],[2,20],[3,40],[4,50],[5,80]]");
+    let rg_asc = p3_ok("SELECT id, SUM(v) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM wf ORDER BY id", [], c, pl, sess);
+    assert_eq(json_stringify(rg_asc["rows"]), "[[1,40],[2,40],[3,70],[4,50],[5,50]]");
+    let rg_desc = p3_ok("SELECT id, SUM(v) OVER (ORDER BY v DESC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM wf ORDER BY id", [], c, pl, sess);
+    assert_eq(json_stringify(rg_desc["rows"]), "[[1,40],[2,40],[3,70],[4,50],[5,50]]");
+    p3_expect_code("SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM wf", "22023", c, pl, sess);
+
+    // EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+    let exp_j = p3_ok("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT id FROM orders WHERE id = 1", [], c, pl, sess);
+    let parsed_j = json_parse(string(exp_j["rows"][0][0]));
+    assert(type_of(parsed_j) == "list" and len(parsed_j) == 1);
+    assert(parsed_j[0]["Plan"]["Node Type"] == "Index Only Scan");
+    assert(parsed_j[0]["Plan"]["Actual Rows"] == 1);
+    assert(parsed_j[0]["Plan"]["Shared Hit Blocks"] >= 1);
+
+    // ---------------------------------------------------------------- p3-t5: Temporal ranges & FTS
+    assert_eq(string(p3_ok("SELECT daterange('2020-02-28', '2020-02-29', '[]')", [], c, pl, sess)["rows"][0][0]), "[2020-02-28,2020-03-01)");
+    assert(p3_ok("SELECT '[2025-01-01,2025-01-31)'::daterange @> '2025-01-15'", [], c, pl, sess)["rows"][0][0] == true);
+    assert(p3_ok("SELECT tsrange('2025-01-01 08:00:00', '2025-01-01 12:00:00', '[)') && tsrange('2025-01-01 11:00:00', '2025-01-01 15:00:00', '[)')", [], c, pl, sess)["rows"][0][0] == true);
+    assert(p3_ok("SELECT tstzrange('2025-01-01 10:00:00+02:00', '2025-01-01 12:00:00+02:00', '[)') && tstzrange('2025-01-01 09:00:00Z', '2025-01-01 11:00:00Z', '[)')", [], c, pl, sess)["rows"][0][0] == true);
+
+    assert(p3_ok("SELECT to_tsvector('english', 'The quick databases are running queries') @@ to_tsquery('english', 'database & run & query')", [], c, pl, sess)["rows"][0][0] == true);
+    assert(p3_ok("SELECT to_tsvector('simple', 'postgresql enterprise storage') @@ to_tsquery('simple', 'post:* & enter:*')", [], c, pl, sess)["rows"][0][0] == true);
+    assert(float(p3_ok("SELECT ts_rank(to_tsvector('simple', 'alpha beta alpha gamma'), to_tsquery('simple', 'alpha'))", [], c, pl, sess)["rows"][0][0]) > 0.0);
+    assert_eq(string(p3_ok("SELECT ts_headline('english', 'The databases are running fast', 'database & run')", [], c, pl, sess)["rows"][0][0]), "The <b>databases</b> are <b>running</b> fast");
+
+    println("TEST_PHASE3_CBO_SQL_OK");
+    return 0;
+}

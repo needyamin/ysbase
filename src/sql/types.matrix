@@ -36,6 +36,9 @@ public let OID_TSVECTOR = 3614;
 public let OID_TSQUERY = 3615;
 public let OID_INT4RANGE = 3904;
 public let OID_NUMRANGE = 3906;
+public let OID_TSRANGE = 3908;
+public let OID_TSTZRANGE = 3910;
+public let OID_DATERANGE = 3912;
 public let OID_INT8RANGE = 3926;
 // M4-T7 native extensions: vector (YSBASE-assigned OID), point/box (PostgreSQL OIDs)
 public let OID_POINT = 600;
@@ -48,9 +51,12 @@ public fn is_int_oid(oid: int) -> bool {
 
 public fn resolve_type_oid(raw_name: string) {
     let t = raw_name.trim().lower();
-    if t == "geometry" or t == "geography" or t == "daterange" or t == "tsrange" or t == "tstzrange" {
+    if t == "geometry" or t == "geography" {
         return err(sqlerr.sql_err(sqlerr.ERR_UNSUPPORTED, "type '" + raw_name + "' is not supported in YSBASE v1.0"));
     }
+    if t == "daterange" { return ok(OID_DATERANGE); }
+    if t == "tsrange" { return ok(OID_TSRANGE); }
+    if t == "tstzrange" { return ok(OID_TSTZRANGE); }
     if t == "vector" or t.starts_with("vector(") { return ok(OID_VECTOR); }
     if t == "point" { return ok(OID_POINT); }
     if t == "box" { return ok(OID_BOX); }
@@ -118,6 +124,9 @@ public fn type_name_from_oid(oid: int) -> string {
     if oid == OID_INT4RANGE { return "int4range"; }
     if oid == OID_INT8RANGE { return "int8range"; }
     if oid == OID_NUMRANGE { return "numrange"; }
+    if oid == OID_DATERANGE { return "daterange"; }
+    if oid == OID_TSRANGE { return "tsrange"; }
+    if oid == OID_TSTZRANGE { return "tstzrange"; }
     if oid == OID_POINT { return "point"; }
     if oid == OID_BOX { return "box"; }
     if oid == OID_VECTOR { return "vector"; }
@@ -302,6 +311,12 @@ public fn coerce_value(val, oid: int) {
     }
     if oid == OID_NUMRANGE {
         return ranges.range_canon(string(val), false);
+    }
+    if oid == OID_DATERANGE {
+        return ranges.range_canon_date(string(val));
+    }
+    if oid == OID_TSRANGE or oid == OID_TSTZRANGE {
+        return ranges.range_canon_ts(string(val));
     }
     if oid == OID_BYTEA {
         if tn == "bytes" {

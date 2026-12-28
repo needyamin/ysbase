@@ -1,0 +1,529 @@
+// src/cluster/multiraft.matrix
+// Phase 4 (p4-t1): Multi-Raft cluster host & fault-injectable message bus.
+// Manages multiple nodes across failure domains (DC/AZ/rack), multiple Raft
+// range groups per node, node kills, full-AZ outages, network partitions,
+// deterministic message delivery, and global Raft safety verification.
+
+import "repl/raft" as mr_raft;
+
+fn mr_has_str(lst, s: string) -> bool {
+    let i = 0;
+    while i < len(lst) {
+        if string(lst[i]) == s { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+public class MultiRaftCluster {
+    private let _nodes;
+    private let _node_order;
+    private let _range_members;
+    private let _range_order;
+    private let _partitions;
+    private let _queue;
+    private let _next_range_id: int;
+    private let _dropped_msgs: int;
+    private let _delivered_msgs: int;
+
+    fn new() {
+        self._nodes = map();
+        self._node_order = [];
+        self._range_members = map();
+        self._range_order = [];
+        self._partitions = [];
+        self._queue = [];
+        self._next_range_id = 1;
+        self._dropped_msgs = 0;
+        self._delivered_msgs = 0;
+    }
+
+    public fn add_node(self, node_id: string, az: string, rack: string, dc: string) {
+        if self._nodes.has(node_id) { return; }
+        self._nodes.set(node_id, map(
+            "id", node_id, "az", az, "rack", rack, "dc", dc,
+            "alive", true, "ranges", map()
+        ));
+        self._node_order.push(node_id);
+    }
+
+    public fn node_ids(self) { return self._node_order; }
+    public fn node_info(self, node_id: string) {
+        if self._nodes.has(node_id) { return self._nodes[node_id]; }
+        return null;
+    }
+    public fn range_ids(self) { return self._range_order; }
+    public fn dropped_msgs(self) -> int { return self._dropped_msgs; }
+    public fn delivered_msgs(self) -> int { return self._delivered_msgs; }
+
+    public fn alloc_range_id(self) -> int {
+        let rid = self._next_range_id;
+        self._next_range_id = rid + 1;
+        return rid;
+    }
+
+    public fn create_range_group(self, range_id: int, voter_ids, learner_ids, seed_kv) {
+        let rkey = string(range_id);
+        let members = [];
+        let i = 0;
+        while i < len(voter_ids) {
+            let vid = string(voter_ids[i]);
+            let rn = mr_raft.raft_node_new(vid, range_id, voter_ids, learner_ids, false);
+            if seed_kv != null { rn.seed_kv(seed_kv); }
+            self._nodes[vid]["ranges"].set(rkey, rn);
+            members.push(vid);
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(learner_ids) {
+            let lid = string(learner_ids[i]);
+            let lrn = mr_raft.raft_node_new(lid, range_id, voter_ids, learner_ids, true);
+            if seed_kv != null { lrn.seed_kv(seed_kv); }
+            self._nodes[lid]["ranges"].set(rkey, lrn);
+            members.push(lid);
+            i = i + 1;
+        }
+        self._range_members.set(rkey, members);
+        if not mr_has_str(self._range_order, rkey) {
+            self._range_order.push(rkey);
+        }
+        if range_id >= self._next_range_id {
+            self._next_range_id = range_id + 1;
+        }
+        return range_id;
+    }
+
+    public fn add_learner_replica(self, range_id: int, node_id: string) {
+        let rkey = string(range_id);
+        if not self._nodes.has(node_id) { return; }
+        let nd = self._nodes[node_id];
+        if nd["ranges"].has(rkey) { return; }
+        let ldr = self.find_leader(range_id);
+        let voters = [];
+        let learners = [node_id];
+        if ldr != null {
+            ldr.register_learner(node_id);
+            voters = ldr.voters();
+            learners = ldr.learners();
+        }
+        let lrn = mr_raft.raft_node_new(node_id, range_id, voters, learners, true);
+        nd["ranges"].set(rkey, lrn);
+        if not mr_has_str(self._range_members[rkey], node_id) {
+            self._range_members[rkey].push(node_id);
+        }
+    }
+
+    public fn remove_range_group(self, range_id: int) {
+        let rkey = string(range_id);
+        if self._range_members.has(rkey) {
+            let ms = self._range_members[rkey];
+            let i = 0;
+            while i < len(ms) {
+                let nid = string(ms[i]);
+                if self._nodes.has(nid) and self._nodes[nid]["ranges"].has(rkey) {
+                    self._nodes[nid]["ranges"].remove(rkey);
+                }
+                i = i + 1;
+            }
+            self._range_members.remove(rkey);
+        }
+        let kept = [];
+        let j = 0;
+        while j < len(self._range_order) {
+            if self._range_order[j] != rkey { kept.push(self._range_order[j]); }
+            j = j + 1;
+        }
+        self._range_order = kept;
+    }
+
+    public fn remove_replica(self, range_id: int, node_id: string) {
+        let rkey = string(range_id);
+        if self._nodes.has(node_id) and self._nodes[node_id]["ranges"].has(rkey) {
+            self._nodes[node_id]["ranges"].remove(rkey);
+        }
+        if self._range_members.has(rkey) {
+            let kept = [];
+            let ms = self._range_members[rkey];
+            let i = 0;
+            while i < len(ms) {
+                if string(ms[i]) != node_id { kept.push(ms[i]); }
+                i = i + 1;
+            }
+            self._range_members.set(rkey, kept);
+        }
+    }
+
+    public fn get_replica(self, range_id: int, node_id: string) {
+        if not self._nodes.has(node_id) { return null; }
+        let rkey = string(range_id);
+        let rs = self._nodes[node_id]["ranges"];
+        if rs.has(rkey) { return rs[rkey]; }
+        return null;
+    }
+
+    public fn range_members(self, range_id: int) {
+        let rkey = string(range_id);
+        if self._range_members.has(rkey) { return self._range_members[rkey]; }
+        return [];
+    }
+
+    // ---- Fault Injection ----
+    public fn kill_node(self, node_id: string) {
+        if self._nodes.has(node_id) { self._nodes[node_id].set("alive", false); }
+    }
+
+    public fn revive_node(self, node_id: string) {
+        if self._nodes.has(node_id) { self._nodes[node_id].set("alive", true); }
+    }
+
+    public fn is_alive(self, node_id: string) -> bool {
+        if not self._nodes.has(node_id) { return false; }
+        return self._nodes[node_id]["alive"] == true;
+    }
+
+    public fn kill_az(self, az: string) {
+        let i = 0;
+        while i < len(self._node_order) {
+            let nd = self._nodes[self._node_order[i]];
+            if string(nd["az"]) == az { nd.set("alive", false); }
+            i = i + 1;
+        }
+    }
+
+    public fn revive_az(self, az: string) {
+        let i = 0;
+        while i < len(self._node_order) {
+            let nd = self._nodes[self._node_order[i]];
+            if string(nd["az"]) == az { nd.set("alive", true); }
+            i = i + 1;
+        }
+    }
+
+    public fn partition_nodes(self, group_a, group_b) {
+        self._partitions.push(map("a", group_a, "b", group_b));
+    }
+
+    public fn heal_partitions(self) {
+        self._partitions = [];
+    }
+
+    public fn can_communicate(self, from_id: string, to_id: string) -> bool {
+        if not self.is_alive(from_id) or not self.is_alive(to_id) { return false; }
+        if from_id == to_id { return true; }
+        let i = 0;
+        while i < len(self._partitions) {
+            let p = self._partitions[i];
+            let fa = mr_has_str(p["a"], from_id);
+            let fb = mr_has_str(p["b"], from_id);
+            let ta = mr_has_str(p["a"], to_id);
+            let tb = mr_has_str(p["b"], to_id);
+            if (fa and tb) or (fb and ta) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    // ---- Message Bus & Election Driver ----
+    public fn enqueue(self, msg) {
+        if msg != null { self._queue.push(msg); }
+    }
+
+    public fn enqueue_all(self, msgs) {
+        if msgs == null { return; }
+        let i = 0;
+        while i < len(msgs) {
+            if msgs[i] != null { self._queue.push(msgs[i]); }
+            i = i + 1;
+        }
+    }
+
+    public fn deliver_all(self, now_ms: int, max_msgs: int) -> int {
+        let count = 0;
+        while len(self._queue) > 0 and count < max_msgs {
+            let next_q = [];
+            let batch = self._queue;
+            self._queue = next_q;
+            let i = 0;
+            while i < len(batch) and count < max_msgs {
+                let m = batch[i];
+                let from_id = string(m["from"]);
+                let to_id = string(m["to"]);
+                let rid = int(m["range_id"]);
+                if not self.can_communicate(from_id, to_id) {
+                    self._dropped_msgs = self._dropped_msgs + 1;
+                    i = i + 1;
+                    continue;
+                }
+                let dst = self.get_replica(rid, to_id);
+                if dst == null {
+                    self._dropped_msgs = self._dropped_msgs + 1;
+                    i = i + 1;
+                    continue;
+                }
+                let mtype = string(m["type"]);
+                if mtype == "pre_vote" {
+                    self.enqueue(dst.handle_pre_vote(m, now_ms));
+                } else if mtype == "pre_vote_resp" {
+                    self.enqueue_all(dst.handle_pre_vote_resp(m, now_ms));
+                } else if mtype == "vote" {
+                    self.enqueue(dst.handle_request_vote(m, now_ms));
+                } else if mtype == "vote_resp" {
+                    self.enqueue_all(dst.handle_request_vote_resp(m, now_ms));
+                } else if mtype == "append" {
+                    self.enqueue(dst.handle_append_entries(m, now_ms));
+                } else if mtype == "append_resp" {
+                    self.enqueue_all(dst.handle_append_entries_resp(m, now_ms));
+                } else if mtype == "install_snap" {
+                    self.enqueue(dst.handle_install_snapshot(m));
+                } else if mtype == "install_snap_resp" {
+                    self.enqueue_all(dst.handle_install_snapshot_resp(m, now_ms));
+                }
+                self._delivered_msgs = self._delivered_msgs + 1;
+                count = count + 1;
+                i = i + 1;
+            }
+            if i < len(batch) {
+                while i < len(batch) {
+                    self._queue.push(batch[i]);
+                    i = i + 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    public fn find_leader(self, range_id: int) {
+        let ms = self.range_members(range_id);
+        let best = null;
+        let i = 0;
+        while i < len(ms) {
+            let nid = string(ms[i]);
+            if self.is_alive(nid) {
+                let rn = self.get_replica(range_id, nid);
+                if rn != null and rn.role() == mr_raft.ROLE_LEADER {
+                    if best == null or rn.term() > best.term() {
+                        best = rn;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    public fn find_healthy_leader(self, range_id: int, now_ms: int) {
+        // A leader is healthy only if it can reach a quorum of alive voters.
+        let ms = self.range_members(range_id);
+        let best = null;
+        let i = 0;
+        while i < len(ms) {
+            let nid = string(ms[i]);
+            if self.is_alive(nid) {
+                let rn = self.get_replica(range_id, nid);
+                if rn != null and rn.role() == mr_raft.ROLE_LEADER {
+                    let vs = rn.voters();
+                    let reach = 0;
+                    let j = 0;
+                    while j < len(vs) {
+                        if self.can_communicate(nid, string(vs[j])) { reach = reach + 1; }
+                        j = j + 1;
+                    }
+                    if reach * 2 > len(vs) {
+                        let _n = now_ms;
+                        if best == null or rn.term() > best.term() { best = rn; }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        return best;
+    }
+
+    public fn elect_leader(self, range_id: int, candidate_id: string, now_ms: int) {
+        let cand = self.get_replica(range_id, candidate_id);
+        if cand == null or not self.is_alive(candidate_id) {
+            return err("candidate_unavailable");
+        }
+        let msgs = cand.start_pre_vote(now_ms);
+        self.enqueue_all(msgs);
+        let _d = self.deliver_all(now_ms, 2000);
+        let ldr = self.find_healthy_leader(range_id, now_ms);
+        if ldr == null {
+            return err("no_quorum");
+        }
+        // One heartbeat round ensures followers commit leader no-op & receive lease.
+        self.enqueue_all(ldr.build_all_append_entries(now_ms));
+        let _d2 = self.deliver_all(now_ms, 2000);
+        return ok(ldr.id());
+    }
+
+    public fn ensure_leader(self, range_id: int, now_ms: int) {
+        let cur = self.find_healthy_leader(range_id, now_ms);
+        if cur != null { return ok(cur.id()); }
+        let ms = self.range_members(range_id);
+        let best_id = "";
+        let best_term = -1;
+        let best_idx = -1;
+        let i = 0;
+        while i < len(ms) {
+            let nid = string(ms[i]);
+            if self.is_alive(nid) {
+                let rn = self.get_replica(range_id, nid);
+                if rn != null and rn.is_voter(nid) {
+                    let lt = rn.last_log_term();
+                    let li = rn.last_log_index();
+                    if lt > best_term or (lt == best_term and li > best_idx) {
+                        best_term = lt;
+                        best_idx = li;
+                        best_id = nid;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+        if best_id == "" { return err("no_alive_voter"); }
+        // Advance time past any stale follower lease so failover succeeds cleanly.
+        let eff_ms = now_ms + mr_raft.RAFT_LEASE_MS + 10;
+        let li_m = 0;
+        while li_m < len(ms) {
+            let rnm = self.get_replica(range_id, string(ms[li_m]));
+            if rnm != null and rnm.follower_lease_until_ms() >= eff_ms {
+                eff_ms = rnm.follower_lease_until_ms() + 10;
+            }
+            li_m = li_m + 1;
+        }
+        return self.elect_leader(range_id, best_id, eff_ms);
+    }
+
+    public fn replicate_all(self, range_id: int, now_ms: int) -> bool {
+        let ldr = self.find_healthy_leader(range_id, now_ms);
+        if ldr == null { return false; }
+        let round = 0;
+        while round < 4 {
+            self.enqueue_all(ldr.build_all_append_entries(now_ms));
+            let _d = self.deliver_all(now_ms, 4000);
+            round = round + 1;
+        }
+        return true;
+    }
+
+    public fn propose_to_range(self, range_id: int, cmd, now_ms: int) {
+        let ldr = self.find_healthy_leader(range_id, now_ms);
+        if ldr == null {
+            let er = self.ensure_leader(range_id, now_ms);
+            if er.is_err() { return er; }
+            ldr = self.find_healthy_leader(range_id, now_ms);
+            if ldr == null { return err("no_quorum"); }
+        }
+        let pr = ldr.propose(cmd);
+        if pr.is_err() { return pr; }
+        let idx = int(pr.unwrap());
+        self.enqueue_all(ldr.build_all_append_entries(now_ms));
+        let _d = self.deliver_all(now_ms, 4000);
+        if ldr.commit_index() < idx {
+            return err("quorum_not_reached");
+        }
+        // Extra delivery pass ensures followers apply commit_index promptly.
+        self.enqueue_all(ldr.build_all_append_entries(now_ms));
+        let _d2 = self.deliver_all(now_ms, 4000);
+        return ok(idx);
+    }
+
+    public fn propose_conf_change(self, range_id: int, new_voters, new_learners, now_ms: int) {
+        let ldr = self.find_healthy_leader(range_id, now_ms);
+        if ldr == null {
+            let er = self.ensure_leader(range_id, now_ms);
+            if er.is_err() { return er; }
+            ldr = self.find_healthy_leader(range_id, now_ms);
+            if ldr == null { return err("no_quorum"); }
+        }
+        // Ensure new node objects exist in cluster range map.
+        let i = 0;
+        while i < len(new_voters) {
+            let vid = string(new_voters[i]);
+            if self.get_replica(range_id, vid) == null {
+                self.add_learner_replica(range_id, vid);
+            }
+            i = i + 1;
+        }
+        i = 0;
+        while i < len(new_learners) {
+            let lid = string(new_learners[i]);
+            if self.get_replica(range_id, lid) == null {
+                self.add_learner_replica(range_id, lid);
+            }
+            i = i + 1;
+        }
+        let cr = ldr.propose_conf_change(new_voters, new_learners);
+        if cr.is_err() { return cr; }
+        let idx = int(cr.unwrap());
+        let round = 0;
+        while round < 6 {
+            let cur_l = self.find_leader(range_id);
+            if cur_l == null { break; }
+            self.enqueue_all(cur_l.build_all_append_entries(now_ms));
+            let _d = self.deliver_all(now_ms, 4000);
+            round = round + 1;
+        }
+        return ok(idx);
+    }
+
+    // Safety invariant check:
+    //   1) At most one leader elected per (range_id, term) across all nodes (no split-brain)
+    //   2) All alive replicas agree on committed log term at every shared index
+    public fn verify_safety(self) {
+        let r = 0;
+        while r < len(self._range_order) {
+            let rid = int(self._range_order[r]);
+            let ms = self.range_members(rid);
+            let leaders_by_term = map();
+            let i = 0;
+            while i < len(ms) {
+                let rn = self.get_replica(rid, string(ms[i]));
+                if rn != null {
+                    let hist = rn.term_leader_history();
+                    for tk in hist.keys() {
+                        let lid = string(hist[tk]);
+                        if leaders_by_term.has(tk) and string(leaders_by_term[tk]) != lid {
+                            return map("ok", false, "reason", "split_brain range=" + string(rid) + " term=" + tk);
+                        }
+                        leaders_by_term.set(tk, lid);
+                    }
+                }
+                i = i + 1;
+            }
+            // Verify committed log agreement across alive replicas.
+            let j = 0;
+            while j < len(ms) {
+                let ra = self.get_replica(rid, string(ms[j]));
+                if ra != null and self.is_alive(string(ms[j])) {
+                    let k = j + 1;
+                    while k < len(ms) {
+                        let rb = self.get_replica(rid, string(ms[k]));
+                        if rb != null and self.is_alive(string(ms[k])) {
+                            let lo = ra.snap_index();
+                            if rb.snap_index() > lo { lo = rb.snap_index(); }
+                            let hi = ra.commit_index();
+                            if rb.commit_index() < hi { hi = rb.commit_index(); }
+                            let idx = lo + 1;
+                            while idx <= hi {
+                                if ra.term_at(idx) != rb.term_at(idx) {
+                                    return map("ok", false, "reason", "log_divergence range=" + string(rid) + " idx=" + string(idx));
+                                }
+                                idx = idx + 1;
+                            }
+                        }
+                        k = k + 1;
+                    }
+                }
+                j = j + 1;
+            }
+            r = r + 1;
+        }
+        return map("ok", true, "reason", "");
+    }
+}
+
+public fn multiraft_cluster_new() {
+    return MultiRaftCluster();
+}

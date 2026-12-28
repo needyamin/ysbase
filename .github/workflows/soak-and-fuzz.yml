@@ -1,41 +1,51 @@
-name: m5-long-runs
+name: phase7-long-runs
 
-# Self-hosted workflow for M5 wall-clock-gated rungs that exceed GitHub-hosted
-# runner limits (6 h max per job):
-#   - fuzz-24h  : M5-T5 release fuzzing (86,400 s across 6 real-decoder targets)
-#   - soak-24h  : M5-T4 rung 1 (86,400 s at 2x calibrated peak)
-#   - soak-72h  : M5-T4 rung 2 (259,200 s)
-#   - soak-7d   : M5-T4 rung 3 (604,800 s)
-#   - soak-30d  : M5-T4 rung 4 / M5-G1 (2,592,000 s)
+# Self-hosted workflow for Phase 7 wall-clock-gated rungs that exceed
+# GitHub-hosted runner limits (6 h max per job):
+#   - tla-formal           : TLA+ spec validation & exhaustive BFS model check
+#   - fuzz-24h             : 8-target continuous fuzzing (86,400 s: sql+CBO, wal, page, bloom, pgwire, resp, columnar, raft)
+#   - soak-24h..30d        : single-node soak ladder at 2x peak
+#   - multinode-soak-24h   : 3-node / 3-AZ cluster soak rung 1 (86,400 s at 2x peak)
+#   - multinode-soak-72h   : 3-node / 3-AZ cluster soak rung 2 (259,200 s)
+#   - multinode-soak-7d    : 3-node / 3-AZ cluster soak rung 3 (604,800 s)
+#   - multinode-soak-30d   : 3-node / 3-AZ cluster soak rung 4 / Phase 7 gate (2,592,000 s)
 
 on:
   workflow_dispatch:
     inputs:
       stage:
-        description: "M5 long-running stage to execute on a self-hosted soak/CI host"
+        description: "Phase 7 long-running stage to execute on a self-hosted soak/CI host"
         required: true
         type: choice
         options:
+          - tla-formal
           - fuzz-24h
           - soak-24h
           - soak-72h
           - soak-7d
           - soak-30d
+          - multinode-soak-24h
+          - multinode-soak-72h
+          - multinode-soak-7d
+          - multinode-soak-30d
 
 jobs:
   run-stage:
-    name: M5 (${{ inputs.stage }})
+    name: Phase 7 (${{ inputs.stage }})
     runs-on: [self-hosted]
-    timeout-minutes: 44640  # 31 days max for soak-30d
+    timeout-minutes: 44640  # 31 days max for 30d soak
     steps:
       - name: Checkout YSBASE
         uses: actions/checkout@v4
 
-      - name: Run selected M5 wall-clock stage
+      - name: Run selected Phase 7 wall-clock stage
         shell: bash
         run: |
           set -euo pipefail
           case "${{ inputs.stage }}" in
+            tla-formal)
+              python tools/formal/model_check.py
+              ;;
             fuzz-24h)
               python tools/reliability/fuzz_runner.py run --stage 24h
               python tools/gates/fuzz_gate.py
@@ -57,13 +67,28 @@ jobs:
               python tools/reliability/soak_runner.py rung --stage 30d
               python tools/gates/soak_gate.py
               ;;
+            multinode-soak-24h)
+              python tools/reliability/multinode_soak_runner.py calibrate --duration-s 30
+              python tools/reliability/multinode_soak_runner.py rung --stage 24h
+              ;;
+            multinode-soak-72h)
+              python tools/reliability/multinode_soak_runner.py rung --stage 72h
+              ;;
+            multinode-soak-7d)
+              python tools/reliability/multinode_soak_runner.py rung --stage 7d
+              ;;
+            multinode-soak-30d)
+              python tools/reliability/multinode_soak_runner.py rung --stage 30d
+              ;;
           esac
 
-      - name: Upload M5 evidence artifacts
+      - name: Upload Phase 7 evidence artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: m5-${{ inputs.stage }}
-          path: docs/benchmarks/results/reliability/
+          name: phase7-${{ inputs.stage }}
+          path: |
+            docs/benchmarks/results/reliability/
+            artifacts/reliability/
           if-no-files-found: error
           retention-days: 90

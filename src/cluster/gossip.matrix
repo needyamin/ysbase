@@ -1,0 +1,226 @@
+// src/cluster/gossip.matrix
+// Phase 4 (p4-t5): Gossip membership & bounded-staleness range locator cache
+// for stateless 1-hop SQL gateway routing with automatic retry on lease transfer
+// or range split/merge.
+
+public class GossipNetwork {
+    private let _cluster;
+    private let _dir;
+    private let _node_views;
+
+    fn new(cluster, range_dir) {
+        self._cluster = cluster;
+        self._dir = range_dir;
+        self._node_views = map();
+    }
+
+    public fn gossip_round(self, now_ms: int) {
+        let nids = self._cluster.node_ids();
+        let i = 0;
+        while i < len(nids) {
+            let nid = string(nids[i]);
+            let alive = self._cluster.is_alive(nid);
+            let peers = map();
+            let j = 0;
+            while j < len(nids) {
+                let pid = string(nids[j]);
+                if self._cluster.can_communicate(nid, pid) {
+                    peers.set(pid, "ALIVE");
+                } else if alive and not self._cluster.is_alive(pid) {
+                    peers.set(pid, "DEAD");
+                } else {
+                    peers.set(pid, "SUSPECT");
+                }
+                j = j + 1;
+            }
+            self._node_views.set(nid, map(
+                "node_id", nid,
+                "status", peers,
+                "dir_version", self._dir.dir_version(),
+                "updated_ms", now_ms
+            ));
+            i = i + 1;
+        }
+    }
+
+    public fn node_view(self, node_id: string) {
+        if self._node_views.has(node_id) { return self._node_views[node_id]; }
+        return null;
+    }
+
+    public fn converged_dir_version(self) -> int {
+        let best = 0;
+        for nk in self._node_views.keys() {
+            let dv = int(self._node_views[nk]["dir_version"]);
+            if dv > best { best = dv; }
+        }
+        return best;
+    }
+}
+
+public class RangeLocatorCache {
+    private let _entries;
+    private let _max_stale_ms: int;
+
+    fn new(max_stale_ms: int) {
+        self._entries = [];
+        let ms = max_stale_ms;
+        if ms < 1 { ms = 500; }
+        self._max_stale_ms = ms;
+    }
+
+    public fn lookup(self, key: string, now_ms: int) {
+        let i = 0;
+        while i < len(self._entries) {
+            let e = self._entries[i];
+            let sk = string(e["start_key"]);
+            let ek = string(e["end_key"]);
+            if (sk == "" or key >= sk) and (ek == "" or key < ek) {
+                let stale = (now_ms - int(e["cached_at_ms"])) > self._max_stale_ms;
+                return map("entry", e, "stale", stale);
+            }
+            i = i + 1;
+        }
+        return null;
+    }
+
+    public fn put(self, rm, now_ms: int) {
+        let entry = map(
+            "range_id", int(rm["range_id"]),
+            "start_key", string(rm["start_key"]),
+            "end_key", string(rm["end_key"]),
+            "epoch", int(rm["epoch"]),
+            "leaseholder", string(rm["leaseholder"]),
+            "voters", rm["voters"],
+            "cached_at_ms", now_ms
+        );
+        let out = [];
+        let i = 0;
+        while i < len(self._entries) {
+            if int(self._entries[i]["range_id"]) != int(rm["range_id"]) {
+                out.push(self._entries[i]);
+            }
+            i = i + 1;
+        }
+        out.push(entry);
+        self._entries = out;
+    }
+
+    public fn invalidate_range(self, range_id: int) {
+        let out = [];
+        let i = 0;
+        while i < len(self._entries) {
+            if int(self._entries[i]["range_id"]) != range_id {
+                out.push(self._entries[i]);
+            }
+            i = i + 1;
+        }
+        self._entries = out;
+    }
+
+    public fn clear(self) {
+        self._entries = [];
+    }
+}
+
+public class StatelessGateway {
+    private let _dir;
+    private let _txm;
+    private let _gossip;
+    private let _cache;
+    private let _one_hop_hits: int;
+    private let _cache_misses: int;
+    private let _stale_redirects: int;
+    private let _retries: int;
+    private let _gossip_refreshes: int;
+
+    fn new(range_dir, txm, gossip, max_stale_ms: int) {
+        self._dir = range_dir;
+        self._txm = txm;
+        self._gossip = gossip;
+        self._cache = RangeLocatorCache(max_stale_ms);
+        self._one_hop_hits = 0;
+        self._cache_misses = 0;
+        self._stale_redirects = 0;
+        self._retries = 0;
+        self._gossip_refreshes = 0;
+    }
+
+    public fn cache(self) { return self._cache; }
+
+    public fn stats(self) {
+        return map(
+            "one_hop_hits", self._one_hop_hits,
+            "cache_misses", self._cache_misses,
+            "stale_redirects", self._stale_redirects,
+            "retries", self._retries,
+            "gossip_refreshes", self._gossip_refreshes
+        );
+    }
+
+    // Resolve leaseholder with 1-hop fast path and bounded-staleness refresh.
+    public fn resolve_leaseholder(self, key: string, now_ms: int) {
+        let cl = self._dir.cluster();
+        let hit = self._cache.lookup(key, now_ms);
+        if hit != null and hit["stale"] != true {
+            let e = hit["entry"];
+            let rid = int(e["range_id"]);
+            let lh = string(e["leaseholder"]);
+            let rn = cl.get_replica(rid, lh);
+            let rm_now = self._dir.locate_range(key);
+            if rn != null and cl.is_alive(lh) and rn.role() == "leader" and rm_now != null and int(rm_now["range_id"]) == rid and int(rm_now["epoch"]) == int(e["epoch"]) {
+                self._one_hop_hits = self._one_hop_hits + 1;
+                return ok(map("range_id", rid, "leaseholder", lh, "hops", 1));
+            }
+            // Stale leaseholder or epoch mismatch (leader transfer / split / AZ loss).
+            self._stale_redirects = self._stale_redirects + 1;
+            self._retries = self._retries + 1;
+            self._cache.invalidate_range(rid);
+        } else if hit != null and hit["stale"] == true {
+            self._gossip_refreshes = self._gossip_refreshes + 1;
+            if self._gossip != null { self._gossip.gossip_round(now_ms); }
+        } else {
+            self._cache_misses = self._cache_misses + 1;
+        }
+        let rm = self._dir.locate_range(key);
+        if rm == null { return err("range_not_found"); }
+        let rid2 = int(rm["range_id"]);
+        let er = cl.ensure_leader(rid2, now_ms);
+        if er.is_err() { return er; }
+        self._dir.sync_leaseholders(now_ms);
+        let rm_fresh = self._dir.get_range_meta(rid2);
+        self._cache.put(rm_fresh, now_ms);
+        return ok(map("range_id", rid2, "leaseholder", string(rm_fresh["leaseholder"]), "hops", 2));
+    }
+
+    public fn route_list_append_tx(self, read_keys, append_items, iso: string, now_ms: int, proc_id: int) {
+        let attempt = 0;
+        while attempt < 3 {
+            let i = 0;
+            while i < len(read_keys) {
+                let rr = self.resolve_leaseholder(string(read_keys[i]), now_ms);
+                if rr.is_err() { return rr; }
+                i = i + 1;
+            }
+            let j = 0;
+            while j < len(append_items) {
+                let wr = self.resolve_leaseholder(string(append_items[j][0]), now_ms);
+                if wr.is_err() { return wr; }
+                j = j + 1;
+            }
+            let rec = self._txm.exec_list_append_tx(read_keys, append_items, iso, now_ms, proc_id);
+            if rec["committed"] == true { return ok(rec); }
+            attempt = attempt + 1;
+            if attempt >= 3 { return ok(rec); }
+        }
+        return err("gateway_retries_exhausted");
+    }
+}
+
+public fn gossip_network_new(cluster, range_dir) {
+    return GossipNetwork(cluster, range_dir);
+}
+
+public fn stateless_gateway_new(range_dir, txm, gossip, max_stale_ms: int) {
+    return StatelessGateway(range_dir, txm, gossip, max_stale_ms);
+}

@@ -14,6 +14,7 @@ import "catalog/catalog" as cat;
 import "plan/planner" as planner_mod;
 import "exec/budget" as budget_mod;
 import "exec/executor" as exec_mod;
+import "exec/online_ddl" as srv_oddl;
 import "fastpath/compiler" as fp;
 import "exec/copy_bulk" as copy_bulk_mod;
 import "wire/protocol" as proto;
@@ -1833,6 +1834,7 @@ public class PgServer {
         if int(fplan["op"]) != fp.FP_PK_SELECT { return false; }
         if not fplan["pk_is_param1"] { return false; }
         if sm["schema_ver"] != self._catalog.schema_version() { return false; }
+        if sm.has("stats_epoch") and sm["stats_epoch"] != self._catalog.stats_epoch() { return false; }
         if fplan["table"].rls_enabled() { return false; }
 
         // Parse integer PK parameter directly from _rbuf without allocating.
@@ -2080,10 +2082,23 @@ public class PgServer {
                         }
                         self._record_stmt_telemetry(false, "select");
                     } else {
-                        let mut_k = srv_is_durable_mutating_kind(st["stmt"]);
-                        if mut_k { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
-                        let er = exec_mod.execute_stmt(st, [], self._catalog, self._planner, session, b);
-                        if mut_k { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                        let er = null;
+                        let sk_s = string(st["stmt"]);
+                        if (sk_s == "create_index" and st.has("concurrently") and st["concurrently"] == true) {
+                            er = srv_oddl.exec_create_index_concurrently(st, self._catalog, session, self._data_lock);
+                        } else if (sk_s == "drop_index" and st.has("concurrently") and st["concurrently"] == true) {
+                            er = srv_oddl.exec_drop_index_concurrently(st, self._catalog, session, self._data_lock);
+                        } else if (sk_s == "alter_table" and st.has("action") and st["action"] == "validate_constraint") {
+                            er = srv_oddl.exec_validate_constraint_online(string(st["table"]), string(st["constraint_name"]), self._catalog, session, self._data_lock, exec_mod.eval_check_row, platform.mono_ms());
+                            if er.is_ok() {
+                                er = ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
+                            }
+                        } else {
+                            let mut_k = srv_is_durable_mutating_kind(sk_s);
+                            if mut_k { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
+                            er = exec_mod.execute_stmt(st, [], self._catalog, self._planner, session, b);
+                            if mut_k { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                        }
                         if er.is_err() {
                             let pe = sqlerr.parse_sql_err(string(er.unwrap_err()));
                             self._audit_record(session, st["stmt"], part_sql, "err:" + pe["code"]);
@@ -2143,7 +2158,7 @@ public class PgServer {
             let ast = pr.unwrap();
             if ast == null {
                 // M4-T6: empty / comment-only statement (pgx Conn.Ping sends "-- ping")
-                stmts.set(sname, map("sql", sql_text, "ast", null, "fastpath", null, "n_params", 0, "param_oids", [], "cols", [], "described", false, "schema_ver", self._catalog.schema_version()));
+                stmts.set(sname, map("sql", sql_text, "ast", null, "fastpath", null, "n_params", 0, "param_oids", [], "cols", [], "described", false, "schema_ver", self._catalog.schema_version(), "stats_epoch", self._catalog.stats_epoch()));
                 let _pc0 = ws.send_empty_tag(49);
                 return "continue";
             }
@@ -2159,7 +2174,7 @@ public class PgServer {
                 desc_cols = srv_infer_select_cols(ast, self._catalog);
             }
             self._data_lock.read_unlock();
-            stmts.set(sname, map("sql", sql_text, "ast", ast, "fastpath", fplan, "n_params", total_params, "param_oids", param_oids, "cols", desc_cols, "described", false, "schema_ver", self._catalog.schema_version()));
+            stmts.set(sname, map("sql", sql_text, "ast", ast, "fastpath", fplan, "n_params", total_params, "param_oids", param_oids, "cols", desc_cols, "described", false, "schema_ver", self._catalog.schema_version(), "stats_epoch", self._catalog.stats_epoch()));
             let _pc = ws.send_empty_tag(49); // '1' ParseComplete
             return "continue";
         }
@@ -2254,7 +2269,7 @@ public class PgServer {
                 let pm = portals[name];
                 let sm = pm["stmt"];
                 let ast = sm["ast"];
-                if ast != null and (ast["stmt"] == "select" or ast["stmt"] == "union" or ast["stmt"] == "show" or ast["stmt"] == "explain" or (ast.has("returning") and len(ast["returning"]) > 0)) {
+                if ast != null and (ast["stmt"] == "select" or ast["stmt"] == "union" or ast["stmt"] == "intersect" or ast["stmt"] == "except" or ast["stmt"] == "set_op" or ast["stmt"] == "show" or ast["stmt"] == "explain" or (ast.has("returning") and len(ast["returning"]) > 0)) {
                     let dcols = sm["cols"];
                     if len(dcols) == 0 and (ast["stmt"] == "select" or (ast.has("returning") and ast["returning"] != null and len(ast["returning"]) > 0)) {
                         dcols = srv_infer_select_cols(ast, self._catalog);
@@ -2304,7 +2319,7 @@ public class PgServer {
             }
             // Use 0-planner FastPath only when valid, schema unchanged, and RLS is NOT enabled!
             let fplan = sm["fastpath"];
-            if fplan != null and sm["schema_ver"] == self._catalog.schema_version() and not session.in_tx() and not fplan["table"].rls_enabled() {
+            if fplan != null and sm["schema_ver"] == self._catalog.schema_version() and (not sm.has("stats_epoch") or sm["stats_epoch"] == self._catalog.stats_epoch()) and not session.in_tx() and not fplan["table"].rls_enabled() {
                 let fop = fplan["op"];
                 if session.role() == "ys_readonly" and fop != fp.FP_PK_SELECT {
                     self._admission.release_query(e_tid, 1024);
@@ -2338,10 +2353,23 @@ public class PgServer {
                 let _sr = srv_send_result(ws, fr.unwrap(), not pm["described"] and not sm["described"], pm["res_fmts"]);
             } else {
                 let b = session.exec_budget();
-                let ex_mut = srv_is_durable_mutating_kind(sm["ast"]["stmt"]);
-                if ex_mut { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
-                let er = exec_mod.execute_stmt(sm["ast"], params, self._catalog, self._planner, session, b);
-                if ex_mut { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                let er = null;
+                let ex_sk = string(sm["ast"]["stmt"]);
+                if (ex_sk == "create_index" and sm["ast"].has("concurrently") and sm["ast"]["concurrently"] == true) {
+                    er = srv_oddl.exec_create_index_concurrently(sm["ast"], self._catalog, session, self._data_lock);
+                } else if (ex_sk == "drop_index" and sm["ast"].has("concurrently") and sm["ast"]["concurrently"] == true) {
+                    er = srv_oddl.exec_drop_index_concurrently(sm["ast"], self._catalog, session, self._data_lock);
+                } else if (ex_sk == "alter_table" and sm["ast"].has("action") and sm["ast"]["action"] == "validate_constraint") {
+                    er = srv_oddl.exec_validate_constraint_online(string(sm["ast"]["table"]), string(sm["ast"]["constraint_name"]), self._catalog, session, self._data_lock, exec_mod.eval_check_row, platform.mono_ms());
+                    if er.is_ok() {
+                        er = ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
+                    }
+                } else {
+                    let ex_mut = srv_is_durable_mutating_kind(ex_sk);
+                    if ex_mut { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
+                    er = exec_mod.execute_stmt(sm["ast"], params, self._catalog, self._planner, session, b);
+                    if ex_mut { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                }
                 let _sle2 = self._slow_log.record(session.role(), e_tid, sm["ast"]["stmt"], sm["sql"], platform.mono_ms() - e_t0);
                 self._admission.release_query(e_tid, 1024);
                 if pub_e { self._update_session_state(pid, "idle", ""); }

@@ -1,0 +1,14 @@
+*3
+$3
+SET
+$1
+k
+$5
+hellolo
+
+*2
+$3
+GETJSET
+$1
+k$1
+k

@@ -67,6 +67,9 @@ public class TableStore {
     private let _disk_col;
     private let _disk_dir: string;
     private let _disk_xid: int;
+    private let _mutations_since_analyze: int;
+    private let _auto_analyze_threshold: int;
+    private let _auto_analyze_scale: float;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -184,6 +187,19 @@ public class TableStore {
         self._disk_col = null;
         self._disk_dir = "";
         self._disk_xid = 2;
+        self._mutations_since_analyze = 0;
+        self._auto_analyze_threshold = 50;
+        self._auto_analyze_scale = 0.2;
+    }
+
+    public fn mutations_since_analyze(self) -> int { return self._mutations_since_analyze; }
+    public fn reset_mutations_since_analyze(self) { self._mutations_since_analyze = 0; }
+    public fn needs_auto_analyze(self) -> bool {
+        let thresh = self._auto_analyze_threshold + int(float(self._live_count) * self._auto_analyze_scale);
+        return self._mutations_since_analyze >= thresh;
+    }
+    public fn record_mutation(self, delta: int) {
+        self._mutations_since_analyze = self._mutations_since_analyze + delta;
     }
 
     // ---- Disk-first paged storage integration (DiskTable + DiskColumnarStore) ----
@@ -732,7 +748,7 @@ public class TableStore {
             return ok(nm);
         }
         if ckind == "check" {
-            self._con_names.set(nm, map("kind", "check", "expr", expr));
+            self._con_names.set(nm, map("kind", "check", "expr", expr, "valid", true));
             return ok(nm);
         }
         if ckind == "foreign_key" {
@@ -742,10 +758,40 @@ public class TableStore {
             if self.col_idx_of(cols[0]) < 0 {
                 return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + cols[0] + "' does not exist"));
             }
-            self._con_names.set(nm, map("kind", "foreign_key", "col", cols[0], "cols", cols, "ref_table", ref_table, "ref_col", ref_col));
+            self._con_names.set(nm, map("kind", "foreign_key", "col", cols[0], "cols", cols, "ref_table", ref_table, "ref_col", ref_col, "valid", true));
             return ok(nm);
         }
         return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unknown constraint kind '" + ckind + "'"));
+    }
+
+    public fn add_constraint_ex(self, ckind: string, cname: string, cols, expr, ref_table: string, ref_col: string, not_valid: bool) {
+        let r = self.add_constraint(ckind, cname, cols, expr, ref_table, ref_col);
+        if r.is_err() { return r; }
+        let nm = string(r.unwrap());
+        if not_valid and self._con_names.has(nm) {
+            self._con_names[nm].set("valid", false);
+        }
+        return ok(nm);
+    }
+
+    public fn get_constraint(self, cname: string) {
+        let lc = cname.lower();
+        if self._con_names.has(lc) { return self._con_names[lc]; }
+        if self._con_names.has(cname) { return self._con_names[cname]; }
+        return null;
+    }
+
+    public fn mark_constraint_valid(self, cname: string) -> bool {
+        let lc = cname.lower();
+        if self._con_names.has(lc) {
+            self._con_names[lc].set("valid", true);
+            return true;
+        }
+        if self._con_names.has(cname) {
+            self._con_names[cname].set("valid", true);
+            return true;
+        }
+        return false;
     }
 
     public fn drop_constraint(self, cname: string, if_exists: bool) {
@@ -859,7 +905,7 @@ public class TableStore {
             self._indexes.set(idx_name, map(
                 "name", idx_name, "table", self._name, "col_names", col_names,
                 "col_idxs", cidxs, "unique", false, "method", "gin", "gin", gm,
-                "btree", null, "key_map", map()
+                "btree", null, "key_map", map(), "is_valid", true, "is_ready", true
             ));
             return ok(true);
         }
@@ -909,9 +955,146 @@ public class TableStore {
             "method", "btree",
             "gin", null,
             "btree", bt,
-            "key_map", key_map
+            "key_map", key_map,
+            "is_valid", true,
+            "is_ready", true
         ));
         return ok(true);
+    }
+
+    // Phase 3 (p3-t3): 3-phase online CONCURRENTLY index build primitives.
+    public fn register_index_shell(self, idx_name: string, col_names, is_unique: bool, method: string, opclasses, options) {
+        let cidxs: list<int> = [];
+        let i = 0;
+        while i < len(col_names) {
+            let ci = self.col_idx_of(col_names[i]);
+            if ci < 0 {
+                return err(sqlerr.sql_err(sqlerr.ERR_UNDEF_COL, "column '" + col_names[i] + "' does not exist on '" + self._name + "'"));
+            }
+            cidxs.push(ci);
+            i = i + 1;
+        }
+        if method == "gin" {
+            if len(cidxs) != 1 {
+                return err(sqlerr.sql_err("42704", "access method \"gin\" supports exactly one column"));
+            }
+            let coid = self._cols[cidxs[0]]["oid"];
+            if coid != sqltypes.OID_TSVECTOR {
+                return err(sqlerr.sql_err("42704", "data type " + sqltypes.type_name_from_oid(coid) + " has no default operator class for access method \"gin\""));
+            }
+            self._indexes.set(idx_name, map(
+                "name", idx_name, "table", self._name, "col_names", col_names,
+                "col_idxs", cidxs, "unique", false, "method", "gin", "gin", gidx.gin_new(),
+                "btree", null, "key_map", map(), "is_valid", false, "is_ready", true,
+                "backfill_seen", map()
+            ));
+            return ok(len(self._rows));
+        }
+        if method == "ivfflat" or method == "hnsw" {
+            let vr = self._create_vector_index(idx_name, cidxs, method, opclasses, options);
+            if vr.is_err() { return vr; }
+            self._indexes[idx_name].set("is_valid", true);
+            self._indexes[idx_name].set("is_ready", true);
+            return ok(0);
+        }
+        if method != "btree" and method != "hash" {
+            return err(sqlerr.sql_err("42704", "access method \"" + method + "\" does not exist"));
+        }
+        let bt = null;
+        if len(cidxs) <= 2 and sqltypes.is_int_oid(self._cols[cidxs[0]]["oid"]) {
+            if len(cidxs) == 1 or sqltypes.is_int_oid(self._cols[cidxs[1]]["oid"]) {
+                bt = bidx.btree_index_new(is_unique, 1024);
+            }
+        }
+        self._indexes.set(idx_name, map(
+            "name", idx_name, "table", self._name, "col_names", col_names,
+            "col_idxs", cidxs, "unique", is_unique, "method", "btree",
+            "gin", null, "btree", bt, "key_map", map(),
+            "is_valid", false, "is_ready", true, "backfill_seen", map()
+        ));
+        return ok(len(self._rows));
+    }
+
+    public fn backfill_index_chunk(self, idx_name: string, start_slot: int, chunk_size: int) {
+        if not self._indexes.has(idx_name) {
+            return err(sqlerr.sql_err("42704", "index '" + idx_name + "' disappeared during backfill"));
+        }
+        let idx = self._indexes[idx_name];
+        let cidxs = idx["col_idxs"];
+        let is_unique = idx["unique"] == true;
+        let seen = idx["backfill_seen"];
+        let total = len(self._rows);
+        let end_slot = start_slot + chunk_size;
+        if end_slot > total { end_slot = total; }
+        let s = start_slot;
+        while s < end_slot {
+            if self._row_alive[s] == 1 {
+                let sk_slot = string(s);
+                if not seen.has(sk_slot) {
+                    let row = self._rows[s];
+                    if idx["method"] == "gin" {
+                        let tv = row[cidxs[0]];
+                        if tv != null { gidx.gin_add(idx["gin"], fts.tsvector_lexemes(tv), s); }
+                    } else {
+                        let bt = idx["btree"];
+                        if bt != null {
+                            if row[cidxs[0]] != null {
+                                let k1 = int(row[cidxs[0]]);
+                                let k2 = 0;
+                                if len(cidxs) == 2 and row[cidxs[1]] != null { k2 = int(row[cidxs[1]]); }
+                                let br = bt.insert(k1, k2, s);
+                                if br.is_err() {
+                                    idx.set("is_valid", false);
+                                    return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key violates unique index '" + idx_name + "'"));
+                                }
+                            }
+                        } else {
+                            let km = idx["key_map"];
+                            let sk = self._make_idx_key(row, cidxs);
+                            if is_unique and km.has(sk) {
+                                let existing = km[sk];
+                                if len(existing) > 0 and existing[0] != s {
+                                    idx.set("is_valid", false);
+                                    return err(sqlerr.sql_err(sqlerr.ERR_UNIQUE, "duplicate key violates unique index '" + idx_name + "'"));
+                                }
+                            }
+                            if not km.has(sk) {
+                                km.set(sk, [s]);
+                            } else {
+                                let lst = km[sk];
+                                let found = false;
+                                let li = 0;
+                                while li < len(lst) {
+                                    if lst[li] == s { found = true; break; }
+                                    li = li + 1;
+                                }
+                                if not found { lst.push(s); }
+                            }
+                        }
+                    }
+                    seen.set(sk_slot, true);
+                }
+            }
+            s = s + 1;
+        }
+        return ok(map("next_slot", end_slot, "done", end_slot >= total, "total", total));
+    }
+
+    public fn finalize_index_valid(self, idx_name: string) -> bool {
+        if not self._indexes.has(idx_name) { return false; }
+        let idx = self._indexes[idx_name];
+        idx.set("is_valid", true);
+        idx.set("is_ready", true);
+        if idx.has("backfill_seen") { idx.remove("backfill_seen"); }
+        return true;
+    }
+
+    public fn invalidate_index_for_drop(self, idx_name: string) -> bool {
+        if not self._indexes.has(idx_name) { return false; }
+        let idx = self._indexes[idx_name];
+        idx.set("is_valid", false);
+        idx.set("is_ready", false);
+        return true;
     }
 
     // M4-T7: build an IVFFlat or HNSW vector index over the live rows.
@@ -1040,6 +1223,7 @@ public class TableStore {
         if ci < 0 { return ok(map("found", false, "usable", false, "slots", [])); }
         for k in self._indexes.keys() {
             let idx = self._indexes[k];
+            if idx.has("is_valid") and idx["is_valid"] == false { continue; }
             if idx.has("method") and idx["method"] == "gin" and idx["col_idxs"][0] == ci {
                 let cr = fts.index_candidates(idx["gin"], qtext);
                 if cr.is_err() { return cr; }
@@ -1055,6 +1239,7 @@ public class TableStore {
         if ci < 0 { return null; }
         for k in self._indexes.keys() {
             let idx = self._indexes[k];
+            if idx.has("is_valid") and idx["is_valid"] == false { continue; }
             let cidxs = idx["col_idxs"];
             if len(cidxs) >= 1 and cidxs[0] == ci {
                 return idx;
@@ -1167,6 +1352,8 @@ public class TableStore {
     fn _index_insert_row(self, slot: int, row) {
         for k in self._indexes.keys() {
             let idx = self._indexes[k];
+            if idx.has("is_ready") and idx["is_ready"] == false { continue; }
+            if idx.has("backfill_seen") { idx["backfill_seen"].set(string(slot), true); }
             let cidxs = idx["col_idxs"];
             if idx.has("method") and idx["method"] == "gin" {
                 let tv = row[cidxs[0]];
@@ -1272,6 +1459,7 @@ public class TableStore {
             self._lru.touch(slot);
         }
         self._live_count = self._live_count + 1;
+        self._mutations_since_analyze = self._mutations_since_analyze + 1;
         return slot;
     }
 
@@ -1305,6 +1493,7 @@ public class TableStore {
         if self._mode == TMODE_CACHE and slot < self._cache_max_rows {
             self._lru.touch(slot);
         }
+        self._mutations_since_analyze = self._mutations_since_analyze + 1;
     }
 
     // Ultra-fast single-column update in place (used by FastPath counter/set)
@@ -1376,6 +1565,7 @@ public class TableStore {
                 fi = fi + 1;
             }
             self._live_count = self._live_count + nr;
+            self._mutations_since_analyze = self._mutations_since_analyze + nr;
             if is_col { self._col_dirty = true; }
             return ok(fslots);
         }
@@ -1501,6 +1691,7 @@ public class TableStore {
             }
             inserted_slots.push(slot);
             self._live_count = self._live_count + 1;
+            self._mutations_since_analyze = self._mutations_since_analyze + 1;
             i = i + 1;
         }
         if is_col { self._col_dirty = true; }
@@ -1536,6 +1727,7 @@ public class TableStore {
         self._row_expire_ms[slot] = 0;
         self._free_slots.push(slot);
         self._live_count = self._live_count - 1;
+        self._mutations_since_analyze = self._mutations_since_analyze + 1;
         if self._mode == TMODE_COLUMN { self._col_dirty = true; }
     }
 
@@ -1566,6 +1758,8 @@ public class Catalog {
     private let _views;
     private let _indexes;
     private let _schema_version: int;
+    private let _stats_epoch: int;
+    private let _table_stats;
     private let _next_oid: int;
     private let _telemetry;
     private let _rbac;
@@ -1588,6 +1782,8 @@ public class Catalog {
         self._views = map();
         self._indexes = map();
         self._schema_version = 1;
+        self._stats_epoch = 1;
+        self._table_stats = map();
         self._next_oid = 16384;
         self._telemetry = null;
         self._rbac = rbac_mod.rbac_registry_new();
@@ -1915,6 +2111,30 @@ public class Catalog {
 
     public fn schema_version(self) -> int { return self._schema_version; }
     public fn bump_schema(self) { self._schema_version = self._schema_version + 1; }
+    public fn stats_epoch(self) -> int { return self._stats_epoch; }
+    public fn bump_stats_epoch(self) { self._stats_epoch = self._stats_epoch + 1; }
+    public fn set_table_stats(self, tname: string, st) {
+        self._table_stats.set(tname.lower(), st);
+        self._stats_epoch = self._stats_epoch + 1;
+    }
+    public fn get_table_stats(self, tname: string) {
+        let lc = tname.lower();
+        if self._table_stats.has(lc) { return self._table_stats[lc]; }
+        return null;
+    }
+    public fn all_table_stats(self) { return self._table_stats; }
+    public fn register_index_name(self, idx_name: string, tbl_name: string) {
+        self._indexes.set(idx_name.lower(), tbl_name.lower());
+    }
+    public fn unregister_index_name(self, idx_name: string) {
+        let ilc = idx_name.lower();
+        if self._indexes.has(ilc) { self._indexes.remove(ilc); }
+    }
+    public fn index_owner_table(self, idx_name: string) -> string {
+        let ilc = idx_name.lower();
+        if self._indexes.has(ilc) { return string(self._indexes[ilc]); }
+        return "";
+    }
     public fn tables(self) { return self._tables; }
     public fn views(self) { return self._views; }
 
@@ -2737,8 +2957,96 @@ public class Catalog {
                     rows.push([cseq, t.name() + "_check_" + string(hi + 1), 2200, "c", t.oid(), 0, "", "", true, 0, false, false]);
                     hi = hi + 1;
                 }
+                let cnms = t.con_names();
+                for ck in cnms.keys() {
+                    let cm = cnms[ck];
+                    let valid_b = true;
+                    if cm.has("valid") and cm["valid"] == false { valid_b = false; }
+                    let ct = "c";
+                    let ref_o = 0;
+                    let ckey = "";
+                    let fkey = "";
+                    if cm["kind"] == "foreign_key" {
+                        ct = "f";
+                        let rtb = self.get_table(string(cm["ref_table"]));
+                        if rtb != null { ref_o = rtb.oid(); }
+                        ckey = string(cm["col"]);
+                        fkey = string(cm["ref_col"]);
+                    } else if cm["kind"] == "unique" { ct = "u"; ckey = cm["cols"].join(","); }
+                    else if cm["kind"] == "primary_key" { ct = "p"; ckey = string(cm["col"]); }
+                    cseq = cseq + 1;
+                    rows.push([cseq, ck, 2200, ct, t.oid(), ref_o, ckey, fkey, valid_b, 0, false, false]);
+                }
             }
             return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_statistic(self) {
+        let cols = [
+            map("name", "starelid", "oid", sqltypes.OID_INT4),
+            map("name", "staattnum", "oid", sqltypes.OID_INT2),
+            map("name", "stainherit", "oid", sqltypes.OID_BOOL),
+            map("name", "stanullfrac", "oid", sqltypes.OID_FLOAT4),
+            map("name", "stawidth", "oid", sqltypes.OID_INT4),
+            map("name", "stadistinct", "oid", sqltypes.OID_FLOAT4),
+            map("name", "stamcv", "oid", sqltypes.OID_TEXT),
+            map("name", "stahistogram", "oid", sqltypes.OID_TEXT),
+            map("name", "stacorrelation", "oid", sqltypes.OID_FLOAT4)
+        ];
+        let rows = [];
+        for tk in self._table_stats.keys() {
+            let st = self._table_stats[tk];
+            let oid = int(st["oid"]);
+            let corder = st["col_order"];
+            let cstats = st["col_stats"];
+            let ci = 0;
+            while ci < len(corder) {
+                let cs = cstats[corder[ci]];
+                rows.push([
+                    oid, int(cs["attnum"]), false,
+                    float(cs["null_frac"]), int(cs["avg_width"]), float(cs["n_distinct"]),
+                    json_stringify(cs["mcv_vals"]), json_stringify(cs["hist_bounds"]),
+                    float(cs["correlation"])
+                ]);
+                ci = ci + 1;
+            }
+        }
+        return ok(map("cols", cols, "rows", rows));
+    }
+
+    fn sys_view_pg_stats(self) {
+        let cols = [
+            map("name", "schemaname", "oid", sqltypes.OID_TEXT),
+            map("name", "tablename", "oid", sqltypes.OID_TEXT),
+            map("name", "attname", "oid", sqltypes.OID_TEXT),
+            map("name", "inherited", "oid", sqltypes.OID_BOOL),
+            map("name", "null_frac", "oid", sqltypes.OID_FLOAT4),
+            map("name", "avg_width", "oid", sqltypes.OID_INT4),
+            map("name", "n_distinct", "oid", sqltypes.OID_FLOAT4),
+            map("name", "most_common_vals", "oid", sqltypes.OID_TEXT),
+            map("name", "most_common_freqs", "oid", sqltypes.OID_TEXT),
+            map("name", "histogram_bounds", "oid", sqltypes.OID_TEXT),
+            map("name", "correlation", "oid", sqltypes.OID_FLOAT4)
+        ];
+        let rows = [];
+        for tk in self._table_stats.keys() {
+            let st = self._table_stats[tk];
+            let tname = string(st["table"]);
+            let corder = st["col_order"];
+            let cstats = st["col_stats"];
+            let ci = 0;
+            while ci < len(corder) {
+                let cs = cstats[corder[ci]];
+                rows.push([
+                    "public", tname, string(cs["attname"]), false,
+                    float(cs["null_frac"]), int(cs["avg_width"]), float(cs["n_distinct"]),
+                    json_stringify(cs["mcv_vals"]), json_stringify(cs["mcv_freqs"]),
+                    json_stringify(cs["hist_bounds"]), float(cs["correlation"])
+                ]);
+                ci = ci + 1;
+            }
+        }
+        return ok(map("cols", cols, "rows", rows));
     }
 
 
@@ -3205,6 +3513,12 @@ public class Catalog {
         }
         if full == "pg_catalog.pg_constraint" or full == "pg_constraint" {
             return self.sys_view_pg_constraint(full);
+        }
+        if full == "pg_catalog.pg_statistic" or full == "pg_statistic" {
+            return self.sys_view_pg_statistic();
+        }
+        if full == "pg_catalog.pg_stats" or full == "pg_stats" {
+            return self.sys_view_pg_stats();
         }
         if full == "pg_catalog.pg_indexes" or full == "pg_indexes" {
             let cols = [

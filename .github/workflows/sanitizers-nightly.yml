@@ -1,0 +1,80 @@
+name: sanitizers-nightly
+
+# Phase 9 (p9-t2): Nightly ASan / TSan / UBSan / LSan + unsafe FFI audit matrix
+# across Linux x86_64, Linux ARM64, macOS, and Windows.
+
+on:
+  schedule:
+    - cron: "0 2 * * *"  # Nightly 02:00 UTC
+  workflow_dispatch:
+
+jobs:
+  sanitizers:
+    name: sanitizer (${{ matrix.os }}, ${{ matrix.sanitizer }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            sanitizer: address
+            rustflags: "-Zsanitizer=address"
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            sanitizer: thread
+            rustflags: "-Zsanitizer=thread"
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            sanitizer: leak
+            rustflags: "-Zsanitizer=leak"
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            sanitizer: address
+            rustflags: "-Zsanitizer=address"
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            sanitizer: address
+            rustflags: "-Zsanitizer=address"
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            sanitizer: audit-only
+            rustflags: ""
+            target: x86_64-pc-windows-msvc
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run unsafe FFI boundary audit
+        run: python tools/security/unsafe_ffi_audit.py
+
+      - name: Run Spid3r sanitizer test pass (nightly Linux/macOS)
+        if: matrix.sanitizer != 'audit-only'
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cd spid3r-src
+          python tools/ci/check_unsafe_safety.py
+          cargo +nightly test --target ${{ matrix.target }} --lib --no-default-features
+
+      - name: Upload sanitizer audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-${{ matrix.os }}-${{ matrix.sanitizer }}
+          path: artifacts/ecosystem/unsafe_ffi_audit.json
+          retention-days: 30

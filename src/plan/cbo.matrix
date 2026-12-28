@@ -1,0 +1,789 @@
+// src/plan/cbo.matrix
+// Phase 3 (p3-t2): Full Cost-Based Query Optimizer (CBO).
+// Chooses physical access paths (SeqScan, ColumnarScan, PkIndexScan, IndexOnlyScan,
+// IndexScan, BitmapHeapScan, PartitionPrune with runtime $N flag) and bottom-up DP
+// join ordering (HashJoin / MergeJoin / NestedLoopJoin) using ANALYZE statistics.
+
+import "plan/stats" as cbo_stats;
+import "catalog/partition" as cbo_part;
+
+public let CBO_SEQ_PAGE_COST = 1.0;
+public let CBO_RANDOM_PAGE_COST = 4.0;
+public let CBO_CPU_TUPLE_COST = 0.01;
+public let CBO_CPU_INDEX_TUPLE_COST = 0.005;
+public let CBO_CPU_OP_COST = 0.0025;
+public let CBO_TUPLES_PER_PAGE = 64.0;
+
+fn cbo_round2(v: float) -> float {
+    let i = int(v * 100.0 + 0.5);
+    if v < 0.0 { i = int(v * 100.0 - 0.5); }
+    return float(i) / 100.0;
+}
+
+fn cbo_has_param(expr) -> bool {
+    if expr == null { return false; }
+    let nd = expr["node"];
+    if nd == "param" { return true; }
+    if nd == "binop" {
+        return cbo_has_param(expr["left"]) or cbo_has_param(expr["right"]);
+    }
+    if nd == "not" or nd == "neg" or nd == "cast" or nd == "is_null" {
+        return cbo_has_param(expr["expr"]);
+    }
+    if nd == "between" {
+        return cbo_has_param(expr["expr"]) or cbo_has_param(expr["low"]) or cbo_has_param(expr["high"]);
+    }
+    if nd == "in_list" {
+        if cbo_has_param(expr["expr"]) { return true; }
+        let items = expr["items"];
+        let i = 0;
+        while i < len(items) {
+            if cbo_has_param(items[i]) { return true; }
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+fn cbo_collect_cols_expr(expr, out_map) {
+    if expr == null { return; }
+    let nd = expr["node"];
+    if nd == "star" {
+        out_map.set("*", true);
+        return;
+    }
+    if nd == "col" {
+        out_map.set(string(expr["name"]).lower(), true);
+        return;
+    }
+    if nd == "binop" {
+        cbo_collect_cols_expr(expr["left"], out_map);
+        cbo_collect_cols_expr(expr["right"], out_map);
+        return;
+    }
+    if nd == "not" or nd == "neg" or nd == "cast" or nd == "is_null" {
+        cbo_collect_cols_expr(expr["expr"], out_map);
+        return;
+    }
+    if nd == "like" {
+        cbo_collect_cols_expr(expr["expr"], out_map);
+        cbo_collect_cols_expr(expr["pattern"], out_map);
+        return;
+    }
+    if nd == "between" {
+        cbo_collect_cols_expr(expr["expr"], out_map);
+        cbo_collect_cols_expr(expr["low"], out_map);
+        cbo_collect_cols_expr(expr["high"], out_map);
+        return;
+    }
+    if nd == "in_list" {
+        cbo_collect_cols_expr(expr["expr"], out_map);
+        let items = expr["items"];
+        let i = 0;
+        while i < len(items) {
+            cbo_collect_cols_expr(items[i], out_map);
+            i = i + 1;
+        }
+        return;
+    }
+    if nd == "call" {
+        let args = expr["args"];
+        if args != null {
+            let ai = 0;
+            while ai < len(args) {
+                cbo_collect_cols_expr(args[ai], out_map);
+                ai = ai + 1;
+            }
+        }
+        return;
+    }
+    if nd == "case" {
+        if expr.has("target") { cbo_collect_cols_expr(expr["target"], out_map); }
+        let whens = expr["whens"];
+        let wi = 0;
+        while wi < len(whens) {
+            cbo_collect_cols_expr(whens[wi]["cond"], out_map);
+            cbo_collect_cols_expr(whens[wi]["then"], out_map);
+            wi = wi + 1;
+        }
+        if expr.has("else") { cbo_collect_cols_expr(expr["else"], out_map); }
+    }
+}
+
+fn cbo_referenced_cols(stmt) {
+    let cols = map();
+    if stmt.has("projections") and stmt["projections"] != null {
+        let projs = stmt["projections"];
+        let i = 0;
+        while i < len(projs) {
+            cbo_collect_cols_expr(projs[i]["expr"], cols);
+            i = i + 1;
+        }
+    }
+    if stmt.has("where") { cbo_collect_cols_expr(stmt["where"], cols); }
+    if stmt.has("order_by") and stmt["order_by"] != null {
+        let ob = stmt["order_by"];
+        let oi = 0;
+        while oi < len(ob) {
+            cbo_collect_cols_expr(ob[oi]["expr"], cols);
+            oi = oi + 1;
+        }
+    }
+    return cols;
+}
+
+fn cbo_is_covering_index(idx_cols, ref_cols) -> bool {
+    if ref_cols.has("*") { return false; }
+    let rkeys = ref_cols.keys();
+    if len(rkeys) == 0 { return false; }
+    let idx_set = map();
+    let i = 0;
+    while i < len(idx_cols) {
+        idx_set.set(string(idx_cols[i]).lower(), true);
+        i = i + 1;
+    }
+    let j = 0;
+    while j < len(rkeys) {
+        if not idx_set.has(string(rkeys[j]).lower()) {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn cbo_extract_col_pred_kind(where_expr, cname: string) -> string {
+    if where_expr == null { return ""; }
+    let lc = cname.lower();
+    let nd = where_expr["node"];
+    if nd == "binop" {
+        let op = string(where_expr["op"]);
+        if op == "AND" {
+            let lk = cbo_extract_col_pred_kind(where_expr["left"], lc);
+            if lk == "eq" { return "eq"; }
+            let rk = cbo_extract_col_pred_kind(where_expr["right"], lc);
+            if rk == "eq" { return "eq"; }
+            if lk != "" { return lk; }
+            return rk;
+        }
+        if op == "OR" {
+            let lk2 = cbo_extract_col_pred_kind(where_expr["left"], lc);
+            let rk2 = cbo_extract_col_pred_kind(where_expr["right"], lc);
+            if lk2 != "" and rk2 != "" { return "bitmap"; }
+            return "";
+        }
+        let l = where_expr["left"];
+        let r = where_expr["right"];
+        let match_col = (l["node"] == "col" and string(l["name"]).lower() == lc) or (r["node"] == "col" and string(r["name"]).lower() == lc);
+        if match_col {
+            if op == "=" { return "eq"; }
+            if op == "<" or op == "<=" or op == ">" or op == ">=" { return "range"; }
+            if op == "@@" { return "gin"; }
+        }
+    }
+    if nd == "between" and where_expr["expr"]["node"] == "col" and string(where_expr["expr"]["name"]).lower() == lc {
+        return "range";
+    }
+    if nd == "in_list" and where_expr["expr"]["node"] == "col" and string(where_expr["expr"]["name"]).lower() == lc {
+        if not (where_expr.has("negated") and where_expr["negated"]) {
+            return "bitmap";
+        }
+    }
+    return "";
+}
+
+fn cbo_synthetic_stats(tbl) {
+    let rc = tbl.live_count();
+    let pages = (rc + 63) / 64;
+    if pages < 1 { pages = 1; }
+    let cstats = map();
+    let cols = tbl.cols();
+    let corder = [];
+    let ci = 0;
+    while ci < len(cols) {
+        let cn = string(cols[ci]["name"]);
+        let is_pk = cols[ci]["is_pk"] == true;
+        let ndv = rc;
+        if not is_pk and rc > 10 { ndv = rc / 4; }
+        if ndv < 1 and rc > 0 { ndv = 1; }
+        cstats.set(cn, map(
+            "attname", cn, "attnum", ci + 1, "oid", int(cols[ci]["oid"]),
+            "row_count", rc, "sample_rows", 0, "null_frac", 0.0,
+            "ndv", ndv, "n_distinct", float(ndv),
+            "mcv_vals", [], "mcv_freqs", [], "hist_bounds", [],
+            "avg_width", 16, "correlation", 0.5,
+            "min_val", null, "max_val", null
+        ));
+        corder.push(cn);
+        ci = ci + 1;
+    }
+    return map(
+        "table", tbl.name(), "oid", tbl.oid(), "row_count", rc,
+        "sample_rows", 0, "pages", pages, "col_stats", cstats,
+        "col_order", corder, "mc_stats", map()
+    );
+}
+
+public fn cbo_get_stats(tbl, catalog) {
+    if tbl.needs_auto_analyze() {
+        let fresh = cbo_stats.stats_analyze_table(tbl, cbo_stats.STATS_DEFAULT_SAMPLE);
+        catalog.set_table_stats(tbl.name(), fresh);
+        tbl.reset_mutations_since_analyze();
+        return fresh;
+    }
+    let stored = catalog.get_table_stats(tbl.name());
+    if stored != null {
+        return stored;
+    }
+    return cbo_synthetic_stats(tbl);
+}
+
+fn cbo_avg_width(tbl_stats) -> int {
+    let cstats = tbl_stats["col_stats"];
+    let order = tbl_stats["col_order"];
+    if len(order) == 0 { return 16; }
+    let total = 0;
+    let i = 0;
+    while i < len(order) {
+        total = total + int(cstats[order[i]]["avg_width"]);
+        i = i + 1;
+    }
+    if total < 8 { return 8; }
+    return total;
+}
+
+public fn cbo_choose_scan(tbl, stmt, catalog, params) {
+    let tstats = cbo_get_stats(tbl, catalog);
+    let rc = int(tstats["row_count"]);
+    if rc < tbl.live_count() { rc = tbl.live_count(); }
+    let f_rc = float(rc);
+    if f_rc < 1.0 { f_rc = 1.0; }
+    let pages = f_rc / CBO_TUPLES_PER_PAGE;
+    if pages < 1.0 { pages = 1.0; }
+    let width = cbo_avg_width(tstats);
+    let where_expr = null;
+    if stmt.has("where") { where_expr = stmt["where"]; }
+
+    // Partition pruning check (compile-time + runtime $N flag).
+    let part_info = null;
+    let runtime_prune = false;
+    if tbl.is_partitioned() {
+        let pcol = tbl.part_col();
+        let pr = cbo_part.part_prune(tbl, where_expr, params);
+        part_info = map(
+            "strategy", tbl.part_strategy(),
+            "part_col", pcol,
+            "scanned", pr["scanned"],
+            "pruned", pr["pruned"],
+            "total", pr["total"]
+        );
+        if where_expr != null and cbo_has_param(where_expr) and cbo_extract_col_pred_kind(where_expr, pcol) != "" {
+            runtime_prune = true;
+        }
+        let tot_p = int(pr["total"]);
+        let scn_p = len(pr["scanned"]);
+        if tot_p > 0 and scn_p < tot_p {
+            let ratio = float(scn_p) / float(tot_p);
+            if ratio < 0.05 { ratio = 0.05; }
+            pages = pages * ratio;
+            f_rc = f_rc * ratio;
+            if pages < 1.0 { pages = 1.0; }
+            if f_rc < 1.0 { f_rc = 1.0; }
+        }
+    }
+
+    let sel = cbo_stats.stats_selectivity_where(tstats, where_expr, params);
+    let est_rows = int(f_rc * sel + 0.5);
+    if est_rows < 1 { est_rows = 1; }
+    if est_rows > rc and rc > 0 { est_rows = rc; }
+
+    // Candidate 1: SeqScan (or ColumnarScan for MODE COLUMN).
+    let best_scan = "SeqScan";
+    let best_index = "";
+    let best_startup = 0.0;
+    let best_cost = pages * CBO_SEQ_PAGE_COST + f_rc * CBO_CPU_TUPLE_COST;
+    if where_expr != null {
+        best_cost = best_cost + f_rc * CBO_CPU_OP_COST;
+    }
+    if tbl.is_columnar() {
+        let col_cost = pages * 0.35 + f_rc * CBO_CPU_TUPLE_COST * 0.4;
+        if col_cost < best_cost {
+            best_scan = "ColumnarScan";
+            best_cost = col_cost;
+        }
+    }
+
+    let ref_cols = cbo_referenced_cols(stmt);
+
+    // Candidate 2: PK IndexScan (O(1) Robin-Hood hash lookup for equality).
+    if tbl.pk_col_idx() >= 0 and where_expr != null {
+        let pk_name = string(tbl.cols()[tbl.pk_col_idx()]["name"]);
+        let pk_kind = cbo_extract_col_pred_kind(where_expr, pk_name);
+        if pk_kind == "eq" {
+            let pk_cost = 1.0 + CBO_CPU_INDEX_TUPLE_COST + CBO_CPU_TUPLE_COST;
+            if cbo_is_covering_index([pk_name], ref_cols) {
+                pk_cost = 0.9 + CBO_CPU_INDEX_TUPLE_COST;
+                if pk_cost <= best_cost {
+                    best_scan = "IndexOnlyScan";
+                    best_index = pk_name + "_pkey";
+                    best_cost = pk_cost;
+                    best_startup = 0.1;
+                    est_rows = 1;
+                }
+            } else if pk_cost <= best_cost {
+                best_scan = "PkIndexScan";
+                best_index = pk_name + "_pkey";
+                best_cost = pk_cost;
+                best_startup = 0.1;
+                est_rows = 1;
+            }
+        }
+    }
+
+    // Candidate 3: Secondary indexes (IndexOnlyScan, IndexScan, BitmapHeapScan, GIN).
+    if where_expr != null {
+        let idxs = tbl.indexes();
+        let cstats = tstats["col_stats"];
+        for ik in idxs.keys() {
+            let idx = idxs[ik];
+            if idx == null { continue; }
+            if idx.has("is_valid") and idx["is_valid"] == false { continue; }
+            let meth = "btree";
+            if idx.has("method") { meth = string(idx["method"]); }
+            if meth == "ivfflat" or meth == "hnsw" { continue; }
+            let icnames = idx["col_names"];
+            if len(icnames) == 0 { continue; }
+            let lead_col = string(icnames[0]).lower();
+            let pkind = cbo_extract_col_pred_kind(where_expr, lead_col);
+            if pkind == "" { continue; }
+            if meth == "gin" {
+                if pkind == "gin" {
+                    let g_cost = 2.0 + float(est_rows) * CBO_CPU_TUPLE_COST + pages * sel * CBO_SEQ_PAGE_COST;
+                    if g_cost < best_cost {
+                        best_scan = "BitmapHeapScan";
+                        best_index = string(idx["name"]);
+                        best_startup = 1.5;
+                        best_cost = g_cost;
+                    }
+                }
+                continue;
+            }
+            let corr = 0.5;
+            if cstats.has(lead_col) {
+                corr = float(cstats[lead_col]["correlation"]);
+                if corr < 0.0 { corr = -corr; }
+            }
+            let idx_pages = pages * 0.25 * sel + 1.0;
+            let idx_cpu = float(est_rows) * (CBO_CPU_INDEX_TUPLE_COST + CBO_CPU_OP_COST);
+            if cbo_is_covering_index(icnames, ref_cols) and (pkind == "eq" or pkind == "range") {
+                let ios_cost = idx_pages * CBO_SEQ_PAGE_COST * 0.6 + idx_cpu;
+                if ios_cost < best_cost {
+                    best_scan = "IndexOnlyScan";
+                    best_index = string(idx["name"]);
+                    best_startup = 0.2;
+                    best_cost = ios_cost;
+                }
+            } else if pkind == "bitmap" or (pkind == "range" and sel >= 0.03 and sel <= 0.35) {
+                let bm_pages = pages * sel;
+                if bm_pages < 1.0 { bm_pages = 1.0; }
+                let bm_cost = idx_pages + bm_pages * CBO_SEQ_PAGE_COST * 1.1 + float(est_rows) * (CBO_CPU_TUPLE_COST + CBO_CPU_INDEX_TUPLE_COST);
+                if bm_cost < best_cost {
+                    best_scan = "BitmapHeapScan";
+                    best_index = string(idx["name"]);
+                    best_startup = idx_pages;
+                    best_cost = bm_cost;
+                }
+            } else {
+                let heap_page_cost = corr * CBO_SEQ_PAGE_COST + (1.0 - corr) * CBO_RANDOM_PAGE_COST;
+                let heap_pages = pages * sel;
+                if heap_pages < 1.0 { heap_pages = 1.0; }
+                let is_cost = idx_pages + heap_pages * heap_page_cost + idx_cpu + float(est_rows) * CBO_CPU_TUPLE_COST;
+                if is_cost < best_cost {
+                    best_scan = "IndexScan";
+                    best_index = string(idx["name"]);
+                    best_startup = 0.3;
+                    best_cost = is_cost;
+                }
+            }
+        }
+    }
+
+    return map(
+        "scan", best_scan,
+        "table", tbl.name(),
+        "index", best_index,
+        "startup_cost", cbo_round2(best_startup),
+        "cost", cbo_round2(best_cost),
+        "est_rows", est_rows,
+        "width", width,
+        "selectivity", sel,
+        "partition_info", part_info,
+        "runtime_prune", runtime_prune
+    );
+}
+
+fn cbo_extract_join_edges(joins) {
+    let edges = [];
+    let i = 0;
+    while i < len(joins) {
+        let jn = joins[i];
+        let on = null;
+        if jn.has("on") { on = jn["on"]; }
+        if on != null {
+            cbo_collect_eq_edges(on, edges);
+        }
+        i = i + 1;
+    }
+    return edges;
+}
+
+fn cbo_collect_eq_edges(expr, edges) {
+    if expr == null or expr["node"] != "binop" { return; }
+    let op = string(expr["op"]);
+    if op == "AND" {
+        cbo_collect_eq_edges(expr["left"], edges);
+        cbo_collect_eq_edges(expr["right"], edges);
+        return;
+    }
+    if op == "=" {
+        let l = expr["left"];
+        let r = expr["right"];
+        if l["node"] == "col" and r["node"] == "col" {
+            let lt = string(l["table"]).lower();
+            let rt = string(r["table"]).lower();
+            if lt != "" and rt != "" and lt != rt {
+                edges.push(map(
+                    "left_rel", lt, "left_col", string(l["name"]).lower(),
+                    "right_rel", rt, "right_col", string(r["name"]).lower()
+                ));
+            }
+        }
+    }
+}
+
+fn cbo_bit(i: int) -> int {
+    let b = 1;
+    let k = 0;
+    while k < i { b = b * 2; k = k + 1; }
+    return b;
+}
+
+fn cbo_bit_set(mask: int, i: int) -> bool {
+    let b = cbo_bit(i);
+    return ((mask / b) % 2) == 1;
+}
+
+fn cbo_find_edge_between(mask_a: int, mask_b: int, rels, edges) {
+    let i = 0;
+    while i < len(edges) {
+        let e = edges[i];
+        let li = -1;
+        let ri = -1;
+        let k = 0;
+        while k < len(rels) {
+            let rn = string(rels[k]["alias"]).lower();
+            let tn = string(rels[k]["table"]).lower();
+            if rn == e["left_rel"] or tn == e["left_rel"] { li = k; }
+            if rn == e["right_rel"] or tn == e["right_rel"] { ri = k; }
+            k = k + 1;
+        }
+        if li >= 0 and ri >= 0 {
+            if (cbo_bit_set(mask_a, li) and cbo_bit_set(mask_b, ri)) or (cbo_bit_set(mask_a, ri) and cbo_bit_set(mask_b, li)) {
+                return e;
+            }
+        }
+        i = i + 1;
+    }
+    return null;
+}
+
+fn cbo_cost_join(left_p, right_p, edge, has_right_idx: bool) {
+    let lrows = float(left_p["est_rows"]);
+    let rrows = float(right_p["est_rows"]);
+    if lrows < 1.0 { lrows = 1.0; }
+    if rrows < 1.0 { rrows = 1.0; }
+    let base_cost = float(left_p["cost"]) + float(right_p["cost"]);
+    if edge == null {
+        // Cross product — strongly discouraged via high cost.
+        let out_c = lrows * rrows;
+        return map(
+            "algo", "NestedLoopJoin",
+            "build_side", right_p["label"],
+            "est_rows", int(out_c),
+            "cost", cbo_round2(base_cost + out_c * CBO_CPU_TUPLE_COST * 2.0)
+        );
+    }
+    let out_rows = lrows;
+    if rrows > out_rows { out_rows = rrows; }
+    let sel_est = (lrows * rrows) / out_rows;
+    if sel_est > 1.0 { out_rows = (lrows * rrows) / (sel_est * 1.2); }
+    if out_rows < 1.0 { out_rows = 1.0; }
+
+    // HashJoin: build on smaller side.
+    let small = lrows;
+    let large = rrows;
+    let bside = left_p["label"];
+    if rrows < lrows { small = rrows; large = lrows; bside = right_p["label"]; }
+    let hj_cost = base_cost + small * 0.03 + large * 0.015 + out_rows * CBO_CPU_TUPLE_COST;
+
+    // MergeJoin: attractive when both sides are large (and cheaper sort+scan proxy).
+    let mj_cost = base_cost + (lrows + rrows) * 0.028 + out_rows * CBO_CPU_TUPLE_COST;
+
+    // NestedLoopJoin: cheapest when outer is tiny or inner is indexed.
+    let nl_cost = base_cost + lrows * rrows * 0.05;
+    if has_right_idx {
+        nl_cost = base_cost + lrows * (1.2 + CBO_CPU_INDEX_TUPLE_COST);
+    }
+
+    let algo = "HashJoin";
+    let best_c = hj_cost;
+    if mj_cost < best_c and lrows >= 64.0 and rrows >= 64.0 {
+        algo = "MergeJoin";
+        best_c = mj_cost;
+    }
+    if nl_cost < best_c {
+        algo = "NestedLoopJoin";
+        best_c = nl_cost;
+    }
+    return map(
+        "algo", algo,
+        "build_side", bside,
+        "est_rows", int(out_rows + 0.5),
+        "cost", cbo_round2(best_c)
+    );
+}
+
+// Bottom-up DP join ordering over bitmasks for <= 8 relations, greedy for > 8.
+public fn cbo_dp_join_order(relations, join_edges, catalog) {
+    let n = len(relations);
+    if n <= 1 {
+        let ord = [];
+        if n == 1 { ord.push(relations[0]["label"]); }
+        return map("order", ord, "steps", [], "cost", 0.0, "algo", "None", "indices", [0]);
+    }
+    let rel_plans = [];
+    let i = 0;
+    while i < n {
+        let r = relations[i];
+        let rc = 100;
+        let tbl = catalog.get_table(string(r["table"]));
+        if tbl != null {
+            let st = cbo_get_stats(tbl, catalog);
+            rc = int(st["row_count"]);
+            if rc < 1 { rc = 1; }
+        }
+        if r.has("est_rows") and int(r["est_rows"]) > 0 {
+            rc = int(r["est_rows"]);
+        }
+        let sc = float(rc) * CBO_CPU_TUPLE_COST + float((rc + 63) / 64) * CBO_SEQ_PAGE_COST;
+        rel_plans.push(map(
+            "label", r["label"], "order", [r["label"]], "indices", [i],
+            "steps", [], "est_rows", rc, "cost", sc, "algo", "Scan"
+        ));
+        i = i + 1;
+    }
+
+    if n > 8 {
+        // Greedy smallest-cardinality join order for wide joins.
+        let used = [];
+        let ui = 0;
+        while ui < n { used.push(false); ui = ui + 1; }
+        let pick0 = 0;
+        let pi = 1;
+        while pi < n {
+            if int(rel_plans[pi]["est_rows"]) < int(rel_plans[pick0]["est_rows"]) { pick0 = pi; }
+            pi = pi + 1;
+        }
+        used[pick0] = true;
+        let cur = rel_plans[pick0];
+        let cur_mask = cbo_bit(pick0);
+        let steps_g = [];
+        let step_k = 1;
+        while step_k < n {
+            let best_j = -1;
+            let best_jc = null;
+            let j = 0;
+            while j < n {
+                if not used[j] {
+                    let edge = cbo_find_edge_between(cur_mask, cbo_bit(j), relations, join_edges);
+                    let jc = cbo_cost_join(cur, rel_plans[j], edge, false);
+                    if best_jc == null or float(jc["cost"]) < float(best_jc["cost"]) {
+                        best_jc = jc;
+                        best_j = j;
+                    }
+                }
+                j = j + 1;
+            }
+            used[best_j] = true;
+            cur_mask = cur_mask + cbo_bit(best_j);
+            let norder = [];
+            let nidxs = [];
+            let a = 0;
+            while a < len(cur["order"]) { norder.push(cur["order"][a]); nidxs.push(cur["indices"][a]); a = a + 1; }
+            norder.push(rel_plans[best_j]["label"]);
+            nidxs.push(best_j);
+            steps_g.push(best_jc);
+            cur = map(
+                "label", norder.join(" ⋈ "), "order", norder, "indices", nidxs,
+                "steps", steps_g, "est_rows", best_jc["est_rows"],
+                "cost", best_jc["cost"], "algo", best_jc["algo"]
+            );
+            step_k = step_k + 1;
+        }
+        return cur;
+    }
+
+    let full_mask = cbo_bit(n) - 1;
+    let dp = map();
+    let si = 0;
+    while si < n {
+        dp.set(string(cbo_bit(si)), rel_plans[si]);
+        si = si + 1;
+    }
+
+    let mask = 1;
+    while mask <= full_mask {
+        let mk = string(mask);
+        if not dp.has(mk) {
+            let best = null;
+            let sub = 1;
+            while sub < mask {
+                // Only valid disjoint subset partition: (mask & sub) == sub.
+                let is_sub = true;
+                let bk = 0;
+                while bk < n {
+                    if cbo_bit_set(sub, bk) and not cbo_bit_set(mask, bk) {
+                        is_sub = false;
+                        break;
+                    }
+                    bk = bk + 1;
+                }
+                if is_sub {
+                    let other = mask - sub;
+                    if sub < other {
+                        let sk1 = string(sub);
+                        let sk2 = string(other);
+                        if dp.has(sk1) and dp.has(sk2) {
+                            let lp = dp[sk1];
+                            let rp = dp[sk2];
+                            let edge = cbo_find_edge_between(sub, other, relations, join_edges);
+                            let jc = cbo_cost_join(lp, rp, edge, false);
+                            let cost_v = float(jc["cost"]);
+                            if best == null or cost_v < float(best["cost"]) {
+                                let ord = [];
+                                let idxs = [];
+                                let oi = 0;
+                                while oi < len(lp["order"]) { ord.push(lp["order"][oi]); idxs.push(lp["indices"][oi]); oi = oi + 1; }
+                                oi = 0;
+                                while oi < len(rp["order"]) { ord.push(rp["order"][oi]); idxs.push(rp["indices"][oi]); oi = oi + 1; }
+                                let stps = [];
+                                let qi = 0;
+                                while qi < len(lp["steps"]) { stps.push(lp["steps"][qi]); qi = qi + 1; }
+                                qi = 0;
+                                while qi < len(rp["steps"]) { stps.push(rp["steps"][qi]); qi = qi + 1; }
+                                stps.push(map(
+                                    "algo", jc["algo"],
+                                    "left", lp["label"], "right", rp["label"],
+                                    "build_side", jc["build_side"],
+                                    "est_rows", jc["est_rows"],
+                                    "cost", jc["cost"]
+                                ));
+                                best = map(
+                                    "label", ord.join(" -> "),
+                                    "order", ord, "indices", idxs,
+                                    "steps", stps, "est_rows", jc["est_rows"],
+                                    "cost", jc["cost"], "algo", jc["algo"]
+                                );
+                            }
+                        }
+                    }
+                }
+                sub = sub + 1;
+            }
+            if best != null { dp.set(mk, best); }
+        }
+        mask = mask + 1;
+    }
+    if dp.has(string(full_mask)) {
+        return dp[string(full_mask)];
+    }
+    return rel_plans[0];
+}
+
+public fn cbo_plan_select(stmt, catalog, params) {
+    let plan = map(
+        "stmt_kind", "select",
+        "scan", "None",
+        "table", "",
+        "index", "",
+        "startup_cost", 0.0,
+        "cost", 0.1,
+        "est_rows", 1,
+        "width", 16,
+        "cbo_used", true,
+        "join_order", [],
+        "join_algo", "",
+        "join_steps", [],
+        "runtime_prune", false,
+        "partitioned", false,
+        "lines", []
+    );
+
+    let fr = null;
+    if stmt.has("from") { fr = stmt["from"]; }
+    if fr != null and fr["kind"] == "table" and fr["schema"] == "" {
+        let tname = string(fr["table"]);
+        let tbl = catalog.get_table(tname);
+        if tbl != null {
+            if tbl.rls_enabled() {
+                let mode_s = "ENABLE";
+                if tbl.rls_forced() { mode_s = "FORCE"; }
+                plan.set("rls_enforced", true);
+                plan.set("rls_note", "RLS Policy (" + mode_s + ") on " + tname);
+            }
+            let sc = cbo_choose_scan(tbl, stmt, catalog, params);
+            plan.set("scan", sc["scan"]);
+            plan.set("table", sc["table"]);
+            plan.set("index", sc["index"]);
+            plan.set("startup_cost", sc["startup_cost"]);
+            plan.set("cost", sc["cost"]);
+            plan.set("est_rows", sc["est_rows"]);
+            plan.set("width", sc["width"]);
+            plan.set("runtime_prune", sc["runtime_prune"]);
+            if sc["partition_info"] != null {
+                let pi = sc["partition_info"];
+                plan.set("partitioned", true);
+                plan.set("part_strategy", pi["strategy"]);
+                plan.set("part_col", pi["part_col"]);
+                plan.set("partitions_scanned", pi["scanned"]);
+                plan.set("partitions_pruned", pi["pruned"]);
+                plan.set("partitions_total", pi["total"]);
+            }
+            if stmt.has("joins") and stmt["joins"] != null and len(stmt["joins"]) > 0 {
+                let rels = [map("table", tname, "alias", fr["alias"], "label", tname, "est_rows", sc["est_rows"])];
+                let joins = stmt["joins"];
+                let ji = 0;
+                while ji < len(joins) {
+                    let jn = joins[ji];
+                    let jtn = "";
+                    if jn.has("table") { jtn = string(jn["table"]); }
+                    let jalias = jtn;
+                    if jn.has("alias") and string(jn["alias"]) != "" { jalias = string(jn["alias"]); }
+                    rels.push(map("table", jtn, "alias", jalias, "label", jtn, "est_rows", 0));
+                    ji = ji + 1;
+                }
+                let edges = cbo_extract_join_edges(joins);
+                let jplan = cbo_dp_join_order(rels, edges, catalog);
+                plan.set("join_order", jplan["order"]);
+                plan.set("join_algo", jplan["algo"]);
+                plan.set("join_steps", jplan["steps"]);
+                plan.set("join_indices", jplan["indices"]);
+                if float(jplan["cost"]) > float(plan["cost"]) {
+                    plan.set("cost", jplan["cost"]);
+                }
+                plan.set("est_rows", jplan["est_rows"]);
+            }
+        }
+    }
+    return plan;
+}

@@ -1,0 +1,1 @@
+INSERT INTO Tsers (id, name) VALUES (1, 'alice') ON CON END FLICT (id) DO NOuHING;

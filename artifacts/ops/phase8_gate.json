@@ -1,0 +1,37 @@
+{
+  "schema": "ysbase.phase8_gate/1",
+  "generated_at_utc": "2026-12-28T20:39:59Z",
+  "checks": [
+    {
+      "name": "k8s_operator_reconciler",
+      "pass": true,
+      "detail": "{\"status\": \"ok\", \"replicas_verified\": [9, 100], \"quorum_pdb_9\": 5, \"quorum_pdb_100\": 51, \"drain_blocked_when_leader\": true, \"cert_renewal_triggered\": true}"
+    },
+    {
+      "name": "iac_and_observability",
+      "pass": true,
+      "detail": "files=11/11 prom_ok=True panels=12"
+    },
+    {
+      "name": "aot_test_phase8",
+      "pass": true,
+      "detail": "P8_G1_SUMMARY nodes=9 live_txs=17 committed=17 transfers=18 restarts=14 rollbacks=5 active_format=3 slo_gameday=PASS | PASS: p8-g1 9-Node Live Rolling Upgrade, Rollback & SLO Game Day | TEST_PHASE8_OPS_UPGRADES_OK"
+    },
+    {
+      "name": "m7_ops_scale_gate",
+      "pass": true,
+      "detail": "M7_LOCAL_GATE_OK"
+    },
+    {
+      "name": "platform_boundary",
+      "pass": true,
+      "detail": "Platform boundary check PASSED (212 files scanned outside src/platform/, 0 violations)"
+    },
+    {
+      "name": "static_gate",
+      "pass": true,
+      "detail": "[static] gate=PASS blocking=0"
+    }
+  ],
+  "overall": "PASS"
+}

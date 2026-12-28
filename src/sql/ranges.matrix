@@ -41,6 +41,151 @@ fn rg_fmt(v) -> string {
     return string(v);
 }
 
+fn rg_strip_quotes(s: string) -> string {
+    let t = s.trim();
+    if len(t) >= 2 and t.slice(0, 1) == "\"" and t.slice(len(t) - 1, len(t)) == "\"" {
+        return t.slice(1, len(t) - 1).trim();
+    }
+    return t;
+}
+
+fn rg_is_date_str(s: string) -> bool {
+    let t = rg_strip_quotes(s);
+    if len(t) != 10 { return false; }
+    let b = bytes(t);
+    if b[4] != 45 or b[7] != 45 { return false; }
+    let idxs = [0, 1, 2, 3, 5, 6, 8, 9];
+    let i = 0;
+    while i < len(idxs) {
+        let c = b[idxs[i]];
+        if c < 48 or c > 57 { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn rg_is_ts_str(s: string) -> bool {
+    let t = rg_strip_quotes(s);
+    if len(t) < 19 { return false; }
+    if not rg_is_date_str(t.slice(0, 10)) { return false; }
+    let sep = t.slice(10, 11);
+    if sep != " " and sep != "T" and sep != "t" { return false; }
+    let b = bytes(t);
+    if b[13] != 58 or b[16] != 58 { return false; }
+    return true;
+}
+
+// Howard Hinnant civil-from-days / days-from-civil (exact Gregorian leap years).
+fn rg_days_from_civil(y: int, m: int, d: int) -> int {
+    let yy = y;
+    let mm = m;
+    if mm <= 2 { yy = yy - 1; }
+    let era = yy / 400;
+    if yy < 0 and (yy % 400) != 0 { era = era - 1; }
+    let yoe = yy - era * 400;
+    let mp = mm - 3;
+    if mm <= 2 { mp = mm + 9; }
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn rg_pad2(n: int) -> string {
+    if n < 10 { return "0" + string(n); }
+    return string(n);
+}
+
+fn rg_pad4(n: int) -> string {
+    let s = string(n);
+    while len(s) < 4 { s = "0" + s; }
+    return s;
+}
+
+fn rg_civil_from_days(z: int) -> string {
+    let zz = z + 719468;
+    let era = zz / 146097;
+    if zz < 0 and (zz % 146097) != 0 { era = era - 1; }
+    let doe = zz - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + 3;
+    if mp >= 10 { m = mp - 9; }
+    if m <= 2 { y = y + 1; }
+    return rg_pad4(y) + "-" + rg_pad2(m) + "-" + rg_pad2(d);
+}
+
+fn rg_date_to_days(s: string) -> int {
+    let t = rg_strip_quotes(s);
+    let y = int(t.slice(0, 4));
+    let m = int(t.slice(5, 7));
+    let d = int(t.slice(8, 10));
+    return rg_days_from_civil(y, m, d);
+}
+
+fn rg_date_add_days(s: string, delta: int) -> string {
+    return rg_civil_from_days(rg_date_to_days(s) + delta);
+}
+
+// Converts ISO timestamp/timestamptz to comparable UTC microseconds.
+fn rg_ts_to_us(s: string) -> int {
+    let t = rg_strip_quotes(s);
+    let days = rg_date_to_days(t.slice(0, 10));
+    let hh = int(t.slice(11, 13));
+    let mm = int(t.slice(14, 16));
+    let ss = int(t.slice(17, 19));
+    let pos = 19;
+    let frac_us = 0;
+    let n = len(t);
+    if pos < n and t.slice(pos, pos + 1) == "." {
+        pos = pos + 1;
+        let scale = 100000;
+        while pos < n and scale >= 1 {
+            let ch = t.slice(pos, pos + 1);
+            let cb = bytes(ch)[0];
+            if cb >= 48 and cb <= 57 {
+                frac_us = frac_us + (cb - 48) * scale;
+                scale = scale / 10;
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        while pos < n {
+            let cb2 = bytes(t.slice(pos, pos + 1))[0];
+            if cb2 >= 48 and cb2 <= 57 { pos = pos + 1; } else { break; }
+        }
+    }
+    let tz_off_s = 0;
+    if pos < n {
+        let rest = t.slice(pos, n).trim();
+        if rest != "" and rest != "Z" and rest != "z" {
+            let sign = 1;
+            if rest.slice(0, 1) == "-" { sign = -1; rest = rest.slice(1, len(rest)); }
+            else if rest.slice(0, 1) == "+" { rest = rest.slice(1, len(rest)); }
+            if len(rest) >= 2 {
+                let th = int(rest.slice(0, 2));
+                let tm = 0;
+                if len(rest) >= 5 and rest.slice(2, 3) == ":" { tm = int(rest.slice(3, 5)); }
+                else if len(rest) >= 4 { tm = int(rest.slice(2, 4)); }
+                tz_off_s = sign * (th * 3600 + tm * 60);
+            }
+        }
+    }
+    let total_s = days * 86400 + hh * 3600 + mm * 60 + ss - tz_off_s;
+    return total_s * 1000000 + frac_us;
+}
+
+fn rg_to_bound(s: string) {
+    let t = rg_strip_quotes(s);
+    if t == "" { return null; }
+    if rg_is_date_str(t) { return t; }
+    if rg_is_ts_str(t) { return t; }
+    return rg_to_num(t);
+}
+
 fn rg_cmp(a, b) -> int {
     if rg_is_num(a) and rg_is_num(b) {
         let fa = float(a);
@@ -49,15 +194,50 @@ fn rg_cmp(a, b) -> int {
         if fa > fb { return 1; }
         return 0;
     }
-    let sa = string(a);
-    let sb = string(b);
+    let sa = rg_strip_quotes(string(a));
+    let sb = rg_strip_quotes(string(b));
+    if rg_is_date_str(sa) and rg_is_date_str(sb) {
+        let da = rg_date_to_days(sa);
+        let db = rg_date_to_days(sb);
+        if da < db { return -1; }
+        if da > db { return 1; }
+        return 0;
+    }
+    if rg_is_ts_str(sa) and rg_is_ts_str(sb) {
+        let ua = rg_ts_to_us(sa);
+        let ub = rg_ts_to_us(sb);
+        if ua < ub { return -1; }
+        if ua > ub { return 1; }
+        return 0;
+    }
     if sa < sb { return -1; }
     if sa > sb { return 1; }
     return 0;
 }
 
-// Strict shape check: no whitespace, numeric bounds, exactly one comma.
-// Canonical JSON arrays always contain ", " so they never match here.
+fn rg_split_bounds(inner: string) {
+    let parts = [];
+    let cur = [];
+    let in_q = false;
+    let b = bytes(inner);
+    let i = 0;
+    while i < len(b) {
+        let c = b[i];
+        if c == 34 { in_q = not in_q; cur.push(chr(c)); }
+        else if c == 44 and not in_q {
+            parts.push(cur.join(""));
+            cur = [];
+        } else {
+            cur.push(chr(c));
+        }
+        i = i + 1;
+    }
+    parts.push(cur.join(""));
+    return parts;
+}
+
+// Strict shape check: numeric, ISO date, or ISO timestamp/timestamptz bounds,
+// exactly one top-level comma. Canonical JSON arrays contain ", " so never match.
 public fn range_is_literal(v) -> bool {
     if type_of(v) != "string" { return false; }
     let s = string(v);
@@ -69,17 +249,22 @@ public fn range_is_literal(v) -> bool {
     let ok_last = (last == "]" or last == ")");
     if not (ok_first and ok_last) { return false; }
     let inner = s.slice(1, len(s) - 1);
-    let parts = inner.split(",");
+    let parts = rg_split_bounds(inner);
     if len(parts) != 2 { return false; }
     let i = 0;
     while i < len(parts) {
         let p = parts[i];
         if p != "" {
             if p != p.trim() { return false; }
+            let ps = rg_strip_quotes(p);
+            if rg_is_date_str(ps) or rg_is_ts_str(ps) {
+                i = i + 1;
+                continue;
+            }
             let start = 0;
-            if p.slice(0, 1) == "-" { start = 1; }
-            if start >= len(p) { return false; }
-            let b = bytes(p);
+            if ps.slice(0, 1) == "-" { start = 1; }
+            if start >= len(ps) { return false; }
+            let b = bytes(ps);
             let dots = 0;
             let k = start;
             while k < len(b) {
@@ -112,12 +297,12 @@ public fn range_parse(v) {
         return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + s + "\""));
     }
     let inner = s.slice(1, len(s) - 1);
-    let parts = inner.split(",");
+    let parts = rg_split_bounds(inner);
     if len(parts) != 2 {
         return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "malformed range literal: \"" + s + "\""));
     }
-    let lo = rg_to_num(parts[0]);
-    let hi = rg_to_num(parts[1]);
+    let lo = rg_to_bound(parts[0]);
+    let hi = rg_to_bound(parts[1]);
     if lo != null and hi != null and rg_cmp(lo, hi) > 0 {
         return err(sqlerr.sql_err("22000", "range lower bound must be less than or equal to range upper bound"));
     }
@@ -183,6 +368,84 @@ public fn range_canon(v, discrete: bool) {
         if c == 0 {
             if not (lo_inc and hi_inc) { return ok("empty"); }
         }
+    }
+    return ok(rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc)));
+}
+
+// Phase 3 (p3-t5): Discrete canonicalization for daterange (+1 day).
+public fn range_canon_date(v) {
+    let pr = range_parse(v);
+    if pr.is_err() { return pr; }
+    let m = pr.unwrap();
+    if m["empty"] == true { return ok("empty"); }
+    let lo = m["lo"];
+    let hi = m["hi"];
+    let lo_inc = m["lo_inc"];
+    let hi_inc = m["hi_inc"];
+    if lo != null {
+        let ls = rg_strip_quotes(string(lo));
+        if not rg_is_date_str(ls) {
+            return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type date: \"" + ls + "\""));
+        }
+        if not lo_inc { ls = rg_date_add_days(ls, 1); }
+        lo = ls;
+        lo_inc = true;
+    } else {
+        lo_inc = false;
+    }
+    if hi != null {
+        let hs = rg_strip_quotes(string(hi));
+        if not rg_is_date_str(hs) {
+            return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type date: \"" + hs + "\""));
+        }
+        if hi_inc { hs = rg_date_add_days(hs, 1); }
+        hi = hs;
+        hi_inc = false;
+    } else {
+        hi_inc = false;
+    }
+    if lo != null and hi != null {
+        let c = rg_cmp(lo, hi);
+        if c > 0 {
+            return err(sqlerr.sql_err("22000", "range lower bound must be less than or equal to range upper bound"));
+        }
+        if c == 0 { return ok("empty"); }
+    }
+    return ok(rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc)));
+}
+
+// Phase 3 (p3-t5): Continuous canonicalization for tsrange / tstzrange.
+public fn range_canon_ts(v) {
+    let pr = range_parse(v);
+    if pr.is_err() { return pr; }
+    let m = pr.unwrap();
+    if m["empty"] == true { return ok("empty"); }
+    let lo = m["lo"];
+    let hi = m["hi"];
+    let lo_inc = m["lo_inc"];
+    let hi_inc = m["hi_inc"];
+    if lo != null {
+        let ls = rg_strip_quotes(string(lo));
+        if not rg_is_ts_str(ls) {
+            if rg_is_date_str(ls) { ls = ls + " 00:00:00"; }
+            else { return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type timestamp: \"" + ls + "\"")); }
+        }
+        lo = ls;
+    } else { lo_inc = false; }
+    if hi != null {
+        let hs = rg_strip_quotes(string(hi));
+        if not rg_is_ts_str(hs) {
+            if rg_is_date_str(hs) { hs = hs + " 00:00:00"; }
+            else { return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "invalid input syntax for type timestamp: \"" + hs + "\"")); }
+        }
+        hi = hs;
+    } else { hi_inc = false; }
+    if lo != null and hi != null {
+        let c = rg_cmp(lo, hi);
+        if c > 0 {
+            return err(sqlerr.sql_err("22000", "range lower bound must be less than or equal to range upper bound"));
+        }
+        if c == 0 and not (lo_inc and hi_inc) { return ok("empty"); }
     }
     return ok(rg_serialize(map("empty", false, "lo", lo, "hi", hi, "lo_inc", lo_inc, "hi_inc", hi_inc)));
 }
@@ -464,6 +727,28 @@ fn rg_build(lo, hi, bounds: string, discrete: bool) {
 }
 
 public fn eval_func(name: string, vals) {
+    if name == "daterange" or name == "tsrange" or name == "tstzrange" {
+        if len(vals) < 2 {
+            return err(sqlerr.sql_err("42883", "function " + name + " requires at least 2 arguments"));
+        }
+        let bounds = "[)";
+        if len(vals) >= 3 and vals[2] != null { bounds = string(vals[2]); }
+        if len(bounds) != 2 {
+            return err(sqlerr.sql_err(sqlerr.ERR_INVALID_TEXT, "range bound flags \"" + bounds + "\" not recognized"));
+        }
+        let lb = bounds.slice(0, 1);
+        let rb = bounds.slice(1, 2);
+        let lo_s = "";
+        if vals[0] != null { lo_s = rg_strip_quotes(string(vals[0])); }
+        let hi_s = "";
+        if vals[1] != null { hi_s = rg_strip_quotes(string(vals[1])); }
+        let raw = lb + lo_s + "," + hi_s + rb;
+        let cr = null;
+        if name == "daterange" { cr = range_canon_date(raw); }
+        else { cr = range_canon_ts(raw); }
+        if cr.is_err() { return cr; }
+        return ok(map("handled", true, "value", cr.unwrap()));
+    }
     if name == "int4range" or name == "int8range" or name == "numrange" {
         if len(vals) < 2 {
             return err(sqlerr.sql_err("42883", "function " + name + " requires at least 2 arguments"));

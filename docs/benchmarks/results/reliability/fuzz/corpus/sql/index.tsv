@@ -1,0 +1,48 @@
+0c934cb5	parse:SQLSTATE:#:COPY requires FROM STDIN or TO STDOUT	c7420a517a161d6d944bd48ecea1184e93aa0aba42c9f67173bd6bbd9490d12e	14	seed:curated_25.sql	85	smoke
+134eff05	parse:SQLSTATE:#:window frame bound requires PRECEDING or FOLLOWING	5caccbf025679619b1db15566406a6825a8e73641182eb047f7ea9bb774f0ecd	93	new:1f99e21b	1301	smoke
+13df7d4a	parse:SQLSTATE:#:expected keyword SELECT, got ''	f2b8ee9289dea159cafc45677d376816935a6f7b3ce570b7d8209874c6e65b39	41	seed:curated_12.sql	62	smoke
+15565270	parse:SQLSTATE:#:expected keyword TABLE, got ''	0f8958ddccd9a2b8161e8ffe6ecf341c76518f075f61232b82da75600af6ae21	46	seed:seed_sql_06.sql	524	smoke
+16b05a2c	parse:SQLSTATE:#:expected NOTHING or UPDATE after ON CONFLICT DO	ca85c6a37f5e9e1ac424c6e8a8bdd6d7f26e45c4756bc936f4b743992494ae1e	76	seed:seed_sql_05.sql	1563	smoke
+16df7e7c	parse:SQLSTATE:#:expected keyword PARTITION, got ''	d485cb959e8e9b178423519ca4fd0183ac7e989530d648c45e978ae62c1a8dd6	52	seed:seed_sql_06.sql	796	smoke
+1f99e21b	parse:SQLSTATE:#:expected keyword AND, got ''	76b96f8dec695a531753643226f7837397219a65c0418870afbc2130e5974b8a	76	seed:curated_03.sql	1028	smoke
+1fe9614f	parse:SQLSTATE:#:unrecognized EXPLAIN option ?in?	96109b423a3762afe46d2b2f348d9f26609d5f03ef2f5473cd764051b2fee497	20	new:343ac70d	12358	smoke
+22c7208d	parse:SQLSTATE:#:unsupported DROP target ''	6bc287c8877771e5785c46640acecce539d1f6ea7d4fb4619504f186f01318e6	49	seed:curated_01.sql	22	smoke
+2aaef3ab	parse:SQLSTATE:#:invalid table MODE '' (expected STRICT, TURBO, CACHE, or COLU	4e8497ad170a1b55c7e855901c1b4672777a004c12ce7ef3eb18ac345d7f3b33	117	seed:seed_sql_01.sql	51	smoke
+31ae2617	parse:SQLSTATE:#:expected '' in UPDATE SET	dd4b91e0585ee6a1c69a92305124556f5757df5c16a799659afc4343a3916cf5	40	seed:curated_06.sql	142	smoke
+343ac70d	parse:SQLSTATE:#:unrecognized EXPLAIN option ?select?	89a519279df9b138331f3d173319aabd926b16abd9037d8094e3508f42ac2f8e	47	new:5d01294d	11483	smoke
+37daee37	parse:SQLSTATE:#:expected keyword AS, got ''	4699c21b4d206a290e1eabfbbfb64f0ff3edf0af0103e6d5f75a2521acc16b18	52	seed:curated_16.sql	92	smoke
+386b6c75	parse:SQLSTATE:#:expected keyword TO, got ''	a261d79faafdc3cf7639bce97351f1407a9340092eb6351c7eb5ae7e66a086c0	76	seed:seed_sql_02.sql	2923	smoke
+3c4d5837	parse:SQLSTATE:#:expected MODULUS or REMAINDER in HASH partition spec	e4063a28e0967026617f2822f32173b4ac55e0c776f1b55b1792406589abccdc	95	new:d13283eb	577	smoke
+3e18c69b	parse:SQLSTATE:#:TTL requires an integer	09afe3ee3a8104fe9b7e169426121fd11fc779c9ad92bf992fc68c4adb9a1c03	100	seed:seed_sql_01.sql	5517	smoke
+416b9db0	parse:SQLSTATE:#:MODULUS requires an integer	d84b3d733481b3da6a4063034b52e0b58a4bc9d4c5c924848aa9f9a0b28ec82d	72	new:d13283eb	6037	smoke
+4233b1ae	parse:SQLSTATE:#:expected keyword CONFLICT, got ''	86f6a3c88fdcbb20565c876666aa51df9dcf818e2e45174ee831e5e8c3df2838	82	seed:seed_sql_05.sql	215	smoke
+49c0840b	parse:SQLSTATE:#:expected keyword INTO, got ''	f33404d594ff838db5f0ee89bef98a9a6a2f78d983f49450e38afb32d6d46156	68	seed:curated_12.sql	48	smoke
+515bfe39	parse:SQLSTATE:#:expected FIRST or LAST after NULLS	7bb72924bb93a30c725a1a961b4355e9d1007c291b4e8b72f4a97bcbac8736aa	66	seed:curated_22.sql	283	smoke
+55aeea33	parse:SQLSTATE:#:expected keyword DO, got ''	85ca201e51b21cd16beeb9c3a8691df2c4b82eda6c36b8eb391143c29ef348c4	88	seed:seed_sql_05.sql	2969	smoke
+5d01294d	parse:SQLSTATE:#:expected keyword JOIN, got ''	b19844736647222fd074bb2e07c252ffceb0bf032ab6f698f9aa7c57ba5845fc	46	seed:curated_10.sql	10144	smoke
+664f1953	ok:begin:x3	c57a2640676f96c1aac09f280931bd4f545bb4403a0c98ecee16ffe2df52664f	9	seed:curated_20.sql	2687	smoke
+6d94fe94	parse:SQLSTATE:#:expected keyword ROW, got ''	93be6758cbcca6566c038e7829a2329d059d409271771fce86c24b764325e34e	103	seed:curated_03.sql	2515	smoke
+6fa2772a	parse:SQLSTATE:#:expected keyword END, got ''	c1f254692a273369050c6ab2a4ac49b6b75e0aae3938fe689dc8bbba3597fa0a	76	seed:curated_11.sql	7	smoke
+7135739d	parse:SQLSTATE:#:expected keyword THEN, got ''	696fdd64a9b0c8d3cdea798f7a725b61fbbd14c20602ab6f1f285bbf697a4e89	32	seed:curated_11.sql	419	smoke
+77c27da5	parse:SQLSTATE:#:expected keyword KEY, got ''	52ba364469bae4d114446f87efc64158eb19adc543e9dba6c1a56218ef4831a6	69	seed:seed_sql_01.sql	1060	smoke
+7c33d8a1	parse:SQLSTATE:#:expected keyword SET, got ''	711761408b2048d64d7bfc0ff70a08cc1353bd7bcb57270788337ed9771655f2	39	new:31ae2617	181	smoke
+8748860b	parse:SQLSTATE:#:unexpected token '' in expression	4d6760c9dac6488be4d52e1354092823de087be2b1fd008c31ade7392cc84023	63	seed:curated_12.sql	59	smoke
+8e2b6b63	parse:SQLSTATE:#P#:unknown data type ''	0a3cc5bcfad28e1b67398940783084508ebe7eb9a887f4d24d52a0f4c6b78b27	57	new:d2965e8c	89	smoke
+969d02cb	parse:SQLSTATE:#:expected keyword NULL, got ''	1af7bd5764d6d08f787bb50012344ee7096e7b39f0776bbb7336a0f1df9b9107	72	seed:curated_17.sql	1340	smoke
+a2000465	ok:set:x3	1656f626a511160ff92977c7866545fe9b6df6ba9962a7d667814e2b3f246b8c	7	seed:curated_00.sql	8363	smoke
+a352fc27	parse:SQLSTATE:#:unsupported CREATE target ''	2cf1c57182092cd9d0d5b30a777a9a849193f168a0b9caff764f1f9a786a16c8	82	seed:seed_sql_03.sql	108	smoke
+bd10bfb0	lex:SQLSTATE:#:unterminated quoted identifier	ec1dc22dd863204cec0f2649dace09f426eee465d58c5632c84756ea318f04e3	9	seed:curated_00.sql	2	smoke
+c2a6dca3	lex:SQLSTATE:#:unexpected character '' at pos #	38bd76aa3c9a3a3237f6ceeb65d5e52db6b5f5ef55f04cd68b57cb339bf72cce	95	seed:curated_02.sql	25	smoke
+c41b4583	parse:SQLSTATE:#:expected keyword VALUES, got ''	e57c1e29e3363e34f5262aee8f90c540530f1fcc420c6b886fbbdaedec09393b	86	seed:seed_sql_04.sql	360	smoke
+d0f73cbc	ok:commit:x3	79663c1d3b43ceaf9ee728e501c64b57ae2e4d6cb36ff5c65eddcda1de27342f	6	new:d77cda02	4758	smoke
+d13283eb	parse:SQLSTATE:#:REMAINDER requires an integer	e46bed0e883d3f12d3ebb21dfd3436a1f3f1aed2544ad4edf2193e181044ee81	89	seed:seed_sql_04.sql	431	smoke
+d2965e8c	parse:SQLSTATE:#:expected keyword BY, got ''	e397c3bcc1903680315a1f07d7a6f7d4130dafc70acdd513d94e095c8fcb90f8	57	seed:seed_sql_11.sql	30	smoke
+d520b422	parse:SQLSTATE:#:expected keyword FROM, got ''	fd581a525221dd36ef3fab34869f0583e948f5b14572ef4b6495a068173fd94c	13	seed:curated_07.sql	294	smoke
+d5ce0713	lex:SQLSTATE:#:unterminated dollar-quoted string	3b872d26b8d9e65fdc679d07815af4bf6105121b61acb09b93189997d84699fd	12	seed:curated_00.sql	161	smoke
+d77cda02	parse:SQLSTATE:#:unsupported ALTER TABLE action ''	01f58a6123f4b8497f9f35679be11886e6903cf8d080d74370ea75f4bef06a96	33	seed:curated_18.sql	128	smoke
+d78ad362	parse:SQLSTATE:#:expected identifier, got ''	8a28efb03d29b51428020019d93ba16afa2193096d4d2e00f89fd82ea0f27761	91	seed:curated_04.sql	105	smoke
+e6864935	parse:SQLSTATE:#:expected FROM or WITH after FOR VALUES	b3b2a2efa5054e80608804c6027de96408db308e840a673d2cec81d5b0b3d02c	73	seed:seed_sql_02.sql	654	smoke
+e834474f	parse:SQLSTATE:#:expected type name, got ''	f67a9a3dbc0a5da34e19c118c51a82b11998778fafcb57246c4c19e1569ca7f2	22	seed:curated_27.sql	4	smoke
+eb1309b0	parse:SQLSTATE:#:expected keyword OF, got ''	3a05fe1b1a59d21fc59cbd5592c32c88811b1a049621420a4d865afdd67ef83b	45	seed:seed_sql_04.sql	10	smoke
+eb6ddd18	parse:SQLSTATE:#:expected keyword FOR, got ''	b751edc0f38c3454cbde05537c5805b5f0c755f7390b713615066d97031bacce	84	seed:seed_sql_02.sql	78	smoke
+fc25bdfa	parse:SQLSTATE:#:PARTITION BY requires a single key column	8c7b86a3af63f18c8f545ad0737a5a2fbe6900a28c5ae4436ee44dbbb8b76b2a	87	seed:seed_sql_03.sql	11995	smoke

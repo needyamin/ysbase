@@ -1,0 +1,121 @@
+// src/ops/mem_governor.matrix
+// Phase 9 (p9-t1): Deterministic memory governor, isolated arena lease tracking,
+// cooperative cgroup/memctrl pressure escalation, and < 1 ms GC pause SLA checker.
+
+import "platform/mod" as mg_plat;
+import "platform/memctrl" as mg_mc;
+
+public class DeterministicMemoryGovernor {
+    private let _limit_bytes: int;
+    private let _soft_pct: float;
+    private let _hard_pct: float;
+    private let _max_stw_us: int;
+    private let _used_bytes: int;
+    private let _next_lease_id: int;
+    private let _by_subsys;
+    private let _leases;
+    private let _oom_rejects: int;
+
+    fn new(cgroup_limit_bytes: int, soft_pct: float, hard_pct: float, max_stw_us: int) {
+        self._limit_bytes = cgroup_limit_bytes;
+        self._soft_pct = soft_pct;
+        self._hard_pct = hard_pct;
+        self._max_stw_us = max_stw_us;
+        self._used_bytes = 0;
+        self._next_lease_id = 1;
+        self._by_subsys = map(
+            "buffer_pool", 0,
+            "query_work_mem", 0,
+            "raft_log", 0,
+            "wal_buf", 0,
+            "connections", 0
+        );
+        self._leases = map();
+        self._oom_rejects = 0;
+    }
+
+    public fn used_bytes(self) -> int { return self._used_bytes; }
+    public fn limit_bytes(self) -> int { return self._limit_bytes; }
+    public fn active_leases(self) -> int { return len(self._leases.keys()); }
+    public fn oom_rejects(self) -> int { return self._oom_rejects; }
+
+    public fn utilization_pct(self) -> float {
+        if self._limit_bytes <= 0 { return 0.0; }
+        return (float(self._used_bytes) * 100.0) / float(self._limit_bytes);
+    }
+
+    public fn subsystem_bytes(self, subsys: string) -> int {
+        if self._by_subsys.has(subsys) { return int(self._by_subsys[subsys]); }
+        return 0;
+    }
+
+    public fn acquire_arena(self, subsys: string, nbytes: int) {
+        if nbytes < 0 { return err("invalid_arena_bytes"); }
+        let hard_bytes = int(float(self._limit_bytes) * (self._hard_pct / 100.0));
+        if self._used_bytes + nbytes > hard_bytes {
+            self._oom_rejects = self._oom_rejects + 1;
+            return err("53200: out_of_memory — cgroup hard limit reached");
+        }
+        let lid = self._next_lease_id;
+        self._next_lease_id = lid + 1;
+        self._leases.set(string(lid), map("subsys", subsys, "bytes", nbytes));
+        self._used_bytes = self._used_bytes + nbytes;
+        let prev = 0;
+        if self._by_subsys.has(subsys) { prev = int(self._by_subsys[subsys]); }
+        self._by_subsys.set(subsys, prev + nbytes);
+        return ok(lid);
+    }
+
+    public fn release_arena(self, lease_id: int) {
+        let lk = string(lease_id);
+        if not self._leases.has(lk) { return err("unknown_lease"); }
+        let rec = self._leases[lk];
+        let subsys = string(rec["subsys"]);
+        let nb = int(rec["bytes"]);
+        self._leases.remove(lk);
+        self._used_bytes = self._used_bytes - nb;
+        if self._used_bytes < 0 { self._used_bytes = 0; }
+        if self._by_subsys.has(subsys) {
+            let nv = int(self._by_subsys[subsys]) - nb;
+            if nv < 0 { nv = 0; }
+            self._by_subsys.set(subsys, nv);
+        }
+        return ok(nb);
+    }
+
+    public fn evaluate_pressure(self, psi_mem_some_us: int, psi_io_some_us: int) {
+        let util = self.utilization_pct();
+        let mid_pct = (self._soft_pct + self._hard_pct) / 2.0;
+        let level = mg_mc.PRESSURE_NORMAL;
+        if util >= self._hard_pct {
+            level = mg_mc.PRESSURE_CRITICAL;
+        } else if util >= mid_pct {
+            level = mg_mc.PRESSURE_HIGH;
+        } else if util >= self._soft_pct {
+            level = mg_mc.PRESSURE_WARN;
+        }
+        let act = mg_mc.memctrl_action_for_level(level, psi_mem_some_us, psi_io_some_us);
+        act.set("utilization_pct", util);
+        act.set("used_bytes", self._used_bytes);
+        act.set("active_leases", self.active_leases());
+        return act;
+    }
+
+    public fn check_gc_pause_sla(self) {
+        let g = mg_plat.gc_stats();
+        let max_stw = int(g["max_stw_us"]);
+        let ok_sla = max_stw < self._max_stw_us;
+        return map(
+            "ok", ok_sla,
+            "max_stw_us", max_stw,
+            "budget_us", self._max_stw_us,
+            "minor_collections", int(g["minor_collections"]),
+            "full_collections", int(g["full_collections"]),
+            "live_cells", int(g["live_cells"])
+        );
+    }
+}
+
+public fn deterministic_memory_governor_new(cgroup_limit_bytes: int, soft_pct: float, hard_pct: float, max_stw_us: int) {
+    return DeterministicMemoryGovernor(cgroup_limit_bytes, soft_pct, hard_pct, max_stw_us);
+}

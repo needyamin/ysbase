@@ -1,0 +1,1 @@
+SELECT id FROM fz_t UNION ALL SELECT id FROM fz_ev ORDER BY 1 %

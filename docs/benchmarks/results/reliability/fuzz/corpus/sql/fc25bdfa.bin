@@ -1,0 +1,1 @@
+CREATE TABLE docs (id INT8 PRIMARY KEY, tenant_id TEXT) PARTITION BY HASH (tenant_,id);

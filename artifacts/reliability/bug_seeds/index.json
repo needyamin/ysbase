@@ -1,0 +1,80 @@
+{
+  "schema": "ysbase.phase7_bug_seeds/1",
+  "generated_at_utc": "2026-12-28T20:32:57Z",
+  "count": 12,
+  "manifest_sha256": "ed54868d3b838daed7a0fca7d7c9f4e081e076a7f95a73ef92dde367306a6fab",
+  "seeds": [
+    {
+      "seed": 101,
+      "digest": "9a95515d",
+      "ops": 9,
+      "faults": 12
+    },
+    {
+      "seed": 102,
+      "digest": "8ad1f777",
+      "ops": 12,
+      "faults": 10
+    },
+    {
+      "seed": 103,
+      "digest": "364e2449",
+      "ops": 6,
+      "faults": 15
+    },
+    {
+      "seed": 104,
+      "digest": "6178dc5a",
+      "ops": 6,
+      "faults": 11
+    },
+    {
+      "seed": 105,
+      "digest": "2d39bf49",
+      "ops": 7,
+      "faults": 11
+    },
+    {
+      "seed": 106,
+      "digest": "226f47a6",
+      "ops": 8,
+      "faults": 13
+    },
+    {
+      "seed": 107,
+      "digest": "ed8e6348",
+      "ops": 7,
+      "faults": 16
+    },
+    {
+      "seed": 108,
+      "digest": "ba7a5163",
+      "ops": 5,
+      "faults": 13
+    },
+    {
+      "seed": 109,
+      "digest": "626713f8",
+      "ops": 5,
+      "faults": 13
+    },
+    {
+      "seed": 110,
+      "digest": "decf1b7d",
+      "ops": 9,
+      "faults": 11
+    },
+    {
+      "seed": 111,
+      "digest": "024ed4f9",
+      "ops": 7,
+      "faults": 9
+    },
+    {
+      "seed": 112,
+      "digest": "6d0b6180",
+      "ops": 8,
+      "faults": 11
+    }
+  ]
+}

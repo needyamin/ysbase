@@ -1,0 +1,1 @@
+SELECT t.id, e.ts FROM fz_t t JOIN fz_ev e ON t!.id = e.id WHERE e.Ts BETWEEN 1 /*x*/ 0 AND 150

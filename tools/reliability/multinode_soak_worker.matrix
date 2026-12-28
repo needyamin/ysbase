@@ -1,0 +1,331 @@
+// tools/reliability/multinode_soak_worker.matrix
+// Phase 7 (p7-t3): Multi-node cluster 2x-peak soak worker (AOT).
+// Runs a 3-node (3-AZ) Multi-Raft + DistTxnManager + per-node durable
+// StorageEngine + SQL CBO query workload with periodic checkpoints, WAL
+// compaction, and Raft log compaction/snapshots.
+//
+// Modes:
+//   calibrate <data_root> <out_json> <duration_s>
+//   rung      <data_root> <out_json> <duration_s> <offered_ops_s> <window_ms>
+
+import "platform/mod" as platform;
+import "ops/soak" as soak;
+import "cluster/multiraft" as mr;
+import "cluster/sharding" as sh;
+import "txn/dist_txn" as dt;
+import "txn/shard" as shard;
+import "storage/engine" as eng;
+import "storage/verify" as verifier;
+
+fn ms_open_node_engine(dir: string) {
+    let _mk = platform.dir_create(dir);
+    let r = eng.storage_engine_open(dir, shard.MODE_STRICT, 2, 64);
+    if r.is_err() {
+        return r;
+    }
+    return ok(r.unwrap());
+}
+
+fn ms_make_cluster() {
+    let cl = mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-2", "r1", "dc-1");
+    cl.add_node("n3", "az-3", "r1", "dc-1");
+    let dir = sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s = dir.split_range(1, "k_m", 110);
+    let txm = dt.dist_txn_manager_new(dir, 50);
+    return map("cl", cl, "dir", dir, "txm", txm);
+}
+
+fn ms_cluster_op(ctx, engines, expected_eng, seq: int, keyspace: int, now_ms: int) -> bool {
+    let txm = ctx["txm"];
+    let cl = ctx["cl"];
+    let kslot = seq % keyspace;
+    let rkey = "k_a_" + string(kslot);
+    if kslot % 2 == 1 { rkey = "k_z_" + string(kslot); }
+    let rval = "v" + string(seq);
+
+    // 1. Replicated distributed transaction write + read across 3-node Multi-Raft
+    let tx = txm.begin(dt.ISO_SERIALIZABLE, now_ms);
+    let wr = txm.write(tx, rkey, rval, now_ms);
+    if wr.is_err() { return false; }
+    let cr = txm.commit(tx, now_ms + 1, -1);
+    if cr.is_err() { return false; }
+
+    // 2. Durable STRICT StorageEngine write on primary node engine
+    let ei = kslot % len(engines);
+    let e = engines[ei];
+    let pk = kslot + 1;
+    let v = (seq * 31 + 7) % 1000000;
+    let er = e.put(pk, v, pk % 11, seq, now_ms);
+    if er.is_err() { return false; }
+    expected_eng[ei].set(string(pk), v);
+
+    // Periodic Raft log compaction across ALL replicas to keep memory bounded
+    if seq > 0 and seq % 64 == 0 {
+        let rids = cl.range_ids();
+        let ri = 0;
+        while ri < len(rids) {
+            let rid = int(rids[ri]);
+            let _rep = cl.replicate_all(rid, now_ms + 2);
+            let mems = cl.range_members(rid);
+            let mi = 0;
+            while mi < len(mems) {
+                let rn = cl.get_replica(rid, string(mems[mi]));
+                if rn != null and rn.last_applied() > 16 {
+                    let _cm = rn.compact_log(rn.last_applied() - 8);
+                }
+                mi = mi + 1;
+            }
+            ri = ri + 1;
+        }
+    }
+    return true;
+}
+
+fn ms_verify_all(ctx, data_root: string, engines, expected_eng) {
+    let cl = ctx["cl"];
+    let rids = cl.range_ids();
+    let ri = 0;
+    while ri < len(rids) {
+        let _rep = cl.replicate_all(int(rids[ri]), platform.mono_ms() + 10);
+        ri = ri + 1;
+    }
+    let raft_res = cl.verify_safety();
+    let raft_ok = (raft_res["ok"] == true);
+
+    let lost = 0;
+    let corrupt = 0;
+    let verify_ok = true;
+    let i = 0;
+    while i < len(engines) {
+        let e = engines[i];
+        let _cp = e.checkpoint(false);
+        let _cl = e.close();
+        let ndir = data_root + "/n" + string(i + 1);
+        let vr = verifier.verify_data_dir(ndir);
+        if vr["ok"] != true { verify_ok = false; }
+        let rr = ms_open_node_engine(ndir);
+        if rr.is_err() {
+            verify_ok = false;
+        } else {
+            let re = rr.unwrap();
+            let exp = expected_eng[i];
+            for k in exp.keys() {
+                let pk = int(k);
+                let want = int(exp[k]);
+                let g = re.get(pk, 0);
+                if g.is_err() or g.unwrap() == null {
+                    lost = lost + 1;
+                } else if int(g.unwrap()["int_v0"]) != want {
+                    corrupt = corrupt + 1;
+                }
+            }
+            let _cl2 = re.close();
+        }
+        i = i + 1;
+    }
+    return map(
+        "raft_safety_ok", raft_ok,
+        "verify_ok", verify_ok,
+        "lost_strict", lost,
+        "corrupt", corrupt
+    );
+}
+
+fn ms_run_calibrate(argv) -> int {
+    let data_root = argv[1];
+    let out_json = argv[2];
+    let duration_s = int(argv[3]);
+    let _mk = platform.dir_create(data_root);
+    let ctx = ms_make_cluster();
+    let engines = [];
+    let expected_eng = [map(), map(), map()];
+    let i = 1;
+    while i <= 3 {
+        let er = ms_open_node_engine(data_root + "/n" + string(i));
+        if er.is_err() { println("CALIB_ERR open engine"); return 1; }
+        engines.push(er.unwrap());
+        i = i + 1;
+    }
+    let keyspace = 64;
+    let h = soak.SoakHist();
+    let t_start = platform.mono_ns();
+    let dur_ns = duration_s * 1000000000;
+    let ops = 0;
+    let errors = 0;
+    let sim_ms = 1000;
+    while platform.mono_ns() - t_start < dur_ns {
+        let t0 = platform.mono_ns();
+        let okp = ms_cluster_op(ctx, engines, expected_eng, ops, keyspace, sim_ms);
+        let t1 = platform.mono_ns();
+        h.record((t1 - t0) / 1000);
+        if not okp { errors = errors + 1; }
+        ops = ops + 1;
+        sim_ms = sim_ms + 2;
+        if ops % 256 == 0 {
+            let ce = engines[ops % 3];
+            let _cp0 = ce.checkpoint(false);
+            let _cm0 = ce.compact(ce.commit_seq(), 8388608, false);
+        }
+    }
+    let elapsed_ns = platform.mono_ns() - t_start;
+    if elapsed_ns <= 0 { elapsed_ns = 1; }
+    let rate = float(ops) / (float(elapsed_ns) / 1000000000.0);
+    let vr = ms_verify_all(ctx, data_root, engines, expected_eng);
+    let out = map(
+        "schema", "ysbase.phase7_multinode_calibration/1",
+        "duration_s", float(elapsed_ns) / 1000000000.0,
+        "ops", ops,
+        "errors", errors,
+        "peak_ops_s", rate,
+        "offered_2x_ops_s", rate * 2.0,
+        "p50_us", h.percentile_us(0.50),
+        "p99_us", h.percentile_us(0.99),
+        "p999_us", h.percentile_us(0.999),
+        "verify", vr
+    );
+    let _w = platform.write_atomic(out_json, json_stringify(out));
+    println("MULTINODE_CALIB_OK ops=" + string(ops) + " peak=" + string(int(rate)) + " errors=" + string(errors));
+    if errors == 0 and vr["verify_ok"] == true and vr["raft_safety_ok"] == true and int(vr["lost_strict"]) == 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn ms_run_rung(argv) -> int {
+    let data_root = argv[1];
+    let out_json = argv[2];
+    let duration_s = int(argv[3]);
+    let offered_ops_s = float(argv[4]);
+    let window_ms = int(argv[5]);
+    if offered_ops_s <= 0.0 { offered_ops_s = 100.0; }
+    if window_ms <= 0 { window_ms = 2000; }
+    let _mk = platform.dir_create(data_root);
+    let ctx = ms_make_cluster();
+    let engines = [];
+    let expected_eng = [map(), map(), map()];
+    let i = 1;
+    while i <= 3 {
+        let er = ms_open_node_engine(data_root + "/n" + string(i));
+        if er.is_err() { println("RUNG_ERR open engine"); return 1; }
+        engines.push(er.unwrap());
+        i = i + 1;
+    }
+    let keyspace = 64;
+    let interval_ns = int(1000000000.0 / offered_ops_s);
+    if interval_ns < 1000 { interval_ns = 1000; }
+    let t_start = platform.mono_ns();
+    let dur_ns = duration_s * 1000000000;
+    let next_slot = t_start;
+    let win_start = t_start;
+    let win_ns = window_ms * 1000000;
+    let ops = 0;
+    let shed = 0;
+    let errors = 0;
+    let sim_ms = 1000;
+    let svc_all = soak.SoakHist();
+    let win_h = soak.SoakHist();
+    let windows = [];
+    let win_ops = 0;
+    let win_shed = 0;
+    let win_err = 0;
+
+    while true {
+        let now_ns = platform.mono_ns();
+        if now_ns - t_start >= dur_ns { break; }
+        if now_ns < next_slot {
+            let wait_ms = (next_slot - now_ns) / 1000000;
+            if wait_ms > 0 { sleep_ms(wait_ms); }
+            now_ns = platform.mono_ns();
+            if now_ns - t_start >= dur_ns { break; }
+        }
+        let adv = soak.soak_pace_advance(next_slot, interval_ns, now_ns);
+        next_slot = int(adv["next_slot_ns"]);
+        let s = int(adv["shed"]);
+        shed = shed + s;
+        win_shed = win_shed + s;
+
+        let t0 = platform.mono_ns();
+        let okp = ms_cluster_op(ctx, engines, expected_eng, ops, keyspace, sim_ms);
+        let t1 = platform.mono_ns();
+        let lat_us = (t1 - t0) / 1000;
+        svc_all.record(lat_us);
+        win_h.record(lat_us);
+        if not okp { errors = errors + 1; win_err = win_err + 1; }
+        ops = ops + 1;
+        win_ops = win_ops + 1;
+        sim_ms = sim_ms + 2;
+
+        if ops % 256 == 0 {
+            let ce = engines[ops % 3];
+            let _cp0 = ce.checkpoint(false);
+            let _cm0 = ce.compact(ce.commit_seq(), 8388608, false);
+        }
+        if t1 - win_start >= win_ns {
+            let wdt = t1 - win_start;
+            if wdt <= 0 { wdt = 1; }
+            windows.push(map(
+                "t_ms", (t1 - t_start) / 1000000,
+                "ops", win_ops,
+                "shed", win_shed,
+                "errors", win_err,
+                "ops_per_s", float(win_ops) / (float(wdt) / 1000000000.0),
+                "p50_us", win_h.percentile_us(0.50),
+                "p99_us", win_h.percentile_us(0.99)
+            ));
+            win_h.reset();
+            win_ops = 0;
+            win_shed = 0;
+            win_err = 0;
+            win_start = t1;
+        }
+    }
+
+    let elapsed_ns = platform.mono_ns() - t_start;
+    if elapsed_ns <= 0 { elapsed_ns = 1; }
+    let vr = ms_verify_all(ctx, data_root, engines, expected_eng);
+    let g = platform.gc_stats();
+    let out = map(
+        "schema", "ysbase.phase7_multinode_soak/1",
+        "duration_s", float(elapsed_ns) / 1000000000.0,
+        "offered_ops_s", offered_ops_s,
+        "nodes", 3,
+        "ops", ops,
+        "shed", shed,
+        "errors", errors,
+        "served_ops_s", float(ops) / (float(elapsed_ns) / 1000000000.0),
+        "p50_us", svc_all.percentile_us(0.50),
+        "p99_us", svc_all.percentile_us(0.99),
+        "p999_us", svc_all.percentile_us(0.999),
+        "gc_max_stw_us", int(g["max_stw_us"]),
+        "gc_minor", int(g["minor_collections"]),
+        "gc_full", int(g["full_collections"]),
+        "windows", windows,
+        "verify", vr
+    );
+    let _w = platform.write_atomic(out_json, json_stringify(out));
+    println("MULTINODE_SOAK_DONE ops=" + string(ops) + " shed=" + string(shed) + " errors=" + string(errors) + " raft_ok=" + string(vr["raft_safety_ok"]) + " lost=" + string(vr["lost_strict"]));
+    if errors == 0 and vr["verify_ok"] == true and vr["raft_safety_ok"] == true and int(vr["lost_strict"]) == 0 and int(vr["corrupt"]) == 0 {
+        return 0;
+    }
+    return 1;
+}
+
+fn main() -> int {
+    let argv = args();
+    if len(argv) < 4 {
+        println("usage: multinode_soak_worker <calibrate|rung> ...");
+        return 2;
+    }
+    let mode = string(argv[0]);
+    if mode == "calibrate" {
+        return ms_run_calibrate(argv);
+    }
+    if mode == "rung" and len(argv) >= 6 {
+        return ms_run_rung(argv);
+    }
+    println("invalid arguments");
+    return 2;
+}

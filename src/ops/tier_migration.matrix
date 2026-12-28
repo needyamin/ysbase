@@ -1,0 +1,93 @@
+// src/ops/tier_migration.matrix
+// Phase 10 (p10-t3): Risk-tiered incremental workload migration controller
+// with mandatory pre-cutover cutback drills and instant automated fallback.
+
+public let TIER_1_READ_ANALYTICS = 1;
+public let TIER_2_CACHE_SESSIONS = 2;
+public let TIER_3_NONCRITICAL_REGISTRIES = 3;
+public let TIER_4_CRITICAL_TXN_REGISTRIES = 4;
+
+public class TieredMigrationController {
+    private let _current_tier: int;
+    private let _route: string;
+    private let _cutback_tested;
+    private let _auto_cutbacks: int;
+    private let _audit_log;
+
+    fn new() {
+        self._current_tier = 0;
+        self._route = "INCUMBENT";
+        self._cutback_tested = map();
+        self._auto_cutbacks = 0;
+        self._audit_log = [];
+    }
+
+    public fn current_tier(self) -> int { return self._current_tier; }
+    public fn route(self) -> string { return self._route; }
+    public fn auto_cutbacks(self) -> int { return self._auto_cutbacks; }
+    public fn audit_log(self) { return self._audit_log; }
+
+    public fn is_cutback_tested(self, tier: int) -> bool {
+        let tk = string(tier);
+        return self._cutback_tested.has(tk) and self._cutback_tested[tk] == true;
+    }
+
+    // Dry-run cutover -> instant cutback drill required before promoting each tier.
+    public fn test_cutback_switch(self, tier: int, now_ms: int) {
+        if tier < TIER_1_READ_ANALYTICS or tier > TIER_4_CRITICAL_TXN_REGISTRIES {
+            return err("invalid_tier:" + string(tier));
+        }
+        let saved_route = self._route;
+        self._route = "YSBASE_DRY_RUN";
+        // Instant cutback back to incumbent / prior stable state
+        self._route = saved_route;
+        self._cutback_tested.set(string(tier), true);
+        self._audit_log.push(map("ts_ms", now_ms, "action", "cutback_drill_ok", "tier", tier, "route", self._route));
+        return ok(map("tier", tier, "cutback_tested", true, "route", self._route));
+    }
+
+    public fn promote_tier(self, tier: int, parity_ok: bool, now_ms: int) {
+        if tier != self._current_tier + 1 {
+            return err("tier_order_violation:current=" + string(self._current_tier) + ",requested=" + string(tier));
+        }
+        if not self.is_cutback_tested(tier) {
+            return err("cutback_drill_required_before_promotion:tier=" + string(tier));
+        }
+        if not parity_ok {
+            return err("shadow_parity_not_clean:tier=" + string(tier));
+        }
+        self._current_tier = tier;
+        self._route = "YSBASE";
+        self._audit_log.push(map("ts_ms", now_ms, "action", "promote_tier", "tier", tier, "route", self._route));
+        return ok(map("tier", self._current_tier, "route", self._route));
+    }
+
+    public fn evaluate_health_or_cutback(self, divergences: int, p99_ms: int, max_p99_ms: int, error_rate: float, now_ms: int) {
+        let unhealthy = divergences > 0 or p99_ms > max_p99_ms or error_rate > 0.01;
+        if not unhealthy {
+            return map("cutback", false, "tier", self._current_tier, "route", self._route);
+        }
+        let rolled_tier = self._current_tier;
+        if self._current_tier > 0 {
+            self._cutback_tested.set(string(self._current_tier), false);
+            self._current_tier = self._current_tier - 1;
+        }
+        self._route = "INCUMBENT";
+        self._auto_cutbacks = self._auto_cutbacks + 1;
+        self._audit_log.push(map(
+            "ts_ms", now_ms,
+            "action", "auto_cutback",
+            "from_tier", rolled_tier,
+            "to_tier", self._current_tier,
+            "route", self._route,
+            "divergences", divergences,
+            "p99_ms", p99_ms,
+            "error_rate", error_rate
+        ));
+        return map("cutback", true, "from_tier", rolled_tier, "to_tier", self._current_tier, "route", self._route, "auto_cutbacks", self._auto_cutbacks);
+    }
+}
+
+public fn tiered_migration_controller_new() {
+    return TieredMigrationController();
+}

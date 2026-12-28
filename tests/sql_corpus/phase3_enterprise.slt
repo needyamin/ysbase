@@ -1,0 +1,190 @@
+# area: phase3_enterprise
+# baseline: ysbase
+# description: Phase 3 CBO, ANALYZE/pg_stats, online DDL, DISTINCT aggs, INTERSECT/EXCEPT, windows over GROUP BY, GROUPS/RANGE frames, EXPLAIN JSON, temporal ranges, FTS english/prefix/rank/headline
+
+statement ok
+CREATE TABLE p3_sales (id INT PRIMARY KEY, region TEXT, amount INT)
+
+statement ok
+INSERT INTO p3_sales VALUES (1, 'east', 10), (2, 'east', 10), (3, 'east', 20), (4, 'west', 50), (5, 'west', 50), (6, 'north', NULL)
+
+# case: p3_distinct_aggs_whole
+query III
+SELECT COUNT(DISTINCT region), COUNT(DISTINCT amount), SUM(DISTINCT amount) FROM p3_sales
+----
+3	3	80
+
+# case: p3_distinct_aggs_avg
+query R
+SELECT AVG(DISTINCT amount) FROM p3_sales WHERE region = 'east'
+----
+15
+
+# case: p3_distinct_aggs_grouped
+query TII
+SELECT region, COUNT(DISTINCT amount), SUM(DISTINCT amount) FROM p3_sales WHERE amount IS NOT NULL GROUP BY region ORDER BY region
+----
+east	2	30
+west	1	50
+
+# case: p3_intersect_distinct
+query I rowsort
+SELECT amount FROM p3_sales WHERE amount IS NOT NULL INTERSECT SELECT amount FROM p3_sales WHERE amount >= 20
+----
+20
+50
+
+# case: p3_intersect_all
+query I rowsort
+SELECT x FROM (SELECT amount AS x FROM p3_sales WHERE amount IS NOT NULL) a INTERSECT ALL SELECT x FROM (SELECT 10 AS x UNION ALL SELECT 10 UNION ALL SELECT 50) b
+----
+10
+10
+50
+
+# case: p3_except_distinct
+query I rowsort
+SELECT amount FROM p3_sales WHERE amount IS NOT NULL EXCEPT SELECT 50
+----
+10
+20
+
+# case: p3_except_all
+query I rowsort
+SELECT amount FROM p3_sales WHERE amount IS NOT NULL EXCEPT ALL SELECT 10
+----
+10
+20
+50
+50
+
+# case: p3_setop_precedence
+query I rowsort
+SELECT 1 UNION SELECT 2 INTERSECT SELECT 3
+----
+1
+
+# case: p3_window_over_groupby
+query TII
+SELECT region, SUM(amount) AS total, RANK() OVER (ORDER BY SUM(amount) DESC) AS rk FROM p3_sales WHERE amount IS NOT NULL GROUP BY region ORDER BY rk
+----
+west	100	1
+east	40	2
+
+statement ok
+CREATE TABLE p3_win (id INT PRIMARY KEY, v INT)
+
+statement ok
+INSERT INTO p3_win VALUES (1, 10), (2, 10), (3, 20), (4, 30), (5, 50)
+
+# case: p3_groups_frame
+query III
+SELECT id, v, SUM(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM p3_win ORDER BY id
+----
+1	10	20
+2	10	20
+3	20	40
+4	30	50
+5	50	80
+
+# case: p3_range_numeric_asc
+query III
+SELECT id, v, SUM(v) OVER (ORDER BY v RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM p3_win ORDER BY id
+----
+1	10	40
+2	10	40
+3	20	70
+4	30	50
+5	50	50
+
+# case: p3_range_numeric_desc
+query III
+SELECT id, v, SUM(v) OVER (ORDER BY v DESC RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING) FROM p3_win ORDER BY id
+----
+1	10	40
+2	10	40
+3	20	70
+4	30	50
+5	50	50
+
+# case: p3_range_negative_offset_err
+statement error 22023
+SELECT SUM(v) OVER (ORDER BY v RANGE BETWEEN -5 PRECEDING AND CURRENT ROW) FROM p3_win
+
+# case: p3_daterange_canon
+query T
+SELECT daterange('2025-01-01', '2025-01-10', '[]')
+----
+[2025-01-01,2025-01-11)
+
+# case: p3_daterange_contains
+query B
+SELECT '[2025-01-01,2025-01-31)'::daterange @> '2025-01-15'
+----
+true
+
+# case: p3_tsrange_overlap
+query B
+SELECT tsrange('2025-01-01 08:00:00', '2025-01-01 12:00:00', '[)') && tsrange('2025-01-01 11:00:00', '2025-01-01 15:00:00', '[)')
+----
+true
+
+# case: p3_tstzrange_tz_cmp
+query B
+SELECT tstzrange('2025-01-01 10:00:00+02:00', '2025-01-01 12:00:00+02:00', '[)') && tstzrange('2025-01-01 09:00:00Z', '2025-01-01 11:00:00Z', '[)')
+----
+true
+
+# case: p3_fts_english_stem
+query B
+SELECT to_tsvector('english', 'The quick databases are running queries') @@ to_tsquery('english', 'database & run & query')
+----
+true
+
+# case: p3_fts_prefix_match
+query B
+SELECT to_tsvector('simple', 'postgresql enterprise storage') @@ to_tsquery('simple', 'post:* & enter:*')
+----
+true
+
+# case: p3_fts_rank_positive
+query B
+SELECT ts_rank(to_tsvector('simple', 'alpha beta alpha gamma'), to_tsquery('simple', 'alpha')) > 0
+----
+true
+
+# case: p3_fts_headline
+query T
+SELECT ts_headline('english', 'The databases are running fast', 'database & run')
+----
+The <b>databases</b> are <b>running</b> fast
+
+# case: p3_analyze_ok
+statement ok
+ANALYZE p3_sales
+
+# case: p3_pg_stats_populated
+query B
+SELECT COUNT(*) >= 3 FROM pg_catalog.pg_stats WHERE tablename = 'p3_sales'
+----
+true
+
+# case: p3_explain_json_ok
+statement ok
+EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM p3_sales WHERE id = 1
+
+# case: p3_create_index_concurrently
+statement ok
+CREATE INDEX CONCURRENTLY idx_p3_sales_region ON p3_sales (region)
+
+# case: p3_drop_index_concurrently
+statement ok
+DROP INDEX CONCURRENTLY idx_p3_sales_region
+
+# case: p3_not_valid_and_validate
+statement ok
+ALTER TABLE p3_sales ADD CONSTRAINT chk_p3_pos CHECK (amount IS NULL OR amount > 0) NOT VALID
+
+# case: p3_validate_constraint_ok
+statement ok
+ALTER TABLE p3_sales VALIDATE CONSTRAINT chk_p3_pos

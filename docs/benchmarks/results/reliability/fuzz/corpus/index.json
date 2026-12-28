@@ -1,0 +1,55 @@
+{
+  "schema": "ysbase.m5_t5_corpus/1",
+  "updated_at_utc": "2026-12-28T20:21:02Z",
+  "stage": "smoke",
+  "targets": {
+    "sql": {
+      "entries": 48,
+      "bytes": 2827,
+      "added": 48,
+      "manifest_sha256": "04e0e79d2bd2a7f80893451c94184adec7a59a2f6c6275f1cf976ed6ade7d6d0"
+    },
+    "wal": {
+      "entries": 96,
+      "bytes": 24349,
+      "added": 48,
+      "manifest_sha256": "07cad2be8a6d6e0d5966f60ca7ecc8621390ffa8f45c7c24fa12068d250f2085"
+    },
+    "page": {
+      "entries": 95,
+      "bytes": 310332,
+      "added": 47,
+      "manifest_sha256": "287dbdff08c0776f61117c31958d35ed4821c4407e9069fada44b432bb1d8208"
+    },
+    "bloom": {
+      "entries": 96,
+      "bytes": 4817,
+      "added": 48,
+      "manifest_sha256": "7c4784353439f1eb1bf4c89788b581d5231854b24c6e1e24f158fe4002dcf02a"
+    },
+    "pgwire": {
+      "entries": 96,
+      "bytes": 4710,
+      "added": 48,
+      "manifest_sha256": "a178ae2e628d992d9b09af211a9d5b4825ad9fb32f3dfb064083a1deae81275a"
+    },
+    "resp": {
+      "entries": 96,
+      "bytes": 2819,
+      "added": 48,
+      "manifest_sha256": "6e2aa7efda8b260357907498ba1a1b13f65601abf848ae7dce548b33e9633183"
+    },
+    "columnar": {
+      "entries": 14,
+      "bytes": 6588,
+      "added": 0,
+      "manifest_sha256": "6c33e4793ce6f0e397de11552190af970c389ed3b172250eaacc4f5835a0d3cb"
+    },
+    "raft": {
+      "entries": 23,
+      "bytes": 2967,
+      "added": 5,
+      "manifest_sha256": "56676140a92a8f6b2106ba8c1f35409ec189cdaea07bf359e33e5a275c2e5e19"
+    }
+  }
+}

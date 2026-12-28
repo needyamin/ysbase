@@ -1,0 +1,47 @@
+{
+  "schema": "ysbase.phase7_multinode_soak_report/1",
+  "stage": "smoke",
+  "generated_at_utc": "2026-12-28T20:28:12Z",
+  "required_s": 0,
+  "wall_s": 30.12,
+  "offered_ops_s": 1002.3689265632764,
+  "nodes": 3,
+  "ops": 14394,
+  "shed": 15677,
+  "errors": 0,
+  "served_ops_s": 479.78,
+  "p50_us": 1824,
+  "p99_us": 6912,
+  "p999_us": 7616,
+  "gc_max_stw_us": 0,
+  "rss": {
+    "baseline_kib": 22162.0,
+    "final_kib": 22752.0,
+    "peak_kib": 22920.0,
+    "drift_pct": 2.662,
+    "abs_delta_kib": 590.0
+  },
+  "fd_delta": 0,
+  "thread_delta": 0,
+  "samples_count": 15,
+  "verify": {
+    "raft_safety_ok": true,
+    "verify_ok": true,
+    "lost_strict": 0,
+    "corrupt": 0
+  },
+  "gates": {
+    "worker_exit_zero": true,
+    "zero_errors": true,
+    "zero_lost_commits": true,
+    "storage_verify_ok": true,
+    "raft_safety_ok": true,
+    "rss_drift_lt_5pct": true,
+    "fd_delta_bounded": true,
+    "thread_delta_bounded": true,
+    "p99_stable": true,
+    "duration_met": true
+  },
+  "failed_gates": [],
+  "verdict": "PASS"
+}

@@ -34,6 +34,8 @@ import "plan/planner" as planner_mod;
 import "storage/wal" as wal_mod;
 import "storage/segment" as seg_mod;
 import "storage/bloom" as bloom_mod;
+import "storage/columnar_disk" as cdisk_mod;
+import "repl/raft" as raft_mod;
 import "wire/protocol" as proto;
 import "resp/protocol" as rp;
 
@@ -581,6 +583,7 @@ public fn fuzz_cat_new() {
     let pr1 = parser.parse_sql(p_sql2);
     if pr1.is_ok() {
         let _cr2 = cat.create_table("fz_t", "STRICT", 0, pr1.unwrap()["cols"], [], false);
+        let _idx = cat.create_index("idx_fz_t_a", "fz_t", ["a"], false, true, "btree", [], map());
     }
     return map("cat", cat, "planner", planner);
 }
@@ -931,6 +934,77 @@ public fn fuzz_exec_resp(payload, lr: int, addr: string) {
     }
     if sc >= 0 {
         let _c = platform.tcp_close(sc);
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: columnar .cseg decoder
+
+public fn fz_repair_columnar(data) {
+    let n = len(data);
+    if n < cdisk_mod.CSEG_HDR_SIZE { return data; }
+    let buf = platform.alloc_iobuf(n);
+    buf.copy_from(data, 0, 0, n);
+    if buf.read_u32_le(0) != cdisk_mod.CSEG_MAGIC { return data; }
+    let meta_off = buf.read_i64_le(24);
+    let meta_len = buf.read_u32_le(32);
+    if meta_off >= cdisk_mod.CSEG_HDR_SIZE and meta_len > 0 and meta_off + meta_len + 4 <= n {
+        let mcrc = platform.crc32c(buf, meta_off, meta_len);
+        buf.write_u32_le(meta_off + meta_len, mcrc);
+    }
+    let hcrc = platform.crc32c(buf, 0, cdisk_mod.CSEG_HDR_SIZE - 4);
+    buf.write_u32_le(cdisk_mod.CSEG_HDR_SIZE - 4, hcrc);
+    return buf.slice(0, n).to_bytes();
+}
+
+public fn fuzz_exec_columnar(path: string) {
+    let sig = "";
+    let fault = false;
+    try {
+        let r = cdisk_mod.cseg_verify_and_decode_file(path);
+        if r.is_err() {
+            sig = "err:" + fz_norm(string(r.unwrap_err()));
+        } else {
+            let m = r.unwrap();
+            sig = "ok:c" + string(fz_bucket(int(m["cols"]))) + ":r" + string(fz_bucket(int(m["rows"])));
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
+    }
+    return map("sig", sig, "fault", fault);
+}
+
+// ------------------------------------------------------------------ target: Raft RPC JSON decoder
+
+public fn fuzz_exec_raft(input) {
+    let sig = "";
+    let fault = false;
+    try {
+        let txt = "";
+        let uok = true;
+        try { txt = input.utf8(); } catch e1 { let _e1 = e1; uok = false; }
+        if not uok {
+            sig = "invalid_utf8";
+        } else {
+            let nd = raft_mod.raft_node_new("n1", 1, ["n1", "n2", "n3"], [], false);
+            let t0 = nd.term();
+            let r = raft_mod.raft_dispatch_rpc_json(nd, txt, 1000);
+            if r.is_err() {
+                sig = "err:" + fz_norm(string(r.unwrap_err()));
+            } else {
+                let m = r.unwrap();
+                if int(m["term"]) < t0 {
+                    fault = true;
+                    sig = "RUNTIME:term_regressed";
+                } else {
+                    sig = "ok:" + string(m["kind"]) + ":" + string(m["role"]) + ":t" + string(fz_bucket(int(m["term"])));
+                }
+            }
+        }
+    } catch e {
+        fault = true;
+        sig = "RUNTIME:" + fz_norm(string(e));
     }
     return map("sig", sig, "fault", fault);
 }

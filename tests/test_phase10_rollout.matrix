@@ -1,0 +1,156 @@
+// tests/test_phase10_rollout.matrix
+// Phase 10 comprehensive AOT verification suite:
+//   p10-t1: 9-node / 3-AZ national citizen registry burst + analytical scan + AZ blackout
+//   p10-t2: ShadowMirrorEngine dual-write SHA-256 checksum & query diff + drift teeth proof
+//   p10-t3: TieredMigrationController (Tiers 1->2->3->4, order check, mandatory cutback drill,
+//           parity gate, instant automated INCUMBENT fallback & re-drill requirement)
+
+import "platform/mod" as p10_plat;
+import "cluster/multiraft" as p10_mr;
+import "cluster/sharding" as p10_sh;
+import "txn/dist_txn" as p10_dt;
+import "ops/shadow_mirror" as p10_sm;
+import "ops/tier_migration" as p10_tm;
+
+fn p10_make_9node_cluster() {
+    let cl = p10_mr.multiraft_cluster_new();
+    cl.add_node("n1", "az-1", "r1", "dc-1");
+    cl.add_node("n2", "az-1", "r2", "dc-1");
+    cl.add_node("n3", "az-1", "r3", "dc-1");
+    cl.add_node("n4", "az-2", "r1", "dc-1");
+    cl.add_node("n5", "az-2", "r2", "dc-1");
+    cl.add_node("n6", "az-2", "r3", "dc-1");
+    cl.add_node("n7", "az-3", "r1", "dc-1");
+    cl.add_node("n8", "az-3", "r2", "dc-1");
+    cl.add_node("n9", "az-3", "r3", "dc-1");
+    return cl;
+}
+
+fn test_p10_t1_registry_spike_failover() {
+    let cl = p10_make_9node_cluster();
+    let dir = p10_sh.range_directory_new(cl, 3, 100000, 100, 1000);
+    let _b = dir.bootstrap_initial_range(100);
+    let _s1 = dir.split_range(1, "cid:000050", 110);
+    let _s2 = dir.split_range(2, "cid:000100", 120);
+    let txm = p10_dt.dist_txn_manager_new(dir, 50);
+
+    let t0 = p10_plat.mono_ms();
+    let now_ms = 200;
+    let committed = 0;
+    let i = 1;
+    while i <= 60 {
+        let k = "cid:" + string(i * 2);
+        if i * 2 < 100 { k = "cid:0000" + string(i * 2); }
+        else { k = "cid:000" + string(i * 2); }
+        let tx = txm.begin(p10_dt.ISO_SERIALIZABLE, now_ms);
+        assert(txm.write(tx, k, "status=ACTIVE,seq=" + string(i), now_ms).is_ok());
+        assert(txm.commit(tx, now_ms + 1, -1).is_ok());
+        committed = committed + 1;
+        now_ms = now_ms + 2;
+        // Inject full AZ-1 blackout mid-spike
+        if i == 30 {
+            cl.kill_az("az-1");
+            let rids = cl.range_ids();
+            let ri = 0;
+            while ri < len(rids) {
+                assert(cl.ensure_leader(int(rids[ri]), now_ms + 50).is_ok());
+                ri = ri + 1;
+            }
+            now_ms = now_ms + 300;
+        }
+        i = i + 1;
+    }
+    let elapsed_ms = p10_plat.mono_ms() - t0;
+    if elapsed_ms <= 0 { elapsed_ms = 1; }
+    cl.revive_az("az-1");
+    let rids2 = cl.range_ids();
+    let rj = 0;
+    while rj < len(rids2) {
+        let _rep = cl.replicate_all(int(rids2[rj]), now_ms + 20);
+        rj = rj + 1;
+    }
+    let saf = cl.verify_safety();
+    assert(saf["ok"] == true);
+    assert_eq(committed, 60);
+    println("P10_SUMMARY committed=" + string(committed) + " elapsed_ms=" + string(elapsed_ms) + " ranges=3 nodes=9 failover=az1_blackout safety_ok=true");
+    println("PASS: p10-t1 Registry Spike & Active AZ Failover");
+}
+
+fn test_p10_t2_shadow_parity_diff() {
+    let sm = p10_sm.shadow_mirror_engine_new();
+    let i = 1;
+    while i <= 200 {
+        let pk = "cid:" + string(i);
+        sm.mirror_put("citizens", pk, map("id", i, "region", "r" + string(i % 8), "status", "ACTIVE"));
+        i = i + 1;
+    }
+    // 50 matching analytical query result diffs
+    let qi = 1;
+    while qi <= 50 {
+        let rows = [map("region", "r" + string(qi % 8), "cnt", 25)];
+        let qr = sm.diff_query_results("q" + string(qi), rows, rows);
+        assert(qr["ok"] == true);
+        qi = qi + 1;
+    }
+    let chk = sm.verify_row_checksums("citizens");
+    assert(chk["ok"] == true);
+    assert_eq(int(chk["divergences"]), 0);
+    assert_eq(string(chk["incumbent_sha256"]), string(chk["shadow_sha256"]));
+    assert(sm.summary()["parity_ok"] == true);
+
+    // Negative control: 1-row drift MUST be caught immediately with exact diff key
+    sm.inject_shadow_drift("citizens", "cid:42", map("id", 42, "region", "r2", "status", "TAMPERED"));
+    let bad = sm.verify_row_checksums("citizens");
+    assert(bad["ok"] == false);
+    assert_eq(int(bad["divergences"]), 1);
+    assert_eq(string(bad["diff_keys"][0]), "cid:42");
+    println("PASS: p10-t2 Shadow Mirror Checksums, Query Diff & Drift Detection");
+}
+
+fn test_p10_t3_tiered_migration_cutback() {
+    let mc = p10_tm.tiered_migration_controller_new();
+    assert_eq(mc.current_tier(), 0);
+    assert_eq(mc.route(), "INCUMBENT");
+
+    // Out-of-order jump rejected
+    assert(mc.promote_tier(p10_tm.TIER_2_CACHE_SESSIONS, true, 100).is_err());
+    // Missing cutback drill rejected
+    assert(mc.promote_tier(p10_tm.TIER_1_READ_ANALYTICS, true, 101).is_err());
+    // Unclean shadow parity rejected even after cutback drill
+    assert(mc.test_cutback_switch(p10_tm.TIER_1_READ_ANALYTICS, 102).is_ok());
+    assert(mc.promote_tier(p10_tm.TIER_1_READ_ANALYTICS, false, 103).is_err());
+
+    // Promote Tier 1 cleanly
+    assert(mc.promote_tier(p10_tm.TIER_1_READ_ANALYTICS, true, 104).is_ok());
+    assert_eq(mc.current_tier(), 1);
+    assert_eq(mc.route(), "YSBASE");
+
+    // Inject latency breach -> instant automated cutback to INCUMBENT
+    let cb = mc.evaluate_health_or_cutback(0, 850, 200, 0.0, 110);
+    assert(cb["cutback"] == true);
+    assert_eq(mc.route(), "INCUMBENT");
+    assert_eq(mc.current_tier(), 0);
+    assert_eq(mc.auto_cutbacks(), 1);
+    // Must re-drill cutback before retrying Tier 1
+    assert(mc.promote_tier(p10_tm.TIER_1_READ_ANALYTICS, true, 115).is_err());
+
+    // Full Tier 1 -> 2 -> 3 -> 4 migration
+    let t = 1;
+    while t <= 4 {
+        assert(mc.test_cutback_switch(t, 200 + t * 10).is_ok());
+        assert(mc.promote_tier(t, true, 205 + t * 10).is_ok());
+        t = t + 1;
+    }
+    assert_eq(mc.current_tier(), 4);
+    assert_eq(mc.route(), "YSBASE");
+    assert(len(mc.audit_log()) >= 10);
+    println("PASS: p10-t3 Risk-Tiered Migration & Automated Instant Cutback");
+}
+
+fn main() -> int {
+    test_p10_t1_registry_spike_failover();
+    test_p10_t2_shadow_parity_diff();
+    test_p10_t3_tiered_migration_cutback();
+    println("TEST_PHASE10_ROLLOUT_OK");
+    return 0;
+}

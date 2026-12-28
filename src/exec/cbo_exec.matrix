@@ -1,0 +1,234 @@
+// src/exec/cbo_exec.matrix
+// Phase 3 (p3-t2): Physical execution helpers for CBO plans:
+//   - IndexOnlyScan / IndexScan / BitmapHeapScan candidate slot lookup
+//   - Sort-MergeJoin for equi-joins (with duplicate-key group handling)
+//   - Inner-join reordering hook driven by cbo_dp_join_order
+
+import "plan/cbo" as cbo_ex_opt;
+
+fn ce_sort_unique_ints(slots) {
+    let n = len(slots);
+    if n <= 1 { return slots; }
+    let arr = [];
+    let i = 0;
+    while i < n { arr.push(int(slots[i])); i = i + 1; }
+    let a = 1;
+    while a < len(arr) {
+        let key = arr[a];
+        let j = a - 1;
+        while j >= 0 and arr[j] > key {
+            arr[j + 1] = arr[j];
+            j = j - 1;
+        }
+        arr[j + 1] = key;
+        a = a + 1;
+    }
+    let out = [arr[0]];
+    let k = 1;
+    while k < len(arr) {
+        if arr[k] != arr[k - 1] { out.push(arr[k]); }
+        k = k + 1;
+    }
+    return out;
+}
+
+fn ce_val_cmp(a, b) -> int {
+    if a == null and b == null { return 0; }
+    if a == null { return 1; }
+    if b == null { return -1; }
+    let ta = type_of(a);
+    let tb = type_of(b);
+    if (ta == "int" or ta == "float") and (tb == "int" or tb == "float") {
+        let fa = float(a);
+        let fb = float(b);
+        if fa < fb { return -1; }
+        if fa > fb { return 1; }
+        return 0;
+    }
+    let sa = string(a);
+    let sb = string(b);
+    if sa < sb { return -1; }
+    if sa > sb { return 1; }
+    return 0;
+}
+
+fn ce_lookup_index_eq(idx, key_val) {
+    if idx == null { return null; }
+    let bt = idx["btree"];
+    if bt != null and key_val != null {
+        let tk = type_of(key_val);
+        if tk != "int" and tk != "float" { return null; }
+        let kv = int(key_val);
+        return bt.range_scan(kv, -9223372036854775807, kv, 9223372036854775807, false, 0);
+    }
+    if idx.has("key_map") and idx["key_map"] != null {
+        let km = idx["key_map"];
+        let sk = "\u0000NULL";
+        if key_val != null { sk = string(key_val); }
+        if km.has(sk) { return km[sk]; }
+        return [];
+    }
+    return null;
+}
+
+// Returns sorted unique candidate slot list if a valid secondary index handles
+// the predicate (=, IN), or null to fall back to full scan.
+public fn cbo_exec_index_or_bitmap_slots(tbl, where_expr, params, resolve_fn) {
+    if where_expr == null or tbl == null { return null; }
+    let nd = where_expr["node"];
+    if nd == "binop" and where_expr["op"] == "=" {
+        let l = where_expr["left"];
+        let r = where_expr["right"];
+        let cname = "";
+        let ve = null;
+        if l["node"] == "col" { cname = string(l["name"]).lower(); ve = r; }
+        else if r["node"] == "col" { cname = string(r["name"]).lower(); ve = l; }
+        if cname == "" { return null; }
+        let idx = tbl.find_secondary_index_for_col(cname);
+        if idx == null { return null; }
+        if idx.has("method") and idx["method"] != "btree" and idx["method"] != "hash" { return null; }
+        let vr = resolve_fn(ve, params);
+        if vr[0] != true { return null; }
+        let slots = ce_lookup_index_eq(idx, vr[1]);
+        if slots == null { return null; }
+        return ce_sort_unique_ints(slots);
+    }
+    if nd == "in_list" and where_expr["expr"]["node"] == "col" {
+        if where_expr.has("negated") and where_expr["negated"] == true { return null; }
+        let cname2 = string(where_expr["expr"]["name"]).lower();
+        let idx2 = tbl.find_secondary_index_for_col(cname2);
+        if idx2 == null { return null; }
+        if idx2.has("method") and idx2["method"] != "btree" and idx2["method"] != "hash" { return null; }
+        let items = where_expr["items"];
+        let all_slots = [];
+        let i = 0;
+        while i < len(items) {
+            let vr2 = resolve_fn(items[i], params);
+            if vr2[0] != true { return null; }
+            let sl = ce_lookup_index_eq(idx2, vr2[1]);
+            if sl == null { return null; }
+            let j = 0;
+            while j < len(sl) { all_slots.push(sl[j]); j = j + 1; }
+            i = i + 1;
+        }
+        return ce_sort_unique_ints(all_slots);
+    }
+    return null;
+}
+
+fn ce_sort_pairs(pairs, lo: int, hi: int) {
+    if lo >= hi { return; }
+    let l = lo;
+    let r = hi;
+    let piv = pairs[(lo + hi) / 2][0];
+    while l <= r {
+        while ce_val_cmp(pairs[l][0], piv) < 0 { l = l + 1; }
+        while ce_val_cmp(pairs[r][0], piv) > 0 { r = r - 1; }
+        if l <= r {
+            let tmp = pairs[l];
+            pairs[l] = pairs[r];
+            pairs[r] = tmp;
+            l = l + 1;
+            r = r - 1;
+        }
+    }
+    if lo < r { ce_sort_pairs(pairs, lo, r); }
+    if l < hi { ce_sort_pairs(pairs, l, hi); }
+}
+
+fn ce_get_env_col(env, col_name: string) {
+    if env.has(col_name) { return env[col_name]; }
+    let dot_k = "." + col_name;
+    if env.has(dot_k) { return env[dot_k]; }
+    for k in env.keys() {
+        let ks = string(k);
+        if ks.ends_with(dot_k) { return env[k]; }
+    }
+    return null;
+}
+
+// Sort-Merge Join for equi-joins with exact duplicate-key group matching.
+public fn cbo_exec_merge_join(left_envs, right_envs, lcol: string, rcol: string) {
+    let lp = [];
+    let i = 0;
+    while i < len(left_envs) {
+        let lv = ce_get_env_col(left_envs[i], lcol);
+        if lv != null { lp.push([lv, left_envs[i]]); }
+        i = i + 1;
+    }
+    let rp = [];
+    let j = 0;
+    while j < len(right_envs) {
+        let rv = ce_get_env_col(right_envs[j], rcol);
+        if rv != null { rp.push([rv, right_envs[j]]); }
+        j = j + 1;
+    }
+    if len(lp) == 0 or len(rp) == 0 { return []; }
+    ce_sort_pairs(lp, 0, len(lp) - 1);
+    ce_sort_pairs(rp, 0, len(rp) - 1);
+    let out = [];
+    let a = 0;
+    let b = 0;
+    while a < len(lp) and b < len(rp) {
+        let c = ce_val_cmp(lp[a][0], rp[b][0]);
+        if c < 0 { a = a + 1; }
+        else if c > 0 { b = b + 1; }
+        else {
+            let key = lp[a][0];
+            let a_end = a;
+            while a_end < len(lp) and ce_val_cmp(lp[a_end][0], key) == 0 { a_end = a_end + 1; }
+            let b_end = b;
+            while b_end < len(rp) and ce_val_cmp(rp[b_end][0], key) == 0 { b_end = b_end + 1; }
+            let ai = a;
+            while ai < a_end {
+                let bi = b;
+                while bi < b_end {
+                    let merged = map();
+                    let le = lp[ai][1];
+                    let re = rp[bi][1];
+                    for lk in le.keys() { merged.set(lk, le[lk]); }
+                    for rk in re.keys() { merged.set(rk, re[rk]); }
+                    out.push(merged);
+                    bi = bi + 1;
+                }
+                ai = ai + 1;
+            }
+            a = a_end;
+            b = b_end;
+        }
+    }
+    return out;
+}
+
+// Consult CBO DP join ordering for pure INNER table-join queries (>= 2 joins).
+public fn cbo_join_order_labels(fr, joins, catalog) {
+    if fr == null or joins == null or len(joins) < 2 { return []; }
+    let rels = [map("table", fr["table"], "alias", fr["alias"], "label", fr["table"], "est_rows", 0)];
+    let i = 0;
+    while i < len(joins) {
+        let jn = joins[i];
+        if jn["type"] != "INNER" or jn["kind"] != "table" { return []; }
+        let al = jn["table"];
+        if jn.has("alias") and string(jn["alias"]) != "" { al = string(jn["alias"]); }
+        rels.push(map("table", jn["table"], "alias", al, "label", jn["table"], "est_rows", 0));
+        i = i + 1;
+    }
+    let edges = [];
+    let j = 0;
+    while j < len(joins) {
+        let on = joins[j]["on"];
+        if on != null and on["node"] == "binop" and on["op"] == "=" {
+            let l = on["left"];
+            let r = on["right"];
+            if l["node"] == "col" and r["node"] == "col" {
+                edges.push(map(
+                    "left_rel", string(l["table"]).lower(), "left_col", string(l["name"]).lower(),
+                    "right_rel", string(r["table"]).lower(), "right_col", string(r["name"]).lower()
+                ));
+            }
+        }
+        j = j + 1;
+    }
+    let jp = cbo_ex_opt.cbo_dp_join_order(rels, edges, catalog);
+    return jp["order"];
+}

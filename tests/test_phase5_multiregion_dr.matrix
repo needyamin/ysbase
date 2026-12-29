@@ -151,7 +151,8 @@ fn test_p5_t3_worm_and_drills() {
     let expect_res = p5_cp.restore_to_microsecond(bundle, [seg1], 1050).unwrap();
     let expect_ck = string(expect_res["global_checksum"]);
 
-    let base_dir = "build/tmp_p5_worm_test";
+    let run_tag = string(p5_plat.mono_ns()) + "_" + string(p5_plat.csprng_int(100000, 999999));
+    let base_dir = "build/tmp_p5_worm_test/r_" + run_tag;
     let stage_dir = base_dir + "/obj";
     let airgap_dir = base_dir + "/airgap";
     let kek = p5_plat.csprng_bytes(32).unwrap();
@@ -251,7 +252,8 @@ fn test_p5_g1_primary_dc_blackout() {
 
     let kek = p5_plat.csprng_bytes(32).unwrap();
     let kr = p5_ks.keyring_from_bytes(kek).unwrap();
-    let vault = p5_wdr.worm_backup_vault_new("s3", "ysbase-g1-worm", "dr", "build/tmp_p5_g1_worm", kr, "g1-seal-v1");
+    let g1_tag = string(p5_plat.mono_ns()) + "_" + string(p5_plat.csprng_int(100000, 999999));
+    let vault = p5_wdr.worm_backup_vault_new("s3", "ysbase-g1-worm", "dr", "build/tmp_p5_g1_worm/r_" + g1_tag, kr, "g1-seal-v1");
     assert(vault.store_worm_backup(bundle, [seg], 365, "COMPLIANCE", true, 1700000000000).is_ok());
 
     // Active-passive DR pair primed

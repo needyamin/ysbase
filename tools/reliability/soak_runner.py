@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import ctypes.wintypes as wt
 import datetime as dt
 import json
 import os
@@ -43,13 +42,19 @@ import sys
 import time
 from pathlib import Path
 
+if os.name == "nt":
+    import ctypes.wintypes as wt
+else:
+    wt = None
+
 ROOT = Path(__file__).resolve().parent.parent.parent
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 OUT_DIR = ROOT / "docs" / "benchmarks" / "results" / "reliability"
 SOAK_DIR = OUT_DIR / "soak"
 WORKER_SRC = ROOT / "tools" / "reliability" / "soak_worker.matrix"
-WORKER_EXE = ROOT / "build" / "soak_worker.exe"
+WORKER_EXE = ROOT / "build" / f"soak_worker{EXE_SUFFIX}"
 GATE_SRC = ROOT / "tools" / "reliability" / "soak_gate_worker.matrix"
-GATE_EXE = ROOT / "build" / "soak_gate_worker.exe"
+GATE_EXE = ROOT / "build" / f"soak_gate_worker{EXE_SUFFIX}"
 CALIB_PATH = OUT_DIR / "m5_t4_calibration.json"
 WORK_ROOT = ROOT / "bench_tmp" / "m5_soak"
 

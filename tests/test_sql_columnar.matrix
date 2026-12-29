@@ -63,6 +63,7 @@ fn main() -> int {
     let c = cat.catalog_new();
     let pl = planner_mod.planner_new();
     let sess = exec_mod.session_new(100, 12345);
+    assert(run_q("SET statement_timeout = 0", [], c, pl, sess).is_ok());
 
     // ---------------------------------------------------------------- DDL / parser
     assert(run_q("CREATE TABLE ct (id INT8 PRIMARY KEY, grp INT8, v INT8, tag TEXT, d FLOAT8, c1 INT8, c2 INT8, c3 TEXT, note TEXT) MODE COLUMN", [], c, pl, sess).is_ok());

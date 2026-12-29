@@ -218,13 +218,19 @@ def secret_scan() -> dict:
 
 def _stdlib_roots(spid3r: Path) -> list[Path]:
     roots = []
-    for cand in (
-        spid3r.resolve().parents[2] / "stdlib" if len(spid3r.resolve().parents) >= 3 else None,
+    resolved = spid3r.resolve()
+    cands = [
+        resolved.parent / "stdlib",
+        resolved.parents[1] / "stdlib" if len(resolved.parents) >= 2 else None,
+        resolved.parents[2] / "stdlib" if len(resolved.parents) >= 3 else None,
         ROOT.parent / "spid3r" / "stdlib",
         ROOT / "spid3r-src" / "stdlib",
-    ):
+    ]
+    for cand in cands:
         if cand is not None and cand.is_dir():
-            roots.append(cand.resolve())
+            r = cand.resolve()
+            if r not in roots:
+                roots.append(r)
     return roots
 
 
@@ -250,6 +256,10 @@ def dependency_audit(spid3r: Path) -> dict:
         if len(parts) >= 2:
             origin, path = parts[0].strip(), parts[1].strip()
             origins[origin] += 1
+            if origin == "embedded" or path.startswith("<stdlib>/") or path.startswith("<stdlib>\\"):
+                classifications["spid3r_stdlib"] += 1
+                stdlib_files.append(path)
+                continue
             try:
                 resolved = Path(path).resolve()
             except Exception:
@@ -438,6 +448,8 @@ def main() -> int:
     print(f"[static] secrets findings={len(secrets['findings'])} allowlisted={len(secrets['allowlisted'])} deps_zero={deps['zero_third_party']} audit_ok={deps['audit_ok']}")
     print(f"[static] formatting {formatting['formatted']}/{formatting['files']} canonical")
     print(f"[static] gate={report['gate']['verdict']} blocking={report['gate']['blocking_findings']}")
+    if report["gate"]["verdict"] != "PASS" and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::error title=static_gate::blocking={', '.join(blocking[:10])}")
     return 0 if report["gate"]["verdict"] == "PASS" else 1
 
 

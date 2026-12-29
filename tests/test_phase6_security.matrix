@@ -164,7 +164,8 @@ fn test_p6_t3_identity_federation() {
 fn test_p6_t4_masking_abac_worm_export() {
     let kek = p6_plat.csprng_bytes(32).unwrap();
     let kr = p6_ks.keyring_from_bytes(kek).unwrap();
-    let pa = p6_pa.privacy_policy_engine_new("s3", "ysbase-audit-worm", "build/tmp_p6_audit_worm", kr, "export-hmac-key-v1");
+    let run_tag = string(p6_plat.mono_ns()) + "_" + string(p6_plat.csprng_int(100000, 999999));
+    let pa = p6_pa.privacy_policy_engine_new("s3", "ysbase-audit-worm", "build/tmp_p6_audit_worm/r_" + run_tag, kr, "export-hmac-key-v1");
 
     // PII tags + dynamic column masking
     pa.tag_column("citizens", "ssn", "PII_SSN", p6_pa.MASK_LAST4, 3);

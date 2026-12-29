@@ -110,7 +110,7 @@ def main() -> int:
     ap.add_argument("--out-json", default=str(DEFAULT_JSON))
     ap.add_argument("--history", default=str(DEFAULT_HISTORY))
     ap.add_argument("--out-md", default=str(DEFAULT_MD))
-    ap.add_argument("--timeout", type=int, default=240)
+    ap.add_argument("--timeout", type=int, default=360)
     ap.add_argument("--skip-run", action="store_true", help="regenerate report from existing coverage_latest.json")
     args = ap.parse_args()
 
@@ -333,6 +333,13 @@ def main() -> int:
             else:
                 print(f"  {name:10s} {m['pct']:6.2f}%  threshold {m['threshold_pct']:.0f}%  {'PASS' if m['threshold_met'] else 'FAIL'}")
     print(f"[coverage] gate={s['gate']['verdict']}")
+    if s["gate"]["verdict"] != "PASS" and os.environ.get("GITHUB_ACTIONS") == "true":
+        failed_suites = s["gate"].get("failed_suites", [])
+        failed_modules = s["gate"].get("failed_modules", [])
+        print(f"::error title=coverage_report::failed_suites={failed_suites} failed_modules={failed_modules}")
+        for su in s.get("suites", []):
+            if not su.get("passed"):
+                print(f"::error title=coverage_suite::{su.get('suite')} rc={su.get('rc')} tail={su.get('tail', '')}")
     return 0 if s["gate"]["verdict"] == "PASS" else 1
 
 

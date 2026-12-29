@@ -48,7 +48,13 @@ def find_php() -> tuple[str, list[str]]:
     ext_dir = php_dir / "ext"
     extra: list[str] = []
     if ext_dir.is_dir():
-        extra = ["-d", f"extension_dir={ext_dir}", "-d", "extension=pdo_pgsql", "-d", "extension=pgsql"]
+        try:
+            mods = subprocess.run([php, "-m"], capture_output=True, text=True, timeout=10)
+            loaded = {ln.strip().lower() for ln in (mods.stdout or "").splitlines()}
+        except Exception:
+            loaded = set()
+        if "pdo_pgsql" not in loaded:
+            extra = ["-d", f"extension_dir={ext_dir}", "-d", "extension=pdo_pgsql", "-d", "extension=pgsql"]
     return php, extra
 
 

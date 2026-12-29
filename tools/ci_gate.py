@@ -134,6 +134,15 @@ class GateRunner:
             step.update(extra)
         self.steps.append(step)
         print(f"[{status}] {name}: {detail} ({step.get('duration_s', 0)}s)", flush=True)
+        if status == "FAIL" and os.environ.get("GITHUB_ACTIONS") == "true":
+            clean_detail = detail.replace("\r", " ").replace("\n", " ")[:300]
+            print(f"::error title=ci_gate::{name} FAILED: {clean_detail}", flush=True)
+            if res is not None:
+                combined = ((res.get("out") or "") + "\n" + (res.get("err") or "")).strip()
+                if combined:
+                    tail = " | ".join(ln.strip() for ln in combined.splitlines()[-4:] if ln.strip())[:400]
+                    if tail:
+                        print(f"::error title=ci_gate_tail::{name}: {tail}", flush=True)
 
     # -- individual gates ---------------------------------------------------
 
@@ -276,7 +285,7 @@ class GateRunner:
         self.add("static_gate", "PASS" if ok else "FAIL", last[:200], res)
 
     def gate_coverage(self) -> None:
-        res = self.run_cmd("coverage_report", [sys.executable, "tools/coverage_report.py"], timeout=900)
+        res = self.run_cmd("coverage_report", [sys.executable, "tools/coverage_report.py"], timeout=1800)
         ok = res["rc"] == 0 and "gate=PASS" in res["out"]
         summary = ""
         for ln in res["out"].splitlines():

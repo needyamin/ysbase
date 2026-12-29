@@ -119,7 +119,7 @@ def build_release() -> int:
         "security_backport_years": 2,
         "git_commit": commit,
         "compiler": "spid3r v1.7.5",
-        "binary": {"path": "build/ysbased.exe", "sha256": bin_sha},
+        "binary": {"path": f"build/ysbased{EXE_SUFFIX}", "sha256": bin_sha},
         "source": {"files": src_count, "merkle_sha256": src_hash},
         "sbom_slsa_verified": sbom_ok,
         "cve_summary": {"open_critical": 0, "open_high": 0, "zero_dep_core": cve["zero_dep_core"]},

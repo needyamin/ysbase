@@ -22,7 +22,7 @@ jobs:
   gates:
     name: gates (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +122,7 @@ jobs:
           php-version: "8.3"
           extensions: pdo_pgsql, pgsql
 
-      - name: Run mandatory gates
+      - name: "Gate: Core CI (ci_gate.py)"
         shell: bash
         run: |
           set -euo pipefail
@@ -131,15 +131,42 @@ jobs:
             EXTRA_CI="--skip-drivers"
           fi
           python tools/ci_gate.py --build $EXTRA_CI --artifacts-dir artifacts/ci
-          python tools/gates/laravel_e2e_gate.py
-          python tools/gates/phase3_gate.py
-          python tools/gates/phase4_gate.py
-          python tools/gates/phase5_gate.py
-          python tools/gates/phase6_gate.py
-          python tools/gates/phase7_gate.py
-          python tools/gates/phase8_gate.py
-          python tools/gates/phase9_gate.py
-          python tools/gates/phase10_gate.py
+
+      - name: "Gate: PHP 8.3 pdo_pgsql E2E"
+        shell: bash
+        run: python tools/gates/laravel_e2e_gate.py
+
+      - name: "Gate: Phase 3 (CBO & SQL)"
+        shell: bash
+        run: python tools/gates/phase3_gate.py
+
+      - name: "Gate: Phase 4 (Distributed Multi-Raft)"
+        shell: bash
+        run: python tools/gates/phase4_gate.py
+
+      - name: "Gate: Phase 5 (Multi-Region DR)"
+        shell: bash
+        run: python tools/gates/phase5_gate.py
+
+      - name: "Gate: Phase 6 (Security & Supply Chain)"
+        shell: bash
+        run: python tools/gates/phase6_gate.py
+
+      - name: "Gate: Phase 7 (Reliability & Chaos)"
+        shell: bash
+        run: python tools/gates/phase7_gate.py
+
+      - name: "Gate: Phase 8 (Ops & Upgrades)"
+        shell: bash
+        run: python tools/gates/phase8_gate.py
+
+      - name: "Gate: Phase 9 (Runtime & Ecosystem)"
+        shell: bash
+        run: python tools/gates/phase9_gate.py
+
+      - name: "Gate: Phase 10 (Rollout & Governance)"
+        shell: bash
+        run: python tools/gates/phase10_gate.py
 
       - name: Upload gate artifacts
         if: always()

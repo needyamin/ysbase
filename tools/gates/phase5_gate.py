@@ -33,6 +33,10 @@ def run(cmd: list[str], label: str, timeout: int = 300) -> None:
 def main() -> int:
     if not SPID3R.exists():
         raise RuntimeError(f"Spid3r compiler not found at {SPID3R}")
+    for td in ("build/tmp_p5_worm_test", "build/tmp_p5_g1_worm"):
+        p = ROOT / td
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
     build_tmp = Path(tempfile.mkdtemp(prefix="ysbase_p5_aot_"))
     try:
         exe = build_tmp / ("test_phase5_multiregion_dr" + (".exe" if os.name == "nt" else ""))

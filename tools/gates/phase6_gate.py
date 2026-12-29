@@ -45,6 +45,9 @@ def windows_fips_enabled() -> str:
 def main() -> int:
     if not SPID3R.exists():
         raise RuntimeError(f"Spid3r compiler not found at {SPID3R}")
+    td = ROOT / "build" / "tmp_p6_audit_worm"
+    if td.exists():
+        shutil.rmtree(td, ignore_errors=True)
     build_tmp = Path(tempfile.mkdtemp(prefix="ysbase_p6_aot_"))
     try:
         exe = build_tmp / ("test_phase6_security" + (".exe" if os.name == "nt" else ""))

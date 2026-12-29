@@ -277,6 +277,9 @@ def main() -> int:
         print("\n=== DRIVER MATRIX RESULTS ===", flush=True)
         for name, status in results:
             print(f"  {name:<22} : {status}", flush=True)
+            if status != "PASS" and os.environ.get("GITHUB_ACTIONS") == "true":
+                clean = status.replace("\r", " ").replace("\n", " ")[:300]
+                print(f"::error title=driver_matrix::{name}: {clean}", flush=True)
         return 1 if failed else 0
     finally:
         srv.kill()

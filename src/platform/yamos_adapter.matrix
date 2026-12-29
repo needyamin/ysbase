@@ -163,7 +163,28 @@ public fn host_file_size(path: string) { return file_size(path); }
 public fn host_file_delete(path: string) { return file_delete(path); }
 public fn host_dir_create(path: string) { return dir_create(path); }
 public fn host_rename(src: string, dst: string) { return rename(src, dst); }
-public fn host_write_atomic(path: string, text: string) { return write_file_atomic(path, text); }
+public fn host_write_atomic(path: string, text: string) {
+    let r = write_file_atomic(path, text);
+    if r.is_ok() { return r; }
+    // On YamOS FAT32, rename(2) intentionally rejects overwriting an existing
+    // destination (FR_EXIST, asserted by rename_test.c). Clean up any leftover
+    // staging file and overwrite via the proven file_open/write/fdatasync path.
+    let _cl = file_delete(path + ".tmp");
+    let fr = file_open(path, "w");
+    if fr.is_err() { return fr; }
+    let fd = fr.unwrap();
+    let b = bytes(text);
+    if len(b) > 0 {
+        let wr = file_write(fd, b, 0, len(b));
+        if wr.is_err() {
+            let _c1 = file_close(fd);
+            return wr;
+        }
+    }
+    let _sy = file_fdatasync(fd);
+    let _c2 = file_close(fd);
+    return ok(null);
+}
 public fn host_fs_stat(path: string) { return fs_stat(path); }
 public fn host_list_dir(path: string) { return list_dir(path); }
 public fn host_read_bytes(path: string) { return read_bytes(path); }

@@ -1,0 +1,185 @@
+// tests/test_serial_and_multidb.matrix
+// Verifies native SERIAL/BIGSERIAL auto-increment sequences (including
+// INSERT ... RETURNING id, explicit ID bump, TRUNCATE reset, and WAL replay)
+// and native multi-database isolation (CREATE/DROP DATABASE, SHOW DATABASES,
+// pg_database, StartupMessage database= routing, and current_database()).
+
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "catalog/catalog" as cat;
+import "plan/planner" as planner_mod;
+import "exec/executor" as exec_mod;
+import "exec/budget" as budget_mod;
+import "wire/server" as pgwire;
+import "db" as db;
+
+fn run_sql(c, p, sess, sql: string) {
+    let pr = parser.parse_sql(sql);
+    assert(pr.is_ok(), "parse failed: " + sql + " -> " + string(pr));
+    let b = budget_mod.query_budget_new(5000, 5000, 4194304, null);
+    let er = exec_mod.execute_stmt(pr.unwrap(), [], c, p, sess, b);
+    assert(er.is_ok(), "exec failed: " + sql + " -> " + string(er));
+    return er.unwrap();
+}
+
+fn test_serial_unit() {
+    let c = cat.catalog_new();
+    let p = planner_mod.planner_new();
+    let s = exec_mod.session_new(1, 42);
+
+    let _ct = run_sql(c, p, s, "CREATE TABLE tasks (id SERIAL PRIMARY KEY, title TEXT NOT NULL)");
+    let r1 = run_sql(c, p, s, "INSERT INTO tasks (title) VALUES ('first') RETURNING id, title");
+    assert_eq(r1["rows"][0][0], 1);
+    assert_eq(r1["rows"][0][1], "first");
+
+    let r2 = run_sql(c, p, s, "INSERT INTO tasks (title) VALUES ('second') RETURNING id");
+    assert_eq(r2["rows"][0][0], 2);
+
+    // Explicit NULL also auto-increments
+    let r3 = run_sql(c, p, s, "INSERT INTO tasks (id, title) VALUES (NULL, 'third') RETURNING id");
+    assert_eq(r3["rows"][0][0], 3);
+
+    // Explicit ID bumps sequence past it
+    let _r4 = run_sql(c, p, s, "INSERT INTO tasks (id, title) VALUES (10, 'jump')");
+    let r5 = run_sql(c, p, s, "INSERT INTO tasks (title) VALUES ('after_jump') RETURNING id");
+    assert_eq(r5["rows"][0][0], 11);
+
+    // BIGSERIAL check
+    let _cb = run_sql(c, p, s, "CREATE TABLE events (eid BIGSERIAL PRIMARY KEY, kind TEXT)");
+    let b1 = run_sql(c, p, s, "INSERT INTO events (kind) VALUES ('boot') RETURNING eid");
+    let b2 = run_sql(c, p, s, "INSERT INTO events (kind) VALUES ('ready') RETURNING eid");
+    assert_eq(b1["rows"][0][0], 1);
+    assert_eq(b2["rows"][0][0], 2);
+
+    // TRUNCATE resets serial counter back to 1
+    let _tr = run_sql(c, p, s, "TRUNCATE TABLE tasks");
+    let r6 = run_sql(c, p, s, "INSERT INTO tasks (title) VALUES ('reset') RETURNING id");
+    assert_eq(r6["rows"][0][0], 1);
+
+    // information_schema.columns marks SERIAL as is_identity = 'YES'
+    let info = run_sql(c, p, s, "SELECT column_name, is_identity FROM information_schema.columns WHERE table_name = 'tasks' ORDER BY ordinal_position");
+    assert_eq(info["rows"][0][0], "id");
+    assert_eq(info["rows"][0][1], "YES");
+    assert_eq(info["rows"][1][0], "title");
+    assert_eq(info["rows"][1][1], "NO");
+
+    println("TEST_SERIAL_UNIT_OK");
+}
+
+fn test_multidb_live() {
+    let dir = "bench_tmp/test_multidb_" + string(platform.unix_time_ms());
+    let _dc = platform.dir_create(dir);
+
+    let srv = pgwire.pg_server_new();
+    let att = srv.attach_data_dir(dir);
+    assert(att.is_ok(), "attach_data_dir failed: " + string(att));
+    let lr = srv.listen("127.0.0.1:0");
+    assert(lr.is_ok(), "listen failed");
+    let addr = lr.unwrap();
+    let _t = spawn fn() {
+        let _x = srv.serve_forever();
+        return 0;
+    };
+    sleep_ms(50);
+
+    let root = db.db_connect("postgres://ysbase@" + addr + "/ysbase?sslmode=disable").unwrap();
+    let cd0 = root.query("SELECT current_database() AS d", []).unwrap();
+    assert_eq(cd0[0]["d"], "ysbase");
+
+    assert(root.exec("CREATE DATABASE app_a").is_ok());
+    assert(root.exec("CREATE DATABASE IF NOT EXISTS app_a").is_ok());
+    assert(root.exec("CREATE DATABASE app_b").is_ok());
+
+    let sd = root.query("SHOW DATABASES", []).unwrap();
+    let names = [];
+    for r in sd { names.push(string(r["datname"])); }
+    assert(names.contains("ysbase"));
+    assert(names.contains("app_a"));
+    assert(names.contains("app_b"));
+
+    let pgd = root.query("SELECT datname FROM pg_catalog.pg_database ORDER BY datname", []).unwrap();
+    assert(len(pgd) >= 3);
+
+    // Connect to app_a and app_b separately and verify strict isolation
+    let ca = db.db_connect("postgres://ysbase@" + addr + "/app_a?sslmode=disable").unwrap();
+    let cb = db.db_connect("postgres://ysbase@" + addr + "/app_b?sslmode=disable").unwrap();
+
+    assert_eq(ca.query("SELECT current_database() AS d", []).unwrap()[0]["d"], "app_a");
+    assert_eq(cb.query("SELECT current_database() AS d", []).unwrap()[0]["d"], "app_b");
+
+    assert(ca.exec("CREATE TABLE items (id SERIAL PRIMARY KEY, label TEXT) MODE STRICT").is_ok());
+    let ia = ca.query("INSERT INTO items (label) VALUES ('from_a') RETURNING id, label", []).unwrap();
+    assert_eq(ia[0]["id"], 1);
+    assert_eq(ia[0]["label"], "from_a");
+
+    // app_b must NOT see app_a's table
+    let miss_b = cb.query("SELECT * FROM items", []);
+    assert(miss_b.is_err(), "app_b must not see app_a's table");
+
+    // Create independent items table in app_b
+    assert(cb.exec("CREATE TABLE items (id SERIAL PRIMARY KEY, label TEXT) MODE STRICT").is_ok());
+    let ib = cb.query("INSERT INTO items (label) VALUES ('from_b') RETURNING id, label", []).unwrap();
+    assert_eq(ib[0]["id"], 1);
+    assert_eq(ib[0]["label"], "from_b");
+
+    // Cannot drop protected system DB
+    let bad_drop = root.exec("DROP DATABASE ysbase");
+    assert(bad_drop.is_err(), "dropping ysbase must fail");
+
+    // Unknown database fails with 3D000 (Spid3r stdlib db.db_connect wraps the
+    // inner pg_connect error in DbConn._handle, so querying fails cleanly).
+    let bad_conn = db.db_connect("postgres://ysbase@" + addr + "/no_such_db?sslmode=disable");
+    let bad_failed = bad_conn.is_err();
+    if not bad_failed {
+        let bq = bad_conn.unwrap().query("SELECT current_database() AS d", []);
+        bad_failed = bq.is_err();
+    }
+    assert(bad_failed, "connecting to missing database must fail");
+
+    let _ca_c = ca.close();
+    let _cb_c = cb.close();
+    assert(root.exec("DROP DATABASE app_b").is_ok());
+    assert(root.exec("DROP DATABASE IF EXISTS app_b").is_ok());
+    let _rc = root.close();
+    srv.stop();
+
+    // Restart from same data_dir and verify app_a + its SERIAL state survived!
+    let srv2 = pgwire.pg_server_new();
+    let att2 = srv2.attach_data_dir(dir);
+    assert(att2.is_ok(), "restart attach_data_dir failed");
+    let lr2 = srv2.listen("127.0.0.1:0");
+    assert(lr2.is_ok(), "restart listen failed");
+    let addr2 = lr2.unwrap();
+    let _t2 = spawn fn() {
+        let _x = srv2.serve_forever();
+        return 0;
+    };
+    sleep_ms(50);
+
+    let ca2 = db.db_connect("postgres://ysbase@" + addr2 + "/app_a?sslmode=disable").unwrap();
+    let rows2 = ca2.query("SELECT id, label FROM items", []).unwrap();
+    assert_eq(len(rows2), 1);
+    assert_eq(rows2[0]["id"], 1);
+    assert_eq(rows2[0]["label"], "from_a");
+    let ia2 = ca2.query("INSERT INTO items (label) VALUES ('after_restart') RETURNING id", []).unwrap();
+    assert_eq(ia2[0]["id"], 2);
+    let _c2 = ca2.close();
+
+    // app_b must remain dropped after restart
+    let gb = db.db_connect("postgres://ysbase@" + addr2 + "/app_b?sslmode=disable");
+    let gb_failed = gb.is_err();
+    if not gb_failed {
+        gb_failed = gb.unwrap().query("SELECT 1", []).is_err();
+    }
+    assert(gb_failed, "app_b should remain dropped after restart");
+    srv2.stop();
+
+    println("TEST_MULTIDB_LIVE_OK");
+}
+
+fn main() -> int {
+    test_serial_unit();
+    test_multidb_live();
+    println("SERIAL_AND_MULTIDB_ALL_OK");
+    return 0;
+}

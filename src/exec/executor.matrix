@@ -29,6 +29,7 @@ public class Session {
     private let _secret: int;
     private let _user: string;
     private let _role: string;
+    private let _database: string;
     private let _in_tx: bool;
     private let _tx_iso: string;
     private let _undo;
@@ -45,6 +46,7 @@ public class Session {
         self._secret = secret;
         self._user = "ysbase";
         self._role = "ysbase";
+        self._database = "ysbase";
         self._in_tx = false;
         self._tx_iso = "READ COMMITTED";
         self._undo = [];
@@ -96,6 +98,8 @@ public class Session {
     public fn set_user(self, u: string) { self._user = u; }
     public fn role(self) -> string { return self._role; }
     public fn set_role(self, r: string) { self._role = r; }
+    public fn database(self) -> string { return self._database; }
+    public fn set_database(self, d: string) { self._database = d; }
     public fn in_tx(self) -> bool { return self._in_tx; }
     public fn set_in_tx(self, v: bool) { self._in_tx = v; }
     public fn tx_iso(self) -> string { return self._tx_iso; }
@@ -283,7 +287,7 @@ fn ex_eval_func(name: string, vals, params, catalog, planner, session, budget, c
     if fname == "uuidv7" { return ok(sqltypes.uuidv7()); }
     if fname == "current_timestamp" or fname == "now" { return ok(string(platform.unix_time_s())); }
     if fname == "version" { return ok("PostgreSQL 16.0 (YSBASE 0.1.0)"); }
-    if fname == "current_database" { return ok("ysbase"); }
+    if fname == "current_database" { return ok(session.database()); }
     if fname == "current_schema" { return ok("public"); }
     if fname == "current_user" { return ok(session.user()); }
     if fname == "to_regtype" and len(vals) >= 1 {
@@ -2704,7 +2708,7 @@ fn ex_eval_table_func(fnm: string, args_ast, alias: string, params, catalog, pla
         return ok(map("cols", [map("name", "current_schema", "oid", sqltypes.OID_TEXT)], "rows", [["public"]], "alias", al));
     }
     if fnm == "current_database" {
-        return ok(map("cols", [map("name", "current_database", "oid", sqltypes.OID_TEXT)], "rows", [["ysbase"]], "alias", al));
+        return ok(map("cols", [map("name", "current_database", "oid", sqltypes.OID_TEXT)], "rows", [[session.database()]], "alias", al));
     }
     if fnm == "jsonb_path_query" {
         if len(vals) != 2 { return err(sqlerr.sql_err("42883", "jsonb_path_query requires 2 arguments")); }
@@ -6349,6 +6353,18 @@ fn ex_exec_merge(stmt, params, catalog, planner, session, budget, now_ms: int) {
                                 }
                                 let gr2 = ex_apply_generated(tbl, row_n, params, catalog, planner, session, budget, map());
                                 if gr2.is_err() { return gr2; }
+                                let sci_m = 0;
+                                while sci_m < len(tcols) {
+                                    let scm = tcols[sci_m];
+                                    if scm.has("is_serial") and scm["is_serial"] == true {
+                                        if row_n[sci_m] == null {
+                                            row_n[sci_m] = tbl.next_serial(scm["name"]);
+                                        } else {
+                                            tbl.bump_serial(scm["name"], int(row_n[sci_m]));
+                                        }
+                                    }
+                                    sci_m = sci_m + 1;
+                                }
                                 let target_n = tbl;
                                 if tbl.is_partitioned() {
                                     let p_ci = tbl.col_idx_of(tbl.part_col());
@@ -6392,6 +6408,7 @@ fn ex_exec_alter_table(stmt, params, catalog, planner, session, budget, now_ms: 
                 let is_unique = false;
                 let fk_ref = null;
                 let gen_expr = null;
+                let is_serial = false;
                 if cdef != null {
                     def_expr = cdef["default_expr"];
                     not_null = cdef["not_null"];
@@ -6399,6 +6416,7 @@ fn ex_exec_alter_table(stmt, params, catalog, planner, session, budget, now_ms: 
                     is_unique = cdef["is_unique"];
                     fk_ref = cdef["fk_ref"];
                     gen_expr = cdef["generated_expr"];
+                    if cdef.has("is_serial") { is_serial = cdef["is_serial"]; }
                 }
                 let cname = stmt["col"];
                 if tbl.col_idx_of(cname) >= 0 {
@@ -6415,7 +6433,7 @@ fn ex_exec_alter_table(stmt, params, catalog, planner, session, budget, now_ms: 
                     if cv.is_err() { return cv; }
                     fill_v = cv.unwrap();
                 }
-                let ar = tbl.add_column_full(cname, stmt["oid"], def_expr, not_null, check_expr, is_unique, fk_ref, gen_expr, fill_v);
+                let ar = tbl.add_column_full(cname, stmt["oid"], def_expr, not_null, check_expr, is_unique, fk_ref, gen_expr, fill_v, is_serial);
                 if ar.is_err() { return ar; }
                 if gen_expr != null {
                     let ci_g = tbl.col_idx_of(cname);
@@ -6709,6 +6727,7 @@ fn ex_exec_truncate(stmt, catalog, session) {
                 }
             }
             tbl.truncate_rows();
+            tbl.reset_serials();
             ti = ti + 1;
         }
         return ok(map("cols", [], "rows", [], "tag", "TRUNCATE TABLE", "fastpath", false));
@@ -7042,6 +7061,21 @@ fn ex_execute_stmt_core(stmt, params, catalog, planner, session, budget) {
                     row[j] = cv.unwrap();
                     j = j + 1;
                 }
+            }
+
+            // Auto-populate SERIAL / BIGSERIAL columns when omitted or NULL;
+            // bump sequence counter on explicit integer inserts.
+            let sci = 0;
+            while sci < len(tcols) {
+                let sc = tcols[sci];
+                if sc.has("is_serial") and sc["is_serial"] == true {
+                    if row[sci] == null {
+                        row[sci] = tbl.next_serial(sc["name"]);
+                    } else {
+                        tbl.bump_serial(sc["name"], int(row[sci]));
+                    }
+                }
+                sci = sci + 1;
             }
 
             // M4-T2: BEFORE INSERT row triggers may rewrite NEW or skip the row

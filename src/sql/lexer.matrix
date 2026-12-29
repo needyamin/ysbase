@@ -51,7 +51,7 @@ fn lx_is_keyword(up: string) -> bool {
         "EACH", "STATEMENT", "WHILE", "LET", "RETURN", "RAISE", "NOTICE", "EXCEPTION", "OPTION",
         "CASCADED", "ATOMIC", "DETERMINISTIC", "DATA", "ANY", "PUBLICATION",
         "ANALYZE", "CONCURRENTLY", "VALID", "VALIDATE", "INTERSECT", "EXCEPT",
-        "BUFFERS", "FORMAT", "COSTS", "VERBOSE"
+        "BUFFERS", "FORMAT", "COSTS", "VERBOSE", "DATABASE", "DATABASES"
     ];
     let i = 0;
     while i < len(kws) {

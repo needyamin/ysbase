@@ -70,6 +70,7 @@ public class TableStore {
     private let _mutations_since_analyze: int;
     private let _auto_analyze_threshold: int;
     private let _auto_analyze_scale: float;
+    private let _serial_seq;
 
     fn new(name: string, oid: int, mode: string, ttl_ms: int, cols, table_constraints) {
         self._name = name;
@@ -77,6 +78,7 @@ public class TableStore {
         self._mode = mode;
         self._ttl_ms = ttl_ms;
         self._cols = cols;
+        self._serial_seq = map();
 
         let cidx = map();
         let pk_ci = -1;
@@ -90,6 +92,9 @@ public class TableStore {
         while i < len(cols) {
             let c = cols[i];
             cidx.set(c["name"], i);
+            if c.has("is_serial") and c["is_serial"] == true {
+                self._serial_seq.set(c["name"], 1);
+            }
             if c["is_pk"] and pk_ci < 0 {
                 pk_ci = i;
                 pk_int = sqltypes.is_int_oid(c["oid"]);
@@ -595,7 +600,7 @@ public class TableStore {
     // M4-T1 wider ALTER TABLE: add a column with full attributes; existing rows
     // receive fill_val (evaluated DEFAULT or null; generated columns are filled
     // per row by the executor afterwards).
-    public fn add_column_full(self, cname: string, oid: int, default_expr, not_null: bool, check_expr, is_unique: bool, fk_ref, generated_expr, fill_val) {
+    public fn add_column_full(self, cname: string, oid: int, default_expr, not_null: bool, check_expr, is_unique: bool, fk_ref, generated_expr, fill_val, is_serial: bool = false) {
         if self._col_idx.has(cname) {
             return err(sqlerr.sql_err(sqlerr.ERR_DUP_TABLE, "column '" + cname + "' already exists"));
         }
@@ -603,8 +608,11 @@ public class TableStore {
         self._cols.push(map(
             "name", cname, "oid", oid, "is_pk", false, "is_unique", is_unique,
             "not_null", not_null, "default_expr", default_expr, "check_expr", check_expr,
-            "fk_ref", fk_ref, "generated_expr", generated_expr
+            "fk_ref", fk_ref, "generated_expr", generated_expr, "is_serial", is_serial
         ));
+        if is_serial {
+            self._serial_seq.set(cname, 1);
+        }
         self._col_idx.set(cname, idx);
         if is_unique { self._unique_cols.push([cname]); }
         if check_expr != null { self._checks.push(check_expr); }
@@ -1732,6 +1740,29 @@ public class TableStore {
     }
 
     // M4-T6: remove all live rows (TRUNCATE)
+    public fn next_serial(self, cname: string) -> int {
+        let cur = 1;
+        if self._serial_seq.has(cname) {
+            cur = int(self._serial_seq[cname]);
+        }
+        self._serial_seq.set(cname, cur + 1);
+        return cur;
+    }
+
+    public fn bump_serial(self, cname: string, val: int) {
+        if not self._serial_seq.has(cname) { return; }
+        let cur = int(self._serial_seq[cname]);
+        if val + 1 > cur {
+            self._serial_seq.set(cname, val + 1);
+        }
+    }
+
+    public fn reset_serials(self) {
+        for k in self._serial_seq.keys() {
+            self._serial_seq.set(k, 1);
+        }
+    }
+
     public fn truncate_rows(self) {
         let ti = 0;
         while ti < len(self._row_alive) {
@@ -1772,12 +1803,16 @@ public class Catalog {
     private let _pubs;
     private let _cdc_log;
     private let _cdc_lsn: int;
+    private let _db_name: string;
+    private let _db_lister;
 
     fn new() {
         self._ddl = map();
         self._pubs = map();
         self._cdc_log = [];
         self._cdc_lsn = 0;
+        self._db_name = "ysbase";
+        self._db_lister = null;
         self._tables = map();
         self._views = map();
         self._indexes = map();
@@ -1796,6 +1831,9 @@ public class Catalog {
 
     // M4-T2: procedure/function/trigger recursion depth (shared by nested calls)
     public fn proc_depth(self) -> int { return self._proc_depth; }
+    public fn set_db_name(self, name: string) { self._db_name = name; }
+    public fn db_name(self) -> string { return self._db_name; }
+    public fn set_db_lister(self, f) { self._db_lister = f; }
     public fn inc_proc_depth(self) { self._proc_depth = self._proc_depth + 1; }
     public fn dec_proc_depth(self) { if self._proc_depth > 0 { self._proc_depth = self._proc_depth - 1; } }
 
@@ -2081,6 +2119,7 @@ public class Catalog {
     public fn triggers(self) { return self._triggers; }
 
     public fn rbac(self) { return self._rbac; }
+    public fn set_rbac(self, r) { self._rbac = r; }
     public fn audit(self) { return self._audit; }
     public fn set_audit(self, a) { self._audit = a; }
 
@@ -2826,7 +2865,9 @@ public class Catalog {
                     else if coid == 700 { nprec = 24; nscale = 0; nradix = 2; }
                     let dtprec = null;
                     if coid == 1083 or coid == 1114 or coid == 1184 { dtprec = 6; }
-                    rows.push(["public", t.name(), c["name"], ci + 1, stdt, nul, nprec, nscale, nradix, dtprec, "pg_catalog", sqltypes.type_name_from_oid(coid), "NO", null]);
+                    let is_id = "NO";
+                    if c.has("is_serial") and c["is_serial"] == true { is_id = "YES"; }
+                    rows.push(["public", t.name(), c["name"], ci + 1, stdt, nul, nprec, nscale, nradix, dtprec, "pg_catalog", sqltypes.type_name_from_oid(coid), is_id, null]);
                     ci = ci + 1;
                 }
             }
@@ -2884,7 +2925,9 @@ public class Catalog {
                 let ci = 0;
                 while ci < len(tcols) {
                     let c = tcols[ci];
-                    if c["default_expr"] != null {
+                    if c.has("is_serial") and c["is_serial"] == true {
+                        rows.push([t.oid() * 100 + ci + 1, t.oid(), ci + 1, "nextval('" + t.name() + "_" + c["name"] + "_seq')"]);
+                    } else if c["default_expr"] != null {
                         let dex = c["default_expr"];
                         let def_s = "";
                         if dex["node"] == "lit" and dex["val"] != null { def_s = string(dex["val"]); }
@@ -3166,7 +3209,19 @@ public class Catalog {
         }
         if full == "pg_catalog.pg_database" or full == "pg_database" {
             let cols = [map("name", "datname", "oid", sqltypes.OID_TEXT)];
-            return ok(map("cols", cols, "rows", [["ysbase"], ["postgres"]]));
+            let rows = [];
+            if self._db_lister != null {
+                let dl = self._db_lister;
+                let names = dl();
+                let ni = 0;
+                while ni < len(names) {
+                    rows.push([names[ni]]);
+                    ni = ni + 1;
+                }
+            } else {
+                rows.push([self._db_name]);
+            }
+            return ok(map("cols", cols, "rows", rows));
         }
         if full == "pg_catalog.pg_index" or full == "pg_index" {
             // M4-T6: PostgreSQL pg_index shape for ORM introspection (empty rows)

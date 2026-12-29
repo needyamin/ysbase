@@ -127,12 +127,13 @@ class Parser {
         return ok(map("schema", "", "table", first));
     }
 
-    fn parse_type_spec(self) {
+    fn parse_type_spec_info(self) {
         let t = self.peek();
         if t["kind"] != "IDENT" and t["kind"] != "KW" {
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "expected type name, got '" + t["val"] + "'"));
         }
         let base = self.advance()["val"].lower();
+        let is_serial = (base == "serial" or base == "bigserial" or base == "smallserial");
         if base == "double" and self.eat_kw("PRECISION") {
             base = "double precision";
         } else if base == "character" and self.eat_kw("VARYING") {
@@ -159,8 +160,17 @@ class Parser {
         if self.eat_sym("[") {
             let _rb = self.expect_sym("]");
             base = base + "[]";
+            is_serial = false;
         }
-        return sqltypes.resolve_type_oid(base);
+        let oid_r = sqltypes.resolve_type_oid(base);
+        if oid_r.is_err() { return oid_r; }
+        return ok(map("oid", oid_r.unwrap(), "is_serial", is_serial));
+    }
+
+    fn parse_type_spec(self) {
+        let tr = self.parse_type_spec_info();
+        if tr.is_err() { return tr; }
+        return ok(tr.unwrap()["oid"]);
     }
 
     // ---------------------------------------------------------- M4-T1 helpers
@@ -291,10 +301,10 @@ class Parser {
     }
 
     // Column definition tail shared by CREATE TABLE and ALTER TABLE ADD COLUMN.
-    fn parse_column_constraints(self, cname: string, oid: int) {
+    fn parse_column_constraints(self, cname: string, oid: int, is_serial: bool = false) {
         let is_pk = false;
         let is_unique = false;
-        let not_null = false;
+        let not_null = is_serial;
         let default_expr = null;
         let check_expr = null;
         let fk_ref = null;
@@ -357,7 +367,7 @@ class Parser {
         return ok(map(
             "name", cname, "oid", oid, "is_pk", is_pk, "is_unique", is_unique,
             "not_null", not_null, "default_expr", default_expr, "check_expr", check_expr,
-            "fk_ref", fk_ref, "generated_expr", generated_expr
+            "fk_ref", fk_ref, "generated_expr", generated_expr, "is_serial", is_serial
         ));
     }
 
@@ -687,6 +697,9 @@ class Parser {
 
     // M4-T6: SHOW, including SHOW TRANSACTION ISOLATION LEVEL / SHOW TRANSACTION READ ONLY
     fn parse_show_stmt(self) {
+        if self.eat_kw("DATABASES") {
+            return ok(map("stmt", "show_databases"));
+        }
         let key = self.expect_ident();
         if key.is_err() { return key; }
         let kname = key.unwrap();
@@ -1539,9 +1552,10 @@ class Parser {
             } else {
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
-                let oid_r = self.parse_type_spec();
-                if oid_r.is_err() { return oid_r; }
-                let cdr = self.parse_column_constraints(cnr.unwrap(), oid_r.unwrap());
+                let tinfo_r = self.parse_type_spec_info();
+                if tinfo_r.is_err() { return tinfo_r; }
+                let tinfo = tinfo_r.unwrap();
+                let cdr = self.parse_column_constraints(cnr.unwrap(), tinfo["oid"], tinfo["is_serial"]);
                 if cdr.is_err() { return cdr; }
                 cols.push(cdr.unwrap());
             }
@@ -2437,6 +2451,19 @@ class Parser {
             if self.is_kw("FUNCTION") or self.is_kw("PROCEDURE") or self.is_kw("TRIGGER") {
                 return self.parse_create_routine_or_trigger(_or_rep);
             }
+            if self.eat_kw("DATABASE") {
+                let db_ine = false;
+                if self.eat_kw("IF") {
+                    let _nk = self.expect_kw("NOT");
+                    if _nk.is_err() { return _nk; }
+                    let _ek = self.expect_kw("EXISTS");
+                    if _ek.is_err() { return _ek; }
+                    db_ine = true;
+                }
+                let dnr = self.expect_ident();
+                if dnr.is_err() { return dnr; }
+                return ok(map("stmt", "create_database", "name", dnr.unwrap(), "if_not_exists", db_ine));
+            }
             if self.eat_kw("TABLE") {
                 return self.parse_create_table();
             }
@@ -2675,13 +2702,14 @@ class Parser {
                 }
                 let cnr = self.expect_ident();
                 if cnr.is_err() { return cnr; }
-                let oid_r = self.parse_type_spec();
-                if oid_r.is_err() { return oid_r; }
-                let cdr = self.parse_column_constraints(cnr.unwrap(), oid_r.unwrap());
+                let tinfo_r = self.parse_type_spec_info();
+                if tinfo_r.is_err() { return tinfo_r; }
+                let tinfo = tinfo_r.unwrap();
+                let cdr = self.parse_column_constraints(cnr.unwrap(), tinfo["oid"], tinfo["is_serial"]);
                 if cdr.is_err() { return cdr; }
                 return ok(map(
                     "stmt", "alter_table", "table", tname, "action", "add_column",
-                    "col", cnr.unwrap(), "oid", oid_r.unwrap(), "col_def", cdr.unwrap(),
+                    "col", cnr.unwrap(), "oid", tinfo["oid"], "col_def", cdr.unwrap(),
                     "if_not_exists", c_ine
                 ));
             }
@@ -2783,6 +2811,17 @@ class Parser {
             return err(sqlerr.sql_err(sqlerr.ERR_SYNTAX, "unsupported ALTER TABLE action '" + self.peek()["val"] + "'"));
         }
         if self.eat_kw("DROP") {
+            if self.eat_kw("DATABASE") {
+                let db_ie = false;
+                if self.eat_kw("IF") {
+                    let _edb = self.expect_kw("EXISTS");
+                    if _edb.is_err() { return _edb; }
+                    db_ie = true;
+                }
+                let dnr = self.expect_ident();
+                if dnr.is_err() { return dnr; }
+                return ok(map("stmt", "drop_database", "name", dnr.unwrap(), "if_exists", db_ie));
+            }
             if self.eat_kw("TABLE") {
                 let ie = false;
                 if self.eat_kw("IF") { let _e = self.expect_kw("EXISTS"); ie = true; }

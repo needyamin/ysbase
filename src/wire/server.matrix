@@ -1300,6 +1300,8 @@ public class PgServer {
     private let _sql_wal;
     private let _data_dir: string;
     private let _data_lock;
+    private let _dbs_mu;
+    private let _dbs;
     private let _mux;
     private let _tx_pool;
     private let _default_binary: bool;
@@ -1325,6 +1327,7 @@ public class PgServer {
             "start_ms", platform.mono_ms()
         );
         self._catalog.set_telemetry(self._telemetry);
+        self._catalog.set_db_name("ysbase");
         self._next_pid = atomic_int(1000);
         self._running = atomic_int(0);
         self._listener = -1;
@@ -1339,10 +1342,225 @@ public class PgServer {
         self._data_dir = "";
         // M2: shared-catalog concurrency guard — readers shared, writers exclusive.
         self._data_lock = rwlock(0);
+        self._dbs_mu = mutex(map());
+        self._dbs = map();
+        let srv_ref = self;
+        self._catalog.set_db_lister(fn() { return srv_ref.list_databases(); });
+        let root_entry = map(
+            "name", "ysbase",
+            "catalog", self._catalog,
+            "sql_wal", null,
+            "dir", "",
+            "lock", self._data_lock
+        );
+        self._dbs.set("ysbase", root_entry);
         self._mux = null;
         self._tx_pool = tx_pool_mod.tx_pool_new(64, 64, 4096);
         self._default_binary = true;
         self._wal_group_window_us = 1000;
+    }
+
+    public fn list_databases(self) {
+        let _g = self._dbs_mu.lock();
+        let out = [];
+        for k in self._dbs.keys() {
+            out.push(string(k));
+        }
+        self._dbs_mu.unlock();
+        // Insertion sort for deterministic ordering
+        let i = 1;
+        while i < len(out) {
+            let cur = out[i];
+            let j = i - 1;
+            while j >= 0 and out[j] > cur {
+                out[j + 1] = out[j];
+                j = j - 1;
+            }
+            out[j + 1] = cur;
+            i = i + 1;
+        }
+        return out;
+    }
+
+    fn _lookup_db(self, db_name: string) {
+        let nm = db_name.trim().lower();
+        if nm == "" { nm = "ysbase"; }
+        let _g = self._dbs_mu.lock();
+        let entry = null;
+        if self._dbs.has(nm) {
+            entry = self._dbs[nm];
+        } else if nm == "postgres" and self._dbs.has("ysbase") {
+            entry = self._dbs["ysbase"];
+        }
+        self._dbs_mu.unlock();
+        return entry;
+    }
+
+    fn _save_db_manifest(self) {
+        if self._data_dir == "" { return; }
+        let names = self.list_databases();
+        let lines = [];
+        let i = 0;
+        while i < len(names) {
+            if names[i] != "ysbase" {
+                lines.push(names[i]);
+            }
+            i = i + 1;
+        }
+        let body = lines.join("\n");
+        if len(lines) > 0 { body = body + "\n"; }
+        let w = platform.write_atomic(self._data_dir + "/databases.manifest", body);
+        if w.is_err() {
+            println("YSBASE_MANIFEST_ERR " + string(w.unwrap_err()));
+        }
+    }
+
+    fn _valid_db_name(self, name: string) -> bool {
+        let _s = self;
+        let b = bytes(name);
+        let n = len(b);
+        if n == 0 or n > 63 { return false; }
+        let i = 0;
+        while i < n {
+            let c = b.get(i);
+            let alpha = (c >= 97 and c <= 122);
+            let digit = (c >= 48 and c <= 57);
+            let under = (c == 95);
+            if i == 0 {
+                if not (alpha or under) { return false; }
+            } else {
+                if not (alpha or digit or under) { return false; }
+            }
+            i = i + 1;
+        }
+        return true;
+    }
+
+    fn _open_db_entry(self, name: string, db_dir: string) {
+        let dcat = cat.catalog_new();
+        dcat.set_telemetry(self._telemetry);
+        dcat.set_db_name(name);
+        dcat.set_rbac(self._catalog.rbac());
+        if self._catalog.audit() != null {
+            dcat.set_audit(self._catalog.audit());
+        }
+        let srv_ref = self;
+        dcat.set_db_lister(fn() { return srv_ref.list_databases(); });
+        let wal_obj = null;
+        if db_dir != "" {
+            let _dc = platform.dir_create(db_dir);
+            let wr = sqlwal_mod.sql_wal_open(db_dir);
+            if wr.is_err() { return wr; }
+            wal_obj = wr.unwrap();
+            let replayed = wal_obj.take_replayed();
+            let boot_sess = exec_mod.session_new(0, 0);
+            boot_sess.set_user("ysbase");
+            boot_sess.set_role("ysbase");
+            boot_sess.set_database(name);
+            let b = budget_mod.query_budget_new(0, 0, 0, null);
+            let ri = 0;
+            while ri < len(replayed) {
+                let sq = replayed[ri];
+                let pr = parser.parse_sql(sq);
+                if pr.is_ok() and pr.unwrap() != null {
+                    let _er = exec_mod.execute_stmt(pr.unwrap(), [], dcat, self._planner, boot_sess, b);
+                }
+                ri = ri + 1;
+            }
+            wal_obj.set_group_commit(self._wal_group_window_us, 64, 262144);
+        }
+        return ok(map(
+            "name", name,
+            "catalog", dcat,
+            "sql_wal", wal_obj,
+            "dir", db_dir,
+            "lock", rwlock(0)
+        ));
+    }
+
+    public fn create_database(self, raw_name: string, if_not_exists: bool) {
+        let nm = raw_name.trim().lower();
+        if not self._valid_db_name(nm) {
+            return err(sqlerr.sql_err("42602", "invalid database name '" + raw_name + "'"));
+        }
+        let _g = self._dbs_mu.lock();
+        let exists = self._dbs.has(nm);
+        self._dbs_mu.unlock();
+        if exists {
+            if if_not_exists {
+                return ok(map("cols", [], "rows", [], "tag", "CREATE DATABASE", "fastpath", false));
+            }
+            return err(sqlerr.sql_err("42P04", "database \"" + nm + "\" already exists"));
+        }
+        let db_dir = "";
+        if self._data_dir != "" {
+            let _mk1 = platform.dir_create(self._data_dir + "/dbs");
+            db_dir = self._data_dir + "/dbs/" + nm;
+        }
+        let er = self._open_db_entry(nm, db_dir);
+        if er.is_err() { return er; }
+        let _g2 = self._dbs_mu.lock();
+        self._dbs.set(nm, er.unwrap());
+        self._dbs_mu.unlock();
+        self._save_db_manifest();
+        return ok(map("cols", [], "rows", [], "tag", "CREATE DATABASE", "fastpath", false));
+    }
+
+    public fn drop_database(self, raw_name: string, if_exists: bool) {
+        let nm = raw_name.trim().lower();
+        if nm == "ysbase" or nm == "_yamos_stack" {
+            return err(sqlerr.sql_err("55006", "cannot drop protected system database \"" + nm + "\""));
+        }
+        let _g = self._dbs_mu.lock();
+        let exists = self._dbs.has(nm);
+        let entry = null;
+        if exists {
+            entry = self._dbs[nm];
+            self._dbs.remove(nm);
+        }
+        self._dbs_mu.unlock();
+        if not exists {
+            if if_exists {
+                return ok(map("cols", [], "rows", [], "tag", "DROP DATABASE", "fastpath", false));
+            }
+            return err(sqlerr.sql_err("3D000", "database \"" + nm + "\" does not exist"));
+        }
+        if entry["sql_wal"] != null {
+            let _cl = entry["sql_wal"].close();
+        }
+        let ddir = string(entry["dir"]);
+        if ddir != "" {
+            let _f1 = platform.file_delete(ddir + "/sql.wal");
+            let _f2 = platform.file_delete(ddir);
+        }
+        self._save_db_manifest();
+        return ok(map("cols", [], "rows", [], "tag", "DROP DATABASE", "fastpath", false));
+    }
+
+    fn _exec_server_db_stmt(self, stmt) {
+        let sk = string(stmt["stmt"]);
+        if sk == "create_database" {
+            return self.create_database(string(stmt["name"]), stmt["if_not_exists"] == true);
+        }
+        if sk == "drop_database" {
+            return self.drop_database(string(stmt["name"]), stmt["if_exists"] == true);
+        }
+        if sk == "show_databases" {
+            let names = self.list_databases();
+            let rows = [];
+            let i = 0;
+            while i < len(names) {
+                rows.push([names[i]]);
+                i = i + 1;
+            }
+            return ok(map(
+                "cols", [map("name", "datname", "oid", sqltypes.OID_TEXT)],
+                "rows", rows,
+                "tag", "SHOW",
+                "fastpath", false
+            ));
+        }
+        return null;
     }
 
     public fn set_tx_pool(self, tp) { self._tx_pool = tp; }
@@ -1386,12 +1604,79 @@ public class PgServer {
         self._sql_wal = wal_obj;
         self._sql_wal.set_group_commit(self._wal_group_window_us, 64, 262144);
         self._data_dir = data_dir;
+        let _gm = self._dbs_mu.lock();
+        if self._dbs.has("ysbase") {
+            let re = self._dbs["ysbase"];
+            re.set("sql_wal", wal_obj);
+            re.set("dir", data_dir);
+        }
+        self._dbs_mu.unlock();
+        // Reload persisted secondary databases from databases.manifest
+        let mpath = data_dir + "/databases.manifest";
+        if platform.file_exists(mpath) {
+            let mb_r = platform.read_bytes(mpath);
+            if mb_r.is_ok() {
+                let mtxt = mb_r.unwrap().utf8();
+                let mlines = mtxt.split("\n");
+                let mi = 0;
+                while mi < len(mlines) {
+                    let dbn = mlines[mi].trim().lower();
+                    if dbn != "" and dbn != "ysbase" and self._valid_db_name(dbn) {
+                        let ddir = data_dir + "/dbs/" + dbn;
+                        let er2 = self._open_db_entry(dbn, ddir);
+                        if er2.is_ok() {
+                            let _g3 = self._dbs_mu.lock();
+                            self._dbs.set(dbn, er2.unwrap());
+                            self._dbs_mu.unlock();
+                        }
+                    }
+                    mi = mi + 1;
+                }
+            }
+        }
+        // Recover any database directory under dbs/ that has an active sql.wal
+        // (drop_database removes sql.wal so dropped DBs are never resurrected).
+        let dbs_root = data_dir + "/dbs";
+        if platform.file_exists(dbs_root) {
+            let dr_list = platform.list_dir(dbs_root);
+            if dr_list.is_ok() {
+                let dentries = dr_list.unwrap();
+                let di = 0;
+                while di < len(dentries) {
+                    let dbn2 = string(dentries[di]).trim().lower();
+                    if dbn2 != "" and dbn2 != "ysbase" and self._valid_db_name(dbn2) {
+                        let _gc = self._dbs_mu.lock();
+                        let already = self._dbs.has(dbn2);
+                        self._dbs_mu.unlock();
+                        let ddir2 = dbs_root + "/" + dbn2;
+                        if not already and platform.file_exists(ddir2 + "/sql.wal") {
+                            let er3 = self._open_db_entry(dbn2, ddir2);
+                            if er3.is_ok() {
+                                let _g4 = self._dbs_mu.lock();
+                                self._dbs.set(dbn2, er3.unwrap());
+                                self._dbs_mu.unlock();
+                            }
+                        }
+                    }
+                    di = di + 1;
+                }
+            }
+        }
         return ok(ok_cnt);
     }
 
-    fn _persist_sql_if_durable(self, st, raw_sql: string, params) {
-        if self._sql_wal == null or st == null { return; }
+    fn _persist_sql_if_durable(self, st, raw_sql: string, params, db_entry = null) {
+        let wal_obj = self._sql_wal;
+        let db_cat = self._catalog;
+        let db_lock = self._data_lock;
+        if db_entry != null {
+            wal_obj = db_entry["sql_wal"];
+            db_cat = db_entry["catalog"];
+            db_lock = db_entry["lock"];
+        }
+        if wal_obj == null or st == null { return; }
         let sk = st["stmt"];
+        if sk == "create_database" or sk == "drop_database" or sk == "show_databases" { return; }
         if not srv_is_durable_mutating_kind(sk) { return; }
         let sync_fsync = true;
         if sk == "create_table" {
@@ -1399,11 +1684,11 @@ public class PgServer {
             if st.has("mode") and string(st["mode"]).upper() == "TURBO" { sync_fsync = false; }
         } else if sk == "insert" or sk == "update" or sk == "delete" or sk == "alter_table" {
             if st.has("table") {
-                self._data_lock.read_lock();
-                let tbl = self._catalog.get_table(string(st["table"]));
+                db_lock.read_lock();
+                let tbl = db_cat.get_table(string(st["table"]));
                 let tm = "STRICT";
                 if tbl != null { tm = tbl.mode().upper(); }
-                self._data_lock.read_unlock();
+                db_lock.read_unlock();
                 if tm == "CACHE" { return; }
                 if tm == "TURBO" { sync_fsync = false; }
             }
@@ -1413,7 +1698,7 @@ public class PgServer {
             sync_fsync = true;
         }
         let final_sql = srv_bind_sql_params(raw_sql, params);
-        let ar = self._sql_wal.append(final_sql, sync_fsync);
+        let ar = wal_obj.append(final_sql, sync_fsync);
         if ar.is_ok() {
             self._telemetry["wal_bytes"].fetch_add(len(bytes(final_sql)) + 20);
         }
@@ -1421,7 +1706,13 @@ public class PgServer {
 
     public fn set_tls_policy(self, pol) { self._tls_policy = pol; }
     public fn set_auth_scram(self, enabled: bool) { self._auth_scram = enabled; }
-    public fn set_audit_log(self, au) { self._catalog.set_audit(au); }
+    public fn set_audit_log(self, au) {
+        let _g = self._dbs_mu.lock();
+        for k in self._dbs.keys() {
+            self._dbs[k]["catalog"].set_audit(au);
+        }
+        self._dbs_mu.unlock();
+    }
     public fn set_admission(self, adm) { self._admission = adm; }
     public fn set_mux(self, m) { self._mux = m; }
     public fn mux(self) { return self._mux; }
@@ -1602,6 +1893,7 @@ public class PgServer {
         // Startup loop (handles optional SSLRequest before StartupMessage, or CancelRequest)
         let hdr = platform.alloc_iobuf(8);
         let startup_user = "ysbase";
+        let startup_db = "ysbase";
         let is_tls = false;
         let started = false;
         while not started {
@@ -1660,6 +1952,8 @@ public class PgServer {
                     let vr = proto.wr_read_cstr(body, kr["next"], rem);
                     if kname == "user" and vr["str"] != "" {
                         startup_user = vr["str"].lower();
+                    } else if kname == "database" and vr["str"] != "" {
+                        startup_db = vr["str"].lower();
                     }
                     koff = vr["next"];
                 }
@@ -1700,11 +1994,21 @@ public class PgServer {
             }
         }
 
+        let db_entry = self._lookup_db(startup_db);
+        if db_entry == null {
+            let _e = proto.wr_send_error(conn, "3D000", "database \"" + startup_db + "\" does not exist");
+            self._catalog.rbac().release_conn(startup_user);
+            self._admission.release_conn();
+            let _c = platform.tcp_close(conn);
+            return;
+        }
+
         let pid = self._next_pid.fetch_add(1);
         let secret = platform.csprng_int(1, 2147483640);
         let session = exec_mod.session_new(pid, secret);
         session.set_user(startup_user);
         session.set_role(startup_user);
+        session.set_database(string(db_entry["name"]));
         self._register_session(session, peer_s);
 
         let _a = proto.wr_send_auth_ok(conn);
@@ -1729,6 +2033,7 @@ public class PgServer {
             "pid", pid,
             "user", startup_user,
             "conn", conn,
+            "db_entry", db_entry,
             "last_sname", "",
             "last_sm", null
         );
@@ -1829,12 +2134,15 @@ public class PgServer {
             st.set("last_sname", sname);
             st.set("last_sm", sm);
         }
+        let db_e = st["db_entry"];
+        let db_cat = db_e["catalog"];
+        let db_lock = db_e["lock"];
         let fplan = sm["fastpath"];
         if fplan == null { return false; }
         if int(fplan["op"]) != fp.FP_PK_SELECT { return false; }
         if not fplan["pk_is_param1"] { return false; }
-        if sm["schema_ver"] != self._catalog.schema_version() { return false; }
-        if sm.has("stats_epoch") and sm["stats_epoch"] != self._catalog.stats_epoch() { return false; }
+        if sm["schema_ver"] != db_cat.schema_version() { return false; }
+        if sm.has("stats_epoch") and sm["stats_epoch"] != db_cat.stats_epoch() { return false; }
         if fplan["table"].rls_enabled() { return false; }
 
         // Parse integer PK parameter directly from _rbuf without allocating.
@@ -1857,9 +2165,9 @@ public class PgServer {
 
         let now_ms = 0;
         if fplan["has_ttl"] == true { now_ms = platform.mono_ms(); }
-        self._data_lock.read_lock();
+        db_lock.read_lock();
         let row = fp.execute_fastpath_select_row(fplan, pk_int, now_ms);
-        self._data_lock.read_unlock();
+        db_lock.read_unlock();
 
         let er = null;
         if fplan["single_col"] == true {
@@ -1949,12 +2257,15 @@ public class PgServer {
 
     // Processes one pgwire frontend message from the connection state map.
     // Returns "continue" or "closed".
-    fn _serve_msg(self, st, msg) -> string {
-        let ws = st["ws"];
-        let session = st["session"];
-        let stmts = st["stmts"];
-        let portals = st["portals"];
-        let pid = st["pid"];
+    fn _serve_msg(self, conn_st, msg) -> string {
+        let ws = conn_st["ws"];
+        let session = conn_st["session"];
+        let stmts = conn_st["stmts"];
+        let portals = conn_st["portals"];
+        let pid = conn_st["pid"];
+        let db_e = conn_st["db_entry"];
+        let db_cat = db_e["catalog"];
+        let db_lock = db_e["lock"];
         let tag = msg[0];
         let blen = msg[1];
         let body = msg[2];
@@ -1965,13 +2276,13 @@ public class PgServer {
         }
         // 'S' Sync
         if tag == 83 {
-            st.set("sync_skip", false);
+            conn_st.set("sync_skip", false);
             let _rz = ws.send_ready(session.tx_status_byte());
             let _fl = ws.flush();
             return "continue";
         }
         // Discard extended messages after an error until Sync
-        if st["sync_skip"] == true {
+        if conn_st["sync_skip"] == true {
             return "continue";
         }
         // Stray COPY messages outside a COPY stream (e.g. CopyData/CopyDone/CopyFail
@@ -2018,10 +2329,10 @@ public class PgServer {
                 return "continue";
             }
             let q_t0 = platform.mono_ms();
-            let pub_q = (q_t0 - int(st["last_state"])) >= 25;
+            let pub_q = (q_t0 - int(conn_st["last_state"])) >= 25;
             if pub_q {
                 self._update_session_state(pid, "active", sql_text);
-                st.set("last_state", q_t0);
+                conn_st.set("last_state", q_t0);
             }
             let last_sk = "query";
             let si = 0;
@@ -2030,24 +2341,38 @@ public class PgServer {
                 let part_sql = sql_text;
                 if multi_stmt and si < len(sql_parts) { part_sql = sql_parts[si]; }
                 last_sk = st["stmt"];
+                // Server-level multi-database DDL / SHOW DATABASES
+                let srv_r = self._exec_server_db_stmt(st);
+                if srv_r != null {
+                    if srv_r.is_err() {
+                        let pe = sqlerr.parse_sql_err(string(srv_r.unwrap_err()));
+                        self._audit_record(session, st["stmt"], part_sql, "err:" + pe["code"]);
+                        let _e = ws.send_error(pe["code"], pe["message"]);
+                        break;
+                    }
+                    self._audit_record(session, st["stmt"], part_sql, "ok");
+                    let _sr0 = srv_send_result(ws, srv_r.unwrap(), true, []);
+                    si = si + 1;
+                    continue;
+                }
                 // M2: literal-PK simple SELECTs use the 0-planner FastPath
                 let q_fp = null;
                 let q_fp_locked = false;
                 if st["stmt"] == "select" and not session.in_tx() {
-                    self._data_lock.read_lock();
+                    db_lock.read_lock();
                     q_fp_locked = true;
-                    let fpc = fp.try_compile_fastpath(st, self._catalog);
+                    let fpc = fp.try_compile_fastpath(st, db_cat);
                     if fpc != null and not fpc["table"].rls_enabled() {
                         q_fp = fpc;
                     } else {
-                        self._data_lock.read_unlock();
+                        db_lock.read_unlock();
                         q_fp_locked = false;
                     }
                 }
                 if q_fp != null {
                     let fr = fp.execute_fastpath(q_fp, [], platform.mono_ms());
                     if q_fp_locked {
-                        self._data_lock.read_unlock();
+                        db_lock.read_unlock();
                         q_fp_locked = false;
                     }
                     if fr.is_err() {
@@ -2066,7 +2391,7 @@ public class PgServer {
                             let _e = ws.send_error("42501", "insufficient_privilege: role 'ys_readonly' cannot execute copy_in");
                             break;
                         }
-                        let cr = srv_handle_copy_in(ws, self._data_lock, st, self._catalog, self._planner, session, b);
+                        let cr = srv_handle_copy_in(ws, db_lock, st, db_cat, self._planner, session, b);
                         if cr.is_err() {
                             let pe = sqlerr.parse_sql_err(string(cr.unwrap_err()));
                             let _e = ws.send_error(pe["code"], pe["message"]);
@@ -2074,7 +2399,7 @@ public class PgServer {
                         }
                         self._record_stmt_telemetry(false, "insert");
                     } else if st["stmt"] == "copy_out" {
-                        let cr = srv_handle_copy_out(ws, self._data_lock, st, self._catalog, self._planner, session, b);
+                        let cr = srv_handle_copy_out(ws, db_lock, st, db_cat, self._planner, session, b);
                         if cr.is_err() {
                             let pe = sqlerr.parse_sql_err(string(cr.unwrap_err()));
                             let _e = ws.send_error(pe["code"], pe["message"]);
@@ -2085,19 +2410,19 @@ public class PgServer {
                         let er = null;
                         let sk_s = string(st["stmt"]);
                         if (sk_s == "create_index" and st.has("concurrently") and st["concurrently"] == true) {
-                            er = srv_oddl.exec_create_index_concurrently(st, self._catalog, session, self._data_lock);
+                            er = srv_oddl.exec_create_index_concurrently(st, db_cat, session, db_lock);
                         } else if (sk_s == "drop_index" and st.has("concurrently") and st["concurrently"] == true) {
-                            er = srv_oddl.exec_drop_index_concurrently(st, self._catalog, session, self._data_lock);
+                            er = srv_oddl.exec_drop_index_concurrently(st, db_cat, session, db_lock);
                         } else if (sk_s == "alter_table" and st.has("action") and st["action"] == "validate_constraint") {
-                            er = srv_oddl.exec_validate_constraint_online(string(st["table"]), string(st["constraint_name"]), self._catalog, session, self._data_lock, exec_mod.eval_check_row, platform.mono_ms());
+                            er = srv_oddl.exec_validate_constraint_online(string(st["table"]), string(st["constraint_name"]), db_cat, session, db_lock, exec_mod.eval_check_row, platform.mono_ms());
                             if er.is_ok() {
                                 er = ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
                             }
                         } else {
                             let mut_k = srv_is_durable_mutating_kind(sk_s);
-                            if mut_k { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
-                            er = exec_mod.execute_stmt(st, [], self._catalog, self._planner, session, b);
-                            if mut_k { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                            if mut_k { db_lock.write_lock(); } else { db_lock.read_lock(); }
+                            er = exec_mod.execute_stmt(st, [], db_cat, self._planner, session, b);
+                            if mut_k { db_lock.write_unlock(); } else { db_lock.read_unlock(); }
                         }
                         if er.is_err() {
                             let pe = sqlerr.parse_sql_err(string(er.unwrap_err()));
@@ -2105,7 +2430,7 @@ public class PgServer {
                             let _e = ws.send_error(pe["code"], pe["message"]);
                             break;
                         }
-                        self._persist_sql_if_durable(st, part_sql, []);
+                        self._persist_sql_if_durable(st, part_sql, [], db_e);
                         self._audit_record(session, st["stmt"], part_sql, "ok");
                         self._record_stmt_telemetry(false, st["stmt"]);
                         let _sr = srv_send_result(ws, er.unwrap(), true, []);
@@ -2152,29 +2477,29 @@ public class PgServer {
             if pr.is_err() {
                 let pe = sqlerr.parse_sql_err(string(pr.unwrap_err()));
                 let _e = ws.send_error(pe["code"], pe["message"]);
-                st.set("sync_skip", true);
+                conn_st.set("sync_skip", true);
                 return "continue";
             }
             let ast = pr.unwrap();
             if ast == null {
                 // M4-T6: empty / comment-only statement (pgx Conn.Ping sends "-- ping")
-                stmts.set(sname, map("sql", sql_text, "ast", null, "fastpath", null, "n_params", 0, "param_oids", [], "cols", [], "described", false, "schema_ver", self._catalog.schema_version(), "stats_epoch", self._catalog.stats_epoch()));
+                stmts.set(sname, map("sql", sql_text, "ast", null, "fastpath", null, "n_params", 0, "param_oids", [], "cols", [], "described", false, "schema_ver", db_cat.schema_version(), "stats_epoch", db_cat.stats_epoch()));
                 let _pc0 = ws.send_empty_tag(49);
                 return "continue";
             }
-            param_oids = srv_infer_param_oids(ast, self._catalog, total_params, param_oids);
-            self._data_lock.read_lock();
-            let fplan = fp.try_compile_fastpath(ast, self._catalog);
+            param_oids = srv_infer_param_oids(ast, db_cat, total_params, param_oids);
+            db_lock.read_lock();
+            let fplan = fp.try_compile_fastpath(ast, db_cat);
             let desc_cols = [];
             if fplan != null and fplan.has("cols") {
                 desc_cols = fplan["cols"];
             }
             let has_ret = ast.has("returning") and ast["returning"] != null and len(ast["returning"]) > 0;
             if len(desc_cols) == 0 and (ast["stmt"] == "select" or has_ret) {
-                desc_cols = srv_infer_select_cols(ast, self._catalog);
+                desc_cols = srv_infer_select_cols(ast, db_cat);
             }
-            self._data_lock.read_unlock();
-            stmts.set(sname, map("sql", sql_text, "ast", ast, "fastpath", fplan, "n_params", total_params, "param_oids", param_oids, "cols", desc_cols, "described", false, "schema_ver", self._catalog.schema_version(), "stats_epoch", self._catalog.stats_epoch()));
+            db_lock.read_unlock();
+            stmts.set(sname, map("sql", sql_text, "ast", ast, "fastpath", fplan, "n_params", total_params, "param_oids", param_oids, "cols", desc_cols, "described", false, "schema_ver", db_cat.schema_version(), "stats_epoch", db_cat.stats_epoch()));
             let _pc = ws.send_empty_tag(49); // '1' ParseComplete
             return "continue";
         }
@@ -2186,7 +2511,7 @@ public class PgServer {
             let sname = r2["str"];
             if not stmts.has(sname) {
                 let _e = ws.send_error("26000", "prepared statement '" + sname + "' does not exist");
-                st.set("sync_skip", true);
+                conn_st.set("sync_skip", true);
                 return "continue";
             }
             let off = r2["next"];
@@ -2248,7 +2573,7 @@ public class PgServer {
             if dtype == 83 { // 'S' statement
                 if not stmts.has(name) {
                     let _e = ws.send_error("26000", "prepared statement '" + name + "' does not exist");
-                    st.set("sync_skip", true);
+                    conn_st.set("sync_skip", true);
                     return "continue";
                 }
                 let sm = stmts[name];
@@ -2263,7 +2588,7 @@ public class PgServer {
             } else { // 'P' portal
                 if not portals.has(name) {
                     let _e = ws.send_error("34000", "portal '" + name + "' does not exist");
-                    st.set("sync_skip", true);
+                    conn_st.set("sync_skip", true);
                     return "continue";
                 }
                 let pm = portals[name];
@@ -2272,7 +2597,7 @@ public class PgServer {
                 if ast != null and (ast["stmt"] == "select" or ast["stmt"] == "union" or ast["stmt"] == "intersect" or ast["stmt"] == "except" or ast["stmt"] == "set_op" or ast["stmt"] == "show" or ast["stmt"] == "explain" or (ast.has("returning") and len(ast["returning"]) > 0)) {
                     let dcols = sm["cols"];
                     if len(dcols) == 0 and (ast["stmt"] == "select" or (ast.has("returning") and ast["returning"] != null and len(ast["returning"]) > 0)) {
-                        dcols = srv_infer_select_cols(ast, self._catalog);
+                        dcols = srv_infer_select_cols(ast, db_cat);
                     }
                     if len(dcols) > 0 {
                         let _rd = ws.send_row_desc(dcols, pm["res_fmts"]);
@@ -2292,7 +2617,7 @@ public class PgServer {
             let pname = nr["str"];
             if not portals.has(pname) {
                 let _e = ws.send_error("34000", "portal '" + pname + "' does not exist");
-                st.set("sync_skip", true);
+                conn_st.set("sync_skip", true);
                 return "continue";
             }
             let pm = portals[pname];
@@ -2302,44 +2627,55 @@ public class PgServer {
                 let _eqx = ws.send_empty_tag(73); // EmptyQueryResponse 'I'
                 return "continue";
             }
+            let srv_er = self._exec_server_db_stmt(sm["ast"]);
+            if srv_er != null {
+                if srv_er.is_err() {
+                    let pe = sqlerr.parse_sql_err(string(srv_er.unwrap_err()));
+                    let _e = ws.send_error(pe["code"], pe["message"]);
+                    conn_st.set("sync_skip", true);
+                    return "continue";
+                }
+                let _sre = srv_send_result(ws, srv_er.unwrap(), not pm["described"] and not sm["described"], pm["res_fmts"]);
+                return "continue";
+            }
             session.cancel_flag().store(0);
             let e_tid = session.get_var("app.tenant_id");
             let adm_e = self._admission.try_admit_query(e_tid, 1024);
             if adm_e.is_err() {
                 let pe = sqlerr.parse_sql_err(string(adm_e.unwrap_err()));
                 let _e = ws.send_error(pe["code"], pe["message"]);
-                st.set("sync_skip", true);
+                conn_st.set("sync_skip", true);
                 return "continue";
             }
             let e_t0 = platform.mono_ms();
-            let pub_e = (e_t0 - int(st["last_state"])) >= 25;
+            let pub_e = (e_t0 - int(conn_st["last_state"])) >= 25;
             if pub_e {
                 self._update_session_state(pid, "active", sm["sql"]);
-                st.set("last_state", e_t0);
+                conn_st.set("last_state", e_t0);
             }
             // Use 0-planner FastPath only when valid, schema unchanged, and RLS is NOT enabled!
             let fplan = sm["fastpath"];
-            if fplan != null and sm["schema_ver"] == self._catalog.schema_version() and (not sm.has("stats_epoch") or sm["stats_epoch"] == self._catalog.stats_epoch()) and not session.in_tx() and not fplan["table"].rls_enabled() {
+            if fplan != null and sm["schema_ver"] == db_cat.schema_version() and (not sm.has("stats_epoch") or sm["stats_epoch"] == db_cat.stats_epoch()) and not session.in_tx() and not fplan["table"].rls_enabled() {
                 let fop = fplan["op"];
                 if session.role() == "ys_readonly" and fop != fp.FP_PK_SELECT {
                     self._admission.release_query(e_tid, 1024);
                     if pub_e { self._update_session_state(pid, "idle", ""); }
                     let _e = ws.send_error("42501", "insufficient_privilege: role 'ys_readonly' cannot mutate data");
-                    st.set("sync_skip", true);
+                    conn_st.set("sync_skip", true);
                     return "continue";
                 }
                 let e_now = platform.mono_ms();
                 let fp_mut = fop != fp.FP_PK_SELECT;
-                if fp_mut { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
+                if fp_mut { db_lock.write_lock(); } else { db_lock.read_lock(); }
                 let fr = fp.execute_fastpath(fplan, params, e_now);
-                if fp_mut { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                if fp_mut { db_lock.write_unlock(); } else { db_lock.read_unlock(); }
                 let _sle = self._slow_log.record(session.role(), e_tid, "fastpath", sm["sql"], e_now - e_t0);
                 self._admission.release_query(e_tid, 1024);
                 if pub_e { self._update_session_state(pid, "idle", ""); }
                 if fr.is_err() {
                     let pe = sqlerr.parse_sql_err(string(fr.unwrap_err()));
                     let _e = ws.send_error(pe["code"], pe["message"]);
-                    st.set("sync_skip", true);
+                    conn_st.set("sync_skip", true);
                     return "continue";
                 }
                 let stmt_k = "select";
@@ -2347,7 +2683,7 @@ public class PgServer {
                 else if fop == fp.FP_PK_UPDATE or fop == fp.FP_PK_COUNTER { stmt_k = "update"; }
                 else if fop == fp.FP_PK_DELETE { stmt_k = "delete"; }
                 if stmt_k != "select" {
-                    self._persist_sql_if_durable(sm["ast"], sm["sql"], params);
+                    self._persist_sql_if_durable(sm["ast"], sm["sql"], params, db_e);
                 }
                 self._record_stmt_telemetry(true, stmt_k);
                 let _sr = srv_send_result(ws, fr.unwrap(), not pm["described"] and not sm["described"], pm["res_fmts"]);
@@ -2356,19 +2692,19 @@ public class PgServer {
                 let er = null;
                 let ex_sk = string(sm["ast"]["stmt"]);
                 if (ex_sk == "create_index" and sm["ast"].has("concurrently") and sm["ast"]["concurrently"] == true) {
-                    er = srv_oddl.exec_create_index_concurrently(sm["ast"], self._catalog, session, self._data_lock);
+                    er = srv_oddl.exec_create_index_concurrently(sm["ast"], db_cat, session, db_lock);
                 } else if (ex_sk == "drop_index" and sm["ast"].has("concurrently") and sm["ast"]["concurrently"] == true) {
-                    er = srv_oddl.exec_drop_index_concurrently(sm["ast"], self._catalog, session, self._data_lock);
+                    er = srv_oddl.exec_drop_index_concurrently(sm["ast"], db_cat, session, db_lock);
                 } else if (ex_sk == "alter_table" and sm["ast"].has("action") and sm["ast"]["action"] == "validate_constraint") {
-                    er = srv_oddl.exec_validate_constraint_online(string(sm["ast"]["table"]), string(sm["ast"]["constraint_name"]), self._catalog, session, self._data_lock, exec_mod.eval_check_row, platform.mono_ms());
+                    er = srv_oddl.exec_validate_constraint_online(string(sm["ast"]["table"]), string(sm["ast"]["constraint_name"]), db_cat, session, db_lock, exec_mod.eval_check_row, platform.mono_ms());
                     if er.is_ok() {
                         er = ok(map("cols", [], "rows", [], "tag", "ALTER TABLE", "fastpath", false));
                     }
                 } else {
                     let ex_mut = srv_is_durable_mutating_kind(ex_sk);
-                    if ex_mut { self._data_lock.write_lock(); } else { self._data_lock.read_lock(); }
-                    er = exec_mod.execute_stmt(sm["ast"], params, self._catalog, self._planner, session, b);
-                    if ex_mut { self._data_lock.write_unlock(); } else { self._data_lock.read_unlock(); }
+                    if ex_mut { db_lock.write_lock(); } else { db_lock.read_lock(); }
+                    er = exec_mod.execute_stmt(sm["ast"], params, db_cat, self._planner, session, b);
+                    if ex_mut { db_lock.write_unlock(); } else { db_lock.read_unlock(); }
                 }
                 let _sle2 = self._slow_log.record(session.role(), e_tid, sm["ast"]["stmt"], sm["sql"], platform.mono_ms() - e_t0);
                 self._admission.release_query(e_tid, 1024);
@@ -2376,10 +2712,10 @@ public class PgServer {
                 if er.is_err() {
                     let pe = sqlerr.parse_sql_err(string(er.unwrap_err()));
                     let _e = ws.send_error(pe["code"], pe["message"]);
-                    st.set("sync_skip", true);
+                    conn_st.set("sync_skip", true);
                     return "continue";
                 }
-                self._persist_sql_if_durable(sm["ast"], sm["sql"], params);
+                self._persist_sql_if_durable(sm["ast"], sm["sql"], params, db_e);
                 self._record_stmt_telemetry(false, sm["ast"]["stmt"]);
                 let _sr = srv_send_result(ws, er.unwrap(), not pm["described"] and not sm["described"], pm["res_fmts"]);
             }

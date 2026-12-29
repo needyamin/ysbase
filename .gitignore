@@ -23,7 +23,9 @@ data/
 
 # Storage scratch files (preserve committed fuzz seeds)
 *.wal
+!tests/fuzz_corpus/**/*.wal
 *.seg
+!tests/fuzz_corpus/**/*.seg
 *.cseg
 !tests/fuzz_corpus/**/*.cseg
 *.bloom

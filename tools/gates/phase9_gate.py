@@ -19,9 +19,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+SPID3R = find_spid3r()
 TEST_SRC = ROOT / "tests" / "test_phase9_runtime_ecosystem.matrix"
-TEST_EXE = ROOT / "build" / "ci" / "test_phase9_runtime_ecosystem.exe"
+TEST_EXE = ROOT / "build" / "ci" / f"test_phase9_runtime_ecosystem{EXE_SUFFIX}"
 OUT_PATH = ROOT / "artifacts" / "ecosystem" / "phase9_gate.json"
 
 

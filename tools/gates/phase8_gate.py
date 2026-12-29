@@ -21,9 +21,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+SPID3R = find_spid3r()
 TEST_SRC = ROOT / "tests" / "test_phase8_ops_upgrades.matrix"
-TEST_EXE = ROOT / "build" / "ci" / "test_phase8_ops_upgrades.exe"
+TEST_EXE = ROOT / "build" / "ci" / f"test_phase8_ops_upgrades{EXE_SUFFIX}"
 OUT_PATH = ROOT / "artifacts" / "ops" / "phase8_gate.json"
 
 REQUIRED_FILES = [

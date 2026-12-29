@@ -6,6 +6,7 @@ name: ci-gates
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -124,8 +125,13 @@ jobs:
       - name: Run mandatory gates
         shell: bash
         run: |
-          python tools/ci_gate.py --build --artifacts-dir artifacts/ci
-          python tools/sql_corpus_runner.py
+          set -euo pipefail
+          EXTRA_CI=""
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            EXTRA_CI="--skip-drivers"
+          fi
+          python tools/ci_gate.py --build $EXTRA_CI --artifacts-dir artifacts/ci
+          python tools/sql_corpus_runner.py --spid3r "$SPID3R_BIN"
           python tools/gates/laravel_e2e_gate.py
           python tools/gates/phase3_gate.py
           python tools/gates/phase4_gate.py

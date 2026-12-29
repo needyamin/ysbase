@@ -39,11 +39,8 @@ STAGES = {
     "30d": 2592000,
 }
 
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
-
-
 def ensure_worker() -> Path:
-    sp = SPID3R if SPID3R.is_file() else sr.find_spid3r()
+    sp = sr.find_spid3r()
     sr.ensure_binary(sp, WORKER_SRC, WORKER_EXE)
     return WORKER_EXE
 

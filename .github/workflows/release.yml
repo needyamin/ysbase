@@ -3,14 +3,15 @@ name: Release Installers
 # Builds native YSBASE release installers and portable archives across:
 #   - Windows x64: NSIS graphical installer (.exe), Microsoft Store (.msix),
 #                  and portable CLI archive (.zip)
-#   - macOS arm64 & x64: native .pkg installer + portable CLI archive (.tar.gz)
+#   - macOS x64 & arm64: native .pkg installer + portable CLI archive (.tar.gz)
 #   - Linux x64 & arm64: portable CLI archive (.tar.gz)
 #
 # Uses official SHA-256-verified Spid3r v1.7.5 prebuilt toolchains on Windows
 # and Linux, and builds Spid3r v1.7.5 with LLVM 23 on macOS.
 #
-# Publishes all assets plus scripts/install.ps1, scripts/install.sh, and
-# SHA256SUMS.txt to a GitHub Release on tag push (`v*`) or manual dispatch.
+# `build-macos-arm64` runs independently from `build-macos-x64` so a transient
+# GitHub-hosted macOS arm64 runner-capacity outage never blocks publishing
+# Windows, Linux, and macOS x64 releases.
 
 on:
   push:
@@ -18,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release tag/version to build (e.g. v1.8.0)"
+        description: "Release tag/version to build (e.g. v1.8.1)"
         required: true
-        default: "v1.8.0"
+        default: "v1.8.1"
         type: string
       prerelease:
         description: "Mark GitHub Release as a prerelease"
@@ -327,21 +328,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  build-macos:
-    name: Build macOS ${{ matrix.arch }} (.pkg + .tar.gz)
-    runs-on: ${{ matrix.os }}
+  build-macos-x64:
+    name: Build macOS x64 (.pkg + .tar.gz)
+    runs-on: macos-15-intel
     needs: prepare
     timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            os: macos-15
-            rust_target: aarch64-apple-darwin
-          - arch: x64
-            os: macos-15-intel
-            rust_target: x86_64-apple-darwin
     steps:
       - name: Checkout YSBASE
         uses: actions/checkout@v4
@@ -353,57 +344,49 @@ jobs:
           ref: v1.7.5
           path: spid3r-src
 
-      - name: Install LLVM 23 (macOS)
+      - name: Install LLVM 23 (macOS x64)
         timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.rust_target }}" = "x86_64-apple-darwin" ]; then
-            MAMBA_DIR="$RUNNER_TEMP/mamba"
-            PREFIX="$RUNNER_TEMP/llvm-23"
-            mkdir -p "$MAMBA_DIR"
-            curl -fsSL --retry 3 --retry-delay 5 "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
-              | tar -xj -C "$MAMBA_DIR" bin/micromamba
-            "$MAMBA_DIR/bin/micromamba" create -y -p "$PREFIX" -c conda-forge --override-channels \
-              "llvmdev=23.1.*" "libllvm23=23.1.*"
-            if [ ! -e "$PREFIX/lib/libLLVM.dylib" ]; then
-              for cand in "$PREFIX/lib"/libLLVM-*.dylib "$PREFIX/lib"/libLLVM.*.dylib; do
-                if [ -e "$cand" ]; then
-                  ln -sf "$(basename "$cand")" "$PREFIX/lib/libLLVM.dylib"
-                  break
-                fi
-              done
-            fi
-          else
-            brew install llvm || brew upgrade llvm
-            PREFIX="$(brew --prefix llvm)"
+          MAMBA_DIR="$RUNNER_TEMP/mamba"
+          PREFIX="$RUNNER_TEMP/llvm-23"
+          mkdir -p "$MAMBA_DIR"
+          curl -fsSL --retry 3 --retry-delay 5 "https://micro.mamba.pm/api/micromamba/osx-64/latest" \
+            | tar -xj -C "$MAMBA_DIR" bin/micromamba
+          "$MAMBA_DIR/bin/micromamba" create -y -p "$PREFIX" -c conda-forge --override-channels \
+            "llvmdev=23.1.*" "libllvm23=23.1.*"
+          if [ ! -e "$PREFIX/lib/libLLVM.dylib" ]; then
+            for cand in "$PREFIX/lib"/libLLVM-*.dylib "$PREFIX/lib"/libLLVM.*.dylib; do
+              if [ -e "$cand" ]; then
+                ln -sf "$(basename "$cand")" "$PREFIX/lib/libLLVM.dylib"
+                break
+              fi
+            done
           fi
           "$PREFIX/bin/llvm-config" --version
           echo "LLVM_SYS_231_PREFIX=$PREFIX" >> "$GITHUB_ENV"
           echo "SPID3R_LLVM_LIB_DIR=$PREFIX/lib" >> "$GITHUB_ENV"
-          # Append (do not prepend) so Apple's /usr/bin/clang and /usr/bin/ar are never shadowed.
           echo "PATH=$PATH:$PREFIX/bin" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain (pinned by Spid3r)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
-          targets: ${{ matrix.rust_target }}
+          targets: x86_64-apple-darwin
 
       - name: Cache Spid3r Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: spid3r-src
-          shared-key: ysbase-spid3r-macos-${{ matrix.arch }}
+          shared-key: ysbase-spid3r-macos-x64
 
       - name: Build Spid3r compiler and YSBASE binaries
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ matrix.rust_target }}" = "x86_64-apple-darwin" ]; then
-            export CARGO_PROFILE_RELEASE_LTO=false
-            export CFLAGS="-arch x86_64"
-          fi
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export CFLAGS="-arch x86_64"
 
           (cd spid3r-src && cargo build --release --locked --lib --bin spid3r --no-default-features --features native,tls)
           SPID3R_BIN="$PWD/spid3r-src/target/release/spid3r"
@@ -421,14 +404,13 @@ jobs:
         run: |
           set -euo pipefail
           VER="${{ needs.prepare.outputs.version }}"
-          ARCH="${{ matrix.arch }}"
           mkdir -p dist/tar-stage/bin dist/tar-stage/docs dist/pkg-root/bin dist/pkg-root/share/ysbase
 
           cp build/ysbased build/ysbase-console dist/tar-stage/bin/
           cp docs/dev.html dist/tar-stage/docs/
           cp README.md dist/tar-stage/
           chmod 0755 dist/tar-stage/bin/ysbased dist/tar-stage/bin/ysbase-console
-          tar -czf "dist/ysbase-${VER}-macos-${ARCH}.tar.gz" -C dist/tar-stage bin docs README.md
+          tar -czf "dist/ysbase-${VER}-macos-x64.tar.gz" -C dist/tar-stage bin docs README.md
 
           cp build/ysbased build/ysbase-console dist/pkg-root/bin/
           cp docs/dev.html README.md dist/pkg-root/share/ysbase/
@@ -438,18 +420,109 @@ jobs:
             --identifier dev.ysbase.cli \
             --version "$VER" \
             --install-location /usr/local \
-            "dist/ysbase-${VER}-macos-${ARCH}.pkg"
+            "dist/ysbase-${VER}-macos-x64.pkg"
 
-          pkgutil --payload-files "dist/ysbase-${VER}-macos-${ARCH}.pkg"
-          ls -lh "dist/ysbase-${VER}-macos-${ARCH}.tar.gz" "dist/ysbase-${VER}-macos-${ARCH}.pkg"
+          pkgutil --payload-files "dist/ysbase-${VER}-macos-x64.pkg"
+          ls -lh "dist/ysbase-${VER}-macos-x64.tar.gz" "dist/ysbase-${VER}-macos-x64.pkg"
 
-      - name: Upload macOS artifacts
+      - name: Upload macOS x64 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ysbase-macos-${{ matrix.arch }}
+          name: ysbase-macos-x64
           path: |
-            dist/ysbase-*-macos-${{ matrix.arch }}.tar.gz
-            dist/ysbase-*-macos-${{ matrix.arch }}.pkg
+            dist/ysbase-*-macos-x64.tar.gz
+            dist/ysbase-*-macos-x64.pkg
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos-arm64:
+    name: Build macOS arm64 (.pkg + .tar.gz)
+    runs-on: macos-15
+    needs: prepare
+    timeout-minutes: 75
+    steps:
+      - name: Checkout YSBASE
+        uses: actions/checkout@v4
+
+      - name: Checkout Spid3r v1.7.5
+        uses: actions/checkout@v4
+        with:
+          repository: needyamin/spid3r
+          ref: v1.7.5
+          path: spid3r-src
+
+      - name: Install LLVM 23 (macOS arm64)
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm || brew upgrade llvm
+          PREFIX="$(brew --prefix llvm)"
+          "$PREFIX/bin/llvm-config" --version
+          echo "LLVM_SYS_231_PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "SPID3R_LLVM_LIB_DIR=$PREFIX/lib" >> "$GITHUB_ENV"
+          echo "PATH=$PATH:$PREFIX/bin" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (pinned by Spid3r)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin
+
+      - name: Cache Spid3r Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: spid3r-src
+          shared-key: ysbase-spid3r-macos-arm64
+
+      - name: Build Spid3r compiler and YSBASE binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd spid3r-src && cargo build --release --locked --lib --bin spid3r --no-default-features --features native,tls)
+          SPID3R_BIN="$PWD/spid3r-src/target/release/spid3r"
+          mkdir -p build
+
+          "$SPID3R_BIN" build src/main.matrix --release -o build/ysbased
+          "$SPID3R_BIN" build src/console/main.matrix --release -o build/ysbase-console
+          chmod 0755 build/ysbased build/ysbase-console
+
+          ./build/ysbased version
+          ./build/ysbase-console --help
+
+      - name: Package .tar.gz and native macOS .pkg installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          mkdir -p dist/tar-stage/bin dist/tar-stage/docs dist/pkg-root/bin dist/pkg-root/share/ysbase
+
+          cp build/ysbased build/ysbase-console dist/tar-stage/bin/
+          cp docs/dev.html dist/tar-stage/docs/
+          cp README.md dist/tar-stage/
+          chmod 0755 dist/tar-stage/bin/ysbased dist/tar-stage/bin/ysbase-console
+          tar -czf "dist/ysbase-${VER}-macos-arm64.tar.gz" -C dist/tar-stage bin docs README.md
+
+          cp build/ysbased build/ysbase-console dist/pkg-root/bin/
+          cp docs/dev.html README.md dist/pkg-root/share/ysbase/
+          chmod 0755 dist/pkg-root/bin/ysbased dist/pkg-root/bin/ysbase-console
+          pkgbuild \
+            --root dist/pkg-root \
+            --identifier dev.ysbase.cli \
+            --version "$VER" \
+            --install-location /usr/local \
+            "dist/ysbase-${VER}-macos-arm64.pkg"
+
+          pkgutil --payload-files "dist/ysbase-${VER}-macos-arm64.pkg"
+          ls -lh "dist/ysbase-${VER}-macos-arm64.tar.gz" "dist/ysbase-${VER}-macos-arm64.pkg"
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ysbase-macos-arm64
+          path: |
+            dist/ysbase-*-macos-arm64.tar.gz
+            dist/ysbase-*-macos-arm64.pkg
           if-no-files-found: error
           retention-days: 14
 
@@ -537,14 +610,15 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [prepare, build-windows, build-macos, build-linux]
+    needs: [prepare, build-windows, build-linux, build-macos-x64, build-macos-arm64]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success' && needs.build-macos-x64.result == 'success' }}
     permissions:
       contents: write
     steps:
       - name: Checkout YSBASE scripts
         uses: actions/checkout@v4
 
-      - name: Download all release artifacts
+      - name: Download all available release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -563,6 +637,54 @@ jobs:
             cat SHA256SUMS.txt
           )
 
+      - name: Create release notes file
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          ARM64_STATUS="${{ needs.build-macos-arm64.result }}"
+          ARM64_LINE="- Apple Silicon (\`arm64\`): download **\`ysbase-${VER}-macos-arm64.pkg\`**"
+          if [ "$ARM64_STATUS" != "success" ]; then
+            ARM64_LINE="- Apple Silicon (\`arm64\`): *pending (GitHub-hosted \`macos-15\` runner capacity unavailable during this run; re-run \`build-macos-arm64\` when capacity clears)*"
+          fi
+          cat > release-notes.md <<EOF
+          ## Install YSBASE ${TAG}
+
+          ### Windows (Graphical Installer — NSIS)
+          Download and run **\`ysbase-${VER}-windows-x64-setup.exe\`**.
+          Installs \`ysbased.exe\`, \`ysbase-console.exe\`, \`YSBASE Studio Desktop\`, Start Menu shortcuts, an uninstaller, and adds YSBASE to your system \`PATH\`.
+
+          ### Windows (Microsoft Store Package — \`.msix\`)
+          **\`ysbase-${VER}-windows-x64.msix\`** — unsigned Store submission package for Partner Center (\`ANSNEWTECH.YSBASE\`, Store ID \`9MV0WR2HPVSB\`). Exposes \`ysbased.exe\`, \`ysbase-console.exe\`, and \`ysbase-console-desktop.exe\` (\`YSBASE Studio\`).
+
+          ### Windows (One-Line CLI Installer)
+          \`\`\`powershell
+          irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 | iex
+          \`\`\`
+
+          ### macOS (Native \`.pkg\` Installer)
+          ${ARM64_LINE}
+          - Intel (\`x64\`): download **\`ysbase-${VER}-macos-x64.pkg\`**
+
+          Installs \`ysbased\` and \`ysbase-console\` directly into \`/usr/local/bin\`.
+
+          ### macOS & Linux (One-Line CLI Installer)
+          \`\`\`sh
+          curl -fsSL https://github.com/needyamin/ysbase/releases/latest/download/install.sh | sh
+          \`\`\`
+
+          ### Quick Start After Install
+          \`\`\`sh
+          ysbased version
+          ysbased serve --data-dir ~/ysbase-data --allow-plaintext-loopback
+          psql -h 127.0.0.1 -p 5432 -U ysbase
+          ysbase-console
+          \`\`\`
+
+          Verify checksums against \`SHA256SUMS.txt\`.
+          EOF
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -572,39 +694,5 @@ jobs:
           generate_release_notes: true
           overwrite_files: true
           fail_on_unmatched_files: true
+          body_path: release-notes.md
           files: release-assets/*
-          body: |
-            ## Install YSBASE ${{ needs.prepare.outputs.tag }}
-
-            ### Windows (Graphical Installer — NSIS)
-            Download and run **`ysbase-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe`**.
-            Installs `ysbased.exe`, `ysbase-console.exe`, `YSBASE Studio Desktop`, Start Menu shortcuts, an uninstaller, and adds YSBASE to your system `PATH`.
-
-            ### Windows (Microsoft Store Package — `.msix`)
-            **`ysbase-${{ needs.prepare.outputs.version }}-windows-x64.msix`** — unsigned Store submission package for Partner Center (`ANSNEWTECH.YSBASE`, Store ID `9MV0WR2HPVSB`). Exposes `ysbased.exe`, `ysbase-console.exe`, and `ysbase-console-desktop.exe` (`YSBASE Studio`).
-
-            ### Windows (One-Line CLI Installer)
-            ```powershell
-            irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 | iex
-            ```
-
-            ### macOS (Native `.pkg` Installer)
-            - Apple Silicon (`arm64`): download **`ysbase-${{ needs.prepare.outputs.version }}-macos-arm64.pkg`**
-            - Intel (`x64`): download **`ysbase-${{ needs.prepare.outputs.version }}-macos-x64.pkg`**
-
-            Installs `ysbased` and `ysbase-console` directly into `/usr/local/bin`.
-
-            ### macOS & Linux (One-Line CLI Installer)
-            ```sh
-            curl -fsSL https://github.com/needyamin/ysbase/releases/latest/download/install.sh | sh
-            ```
-
-            ### Quick Start After Install
-            ```sh
-            ysbased version
-            ysbased serve --data-dir ~/ysbase-data --allow-plaintext-loopback
-            psql -h 127.0.0.1 -p 5432 -U ysbase
-            ysbase-console
-            ```
-
-            Verify checksums against `SHA256SUMS.txt`.

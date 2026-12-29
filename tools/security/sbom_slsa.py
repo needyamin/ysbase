@@ -14,8 +14,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+YSBASED = ROOT / "build" / f"ysbased{EXE_SUFFIX}"
+SPID3R = find_spid3r()
 OUT_DIR = ROOT / "artifacts" / "security"
 SBOM_PATH = OUT_DIR / "sbom.cdx.json"
 SLSA_PATH = OUT_DIR / "provenance.slsa.json"

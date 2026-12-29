@@ -24,11 +24,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+SPID3R = find_spid3r()
 ART_DIR = ROOT / "artifacts" / "reliability"
 SEED_DIR = ART_DIR / "bug_seeds"
 NEMESIS_SRC = ROOT / "tests" / "test_phase7_nemesis.matrix"
-NEMESIS_EXE = ROOT / "build" / "ci" / "test_phase7_nemesis.exe"
+NEMESIS_EXE = ROOT / "build" / "ci" / f"test_phase7_nemesis{EXE_SUFFIX}"
 
 
 def utc_now() -> str:
@@ -76,7 +79,7 @@ def main() -> int:
     checks: list[dict] = []
 
     # 1. Formal TLA+ & BFS model checker
-    r_mc = run_cmd(["python", "tools/formal/model_check.py"], timeout=120)
+    r_mc = run_cmd([sys.executable, "tools/formal/model_check.py"], timeout=120)
     mc_ok = r_mc.returncode == 0 and "PHASE7_FORMAL_MODEL_CHECK_OK" in r_mc.stdout
     checks.append({"name": "formal_tla_bfs", "pass": mc_ok, "detail": r_mc.stdout.strip().splitlines()[-1] if r_mc.stdout.strip() else "no output"})
     print(f"[p7-gate] {'PASS' if mc_ok else 'FAIL'} formal_tla_bfs")
@@ -103,13 +106,13 @@ def main() -> int:
     print(f"[p7-gate] {'PASS' if n_ok else 'FAIL'} nemesis_chaos_replay: {detail}")
 
     # 3. Existing real-process kill -9 chaos gate
-    r_ch = run_cmd(["python", "tools/gates/chaos_gate.py"], timeout=300)
+    r_ch = run_cmd([sys.executable, "tools/gates/chaos_gate.py"], timeout=300)
     ch_ok = r_ch.returncode == 0 and "M5_T3_GATE_OK" in r_ch.stdout
     checks.append({"name": "os_kill9_chaos_gate", "pass": ch_ok, "detail": r_ch.stdout.strip().splitlines()[-1] if r_ch.stdout.strip() else "no output"})
     print(f"[p7-gate] {'PASS' if ch_ok else 'FAIL'} os_kill9_chaos_gate")
 
     # 4. Expanded 8-target fuzzing gate (tests + corpus + smoke; 24h pending wall clock)
-    r_fz = run_cmd(["python", "tools/gates/fuzz_gate.py"], timeout=300)
+    r_fz = run_cmd([sys.executable, "tools/gates/fuzz_gate.py"], timeout=300)
     fz_verdict = "UNKNOWN"
     for ln in r_fz.stdout.splitlines():
         if ln in ("M5_T5_GATE_OK", "M5_T5_RELEASE_PENDING", "M5_T5_GATE_FAIL"):
@@ -130,13 +133,13 @@ def main() -> int:
     print(f"[p7-gate] {'PASS' if sk_ok else 'FAIL'} multinode_soak_smoke: {sk_detail}")
 
     # 6. Platform boundary
-    r_pb = run_cmd(["python", "tools/check_platform_boundary.py"], timeout=60)
+    r_pb = run_cmd([sys.executable, "tools/check_platform_boundary.py"], timeout=60)
     pb_ok = r_pb.returncode == 0 and "0 violations" in r_pb.stdout
     checks.append({"name": "platform_boundary", "pass": pb_ok, "detail": r_pb.stdout.strip().splitlines()[-1] if r_pb.stdout.strip() else ""})
     print(f"[p7-gate] {'PASS' if pb_ok else 'FAIL'} platform_boundary")
 
     # 7. Static gate
-    r_sg = run_cmd(["python", "tools/static_gate.py"], timeout=120)
+    r_sg = run_cmd([sys.executable, "tools/static_gate.py"], timeout=120)
     sg_ok = r_sg.returncode == 0 and "gate=PASS blocking=0" in r_sg.stdout
     checks.append({"name": "static_gate", "pass": sg_ok, "detail": r_sg.stdout.strip().splitlines()[-1] if r_sg.stdout.strip() else ""})
     print(f"[p7-gate] {'PASS' if sg_ok else 'FAIL'} static_gate")

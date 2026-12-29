@@ -17,9 +17,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
-YSBASED = ROOT / "build" / "ysbased.exe"
-CONN10K = ROOT / "build" / "ci" / "conn10k_client.exe"
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+SPID3R = find_spid3r()
+YSBASED = ROOT / "build" / f"ysbased{EXE_SUFFIX}"
+CONN10K = ROOT / "build" / "ci" / f"conn10k_client{EXE_SUFFIX}"
 OUT_JSON = ROOT / "docs" / "benchmarks" / "results" / "pgwire" / "phase2_gate.json"
 
 
@@ -34,7 +37,7 @@ def build_bin(src: Path, out: Path) -> None:
 
 
 def run_test(name: str, src: Path) -> dict:
-    exe = ROOT / "build" / "ci" / f"_p2_{name}.exe"
+    exe = ROOT / "build" / "ci" / f"_p2_{name}{EXE_SUFFIX}"
     build_bin(src, exe)
     try:
         r = subprocess.run([str(exe)], cwd=str(ROOT), capture_output=True, text=True, timeout=180)

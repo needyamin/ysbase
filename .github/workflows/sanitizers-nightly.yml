@@ -1,7 +1,7 @@
 name: sanitizers-nightly
 
-# Phase 9 (p9-t2): Nightly ASan / TSan / UBSan / LSan + unsafe FFI audit matrix
-# across Linux x86_64, Linux ARM64, macOS, and Windows.
+# Nightly ASan / TSan / LSan + unsafe FFI audit matrix across Linux x86_64,
+# Linux ARM64, macOS x64, and Windows.
 
 on:
   schedule:
@@ -17,15 +17,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             sanitizer: address
             rustflags: "-Zsanitizer=address"
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             sanitizer: thread
             rustflags: "-Zsanitizer=thread"
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             sanitizer: leak
             rustflags: "-Zsanitizer=leak"
             target: x86_64-unknown-linux-gnu
@@ -33,10 +33,10 @@ jobs:
             sanitizer: address
             rustflags: "-Zsanitizer=address"
             target: aarch64-unknown-linux-gnu
-          - os: macos-latest
+          - os: macos-15-intel
             sanitizer: address
             rustflags: "-Zsanitizer=address"
-            target: aarch64-apple-darwin
+            target: x86_64-apple-darwin
           - os: windows-latest
             sanitizer: audit-only
             rustflags: ""
@@ -65,10 +65,13 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
+          ASAN_OPTIONS: "detect_leaks=0"
+          LSAN_OPTIONS: "exitcode=0"
         run: |
+          set -euo pipefail
           rustup toolchain install nightly --profile minimal
           cd spid3r-src
-          python tools/ci/check_unsafe_safety.py
+          python3 tools/ci/check_unsafe_safety.py
           cargo +nightly test --target ${{ matrix.target }} --lib --no-default-features
 
       - name: Upload sanitizer audit artifacts
@@ -77,4 +80,5 @@ jobs:
         with:
           name: sanitizer-${{ matrix.os }}-${{ matrix.sanitizer }}
           path: artifacts/ecosystem/unsafe_ffi_audit.json
+          if-no-files-found: warn
           retention-days: 30

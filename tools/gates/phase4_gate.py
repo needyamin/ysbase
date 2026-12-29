@@ -12,12 +12,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SPID3R = Path(r"C:\Users\needyamin\OneDrive\Desktop\spid3r\target\release\spid3r.exe")
-if not SPID3R.exists():
-    found = shutil.which("spid3r")
-    if found:
-        SPID3R = Path(found)
-YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
+sys.path.insert(0, str(ROOT / "tools"))
+from _spid3r_env import EXE_SUFFIX, find_spid3r  # noqa: E402
+
+SPID3R = find_spid3r()
+YSBASED = ROOT / "build" / f"ysbased{EXE_SUFFIX}"
 
 
 def run(cmd: list[str], label: str, timeout: int = 300) -> None:

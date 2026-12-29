@@ -47,10 +47,11 @@ import soak_runner as soakrun  # noqa: E402
 
 OUT_DIR = ROOT / "docs" / "benchmarks" / "results" / "reliability" / "fuzz"
 SEED_ROOT = ROOT / "tests" / "fuzz_corpus"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 WORKER_SRC = ROOT / "tools" / "reliability" / "fuzz_worker.matrix"
-WORKER_EXE = ROOT / "build" / "fuzz_worker.exe"
+WORKER_EXE = ROOT / "build" / f"fuzz_worker{EXE_SUFFIX}"
 SEEDGEN_SRC = ROOT / "tools" / "reliability" / "fuzz_seedgen.matrix"
-SEEDGEN_EXE = ROOT / "build" / "fuzz_seedgen.exe"
+SEEDGEN_EXE = ROOT / "build" / f"fuzz_seedgen{EXE_SUFFIX}"
 
 TARGETS = ["sql", "wal", "page", "bloom", "pgwire", "resp", "columnar", "raft"]
 STAGES = {

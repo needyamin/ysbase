@@ -232,7 +232,10 @@ def main() -> int:
 
     # 1. AOT test suite
     test_src = ROOT / "tests" / "test_fuzz_corpus.matrix"
-    exe = ROOT / "build" / "ci" / "test_fuzz_corpus.exe"
+    suf = ".exe" if sys.platform == "win32" else ""
+    exe = ROOT / "build" / "ci" / f"test_fuzz_corpus{suf}"
+    if not exe.is_file():
+        exe = ROOT / "build" / f"test_fuzz_corpus{suf}"
     test_ok = False
     test_tail = ""
     try:

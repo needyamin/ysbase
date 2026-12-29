@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 def utc_now() -> dt.datetime:
@@ -53,21 +54,21 @@ def iso_z(t: dt.datetime) -> str:
 
 
 def find_spid3r(explicit: str | None = None) -> Path:
-    exe = "spid3r.exe" if os.name == "nt" else "spid3r"
     cands: list[Path] = []
     if explicit:
         cands.append(Path(explicit))
     env = os.environ.get("SPID3R_BIN", "").strip()
     if env:
         cands.append(Path(env))
-    cands.extend([
-        ROOT.parent / "spid3r" / "target" / "release" / exe,
-        ROOT / "spid3r-src" / "target" / "release" / exe,
-        ROOT / "spid3r" / "target" / "release" / exe,
-    ])
     which = shutil.which("spid3r")
     if which:
         cands.append(Path(which))
+    cands.extend([
+        ROOT / "spid3r-bin" / f"spid3r{EXE_SUFFIX}",
+        ROOT.parent / "spid3r" / "target" / "release" / f"spid3r{EXE_SUFFIX}",
+        ROOT / "spid3r-src" / "target" / "release" / f"spid3r{EXE_SUFFIX}",
+        ROOT / "spid3r" / "target" / "release" / f"spid3r{EXE_SUFFIX}",
+    ])
     for c in cands:
         if c.is_file():
             return c
@@ -79,7 +80,10 @@ def docker_available() -> bool:
         return False
     try:
         r = subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], capture_output=True, text=True, timeout=15)
-        return r.returncode == 0 and bool(r.stdout.strip())
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        o = subprocess.run(["docker", "info", "--format", "{{.OSType}}"], capture_output=True, text=True, timeout=15)
+        return o.returncode == 0 and o.stdout.strip().lower() == "linux"
     except Exception:
         return False
 
@@ -139,16 +143,17 @@ class GateRunner:
         self.add("platform_boundary", "PASS" if ok else "FAIL", res["out"].strip().splitlines()[-1] if res["out"].strip() else "no output", res)
 
     def gate_engine_build(self) -> None:
+        ysbased = ROOT / "build" / f"ysbased{EXE_SUFFIX}"
         if not self.build:
-            exists = (ROOT / "build" / "ysbased.exe").is_file()
-            self.add("engine_build", "SKIPPED" if exists else "FAIL", "reusing existing build/ysbased.exe" if exists else "build/ysbased.exe missing and --no-build set")
+            exists = ysbased.is_file()
+            self.add("engine_build", "SKIPPED" if exists else "FAIL", f"reusing existing {ysbased.name}" if exists else f"{ysbased.name} missing and --no-build set")
             return
         res = self.run_cmd(
             "engine_build",
-            [str(self.spid3r), "build", "src/main.matrix", "--release", "-o", str(ROOT / "build" / "ysbased.exe")],
+            [str(self.spid3r), "build", "src/main.matrix", "--release", "-o", str(ysbased)],
             timeout=300,
         )
-        ok = res["rc"] == 0 and (ROOT / "build" / "ysbased.exe").is_file()
+        ok = res["rc"] == 0 and ysbased.is_file()
         self.add("engine_build", "PASS" if ok else "FAIL", (res["out"].strip().splitlines()[-1] if res["out"].strip() else res["err"][-200:]), res)
 
     def gate_aot_tests(self) -> None:
@@ -164,7 +169,7 @@ class GateRunner:
         details: list[str] = []
         for t in tests:
             name = t.stem
-            exe = (ci_bin / f"{name}.exe") if self.build else (ROOT / "build" / f"{name}.exe")
+            exe = (ci_bin / f"{name}{EXE_SUFFIX}") if self.build else (ROOT / "build" / f"{name}{EXE_SUFFIX}")
             if self.build:
                 bres = self.run_cmd(f"build_{name}", [str(self.spid3r), "build", str(t), "--release", "-o", str(exe)], timeout=180)
                 if bres["rc"] != 0 or not exe.is_file():
@@ -200,9 +205,9 @@ class GateRunner:
         )
 
     def gate_fuzz_smoke(self, iterations: int, duration_s: int) -> None:
-        exe = ROOT / "build" / "ci" / "test_protocol_fuzz.exe"
+        exe = ROOT / "build" / "ci" / f"test_protocol_fuzz{EXE_SUFFIX}"
         if not exe.is_file():
-            exe = ROOT / "build" / "test_protocol_fuzz.exe"
+            exe = ROOT / "build" / f"test_protocol_fuzz{EXE_SUFFIX}"
         if not exe.is_file():
             self.add("fuzz_smoke", "FAIL", "test_protocol_fuzz binary not found")
             return
@@ -236,6 +241,15 @@ class GateRunner:
     def gate_harness_smoke(self) -> None:
         out_dir = self.artifacts / "harness_smoke"
         report = out_dir / "HARNESS_V2_SMOKE.md"
+        if self.build and self.spid3r:
+            for src_rel, bin_stem in (("benchmarks/embedded_oltp.matrix", "embedded_oltp"), ("benchmarks/co_latency.matrix", "co_latency")):
+                target_bin = ROOT / "build" / f"{bin_stem}{EXE_SUFFIX}"
+                if not target_bin.is_file():
+                    target_bin.parent.mkdir(parents=True, exist_ok=True)
+                    bres = self.run_cmd(f"build_{bin_stem}", [str(self.spid3r), "build", src_rel, "--release", "-o", str(target_bin)], timeout=300)
+                    if bres["rc"] != 0 or not target_bin.is_file():
+                        self.add("harness_smoke", "FAIL", f"failed to build {src_rel}", bres)
+                        return
         res = self.run_cmd(
             "harness_smoke",
             [sys.executable, "benchmarks/harness.py", "--suite", "all", "--runs", "1",

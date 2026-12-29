@@ -164,7 +164,8 @@ def main() -> int:
     # ------------------------------------------------------------------
     exe = Path(args.test_exe) if args.test_exe else None
     if exe is None:
-        for cand in (ROOT / "build" / "ci" / "test_chaos_faults.exe", ROOT / "build" / "test_chaos_faults.exe"):
+        suf = ".exe" if sys.platform == "win32" else ""
+        for cand in (ROOT / "build" / "ci" / f"test_chaos_faults{suf}", ROOT / "build" / f"test_chaos_faults{suf}", ROOT / "build" / "ci" / "test_chaos_faults.exe", ROOT / "build" / "test_chaos_faults.exe"):
             if cand.is_file():
                 exe = cand
                 break

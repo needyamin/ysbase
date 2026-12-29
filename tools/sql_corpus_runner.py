@@ -55,24 +55,28 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "tests" / "sql_corpus"
 REPORT_DIR = ROOT / "docs" / "sql_corpus"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 RUNNER_SRC = ROOT / "tools" / "sql_logic_runner.matrix"
-RUNNER_EXE = ROOT / "build" / "sql_logic_runner.exe"
+RUNNER_EXE = ROOT / "build" / f"sql_logic_runner{EXE_SUFFIX}"
 
 
 def find_spid3r(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit)
-    exe = "spid3r.exe" if os.name == "nt" else "spid3r"
-    for cand in (
-        ROOT.parent / "spid3r" / "target" / "release" / exe,
-        ROOT.parent / "spid3r" / "target" / "debug" / exe,
-        ROOT / "spid3r-src" / "target" / "release" / exe,
-    ):
-        if cand.exists():
-            return cand
+    env = os.environ.get("SPID3R_BIN", "").strip()
+    if env and Path(env).is_file():
+        return Path(env)
     found = shutil.which("spid3r")
     if found:
         return Path(found)
+    for cand in (
+        ROOT / "spid3r-bin" / f"spid3r{EXE_SUFFIX}",
+        ROOT.parent / "spid3r" / "target" / "release" / f"spid3r{EXE_SUFFIX}",
+        ROOT.parent / "spid3r" / "target" / "debug" / f"spid3r{EXE_SUFFIX}",
+        ROOT / "spid3r-src" / "target" / "release" / f"spid3r{EXE_SUFFIX}",
+    ):
+        if cand.exists():
+            return cand
     raise FileNotFoundError("spid3r binary not found; pass --spid3r")
 
 

@@ -67,7 +67,8 @@ def main() -> int:
 
     # 1. AOT suite
     sp = find_spid3r()
-    exe = ROOT / "build" / "ci" / "test_cluster_ops.exe"
+    suf = ".exe" if os.name == "nt" else ""
+    exe = ROOT / "build" / "ci" / f"test_cluster_ops{suf}"
     if not exe.is_file():
         exe.parent.mkdir(parents=True, exist_ok=True)
         rb = subprocess.run([str(sp), "build", str(ROOT / "tests" / "test_cluster_ops.matrix"), "--release", "-o", str(exe)],

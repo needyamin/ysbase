@@ -43,8 +43,9 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PHASE7_BIN = ROOT / "build" / "embedded_oltp.exe"
-CO_BIN = ROOT / "build" / "co_latency.exe"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+PHASE7_BIN = ROOT / "build" / f"embedded_oltp{EXE_SUFFIX}"
+CO_BIN = ROOT / "build" / f"co_latency{EXE_SUFFIX}"
 DEFAULT_OUT = ROOT / "docs" / "benchmarks" / "results" / "embedded"
 DEFAULT_REPORT = ROOT / "docs" / "benchmarks" / "harness_report.md"
 TOLERANCE_PCT = 15.0
@@ -148,11 +149,14 @@ def git_commit() -> str:
 
 
 def spid3r_version() -> str:
-    candidates = [
+    env_sp = os.environ.get("SPID3R_BIN", "").strip()
+    candidates = [Path(env_sp)] if env_sp else []
+    candidates.extend([
+        Path(shutil.which("spid3r") or ""),
+        ROOT / "spid3r-bin" / f"spid3r{EXE_SUFFIX}",
         ROOT.parent / "spid3r" / "target" / "release" / "spid3r.exe",
         ROOT.parent / "spid3r" / "target" / "release" / "spid3r",
-        Path(shutil.which("spid3r") or ""),
-    ]
+    ])
     for cand in candidates:
         if cand and Path(cand).is_file():
             rc, out = run_cmd([str(cand), "version"], timeout=30)

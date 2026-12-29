@@ -13,13 +13,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-TEST_EXE = ROOT / "build" / "ci" / "test_phase10_rollout.exe"
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+TEST_EXE = ROOT / "build" / "ci" / f"test_phase10_rollout{EXE_SUFFIX}"
 OUT_PATH = ROOT / "artifacts" / "rollout" / "national_registry_bench_smoke.json"
 
 REQUIRED_GIB = {"100m": 1200.0, "200m": 2400.0}

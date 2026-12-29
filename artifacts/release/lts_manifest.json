@@ -2,20 +2,20 @@
   "schema": "ysbase.lts_release/1",
   "track": "1.8-lts",
   "version": "1.8.0-lts.1",
-  "released_at_utc": "2026-12-28T20:44:21Z",
-  "eol_at_utc": "2031-12-28T20:44:21Z",
+  "released_at_utc": "2026-12-29T03:16:55Z",
+  "eol_at_utc": "2031-12-29T03:16:55Z",
   "support_years": 5,
   "active_years": 3,
   "security_backport_years": 2,
-  "git_commit": "9ca232721215a0df1c19526838deaa4327d3e66c",
+  "git_commit": "9d85ca916a0e9b37cf6e1e6d4f28c55e91fe659c",
   "compiler": "spid3r v1.7.5",
   "binary": {
     "path": "build/ysbased.exe",
-    "sha256": "1c44ae56da73b852aab2f220fce5bab62144721078f0b3b20f910d206d896806"
+    "sha256": "9fd818e51b663f2f4f3e05f4c88c152798212f15d9f691ec06e3c17106fd4aa3"
   },
   "source": {
-    "files": 159,
-    "merkle_sha256": "1f885fe4d3b8757099b54a0ee836a6b7eb931d68027e9d4222d89db5ee03ad02"
+    "files": 161,
+    "merkle_sha256": "5d87bb1aa829546cd31f1b0d6268b8b3d2b867e8e8182a82205453a8eca82184"
   },
   "sbom_slsa_verified": true,
   "cve_summary": {

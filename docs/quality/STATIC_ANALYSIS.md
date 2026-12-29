@@ -1,13 +1,13 @@
 # YSBASE Static Analysis Report (M1)
 
-- **Generated (UTC):** `2026-12-28T21:23:13Z`
+- **Generated (UTC):** `2026-12-29T03:15:57Z`
 - **Spid3r:** `1.7.5`
 - **Gate:** **PASS** — blocking findings: 0
 - **ISO/IEC 5055 mapping:** reliability, security, performance efficiency and maintainability weakness categories (see §4).
 
 ## 1. Spid3r check + lints
 
-- Files checked: **225** · platform-excluded: **1**
+- Files checked: **227** · platform-excluded: **1**
 - Regular diagnostics (blocking, `--deny-warnings` semantics): **0**
 - Strict-types diagnostics (advisory, E1300): **604** across **157** files
 
@@ -18,30 +18,30 @@
 ## 2. Complexity hotspots (heuristic, advisory except hard ceiling)
 
 - Method: token-based decision-point count (if/while/for/and/or/match/case) + 1 per function; comments and string literals stripped
-- Functions analysed: **3171** · median: 2 · max: **199** (ceiling 200)
+- Functions analysed: **3189** · median: 2 · max: **199** (ceiling 200)
 - Functions > 60: **39** · > 100: **14** (tracked for M4/M5 refactoring; not blocking)
 
 | Complexity | Function | File | Line |
 | ---: | :--- | :--- | ---: |
-| 199 | `ex_exec_select` | `src/exec/executor.matrix` | 5399 |
+| 199 | `ex_exec_select` | `src/exec/executor.matrix` | 5403 |
+| 196 | `ex_execute_stmt_core` | `src/exec/executor.matrix` | 6845 |
 | 194 | `resp_exec_adv` | `src/resp/cmd_adv.matrix` | 26 |
-| 192 | `ex_execute_stmt_core` | `src/exec/executor.matrix` | 6826 |
-| 180 | `parse_one` | `src/sql/parser.matrix` | 2400 |
-| 173 | `query_system_table` | `src/catalog/catalog.matrix` | 3054 |
-| 158 | `ex_eval_expr` | `src/exec/executor.matrix` | 653 |
+| 189 | `parse_one` | `src/sql/parser.matrix` | 2414 |
+| 175 | `query_system_table` | `src/catalog/catalog.matrix` | 3097 |
+| 158 | `ex_eval_expr` | `src/exec/executor.matrix` | 657 |
 | 139 | `tokenize` | `src/sql/lexer.matrix` | 66 |
-| 137 | `ex_eval_func` | `src/exec/executor.matrix` | 274 |
-| 132 | `_serve_msg` | `src/wire/server.matrix` | 1952 |
+| 137 | `ex_eval_func` | `src/exec/executor.matrix` | 278 |
+| 137 | `_serve_msg` | `src/wire/server.matrix` | 2260 |
 | 121 | `resp_grp_string` | `src/resp/commands.matrix` | 795 |
 | 114 | `build_console_app` | `src/console/server.matrix` | 141 |
 | 111 | `resp_apply_effect` | `src/resp/commands.matrix` | 2835 |
 | 110 | `resp_grp_zset_b` | `src/resp/commands.matrix` | 2217 |
-| 102 | `parse_create_table` | `src/sql/parser.matrix` | 1387 |
+| 102 | `parse_create_table` | `src/sql/parser.matrix` | 1400 |
 | 100 | `resp_grp_set` | `src/resp/commands.matrix` | 1745 |
 
 ## 3. Secret scan
 
-- Files scanned: **625** · findings: **0** · allowlisted test sentinels: **3**
+- Files scanned: **627** · findings: **0** · allowlisted test sentinels: **3**
 - Allowlisted: `tools/run_resp_client_matrix.py:520` (generic_secret) — ephemeral localhost RESP ACL test-server fixture password (--resp-requirepass)
 - Allowlisted: `tools/run_resp_client_matrix.py:525` (generic_secret) — ephemeral localhost RESP ACL read-only test user fixture password (--resp-ro-user)
 - Allowlisted: `tools/e2e/overload_e2e.py:223` (generic_secret) — test canary asserting zero secret leak in error paths

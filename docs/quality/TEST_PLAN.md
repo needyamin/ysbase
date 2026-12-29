@@ -100,7 +100,7 @@
 | Risk | Mitigation |
 | :--- | :--- |
 | Host bimodality (P/E cores, fsync 1.16↔2.9 ms) skews benchmarks | CPU pinning (`--cpu 0`), 5 runs, fsync-calibrated model, raw artifacts preserved |
-| VM coverage misses spawned-task code (Spid3r BUG-001) | `wire` excluded from VM coverage gate; verified by live driver/E2E tests; bug logged for Spid3r |
+| VM coverage misses spawned-task code (Spid3r BUG-001) | **Resolved (Spid3r v1.7.5, 29 Dec 2026):** `wire` is now gated in `tools/coverage_report.py` (`≥38%`, measured `42.96%` with spawned tasks recorded) |
 | Long-duration fuzz/soak never scheduled | Explicit M5 gates; artifacts required before checking boxes |
 | Docker-dependent driver matrix skipped in some environments | Gate reports `SKIPPED` explicitly; CI installs Docker caches; `--require-drivers` fails instead of skipping |
 | Coverage thresholds too low at baseline | Treated as regression floors; ratcheted each phase with rationale in the phase record |

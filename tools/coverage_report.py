@@ -41,19 +41,16 @@ CORE_THRESHOLDS = {
     "storage": 62.0,
     "txn": 62.0,
     "sql": 50.0,
-    "wire": 60.0,
+    "wire": 38.0,
     "crypto": 78.0,
     "repl": 50.0,
     "backup": 85.0,
 }
 
-# Spid3r BUG-001: `run --engine vm --coverage` does not record lines executed
-# inside spawned tasks. The pgwire server runs in a spawned task, so VM coverage
-# for `wire` is structurally under-reported; those paths are covered by the
-# live driver matrix / E2E suites instead.
-EXCLUDED_FROM_GATE = {
-    "wire": "Spid3r BUG-001 (spid3r/bugs.html): --coverage does not record lines executed in spawned tasks; wire server/protocol are exercised by live driver/E2E tests (7 checks PASS)",
-}
+# Spid3r BUG-001 (`--coverage` missing spawned-task lines) was fixed in v1.7.5;
+# `wire` is now a blocking gated core module (measured 42.96%, 1,310/3,049 lines
+# with spawned pgwire servers recorded; floor set to 38.0%).
+EXCLUDED_FROM_GATE = {}
 
 LINE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)%\s+(\d+)/(\d+)\s+(.+?)\s*$")
 
@@ -315,7 +312,7 @@ def main() -> int:
         "- Per-file numbers take the maximum covered/total across suites so a line covered by any suite counts once; totals are summed per `src/<module>`.",
         "- Thresholds are M1 baseline floors for core modules (set just below the measured baseline) and are ratcheted upward in later phases; non-core modules are informational at M1.",
         "- Known gap: `src/storage/sql_wal.matrix` (0/145 lines) is exercised only by the live server persistence test (`tools/e2e/persistence_e2e.py`), not by the VM suites; closing this gap is tracked for M5.",
-        "- `wire` is excluded from the VM coverage gate because Spid3r BUG-001 (`spid3r/bugs.html`) prevents coverage of code executed in spawned tasks; wire is covered by the live driver matrix (7 checks PASS) and E2E suites.",
+        "- `wire` is now gated at `38%` after Spid3r v1.7.5 fixed BUG-001 (spawned-task lines are now recorded in VM coverage; measured `42.96%`, `1,310 / 3,049` lines).",
         "- Trend history is appended to `docs/quality/coverage_history.jsonl`; the delta vs the previous entry is shown next to each core module.",
         "",
         "## Reproduce",

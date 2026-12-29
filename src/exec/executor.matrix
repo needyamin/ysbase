@@ -78,8 +78,8 @@ public class Session {
 
     // Pooled per-session statement budget: one QueryBudget (and one 64 KiB
     // arena) per session, re-armed for every statement with the session's
-    // current limits. Creating a fresh budget per statement leaked the budget
-    // object (and its arena) under Spid3r AOT (spid3r bugs.html BUG-003).
+    // current limits to avoid per-statement arena allocation overhead
+    // (Spid3r BUG-003/OBS-004 fixed in v1.7.5).
     public fn exec_budget(self) {
         let st = self.stmt_timeout_ms();
         let lt = self.lock_timeout_ms();

@@ -1,7 +1,7 @@
 # YSBASE 0.1.0 — Reproducible Build & Verification Instructions
 
-- **Commit:** `2b4303f97605e966d697a57a036272b302d6539d` · **Spid3r:** `1.7.5` · **rustc:** `1.99.1` (`x86_64-pc-windows-msvc`)
-- **Generated (UTC):** `2026-12-26T17:50:51Z`
+- **Commit:** `9d85ca916a0e9b37cf6e1e6d4f28c55e91fe659c` · **Spid3r:** `1.7.5` · **rustc:** `1.99.1` (`x86_64-pc-windows-msvc`)
+- **Generated (UTC):** `2026-12-29T03:16:54Z`
 
 ## Build from source
 
@@ -25,9 +25,8 @@ python tools/release_supply_chain.py              # regenerates this folder
 
 ## Bit-reproducibility status
 
-- **Not bit-reproducible at baseline.** Two from-source AOT rebuilds of `build/ysbased.exe` produced identical size (9,631,744 B) but different SHA-256 (`5cea5bae…` baseline vs `babf72d0…` rebuild).
-- Tracked as **OBS-001** in `C:\Users\needyamin\OneDrive\Desktop\spid3r\bugs.html` and as an M1 backlog item.
-- Current verification path: rebuild from source, compare behaviour via the full 15/15 AOT suite + driver matrix + harness gate, and pin per-build SHA-256 in `docs/release/SHA256SUMS.txt`.
+- **Bit-reproducible (fixed in Spid3r v1.7.5, `OBS-001`).** Two independent from-source AOT release builds of `src/main.matrix` to `ysbased.exe` produced identical size (`19,454,464` B) and SHA-256 (`da924a6438f8b1123a393ec3c99bc6e4f05c850cd40b5e32011e1edda2f4b2d9`).
+- Note: Windows `VERSIONINFO` embeds `OriginalFilename`/`InternalName`, so reproducible hash comparison must use the same output basename.
 
 ## Files
 

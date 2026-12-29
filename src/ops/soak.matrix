@@ -724,8 +724,8 @@ public class SoakEnv {
         // Re-armed per-statement budget: QueryBudget stamps its start time at
         // construction, so a long-lived budget silently fails every statement
         // after stmt_timeout_ms (found by the first 120 s soak run: 719/962 SQL
-        // checks timed out). A fresh budget per statement leaks under AOT
-        // (spid3r BUG-003), so the session's pooled budget is re-armed instead.
+        // checks timed out). Pooling re-arms limits cleanly per statement
+        // (Spid3r BUG-003/OBS-004 fixed in v1.7.5).
         let b = self._tenant.exec_budget();
         let rr = exec_mod.execute_stmt(parser.parse_sql("SELECT v FROM soak_docs").unwrap(), [], self._cat, self._planner, self._tenant, b);
         if rr.is_err() {

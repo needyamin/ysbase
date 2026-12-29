@@ -1,298 +1,382 @@
 {
   "schema": "ysbase.coverage/1",
-  "generated_at_utc": "2026-12-28T17:12:37Z",
+  "generated_at_utc": "2026-12-29T03:12:03Z",
   "spid3r_version": "1.7.5",
   "method": "spid3r run --engine vm --coverage tests/test_*.matrix (native line coverage); per-file max across suites, aggregated per src/<module>",
   "suites": [
     {
+      "suite": "tests/test_backup_dr_gameday.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 2.46,
+      "tail": "M5_T7_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_backup_pitr.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.57,
+      "tail": "PHASE6_BACKUP_PITR_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_chaos_faults.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 11.42,
+      "tail": "M5_T3_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_cluster_ops.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.11,
+      "tail": "M7_OPS_TESTS_OK"
+    },
+    {
       "suite": "tests/test_copy_recovery.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 1.13,
+      "duration_s": 6.59,
       "tail": "COPY_RECOVERY_OK"
     },
     {
       "suite": "tests/test_copy_stream.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 18.14,
+      "duration_s": 65.78,
       "tail": "COPY_STREAM_OK"
     },
     {
-      "suite": "tests/test_m5_t1.matrix",
+      "suite": "tests/test_crypto_audit.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 10.56,
-      "tail": "M5_T1_TESTS_OK"
+      "duration_s": 0.35,
+      "tail": "PHASE5_CRYPTO_AUDIT_TESTS_OK"
     },
     {
-      "suite": "tests/test_m5_t2.matrix",
+      "suite": "tests/test_disk_storage_engine.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 6.17,
-      "tail": "M5_T2_TESTS_OK"
+      "duration_s": 19.68,
+      "tail": "DISK_STORAGE_ENGINE_TESTS_OK"
     },
     {
-      "suite": "tests/test_m5_t3.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 1.18,
-      "tail": "M5_T3_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m5_t4.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 7.66,
-      "tail": "M5_T4_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m5_t5.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 4.95,
-      "tail": "M5_T5_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m5_t6.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 1.13,
-      "tail": "M5_T6_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m5_t7.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 0.9,
-      "tail": "M5_T7_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m6_security.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 0.25,
-      "tail": "M6_SECURITY_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_m7_ops.matrix",
+      "suite": "tests/test_enterprise_security.matrix",
       "rc": 0,
       "passed": true,
       "duration_s": 0.4,
-      "tail": "M7_OPS_TESTS_OK"
+      "tail": "M6_SECURITY_TESTS_OK"
     },
     {
-      "suite": "tests/test_m8_platform.matrix",
+      "suite": "tests/test_format_upgrade.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.16,
-      "tail": "M8_PLATFORM_TESTS_OK"
+      "duration_s": 2.54,
+      "tail": "M5_T6_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_fuzz_corpus.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 43.23,
+      "tail": "M5_T5_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_ha_failover.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 1.49,
+      "tail": "PHASE6_HA_FAILOVER_TESTS_OK rto_ms=17"
+    },
+    {
+      "suite": "tests/test_jepsen_elle.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 50.12,
+      "tail": "M5_T2_TESTS_OK"
     },
     {
       "suite": "tests/test_memtier_and_indexes.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.6,
+      "duration_s": 4.66,
       "tail": "MEMTIER_AND_INDEXES_OK"
     },
     {
       "suite": "tests/test_mux.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.22,
+      "duration_s": 0.56,
       "tail": "MUX_TESTS_OK"
     },
     {
       "suite": "tests/test_mvcc_and_shards.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.27,
+      "duration_s": 1.39,
       "tail": "MVCC_AND_SHARDS_OK"
+    },
+    {
+      "suite": "tests/test_partition_ops.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 37.0,
+      "tail": "PHASE7_PARTITION_OPS_TESTS_OK"
     },
     {
       "suite": "tests/test_pg_catalog.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 1.87,
+      "duration_s": 12.72,
       "tail": "PG_CATALOG_TESTS_OK"
     },
     {
       "suite": "tests/test_pgwire_db_driver.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 1.32,
+      "duration_s": 7.38,
       "tail": "warning: pg_connect: sslmode='disable' with a password sends credentials in cleartext; use sslmode=require or provide ca_cert"
     },
     {
-      "suite": "tests/test_phase5_crypto_audit.matrix",
+      "suite": "tests/test_phase10_rollout.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.17,
-      "tail": "PHASE5_CRYPTO_AUDIT_TESTS_OK"
+      "duration_s": 2.61,
+      "tail": "TEST_PHASE10_ROLLOUT_OK"
     },
     {
-      "suite": "tests/test_phase5_security_rls.matrix",
+      "suite": "tests/test_phase2_wire_and_wal.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 2.22,
-      "tail": "PHASE5_SECURITY_RLS_TESTS_OK"
+      "duration_s": 11.33,
+      "tail": "PHASE2_WIRE_AND_WAL_TESTS_OK"
     },
     {
-      "suite": "tests/test_phase6_backup_pitr.matrix",
+      "suite": "tests/test_phase3_cbo_sql.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.6,
-      "tail": "PHASE6_BACKUP_PITR_TESTS_OK"
+      "duration_s": 53.64,
+      "tail": "TEST_PHASE3_CBO_SQL_OK"
     },
     {
-      "suite": "tests/test_phase6_ha_failover.matrix",
+      "suite": "tests/test_phase4_distributed.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.52,
-      "tail": "PHASE6_HA_FAILOVER_TESTS_OK rto_ms=5"
+      "duration_s": 4.58,
+      "tail": "TEST_PHASE4_DISTRIBUTED_OK"
     },
     {
-      "suite": "tests/test_phase7_fuzz.matrix",
+      "suite": "tests/test_phase5_multiregion_dr.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 9.34,
-      "tail": "PHASE7_FUZZ_OK pgwire=2000 sql=2000 plan=21 wal=2000 page=2000 bloom=2000 errors_handled=1965 seeds=12"
+      "duration_s": 0.74,
+      "tail": "TEST_PHASE5_MULTIREGION_DR_OK"
     },
     {
-      "suite": "tests/test_phase7_partition_ops.matrix",
+      "suite": "tests/test_phase6_security.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 4.99,
-      "tail": "PHASE7_PARTITION_OPS_TESTS_OK"
+      "duration_s": 0.32,
+      "tail": "TEST_PHASE6_SECURITY_OK"
     },
     {
-      "suite": "tests/test_phase8_yamos_contracts.matrix",
+      "suite": "tests/test_phase7_nemesis.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.06,
-      "tail": "PHASE8_YAMOS_CONTRACTS_OK"
+      "duration_s": 10.96,
+      "tail": "TEST_PHASE7_NEMESIS_OK"
+    },
+    {
+      "suite": "tests/test_phase8_ops_upgrades.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 4.09,
+      "tail": "TEST_PHASE8_OPS_UPGRADES_OK"
+    },
+    {
+      "suite": "tests/test_phase9_runtime_ecosystem.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 28.34,
+      "tail": "TEST_PHASE9_RUNTIME_ECOSYSTEM_OK"
     },
     {
       "suite": "tests/test_platform_host.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.09,
+      "duration_s": 0.19,
       "tail": "PLATFORM_HOST_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_platform_parity.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.29,
+      "tail": "M8_PLATFORM_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_protocol_fuzz.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 87.42,
+      "tail": "PHASE7_FUZZ_OK pgwire=2000 sql=2000 plan=21 wal=2000 page=2000 bloom=2000 errors_handled=1965 seeds=12"
     },
     {
       "suite": "tests/test_resp_protocol.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.65,
+      "duration_s": 4.18,
       "tail": "RESP_PROTOCOL_OK"
     },
     {
       "suite": "tests/test_resp_server.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 9.95,
+      "duration_s": 10.58,
       "tail": "RESP_SERVER_OK"
     },
     {
       "suite": "tests/test_robin_hood.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.12,
+      "duration_s": 0.75,
       "tail": "ROBIN_HOOD_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_security_rls.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 17.55,
+      "tail": "PHASE5_SECURITY_RLS_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_serial_and_multidb.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 27.54,
+      "tail": "SERIAL_AND_MULTIDB_ALL_OK"
+    },
+    {
+      "suite": "tests/test_sim_deterministic.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 92.21,
+      "tail": "M5_T1_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_soak_stability.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 60.21,
+      "tail": "M5_T4_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_spid3r_fixes.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 16.56,
+      "tail": "SPID3R_FIXES_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_analytics_gate.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 13.4,
+      "tail": "SQL_M4_G2_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_columnar.matrix",
+      "rc": 1,
+      "passed": false,
+      "duration_s": 229.94,
+      "tail": "at main (tests/test_sql_columnar.matrix:131:17)"
+    },
+    {
+      "suite": "tests/test_sql_core_pg.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 39.21,
+      "tail": "SQL_M4_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_sql_ecosystem.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 24.38,
+      "tail": "SQL_M4_T6_TESTS_OK"
     },
     {
       "suite": "tests/test_sql_engine.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 1.79,
+      "duration_s": 10.13,
       "tail": "SQL_ENGINE_TESTS_OK"
     },
     {
-      "suite": "tests/test_sql_m4.matrix",
+      "suite": "tests/test_sql_extensions.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 5.25,
-      "tail": "SQL_M4_TESTS_OK"
+      "duration_s": 13.16,
+      "tail": "SQL_M4_T7_TESTS_OK"
     },
     {
-      "suite": "tests/test_sql_m4_g2.matrix",
+      "suite": "tests/test_sql_json_fts_types.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 2.22,
-      "tail": "SQL_M4_G2_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_sql_m4_t2.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 4.54,
-      "tail": "SQL_M4_T2_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_sql_m4_t3.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 1.55,
+      "duration_s": 8.83,
       "tail": "SQL_M4_T3_TESTS_OK"
     },
     {
-      "suite": "tests/test_sql_m4_t4.matrix",
+      "suite": "tests/test_sql_parallel_spill.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 10.24,
+      "duration_s": 69.36,
       "tail": "SQL_M4_T4_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_sql_m4_t5.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 48.88,
-      "tail": "SQL_M4_T5_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_sql_m4_t6.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 3.54,
-      "tail": "SQL_M4_T6_TESTS_OK"
-    },
-    {
-      "suite": "tests/test_sql_m4_t7.matrix",
-      "rc": 0,
-      "passed": true,
-      "duration_s": 2.2,
-      "tail": "SQL_M4_T7_TESTS_OK"
     },
     {
       "suite": "tests/test_sql_parser_surface.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.73,
+      "duration_s": 5.21,
       "tail": "SQL_PARSER_SURFACE_OK"
+    },
+    {
+      "suite": "tests/test_sql_procedures_triggers.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 40.32,
+      "tail": "SQL_M4_T2_TESTS_OK"
     },
     {
       "suite": "tests/test_storage_durability.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 0.48,
+      "duration_s": 1.43,
       "tail": "STORAGE_DURABILITY_TESTS_OK"
     },
     {
       "suite": "tests/test_storage_verify.matrix",
       "rc": 0,
       "passed": true,
-      "duration_s": 16.76,
+      "duration_s": 160.26,
       "tail": "STORAGE_VERIFY_TESTS_OK"
+    },
+    {
+      "suite": "tests/test_yamos_contracts.matrix",
+      "rc": 0,
+      "passed": true,
+      "duration_s": 0.16,
+      "tail": "PHASE8_YAMOS_CONTRACTS_OK"
     }
   ],
-  "suites_passed": 40,
-  "suites_total": 40,
+  "suites_passed": 51,
+  "suites_total": 52,
   "modules": {
     "other": {
       "module": "other",
       "files": 3,
-      "covered": 182,
-      "total": 1965,
+      "covered": 183,
+      "total": 1977,
       "pct": 9.26,
       "threshold_pct": null,
       "threshold_met": null,
@@ -300,30 +384,30 @@
     },
     "audit": {
       "module": "audit",
-      "files": 2,
-      "covered": 396,
-      "total": 445,
-      "pct": 88.99,
+      "files": 3,
+      "covered": 536,
+      "total": 588,
+      "pct": 91.16,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "auth": {
       "module": "auth",
-      "files": 4,
-      "covered": 466,
-      "total": 705,
-      "pct": 66.1,
+      "files": 5,
+      "covered": 587,
+      "total": 840,
+      "pct": 69.88,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "backup": {
       "module": "backup",
-      "files": 3,
-      "covered": 420,
-      "total": 440,
-      "pct": 95.45,
+      "files": 5,
+      "covered": 752,
+      "total": 808,
+      "pct": 93.07,
       "threshold_pct": 85.0,
       "core": true,
       "excluded_from_gate": false,
@@ -332,29 +416,29 @@
     "catalog": {
       "module": "catalog",
       "files": 2,
-      "covered": 1566,
-      "total": 2769,
-      "pct": 56.55,
+      "covered": 1598,
+      "total": 3245,
+      "pct": 49.24,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "cluster": {
       "module": "cluster",
-      "files": 2,
-      "covered": 70,
-      "total": 72,
-      "pct": 97.22,
+      "files": 7,
+      "covered": 1234,
+      "total": 1357,
+      "pct": 90.94,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "crypto": {
       "module": "crypto",
-      "files": 4,
-      "covered": 332,
-      "total": 374,
-      "pct": 88.77,
+      "files": 6,
+      "covered": 560,
+      "total": 629,
+      "pct": 89.03,
       "threshold_pct": 78.0,
       "core": true,
       "excluded_from_gate": false,
@@ -362,10 +446,10 @@
     },
     "exec": {
       "module": "exec",
-      "files": 4,
-      "covered": 2492,
-      "total": 5690,
-      "pct": 43.8,
+      "files": 8,
+      "covered": 3199,
+      "total": 6935,
+      "pct": 46.13,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
@@ -373,19 +457,19 @@
     "fastpath": {
       "module": "fastpath",
       "files": 1,
-      "covered": 115,
-      "total": 239,
-      "pct": 48.12,
+      "covered": 134,
+      "total": 264,
+      "pct": 50.76,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "index": {
       "module": "index",
-      "files": 5,
-      "covered": 934,
-      "total": 999,
-      "pct": 93.49,
+      "files": 8,
+      "covered": 1779,
+      "total": 1952,
+      "pct": 91.14,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
@@ -402,40 +486,40 @@
     },
     "ops": {
       "module": "ops",
-      "files": 7,
-      "covered": 1617,
-      "total": 1836,
-      "pct": 88.07,
+      "files": 14,
+      "covered": 2533,
+      "total": 2870,
+      "pct": 88.26,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "plan": {
       "module": "plan",
-      "files": 1,
-      "covered": 108,
-      "total": 146,
-      "pct": 73.97,
+      "files": 3,
+      "covered": 897,
+      "total": 1221,
+      "pct": 73.46,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "platform": {
       "module": "platform",
-      "files": 7,
-      "covered": 1038,
-      "total": 1372,
-      "pct": 75.66,
+      "files": 8,
+      "covered": 1175,
+      "total": 1543,
+      "pct": 76.15,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "repl": {
       "module": "repl",
-      "files": 4,
-      "covered": 509,
-      "total": 609,
-      "pct": 83.58,
+      "files": 6,
+      "covered": 1169,
+      "total": 1415,
+      "pct": 82.61,
       "threshold_pct": 50.0,
       "core": true,
       "excluded_from_gate": false,
@@ -444,19 +528,19 @@
     "resp": {
       "module": "resp",
       "files": 12,
-      "covered": 2112,
-      "total": 5319,
-      "pct": 39.71,
+      "covered": 2439,
+      "total": 5937,
+      "pct": 41.08,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     },
     "sim": {
       "module": "sim",
-      "files": 8,
-      "covered": 2617,
-      "total": 2819,
-      "pct": 92.83,
+      "files": 9,
+      "covered": 2926,
+      "total": 3131,
+      "pct": 93.45,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
@@ -464,9 +548,9 @@
     "sql": {
       "module": "sql",
       "files": 10,
-      "covered": 4497,
-      "total": 5373,
-      "pct": 83.7,
+      "covered": 4629,
+      "total": 5959,
+      "pct": 77.68,
       "threshold_pct": 50.0,
       "core": true,
       "excluded_from_gate": false,
@@ -474,10 +558,10 @@
     },
     "storage": {
       "module": "storage",
-      "files": 9,
-      "covered": 2308,
-      "total": 3012,
-      "pct": 76.63,
+      "files": 17,
+      "covered": 3989,
+      "total": 4840,
+      "pct": 82.42,
       "threshold_pct": 62.0,
       "core": true,
       "excluded_from_gate": false,
@@ -485,10 +569,10 @@
     },
     "txn": {
       "module": "txn",
-      "files": 3,
-      "covered": 442,
-      "total": 618,
-      "pct": 71.52,
+      "files": 5,
+      "covered": 785,
+      "total": 1014,
+      "pct": 77.42,
       "threshold_pct": 62.0,
       "core": true,
       "excluded_from_gate": false,
@@ -497,27 +581,1470 @@
     "wire": {
       "module": "wire",
       "files": 2,
-      "covered": 974,
-      "total": 2176,
-      "pct": 44.76,
-      "threshold_pct": 60.0,
+      "covered": 1310,
+      "total": 3049,
+      "pct": 42.96,
+      "threshold_pct": 38.0,
       "core": true,
-      "excluded_from_gate": true,
-      "exclusion_reason": "Spid3r BUG-001 (spid3r/bugs.html): --coverage does not record lines executed in spawned tasks; wire server/protocol are exercised by live driver/E2E tests (7 checks PASS)",
-      "threshold_met": null
+      "excluded_from_gate": false,
+      "threshold_met": true
     },
     "tests": {
       "module": "tests",
-      "files": 40,
-      "covered": 7576,
-      "total": 7614,
-      "pct": 99.5,
+      "files": 52,
+      "covered": 9780,
+      "total": 9959,
+      "pct": 98.2,
       "threshold_pct": null,
       "threshold_met": null,
       "core": false
     }
   },
   "files": [
+    {
+      "path": "src/backup/backup.matrix",
+      "kind": "backup",
+      "covered": 199,
+      "total": 204,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/pitr.matrix",
+      "kind": "backup",
+      "covered": 141,
+      "total": 153,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/keystore.matrix",
+      "kind": "crypto",
+      "covered": 60,
+      "total": 82,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_platform_parity.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/page_enc.matrix",
+      "kind": "crypto",
+      "covered": 119,
+      "total": 130,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/batch.matrix",
+      "kind": "exec",
+      "covered": 124,
+      "total": 177,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/index/btree.matrix",
+      "kind": "index",
+      "covered": 351,
+      "total": 374,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/index/hash.matrix",
+      "kind": "index",
+      "covered": 129,
+      "total": 194,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/index/mod.matrix",
+      "kind": "index",
+      "covered": 7,
+      "total": 8,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/cache.matrix",
+      "kind": "memtier",
+      "covered": 140,
+      "total": 172,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/mod.matrix",
+      "kind": "memtier",
+      "covered": 11,
+      "total": 14,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/memtier/table.matrix",
+      "kind": "memtier",
+      "covered": 214,
+      "total": 254,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/throttle.matrix",
+      "kind": "ops",
+      "covered": 48,
+      "total": 49,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/async_io.matrix",
+      "kind": "platform",
+      "covered": 101,
+      "total": 110,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/host.matrix",
+      "kind": "platform",
+      "covered": 205,
+      "total": 283,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/mod.matrix",
+      "kind": "platform",
+      "covered": 161,
+      "total": 232,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/sim.matrix",
+      "kind": "platform",
+      "covered": 549,
+      "total": 750,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_memtier_and_indexes.matrix",
+        "tests/test_mux.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_platform_host.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_robin_hood.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/arrays.matrix",
+      "kind": "sql",
+      "covered": 291,
+      "total": 326,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/error.matrix",
+      "kind": "sql",
+      "covered": 25,
+      "total": 26,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/fts.matrix",
+      "kind": "sql",
+      "covered": 473,
+      "total": 677,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/geo.matrix",
+      "kind": "sql",
+      "covered": 122,
+      "total": 139,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/jsonpath.matrix",
+      "kind": "sql",
+      "covered": 860,
+      "total": 1042,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/ranges.matrix",
+      "kind": "sql",
+      "covered": 402,
+      "total": 625,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/types.matrix",
+      "kind": "sql",
+      "covered": 203,
+      "total": 397,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/sql/vector.matrix",
+      "kind": "sql",
+      "covered": 164,
+      "total": 190,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/bloom.matrix",
+      "kind": "storage",
+      "covered": 146,
+      "total": 185,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/checkpoint_ctl.matrix",
+      "kind": "storage",
+      "covered": 109,
+      "total": 142,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/columnar.matrix",
+      "kind": "storage",
+      "covered": 265,
+      "total": 297,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/columnar_disk.matrix",
+      "kind": "storage",
+      "covered": 332,
+      "total": 386,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/doublewrite.matrix",
+      "kind": "storage",
+      "covered": 184,
+      "total": 205,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/engine.matrix",
+      "kind": "storage",
+      "covered": 416,
+      "total": 666,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/format.matrix",
+      "kind": "storage",
+      "covered": 402,
+      "total": 412,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/manifest.matrix",
+      "kind": "storage",
+      "covered": 369,
+      "total": 400,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/segment.matrix",
+      "kind": "storage",
+      "covered": 363,
+      "total": 434,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/verify.matrix",
+      "kind": "storage",
+      "covered": 160,
+      "total": 218,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/wal.matrix",
+      "kind": "storage",
+      "covered": 203,
+      "total": 272,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_storage_durability.matrix",
+        "tests/test_storage_verify.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/mvcc.matrix",
+      "kind": "txn",
+      "covered": 71,
+      "total": 87,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/shard.matrix",
+      "kind": "txn",
+      "covered": 264,
+      "total": 424,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix",
+        "tests/test_backup_pitr.matrix",
+        "tests/test_chaos_faults.matrix",
+        "tests/test_cluster_ops.matrix",
+        "tests/test_format_upgrade.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_sim_deterministic.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_storage_durability.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_backup_dr_gameday.matrix",
+      "kind": "tests",
+      "covered": 203,
+      "total": 204,
+      "suites": [
+        "tests/test_backup_dr_gameday.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_backup_pitr.matrix",
+      "kind": "tests",
+      "covered": 112,
+      "total": 112,
+      "suites": [
+        "tests/test_backup_pitr.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/memctrl.matrix",
+      "kind": "platform",
+      "covered": 33,
+      "total": 33,
+      "suites": [
+        "tests/test_chaos_faults.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase9_runtime_ecosystem.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/fencing.matrix",
+      "kind": "repl",
+      "covered": 53,
+      "total": 77,
+      "suites": [
+        "tests/test_chaos_faults.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/chaos.matrix",
+      "kind": "sim",
+      "covered": 436,
+      "total": 464,
+      "suites": [
+        "tests/test_chaos_faults.matrix",
+        "tests/test_phase7_nemesis.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_chaos_faults.matrix",
+      "kind": "tests",
+      "covered": 186,
+      "total": 186,
+      "suites": [
+        "tests/test_chaos_faults.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/objstore.matrix",
+      "kind": "backup",
+      "covered": 80,
+      "total": 83,
+      "suites": [
+        "tests/test_cluster_ops.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase6_security.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/mod.matrix",
+      "kind": "cluster",
+      "covered": 2,
+      "total": 2,
+      "suites": [
+        "tests/test_cluster_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/router.matrix",
+      "kind": "cluster",
+      "covered": 68,
+      "total": 70,
+      "suites": [
+        "tests/test_cluster_ops.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/otel.matrix",
+      "kind": "ops",
+      "covered": 60,
+      "total": 60,
+      "suites": [
+        "tests/test_cluster_ops.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/failover.matrix",
+      "kind": "repl",
+      "covered": 71,
+      "total": 88,
+      "suites": [
+        "tests/test_cluster_ops.matrix",
+        "tests/test_ha_failover.matrix",
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/quorum.matrix",
+      "kind": "repl",
+      "covered": 95,
+      "total": 98,
+      "suites": [
+        "tests/test_cluster_ops.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_cluster_ops.matrix",
+      "kind": "tests",
+      "covered": 157,
+      "total": 157,
+      "suites": [
+        "tests/test_cluster_ops.matrix"
+      ]
+    },
     {
       "path": "src/audit/chain.matrix",
       "kind": "audit",
@@ -526,25 +2053,33 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m8_platform.matrix",
+        "tests/test_crypto_audit.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_enterprise_security.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -555,22 +2090,29 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -581,22 +2123,29 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -607,35 +2156,44 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m6_security.matrix",
+        "tests/test_enterprise_security.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix"
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
       "path": "src/catalog/catalog.matrix",
       "kind": "catalog",
-      "covered": 1445,
-      "total": 2613,
+      "covered": 1477,
+      "total": 3089,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -646,48 +2204,29 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
-      ]
-    },
-    {
-      "path": "src/exec/batch.matrix",
-      "kind": "exec",
-      "covered": 124,
-      "total": 177,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -698,44 +2237,150 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/cbo_exec.matrix",
+      "kind": "exec",
+      "covered": 126,
+      "total": 184,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/copy_bulk.matrix",
+      "kind": "exec",
+      "covered": 197,
+      "total": 345,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
       "path": "src/exec/executor.matrix",
       "kind": "exec",
-      "covered": 2269,
-      "total": 5403,
+      "covered": 2459,
+      "total": 5849,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/explain.matrix",
+      "kind": "exec",
+      "covered": 86,
+      "total": 132,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/exec/online_ddl.matrix",
+      "kind": "exec",
+      "covered": 108,
+      "total": 138,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -746,83 +2391,88 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/fastpath/compiler.matrix",
       "kind": "fastpath",
-      "covered": 115,
-      "total": 239,
+      "covered": 134,
+      "total": 264,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
-      "path": "src/index/btree.matrix",
+      "path": "src/index/disk_btree.matrix",
       "kind": "index",
-      "covered": 351,
-      "total": 374,
+      "covered": 379,
+      "total": 390,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_storage_durability.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -833,60 +2483,29 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
-      ]
-    },
-    {
-      "path": "src/index/hash.matrix",
-      "kind": "index",
-      "covered": 129,
-      "total": 141,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -897,59 +2516,29 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
-      ]
-    },
-    {
-      "path": "src/memtier/cache.matrix",
-      "kind": "memtier",
-      "covered": 140,
-      "total": 172,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -960,10 +2549,12 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase7_partition_ops.matrix",
         "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
+        "tests/test_resp_server.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -974,512 +2565,373 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase7_partition_ops.matrix"
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/tx_pool.matrix",
+      "kind": "ops",
+      "covered": 98,
+      "total": 116,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "src/plan/cbo.matrix",
+      "kind": "plan",
+      "covered": 487,
+      "total": 609,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/plan/planner.matrix",
       "kind": "plan",
-      "covered": 108,
-      "total": 146,
+      "covered": 76,
+      "total": 105,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
-      "path": "src/platform/host.matrix",
-      "kind": "platform",
-      "covered": 205,
-      "total": 283,
+      "path": "src/plan/stats.matrix",
+      "kind": "plan",
+      "covered": 334,
+      "total": 507,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_m8_platform.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mux.matrix",
-        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_phase8_yamos_contracts.matrix",
-        "tests/test_platform_host.matrix",
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix",
-        "tests/test_robin_hood.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/platform/mod.matrix",
-      "kind": "platform",
-      "covered": 125,
-      "total": 171,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_m8_platform.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mux.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_phase8_yamos_contracts.matrix",
-        "tests/test_platform_host.matrix",
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix",
-        "tests/test_robin_hood.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/platform/sim.matrix",
-      "kind": "platform",
-      "covered": 549,
-      "total": 750,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_m8_platform.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mux.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_phase8_yamos_contracts.matrix",
-        "tests/test_platform_host.matrix",
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix",
-        "tests/test_robin_hood.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/arrays.matrix",
-      "kind": "sql",
-      "covered": 291,
-      "total": 326,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/error.matrix",
-      "kind": "sql",
-      "covered": 26,
-      "total": 26,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/fts.matrix",
-      "kind": "sql",
-      "covered": 424,
-      "total": 435,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/geo.matrix",
-      "kind": "sql",
-      "covered": 122,
-      "total": 139,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/jsonpath.matrix",
-      "kind": "sql",
-      "covered": 860,
-      "total": 1042,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/sql/lexer.matrix",
       "kind": "sql",
-      "covered": 172,
-      "total": 204,
+      "covered": 174,
+      "total": 206,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/sql/parser.matrix",
       "kind": "sql",
-      "covered": 1885,
-      "total": 2224,
+      "covered": 1915,
+      "total": 2331,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_parser_surface.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
-      "path": "src/sql/ranges.matrix",
-      "kind": "sql",
-      "covered": 358,
-      "total": 403,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/types.matrix",
-      "kind": "sql",
-      "covered": 195,
-      "total": 384,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/sql/vector.matrix",
-      "kind": "sql",
-      "covered": 164,
-      "total": 190,
-      "suites": [
-        "tests/test_copy_recovery.matrix",
-        "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_pg_catalog.matrix",
-        "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
-        "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix",
-        "tests/test_sql_parser_surface.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/columnar.matrix",
+      "path": "src/storage/buffer_pool.matrix",
       "kind": "storage",
-      "covered": 266,
-      "total": 297,
+      "covered": 267,
+      "total": 314,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pg_catalog.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase5_security_rls.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_phase7_partition_ops.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
         "tests/test_sql_engine.matrix",
-        "tests/test_sql_m4.matrix",
-        "tests/test_sql_m4_g2.matrix",
-        "tests/test_sql_m4_t2.matrix",
-        "tests/test_sql_m4_t3.matrix",
-        "tests/test_sql_m4_t4.matrix",
-        "tests/test_sql_m4_t5.matrix",
-        "tests/test_sql_m4_t6.matrix",
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/group_commit.matrix",
+      "kind": "storage",
+      "covered": 86,
+      "total": 86,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/paged_heap.matrix",
+      "kind": "storage",
+      "covered": 158,
+      "total": 181,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/storage/sql_wal.matrix",
       "kind": "storage",
-      "covered": 8,
-      "total": 184,
+      "covered": 185,
+      "total": 272,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_pgwire_db_driver.matrix"
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/toast.matrix",
+      "kind": "storage",
+      "covered": 198,
+      "total": 208,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
+      ]
+    },
+    {
+      "path": "src/storage/vacuum.matrix",
+      "kind": "storage",
+      "covered": 146,
+      "total": 162,
+      "suites": [
+        "tests/test_copy_recovery.matrix",
+        "tests/test_copy_stream.matrix",
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_partition_ops.matrix",
+        "tests/test_pg_catalog.matrix",
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase3_cbo_sql.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_security_rls.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_soak_stability.matrix",
+        "tests/test_spid3r_fixes.matrix",
+        "tests/test_sql_analytics_gate.matrix",
+        "tests/test_sql_columnar.matrix",
+        "tests/test_sql_core_pg.matrix",
+        "tests/test_sql_ecosystem.matrix",
+        "tests/test_sql_engine.matrix",
+        "tests/test_sql_extensions.matrix",
+        "tests/test_sql_json_fts_types.matrix",
+        "tests/test_sql_parallel_spill.matrix",
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
       "path": "src/wire/protocol.matrix",
       "kind": "wire",
-      "covered": 309,
-      "total": 550,
+      "covered": 364,
+      "total": 947,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_m5_t5.matrix",
+        "tests/test_fuzz_corpus.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase7_fuzz.matrix"
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_protocol_fuzz.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
       "path": "src/wire/server.matrix",
       "kind": "wire",
-      "covered": 665,
-      "total": 1626,
+      "covered": 946,
+      "total": 2102,
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
-        "tests/test_pgwire_db_driver.matrix"
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -1490,8 +2942,10 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase7_partition_ops.matrix"
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -1502,8 +2956,10 @@
       "suites": [
         "tests/test_copy_recovery.matrix",
         "tests/test_copy_stream.matrix",
+        "tests/test_partition_ops.matrix",
         "tests/test_pgwire_db_driver.matrix",
-        "tests/test_phase7_partition_ops.matrix"
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -1525,616 +2981,40 @@
       ]
     },
     {
-      "path": "src/index/mod.matrix",
-      "kind": "index",
-      "covered": 7,
-      "total": 8,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/memtier/mod.matrix",
-      "kind": "memtier",
-      "covered": 11,
-      "total": 14,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/memtier/table.matrix",
-      "kind": "memtier",
-      "covered": 214,
-      "total": 254,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_memtier_and_indexes.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/repl/failover.matrix",
-      "kind": "repl",
-      "covered": 71,
-      "total": 88,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_ha_failover.matrix"
-      ]
-    },
-    {
-      "path": "src/repl/fencing.matrix",
-      "kind": "repl",
-      "covered": 38,
-      "total": 77,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_phase6_ha_failover.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/harness.matrix",
-      "kind": "sim",
-      "covered": 582,
-      "total": 643,
-      "suites": [
-        "tests/test_m5_t1.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/rng.matrix",
-      "kind": "sim",
-      "covered": 15,
-      "total": 18,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/sched.matrix",
-      "kind": "sim",
-      "covered": 28,
-      "total": 30,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/bloom.matrix",
-      "kind": "storage",
-      "covered": 146,
-      "total": 185,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/engine.matrix",
-      "kind": "storage",
-      "covered": 407,
-      "total": 654,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/format.matrix",
-      "kind": "storage",
-      "covered": 402,
-      "total": 412,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/manifest.matrix",
-      "kind": "storage",
-      "covered": 369,
-      "total": 400,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/segment.matrix",
-      "kind": "storage",
-      "covered": 363,
-      "total": 434,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/verify.matrix",
-      "kind": "storage",
-      "covered": 144,
-      "total": 174,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/storage/wal.matrix",
-      "kind": "storage",
-      "covered": 203,
-      "total": 272,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t5.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_phase7_fuzz.matrix",
-        "tests/test_storage_durability.matrix",
-        "tests/test_storage_verify.matrix"
-      ]
-    },
-    {
-      "path": "src/txn/coordinator.matrix",
-      "kind": "txn",
-      "covered": 112,
-      "total": 119,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_mvcc_and_shards.matrix"
-      ]
-    },
-    {
-      "path": "src/txn/mvcc.matrix",
-      "kind": "txn",
-      "covered": 66,
-      "total": 75,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "src/txn/shard.matrix",
-      "kind": "txn",
-      "covered": 264,
-      "total": 424,
-      "suites": [
-        "tests/test_m5_t1.matrix",
-        "tests/test_m5_t2.matrix",
-        "tests/test_m5_t3.matrix",
-        "tests/test_m5_t4.matrix",
-        "tests/test_m5_t6.matrix",
-        "tests/test_m5_t7.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_mvcc_and_shards.matrix",
-        "tests/test_phase6_backup_pitr.matrix",
-        "tests/test_phase6_ha_failover.matrix",
-        "tests/test_storage_durability.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t1.matrix",
-      "kind": "tests",
-      "covered": 259,
-      "total": 262,
-      "suites": [
-        "tests/test_m5_t1.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/elle.matrix",
-      "kind": "sim",
-      "covered": 237,
-      "total": 244,
-      "suites": [
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/history.matrix",
-      "kind": "sim",
-      "covered": 76,
-      "total": 76,
-      "suites": [
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/jepsen.matrix",
-      "kind": "sim",
-      "covered": 1119,
-      "total": 1218,
-      "suites": [
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/lin.matrix",
-      "kind": "sim",
-      "covered": 124,
-      "total": 126,
-      "suites": [
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t2.matrix",
-      "kind": "tests",
-      "covered": 305,
-      "total": 305,
-      "suites": [
-        "tests/test_m5_t2.matrix"
-      ]
-    },
-    {
-      "path": "src/platform/memctrl.matrix",
-      "kind": "platform",
-      "covered": 33,
-      "total": 33,
-      "suites": [
-        "tests/test_m5_t3.matrix",
-        "tests/test_phase8_yamos_contracts.matrix"
-      ]
-    },
-    {
-      "path": "src/sim/chaos.matrix",
-      "kind": "sim",
-      "covered": 436,
-      "total": 464,
-      "suites": [
-        "tests/test_m5_t3.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t3.matrix",
-      "kind": "tests",
-      "covered": 186,
-      "total": 186,
-      "suites": [
-        "tests/test_m5_t3.matrix"
-      ]
-    },
-    {
-      "path": "src/ops/soak.matrix",
-      "kind": "ops",
-      "covered": 530,
-      "total": 571,
-      "suites": [
-        "tests/test_m5_t4.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t4.matrix",
-      "kind": "tests",
-      "covered": 288,
-      "total": 288,
-      "suites": [
-        "tests/test_m5_t4.matrix"
-      ]
-    },
-    {
-      "path": "src/ops/fuzz.matrix",
-      "kind": "ops",
-      "covered": 651,
-      "total": 696,
-      "suites": [
-        "tests/test_m5_t5.matrix"
-      ]
-    },
-    {
-      "path": "src/resp/protocol.matrix",
-      "kind": "resp",
-      "covered": 356,
-      "total": 626,
-      "suites": [
-        "tests/test_m5_t5.matrix",
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t5.matrix",
-      "kind": "tests",
-      "covered": 477,
-      "total": 481,
-      "suites": [
-        "tests/test_m5_t5.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t6.matrix",
-      "kind": "tests",
-      "covered": 470,
-      "total": 473,
-      "suites": [
-        "tests/test_m5_t6.matrix"
-      ]
-    },
-    {
-      "path": "src/backup/backup.matrix",
-      "kind": "backup",
-      "covered": 199,
-      "total": 204,
-      "suites": [
-        "tests/test_m5_t7.matrix",
-        "tests/test_phase6_backup_pitr.matrix"
-      ]
-    },
-    {
-      "path": "src/backup/pitr.matrix",
-      "kind": "backup",
-      "covered": 141,
-      "total": 153,
-      "suites": [
-        "tests/test_m5_t7.matrix",
-        "tests/test_phase6_backup_pitr.matrix"
-      ]
-    },
-    {
-      "path": "src/crypto/keystore.matrix",
-      "kind": "crypto",
-      "covered": 60,
-      "total": 82,
-      "suites": [
-        "tests/test_m5_t7.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_m8_platform.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase6_backup_pitr.matrix"
-      ]
-    },
-    {
-      "path": "src/crypto/page_enc.matrix",
-      "kind": "crypto",
-      "covered": 119,
-      "total": 130,
-      "suites": [
-        "tests/test_m5_t7.matrix",
-        "tests/test_m6_security.matrix",
-        "tests/test_m7_ops.matrix",
-        "tests/test_phase5_crypto_audit.matrix",
-        "tests/test_phase6_backup_pitr.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m5_t7.matrix",
-      "kind": "tests",
-      "covered": 203,
-      "total": 204,
-      "suites": [
-        "tests/test_m5_t7.matrix"
-      ]
-    },
-    {
-      "path": "src/audit/siem.matrix",
-      "kind": "audit",
-      "covered": 121,
-      "total": 128,
-      "suites": [
-        "tests/test_m6_security.matrix",
-        "tests/test_m8_platform.matrix"
-      ]
-    },
-    {
-      "path": "src/auth/mtls.matrix",
-      "kind": "auth",
-      "covered": 108,
-      "total": 125,
-      "suites": [
-        "tests/test_m6_security.matrix"
-      ]
-    },
-    {
       "path": "src/crypto/envelope.matrix",
       "kind": "crypto",
       "covered": 83,
       "total": 86,
       "suites": [
-        "tests/test_m6_security.matrix",
-        "tests/test_phase5_crypto_audit.matrix"
+        "tests/test_crypto_audit.matrix",
+        "tests/test_enterprise_security.matrix"
       ]
     },
     {
-      "path": "src/crypto/kms.matrix",
-      "kind": "crypto",
-      "covered": 70,
-      "total": 76,
-      "suites": [
-        "tests/test_m6_security.matrix",
-        "tests/test_m8_platform.matrix"
-      ]
-    },
-    {
-      "path": "src/platform/sec_anchors.matrix",
-      "kind": "platform",
-      "covered": 26,
-      "total": 26,
-      "suites": [
-        "tests/test_m6_security.matrix",
-        "tests/test_m8_platform.matrix",
-        "tests/test_phase8_yamos_contracts.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m6_security.matrix",
+      "path": "tests/test_crypto_audit.matrix",
       "kind": "tests",
-      "covered": 199,
-      "total": 199,
+      "covered": 131,
+      "total": 136,
       "suites": [
-        "tests/test_m6_security.matrix"
+        "tests/test_crypto_audit.matrix"
       ]
     },
     {
-      "path": "src/backup/objstore.matrix",
-      "kind": "backup",
-      "covered": 80,
-      "total": 83,
+      "path": "src/index/disk_gin.matrix",
+      "kind": "index",
+      "covered": 180,
+      "total": 201,
       "suites": [
-        "tests/test_m7_ops.matrix"
+        "tests/test_disk_storage_engine.matrix"
       ]
     },
     {
-      "path": "src/cluster/mod.matrix",
-      "kind": "cluster",
-      "covered": 2,
-      "total": 2,
+      "path": "src/index/disk_vector.matrix",
+      "kind": "index",
+      "covered": 286,
+      "total": 309,
       "suites": [
-        "tests/test_m7_ops.matrix"
-      ]
-    },
-    {
-      "path": "src/cluster/router.matrix",
-      "kind": "cluster",
-      "covered": 68,
-      "total": 70,
-      "suites": [
-        "tests/test_m7_ops.matrix"
-      ]
-    },
-    {
-      "path": "src/ops/otel.matrix",
-      "kind": "ops",
-      "covered": 60,
-      "total": 60,
-      "suites": [
-        "tests/test_m7_ops.matrix"
-      ]
-    },
-    {
-      "path": "src/ops/throttle.matrix",
-      "kind": "ops",
-      "covered": 48,
-      "total": 49,
-      "suites": [
-        "tests/test_m7_ops.matrix"
-      ]
-    },
-    {
-      "path": "src/repl/quorum.matrix",
-      "kind": "repl",
-      "covered": 95,
-      "total": 98,
-      "suites": [
-        "tests/test_m7_ops.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m7_ops.matrix",
-      "kind": "tests",
-      "covered": 157,
-      "total": 157,
-      "suites": [
-        "tests/test_m7_ops.matrix"
+        "tests/test_disk_storage_engine.matrix"
       ]
     },
     {
@@ -2143,26 +3023,225 @@
       "covered": 34,
       "total": 36,
       "suites": [
-        "tests/test_m8_platform.matrix"
+        "tests/test_disk_storage_engine.matrix",
+        "tests/test_platform_parity.matrix"
       ]
     },
     {
-      "path": "src/platform/shm_ring.matrix",
-      "kind": "platform",
-      "covered": 66,
-      "total": 73,
-      "suites": [
-        "tests/test_m8_platform.matrix",
-        "tests/test_phase8_yamos_contracts.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_m8_platform.matrix",
+      "path": "tests/test_disk_storage_engine.matrix",
       "kind": "tests",
-      "covered": 73,
-      "total": 73,
+      "covered": 467,
+      "total": 467,
       "suites": [
-        "tests/test_m8_platform.matrix"
+        "tests/test_disk_storage_engine.matrix"
+      ]
+    },
+    {
+      "path": "src/audit/siem.matrix",
+      "kind": "audit",
+      "covered": 121,
+      "total": 128,
+      "suites": [
+        "tests/test_enterprise_security.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_platform_parity.matrix"
+      ]
+    },
+    {
+      "path": "src/auth/mtls.matrix",
+      "kind": "auth",
+      "covered": 108,
+      "total": 125,
+      "suites": [
+        "tests/test_enterprise_security.matrix"
+      ]
+    },
+    {
+      "path": "src/crypto/kms.matrix",
+      "kind": "crypto",
+      "covered": 70,
+      "total": 76,
+      "suites": [
+        "tests/test_enterprise_security.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_platform_parity.matrix"
+      ]
+    },
+    {
+      "path": "src/platform/sec_anchors.matrix",
+      "kind": "platform",
+      "covered": 26,
+      "total": 26,
+      "suites": [
+        "tests/test_enterprise_security.matrix",
+        "tests/test_phase6_security.matrix",
+        "tests/test_platform_parity.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_enterprise_security.matrix",
+      "kind": "tests",
+      "covered": 199,
+      "total": 199,
+      "suites": [
+        "tests/test_enterprise_security.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_format_upgrade.matrix",
+      "kind": "tests",
+      "covered": 470,
+      "total": 473,
+      "suites": [
+        "tests/test_format_upgrade.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/fuzz.matrix",
+      "kind": "ops",
+      "covered": 684,
+      "total": 747,
+      "suites": [
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_phase7_nemesis.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/raft.matrix",
+      "kind": "repl",
+      "covered": 559,
+      "total": 708,
+      "suites": [
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/protocol.matrix",
+      "kind": "resp",
+      "covered": 514,
+      "total": 876,
+      "suites": [
+        "tests/test_fuzz_corpus.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_fuzz_corpus.matrix",
+      "kind": "tests",
+      "covered": 508,
+      "total": 512,
+      "suites": [
+        "tests/test_fuzz_corpus.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/stream.matrix",
+      "kind": "repl",
+      "covered": 305,
+      "total": 346,
+      "suites": [
+        "tests/test_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_ha_failover.matrix",
+      "kind": "tests",
+      "covered": 119,
+      "total": 123,
+      "suites": [
+        "tests/test_ha_failover.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/elle.matrix",
+      "kind": "sim",
+      "covered": 237,
+      "total": 244,
+      "suites": [
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/history.matrix",
+      "kind": "sim",
+      "covered": 76,
+      "total": 76,
+      "suites": [
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/jepsen.matrix",
+      "kind": "sim",
+      "covered": 1119,
+      "total": 1218,
+      "suites": [
+        "tests/test_jepsen_elle.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/lin.matrix",
+      "kind": "sim",
+      "covered": 124,
+      "total": 126,
+      "suites": [
+        "tests/test_jepsen_elle.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/rng.matrix",
+      "kind": "sim",
+      "covered": 15,
+      "total": 18,
+      "suites": [
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/sched.matrix",
+      "kind": "sim",
+      "covered": 28,
+      "total": 30,
+      "suites": [
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/coordinator.matrix",
+      "kind": "txn",
+      "covered": 112,
+      "total": 119,
+      "suites": [
+        "tests/test_jepsen_elle.matrix",
+        "tests/test_mvcc_and_shards.matrix",
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_jepsen_elle.matrix",
+      "kind": "tests",
+      "covered": 305,
+      "total": 305,
+      "suites": [
+        "tests/test_jepsen_elle.matrix"
       ]
     },
     {
@@ -2177,17 +3256,18 @@
     {
       "path": "src/ops/mux.matrix",
       "kind": "ops",
-      "covered": 184,
-      "total": 199,
+      "covered": 304,
+      "total": 368,
       "suites": [
-        "tests/test_mux.matrix"
+        "tests/test_mux.matrix",
+        "tests/test_phase2_wire_and_wal.matrix"
       ]
     },
     {
       "path": "tests/test_mux.matrix",
       "kind": "tests",
-      "covered": 201,
-      "total": 204,
+      "covered": 202,
+      "total": 205,
       "suites": [
         "tests/test_mux.matrix"
       ]
@@ -2202,6 +3282,15 @@
       ]
     },
     {
+      "path": "tests/test_partition_ops.matrix",
+      "kind": "tests",
+      "covered": 123,
+      "total": 125,
+      "suites": [
+        "tests/test_partition_ops.matrix"
+      ]
+    },
+    {
       "path": "tests/test_pg_catalog.matrix",
       "kind": "tests",
       "covered": 131,
@@ -2213,10 +3302,12 @@
     {
       "path": "C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\stdlib\\db.matrix",
       "kind": "other",
-      "covered": 109,
-      "total": 377,
+      "covered": 110,
+      "total": 389,
       "suites": [
-        "tests/test_pgwire_db_driver.matrix"
+        "tests/test_pgwire_db_driver.matrix",
+        "tests/test_serial_and_multidb.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -2229,75 +3320,309 @@
       ]
     },
     {
-      "path": "tests/test_phase5_crypto_audit.matrix",
+      "path": "src/cluster/multiraft.matrix",
+      "kind": "cluster",
+      "covered": 322,
+      "total": 347,
+      "suites": [
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/sharding.matrix",
+      "kind": "cluster",
+      "covered": 319,
+      "total": 388,
+      "suites": [
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase5_multiregion_dr.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/shadow_mirror.matrix",
+      "kind": "ops",
+      "covered": 73,
+      "total": 81,
+      "suites": [
+        "tests/test_phase10_rollout.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/tier_migration.matrix",
+      "kind": "ops",
+      "covered": 53,
+      "total": 55,
+      "suites": [
+        "tests/test_phase10_rollout.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/dist_txn.matrix",
+      "kind": "txn",
+      "covered": 284,
+      "total": 327,
+      "suites": [
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/txn/hlc.matrix",
+      "kind": "txn",
+      "covered": 54,
+      "total": 57,
+      "suites": [
+        "tests/test_phase10_rollout.matrix",
+        "tests/test_phase4_distributed.matrix",
+        "tests/test_phase7_nemesis.matrix",
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase10_rollout.matrix",
       "kind": "tests",
-      "covered": 135,
+      "covered": 116,
+      "total": 116,
+      "suites": [
+        "tests/test_phase10_rollout.matrix"
+      ]
+    },
+    {
+      "path": "src/resp/store.matrix",
+      "kind": "resp",
+      "covered": 257,
+      "total": 423,
+      "suites": [
+        "tests/test_phase2_wire_and_wal.matrix",
+        "tests/test_resp_protocol.matrix",
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase2_wire_and_wal.matrix",
+      "kind": "tests",
+      "covered": 218,
+      "total": 220,
+      "suites": [
+        "tests/test_phase2_wire_and_wal.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase3_cbo_sql.matrix",
+      "kind": "tests",
+      "covered": 164,
+      "total": 165,
+      "suites": [
+        "tests/test_phase3_cbo_sql.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/dist_sql.matrix",
+      "kind": "cluster",
+      "covered": 210,
+      "total": 217,
+      "suites": [
+        "tests/test_phase4_distributed.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/gossip.matrix",
+      "kind": "cluster",
+      "covered": 129,
       "total": 136,
       "suites": [
-        "tests/test_phase5_crypto_audit.matrix"
+        "tests/test_phase4_distributed.matrix"
       ]
     },
     {
-      "path": "tests/test_phase5_security_rls.matrix",
+      "path": "tests/test_phase4_distributed.matrix",
       "kind": "tests",
-      "covered": 143,
+      "covered": 352,
+      "total": 352,
+      "suites": [
+        "tests/test_phase4_distributed.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/cluster_pitr.matrix",
+      "kind": "backup",
+      "covered": 191,
+      "total": 216,
+      "suites": [
+        "tests/test_phase5_multiregion_dr.matrix"
+      ]
+    },
+    {
+      "path": "src/backup/worm_dr.matrix",
+      "kind": "backup",
+      "covered": 141,
+      "total": 152,
+      "suites": [
+        "tests/test_phase5_multiregion_dr.matrix"
+      ]
+    },
+    {
+      "path": "src/cluster/locality.matrix",
+      "kind": "cluster",
+      "covered": 184,
+      "total": 197,
+      "suites": [
+        "tests/test_phase5_multiregion_dr.matrix"
+      ]
+    },
+    {
+      "path": "src/repl/geo_dr.matrix",
+      "kind": "repl",
+      "covered": 86,
+      "total": 98,
+      "suites": [
+        "tests/test_phase5_multiregion_dr.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase5_multiregion_dr.matrix",
+      "kind": "tests",
+      "covered": 210,
+      "total": 210,
+      "suites": [
+        "tests/test_phase5_multiregion_dr.matrix"
+      ]
+    },
+    {
+      "path": "src/audit/privacy_abac.matrix",
+      "kind": "audit",
+      "covered": 140,
       "total": 143,
       "suites": [
-        "tests/test_phase5_security_rls.matrix"
+        "tests/test_phase6_security.matrix"
       ]
     },
     {
-      "path": "tests/test_phase6_backup_pitr.matrix",
-      "kind": "tests",
-      "covered": 112,
-      "total": 112,
+      "path": "src/auth/federation.matrix",
+      "kind": "auth",
+      "covered": 121,
+      "total": 135,
       "suites": [
-        "tests/test_phase6_backup_pitr.matrix"
+        "tests/test_phase6_security.matrix"
       ]
     },
     {
-      "path": "src/repl/stream.matrix",
-      "kind": "repl",
-      "covered": 305,
-      "total": 346,
+      "path": "src/crypto/fips.matrix",
+      "kind": "crypto",
+      "covered": 82,
+      "total": 102,
       "suites": [
-        "tests/test_phase6_ha_failover.matrix"
+        "tests/test_phase6_security.matrix"
       ]
     },
     {
-      "path": "tests/test_phase6_ha_failover.matrix",
-      "kind": "tests",
-      "covered": 119,
-      "total": 123,
-      "suites": [
-        "tests/test_phase6_ha_failover.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_phase7_fuzz.matrix",
-      "kind": "tests",
-      "covered": 148,
+      "path": "src/crypto/hsm_kms.matrix",
+      "kind": "crypto",
+      "covered": 146,
       "total": 153,
       "suites": [
-        "tests/test_phase7_fuzz.matrix"
+        "tests/test_phase6_security.matrix"
       ]
     },
     {
-      "path": "tests/test_phase7_partition_ops.matrix",
+      "path": "tests/test_phase6_security.matrix",
       "kind": "tests",
-      "covered": 123,
-      "total": 125,
+      "covered": 157,
+      "total": 157,
       "suites": [
-        "tests/test_phase7_partition_ops.matrix"
+        "tests/test_phase6_security.matrix"
       ]
     },
     {
-      "path": "tests/test_phase8_yamos_contracts.matrix",
-      "kind": "tests",
-      "covered": 51,
-      "total": 51,
+      "path": "src/sim/nemesis.matrix",
+      "kind": "sim",
+      "covered": 309,
+      "total": 312,
       "suites": [
-        "tests/test_phase8_yamos_contracts.matrix"
+        "tests/test_phase7_nemesis.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase7_nemesis.matrix",
+      "kind": "tests",
+      "covered": 44,
+      "total": 44,
+      "suites": [
+        "tests/test_phase7_nemesis.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/introspection.matrix",
+      "kind": "ops",
+      "covered": 214,
+      "total": 216,
+      "suites": [
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/self_healing.matrix",
+      "kind": "ops",
+      "covered": 73,
+      "total": 78,
+      "suites": [
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/soak.matrix",
+      "kind": "ops",
+      "covered": 530,
+      "total": 571,
+      "suites": [
+        "tests/test_phase8_ops_upgrades.matrix",
+        "tests/test_soak_stability.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/upgrade.matrix",
+      "kind": "ops",
+      "covered": 178,
+      "total": 191,
+      "suites": [
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase8_ops_upgrades.matrix",
+      "kind": "tests",
+      "covered": 252,
+      "total": 252,
+      "suites": [
+        "tests/test_phase8_ops_upgrades.matrix"
+      ]
+    },
+    {
+      "path": "src/ops/mem_governor.matrix",
+      "kind": "ops",
+      "covered": 74,
+      "total": 77,
+      "suites": [
+        "tests/test_phase9_runtime_ecosystem.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_phase9_runtime_ecosystem.matrix",
+      "kind": "tests",
+      "covered": 63,
+      "total": 63,
+      "suites": [
+        "tests/test_phase9_runtime_ecosystem.matrix"
       ]
     },
     {
@@ -2310,10 +3635,38 @@
       ]
     },
     {
+      "path": "src/platform/shm_ring.matrix",
+      "kind": "platform",
+      "covered": 66,
+      "total": 73,
+      "suites": [
+        "tests/test_platform_parity.matrix",
+        "tests/test_yamos_contracts.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_platform_parity.matrix",
+      "kind": "tests",
+      "covered": 73,
+      "total": 73,
+      "suites": [
+        "tests/test_platform_parity.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_protocol_fuzz.matrix",
+      "kind": "tests",
+      "covered": 148,
+      "total": 153,
+      "suites": [
+        "tests/test_protocol_fuzz.matrix"
+      ]
+    },
+    {
       "path": "src/resp/acl.matrix",
       "kind": "resp",
-      "covered": 51,
-      "total": 76,
+      "covered": 53,
+      "total": 78,
       "suites": [
         "tests/test_resp_protocol.matrix",
         "tests/test_resp_server.matrix"
@@ -2322,8 +3675,8 @@
     {
       "path": "src/resp/aof.matrix",
       "kind": "resp",
-      "covered": 178,
-      "total": 206,
+      "covered": 216,
+      "total": 288,
       "suites": [
         "tests/test_resp_protocol.matrix",
         "tests/test_resp_server.matrix"
@@ -2336,13 +3689,14 @@
       "total": 76,
       "suites": [
         "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
       "path": "src/resp/client.matrix",
       "kind": "resp",
-      "covered": 46,
+      "covered": 47,
       "total": 58,
       "suites": [
         "tests/test_resp_protocol.matrix",
@@ -2356,14 +3710,15 @@
       "total": 431,
       "suites": [
         "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
       "path": "src/resp/commands.matrix",
       "kind": "resp",
-      "covered": 551,
-      "total": 2551,
+      "covered": 548,
+      "total": 2564,
       "suites": [
         "tests/test_resp_protocol.matrix",
         "tests/test_resp_server.matrix"
@@ -2376,7 +3731,8 @@
       "total": 85,
       "suites": [
         "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -2386,7 +3742,8 @@
       "total": 76,
       "suites": [
         "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
+        "tests/test_resp_server.matrix",
+        "tests/test_spid3r_fixes.matrix"
       ]
     },
     {
@@ -2402,18 +3759,8 @@
     {
       "path": "src/resp/server.matrix",
       "kind": "resp",
-      "covered": 354,
-      "total": 746,
-      "suites": [
-        "tests/test_resp_protocol.matrix",
-        "tests/test_resp_server.matrix"
-      ]
-    },
-    {
-      "path": "src/resp/store.matrix",
-      "kind": "resp",
-      "covered": 181,
-      "total": 227,
+      "covered": 409,
+      "total": 821,
       "suites": [
         "tests/test_resp_protocol.matrix",
         "tests/test_resp_server.matrix"
@@ -2447,6 +3794,96 @@
       ]
     },
     {
+      "path": "tests/test_security_rls.matrix",
+      "kind": "tests",
+      "covered": 143,
+      "total": 143,
+      "suites": [
+        "tests/test_security_rls.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_serial_and_multidb.matrix",
+      "kind": "tests",
+      "covered": 125,
+      "total": 126,
+      "suites": [
+        "tests/test_serial_and_multidb.matrix"
+      ]
+    },
+    {
+      "path": "src/sim/harness.matrix",
+      "kind": "sim",
+      "covered": 582,
+      "total": 643,
+      "suites": [
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sim_deterministic.matrix",
+      "kind": "tests",
+      "covered": 259,
+      "total": 262,
+      "suites": [
+        "tests/test_sim_deterministic.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_soak_stability.matrix",
+      "kind": "tests",
+      "covered": 288,
+      "total": 288,
+      "suites": [
+        "tests/test_soak_stability.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_spid3r_fixes.matrix",
+      "kind": "tests",
+      "covered": 138,
+      "total": 138,
+      "suites": [
+        "tests/test_spid3r_fixes.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_analytics_gate.matrix",
+      "kind": "tests",
+      "covered": 101,
+      "total": 101,
+      "suites": [
+        "tests/test_sql_analytics_gate.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_columnar.matrix",
+      "kind": "tests",
+      "covered": 99,
+      "total": 234,
+      "suites": [
+        "tests/test_sql_columnar.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_core_pg.matrix",
+      "kind": "tests",
+      "covered": 203,
+      "total": 203,
+      "suites": [
+        "tests/test_sql_core_pg.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_ecosystem.matrix",
+      "kind": "tests",
+      "covered": 170,
+      "total": 170,
+      "suites": [
+        "tests/test_sql_ecosystem.matrix"
+      ]
+    },
+    {
       "path": "tests/test_sql_engine.matrix",
       "kind": "tests",
       "covered": 104,
@@ -2456,75 +3893,30 @@
       ]
     },
     {
-      "path": "tests/test_sql_m4.matrix",
-      "kind": "tests",
-      "covered": 200,
-      "total": 200,
-      "suites": [
-        "tests/test_sql_m4.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_g2.matrix",
-      "kind": "tests",
-      "covered": 101,
-      "total": 101,
-      "suites": [
-        "tests/test_sql_m4_g2.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t2.matrix",
-      "kind": "tests",
-      "covered": 254,
-      "total": 254,
-      "suites": [
-        "tests/test_sql_m4_t2.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t3.matrix",
-      "kind": "tests",
-      "covered": 327,
-      "total": 327,
-      "suites": [
-        "tests/test_sql_m4_t3.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t4.matrix",
-      "kind": "tests",
-      "covered": 204,
-      "total": 204,
-      "suites": [
-        "tests/test_sql_m4_t4.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t5.matrix",
-      "kind": "tests",
-      "covered": 232,
-      "total": 234,
-      "suites": [
-        "tests/test_sql_m4_t5.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t6.matrix",
-      "kind": "tests",
-      "covered": 170,
-      "total": 170,
-      "suites": [
-        "tests/test_sql_m4_t6.matrix"
-      ]
-    },
-    {
-      "path": "tests/test_sql_m4_t7.matrix",
+      "path": "tests/test_sql_extensions.matrix",
       "kind": "tests",
       "covered": 210,
       "total": 210,
       "suites": [
-        "tests/test_sql_m4_t7.matrix"
+        "tests/test_sql_extensions.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_json_fts_types.matrix",
+      "kind": "tests",
+      "covered": 327,
+      "total": 327,
+      "suites": [
+        "tests/test_sql_json_fts_types.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_parallel_spill.matrix",
+      "kind": "tests",
+      "covered": 204,
+      "total": 204,
+      "suites": [
+        "tests/test_sql_parallel_spill.matrix"
       ]
     },
     {
@@ -2534,6 +3926,15 @@
       "total": 231,
       "suites": [
         "tests/test_sql_parser_surface.matrix"
+      ]
+    },
+    {
+      "path": "tests/test_sql_procedures_triggers.matrix",
+      "kind": "tests",
+      "covered": 254,
+      "total": 254,
+      "suites": [
+        "tests/test_sql_procedures_triggers.matrix"
       ]
     },
     {
@@ -2553,25 +3954,34 @@
       "suites": [
         "tests/test_storage_verify.matrix"
       ]
+    },
+    {
+      "path": "tests/test_yamos_contracts.matrix",
+      "kind": "tests",
+      "covered": 51,
+      "total": 51,
+      "suites": [
+        "tests/test_yamos_contracts.matrix"
+      ]
     }
   ],
   "summary": {
-    "src_covered": 23378,
-    "src_total": 35453,
-    "src_pct": 65.94,
-    "core_covered": 8508,
-    "core_total": 10426,
-    "core_pct": 81.6,
-    "core_thresholds_met": 6,
-    "core_thresholds_total": 6,
-    "excluded_from_gate": [
-      "wire"
-    ]
+    "src_covered": 32596,
+    "src_total": 48037,
+    "src_pct": 67.86,
+    "core_covered": 13194,
+    "core_total": 17714,
+    "core_pct": 74.48,
+    "core_thresholds_met": 7,
+    "core_thresholds_total": 7,
+    "excluded_from_gate": []
   },
   "gate": {
-    "verdict": "PASS",
-    "failed_suites": [],
+    "verdict": "FAIL",
+    "failed_suites": [
+      "tests/test_sql_columnar.matrix"
+    ],
     "failed_modules": [],
-    "coverage_files_parsed": 136
+    "coverage_files_parsed": 189
   }
 }

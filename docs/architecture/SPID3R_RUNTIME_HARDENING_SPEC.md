@@ -19,16 +19,12 @@ This document defines the runtime hardening contract coordinated between
     `ArenaLease` acquire/release tracking and `check_gc_pause_sla()` asserting
     `gc_stats().max_stw_us < 1000`.
 
-## 2. Known Open Spid3r Defects Tracked in `spid3r/bugs.html`
+## 2. Spid3r Defect Status (`spid3r/bugs.html`, Verified 29 Dec 2026)
 
-- **`BUG-003` (`[P1]` OPEN):** Fresh `ArenaSlice`-holding class instance passed
-  to `execute_stmt` SELECT path retained under AOT. *YSBASE workaround:*
-  pooled per-session `QueryBudget` re-armed per statement.
-- **`OBS-004` (`[P1]` UNCONFIRMED):** ~2 YamGC cells retained per table-reading
-  SELECT execution under AOT.
-- **`BUG-004` (`[P1]` OPEN):** `json_parse()` UTF-8 char-boundary panic on
-  malformed non-ASCII JSON (`src/stdlib/mod.rs:5815:30`). *YSBASE workaround:*
-  ASCII pre-check in `src/repl/raft.matrix` and `src/storage/columnar_disk.matrix`.
+- **`BUG-003` (`[P1]` FIXED in v1.7.5):** Refcounted `Arc<UpvalueSlot>` closure environments; `tests/test_spid3r_fixes.matrix` AOT run of 1,000 fresh `QueryBudget` (64 KiB arena) `SELECT 1` calls stayed flat (`live_cells 224 -> 229`, `delta=5`). Per-session budget pooling is retained for allocation efficiency.
+- **`OBS-004` (`[P1]` FIXED in v1.7.5):** Same `Arc<UpvalueSlot>` root cause; `tests/test_spid3r_fixes.matrix` AOT run of 1,500 table-reading `SELECT`s stayed flat (`live_cells 229 -> 238`, `delta=9`).
+- **`BUG-004` (`[P1]` FIXED in v1.7.5):** `json_parse()` validates opening `"` before slicing UTF-8. YSBASE ASCII pre-checks removed from `src/repl/raft.matrix` and `src/storage/columnar_disk.matrix`; malformed UTF-8 JSON returns a catchable error and valid UTF-8 JSON parses cleanly.
+- **`BUG-002`, `BUG-005`, `OBS-001`, `OBS-003` (`FIXED` in v1.7.5):** All verified in YSBASE (`tests/test_spid3r_fixes.matrix`, bit-identical same-filename `ysbased.exe` AOT rebuilds). `OBS-002` (native-tls server mTLS / session resumption) remains `OPEN` upstream and fail-closed in YSBASE.
 
 ## 3. Hard Cgroup v2 / OS OOM Safety
 

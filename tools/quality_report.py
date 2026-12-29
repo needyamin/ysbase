@@ -82,7 +82,7 @@ def parse_spid3r_bugs() -> dict:
     for m in re.finditer(r'<div class="bug" id="([^"]+)">(.*?)</div>\s*<div class="checklist">', txt, re.S):
         bid, body = m.group(1), m.group(2)
         sev = re.search(r"\[(P[0-3])\]", body)
-        stat = re.search(r"\[(OPEN|UNCONFIRMED|FIXED|WONTFIX)\]", body)
+        stat = re.search(r"\[(OPEN|UNCONFIRMED|FIXED|WONTFIX)(?:\s*\([^)]*\))?\]", body)
         title = re.search(r'class="bug-title">(.*?)</span>', body, re.S)
         rec = {
             "id": bid,

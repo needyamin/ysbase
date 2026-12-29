@@ -8,7 +8,7 @@ import "sql/jsonpath" as jsonpath;
 import "sql/arrays" as arrays;
 import "sql/ranges" as ranges;
 import "sql/vector" as vector;
-import "sql/geo" as sqlgeo;
+import "sql/geo" as geo;
 
 public let OID_BOOL = 16;
 public let OID_BYTEA = 17;
@@ -283,16 +283,16 @@ public fn coerce_value(val, oid: int) {
         return ok(vector.vec_text(vp.unwrap()));
     }
     if oid == OID_POINT {
-        let pp = sqlgeo.geo_parse_point(val);
+        let pp = geo.geo_parse_point(val);
         if pp.is_err() { return pp; }
         let pxy = pp.unwrap();
-        return ok(sqlgeo.geo_point_text(pxy[0], pxy[1]));
+        return ok(geo.geo_point_text(pxy[0], pxy[1]));
     }
     if oid == OID_BOX {
-        let bp = sqlgeo.geo_parse_box(val);
+        let bp = geo.geo_parse_box(val);
         if bp.is_err() { return bp; }
         let bxy = bp.unwrap();
-        return ok(sqlgeo.geo_box_text(bxy[0], bxy[1], bxy[2], bxy[3]));
+        return ok(geo.geo_box_text(bxy[0], bxy[1], bxy[2], bxy[3]));
     }
     if oid == OID_JSONB {
         if tn == "map" or tn == "list" {

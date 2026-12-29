@@ -4,7 +4,7 @@
     {
       "name": "ysbased.exe",
       "digest": {
-        "sha256": "1c44ae56da73b852aab2f220fce5bab62144721078f0b3b20f910d206d896806"
+        "sha256": "9fd818e51b663f2f4f3e05f4c88c152798212f15d9f691ec06e3c17106fd4aa3"
       }
     }
   ],
@@ -19,9 +19,9 @@
       },
       "resolvedDependencies": [
         {
-          "uri": "git+https://github.com/needyamin/YSBASE@9ca232721215a0df1c19526838deaa4327d3e66c",
+          "uri": "git+https://github.com/needyamin/YSBASE@9d85ca916a0e9b37cf6e1e6d4f28c55e91fe659c",
           "digest": {
-            "sha256": "120585704167419aa9d1cc20d462d5d6300ce6be0526a5de6a321b13f35f0b38"
+            "sha256": "f3b1b885811fd7f341c2f2597870ae2794c9c96137e772b350659f18d53ff120"
           }
         }
       ]
@@ -31,8 +31,8 @@
         "id": "https://ysbase.dev/builder/local-verified"
       },
       "metadata": {
-        "startedOn": "2026-12-28T20:44:20.993737+00:00",
-        "finishedOn": "2026-12-28T20:44:20.993737+00:00"
+        "startedOn": "2026-12-29T03:16:55.235658+00:00",
+        "finishedOn": "2026-12-29T03:16:55.235658+00:00"
       }
     }
   }

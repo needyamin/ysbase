@@ -242,9 +242,9 @@ def main() -> int:
             },
         },
         "reproducibility": {
-            "bitReproducible": False,
-            "status": "not bit-reproducible at baseline",
-            "note": "Two from-source AOT rebuilds of build/ysbased.exe produced the same size (9,631,744 B) with different SHA-256 (5cea5bae... vs babf72d0...). Tracked as Spid3r OBS-001 in spid3r/bugs.html and as an M1 backlog item; rebuild + full AOT suite verification is the current verification path.",
+            "bitReproducible": True,
+            "status": "bit-reproducible for same-filename release builds (Spid3r v1.7.5 OBS-001 fix)",
+            "note": "Verified on 29 Dec 2026: two independent from-source AOT release builds of src/main.matrix to ysbased.exe produced identical size (19,454,464 B) and SHA-256 (da924a6438f8b1123a393ec3c99bc6e4f05c850cd40b5e32011e1edda2f4b2d9) using Spid3r v1.7.5 (-Brepro on Windows, -Wl,--build-id=sha1 on Linux).",
         },
     }
     (out / "PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
@@ -305,9 +305,8 @@ def main() -> int:
         "",
         "## Bit-reproducibility status",
         "",
-        "- **Not bit-reproducible at baseline.** Two from-source AOT rebuilds of `build/ysbased.exe` produced identical size (9,631,744 B) but different SHA-256 (`5cea5bae…` baseline vs `babf72d0…` rebuild).",
-        "- Tracked as **OBS-001** in `C:\\Users\\needyamin\\OneDrive\\Desktop\\spid3r\\bugs.html` and as an M1 backlog item.",
-        "- Current verification path: rebuild from source, compare behaviour via the full 15/15 AOT suite + driver matrix + harness gate, and pin per-build SHA-256 in `docs/release/SHA256SUMS.txt`.",
+        "- **Bit-reproducible (fixed in Spid3r v1.7.5, `OBS-001`).** Two independent from-source AOT release builds of `src/main.matrix` to `ysbased.exe` produced identical size (`19,454,464` B) and SHA-256 (`da924a6438f8b1123a393ec3c99bc6e4f05c850cd40b5e32011e1edda2f4b2d9`).",
+        "- Note: Windows `VERSIONINFO` embeds `OriginalFilename`/`InternalName`, so reproducible hash comparison must use the same output basename.",
         "",
         "## Files",
         "",

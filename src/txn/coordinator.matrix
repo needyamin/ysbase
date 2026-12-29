@@ -2,12 +2,10 @@
 // Deterministic 2-phase local commit coordinator for cross-shard transactions.
 // Always acquires shard locks in strictly ascending shard_id order (deadlock-free).
 //
-// Locking note: Spid3r releases mutex guards when the acquiring function or
-// block scope ends (spid3r bugs.html OBS-003), so a helper that calls
-// mutex.lock() and returns does NOT keep the lock held. Locks are therefore
-// acquired in each frame of the recursive _commit_locked/_rollback_locked
-// chain and released after the recursive call returns, which holds every
-// shard mutex simultaneously for the whole prepare/commit body.
+// Locking note: Locks are acquired in each frame of the recursive
+// _commit_locked/_rollback_locked chain in strictly ascending shard_id order
+// and released after the recursive call returns, holding every shard mutex
+// simultaneously for the whole prepare/commit body (Spid3r OBS-003 fixed in v1.7.5).
 
 import "txn/mvcc" as mvcc;
 

@@ -495,11 +495,16 @@ fn test_targets() {
     let rf2 = fz.fuzz_exec_raft(bytes("{not json"));
     assert(rf2["fault"] == false, "targets assert raft 3");
     assert(string(rf2["sig"]).starts_with("err:raft_bad_rpc:"), "targets assert raft 4");
-    // BUG-004 regression: malformed JSON with leading multi-byte UTF-8 MUST NOT panic
+    // BUG-004 regression (fixed in Spid3r v1.7.5): malformed JSON with leading
+    // multi-byte UTF-8 MUST return a catchable error instead of panicking.
     let b004 = bytes([123, 216, 168, 34, 116, 121, 112, 101, 34, 58, 34, 118, 111, 116, 101, 34, 125]);
     let rf3 = fz.fuzz_exec_raft(b004);
     assert(rf3["fault"] == false, "targets assert raft bug004");
-    assert_eq(string(rf3["sig"]), "err:raft_bad_rpc:non_ascii");
+    assert_eq(string(rf3["sig"]), "err:raft_bad_rpc:json");
+    // Valid multi-byte UTF-8 JSON inside a string value MUST now parse cleanly.
+    let rf4 = fz.fuzz_exec_raft(bytes("{\"type\":\"vote\",\"from\":\"n-ب\",\"term\":2,\"last_log_index\":0,\"last_log_term\":0}"));
+    assert(rf4["fault"] == false, "targets assert raft utf8 valid");
+    assert(string(rf4["sig"]).starts_with("ok:vote:"), "targets assert raft utf8 ok");
 }
 
 // ------------------------------------------------------------------ 5. mini-fuzz determinism

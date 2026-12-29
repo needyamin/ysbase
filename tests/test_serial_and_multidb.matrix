@@ -126,15 +126,10 @@ fn test_multidb_live() {
     let bad_drop = root.exec("DROP DATABASE ysbase");
     assert(bad_drop.is_err(), "dropping ysbase must fail");
 
-    // Unknown database fails with 3D000 (Spid3r stdlib db.db_connect wraps the
-    // inner pg_connect error in DbConn._handle, so querying fails cleanly).
+    // Unknown database fails directly with 3D000 (Spid3r BUG-005 fixed in v1.7.5).
     let bad_conn = db.db_connect("postgres://ysbase@" + addr + "/no_such_db?sslmode=disable");
-    let bad_failed = bad_conn.is_err();
-    if not bad_failed {
-        let bq = bad_conn.unwrap().query("SELECT current_database() AS d", []);
-        bad_failed = bq.is_err();
-    }
-    assert(bad_failed, "connecting to missing database must fail");
+    assert(bad_conn.is_err(), "connecting to missing database must return err directly");
+    assert(string(bad_conn.unwrap_err()).contains("3D000"), "missing database error must carry SQLSTATE 3D000");
 
     let _ca_c = ca.close();
     let _cb_c = cb.close();

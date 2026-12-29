@@ -195,13 +195,6 @@ fn cseg_read_meta(fd: int) {
         return err("cseg_meta_crc_mismatch");
     }
     let tb = mbuf.slice(0, meta_len).to_bytes();
-    let tbi = 0;
-    while tbi < len(tb) {
-        if (tb.get(tbi) & 128) != 0 {
-            return err("cseg_meta_non_ascii");
-        }
-        tbi = tbi + 1;
-    }
     let txt = "";
     try {
         txt = tb.utf8();

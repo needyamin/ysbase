@@ -1,7 +1,7 @@
 {
   "schema": "ysbase.m6_gate/1",
   "gate": "M6",
-  "generated_at_utc": "2026-12-28T17:50:09Z",
+  "generated_at_utc": "2026-12-29T03:16:42Z",
   "local_engineering_verdict": "OK",
   "external_pending": [
     "Independent third-party penetration test & signed summary letter (m6-t5)",

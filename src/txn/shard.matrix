@@ -76,10 +76,9 @@ public class Shard {
         self._lock_mu.unlock();
     }
 
-    // Raw mutex handle. Spid3r releases mutex guards when the acquiring
-    // function/block scope ends (spid3r bugs.html OBS-003), so lock_shard()
-    // cannot keep the shard locked past its own return; internal callers
-    // acquire `lock_mutex().lock()` directly in their own frame instead.
+    // Raw mutex handle (Spid3r OBS-003 fixed in v1.7.5: mutex/rwlock guards
+    // now stay held across helper returns until explicit unlock()/task exit).
+    // Internal callers may lock directly or via lock_shard()/unlock_shard().
     public fn lock_mutex(self) {
         return self._lock_mu;
     }

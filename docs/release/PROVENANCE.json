@@ -4,25 +4,25 @@
     {
       "name": "build/ysbased.exe",
       "digest": {
-        "sha256": "b06ddc3d34c2fdea81b66c2d85e9872d1a6b00909763946fd1dcc76b098acb22"
+        "sha256": "9fd818e51b663f2f4f3e05f4c88c152798212f15d9f691ec06e3c17106fd4aa3"
       }
     },
     {
       "name": "build/ysbase-console.exe",
       "digest": {
-        "sha256": "89068b0d19fa80e5dd41b12a1881e2da3f207dce9d147aed17eb790aab472a6b"
+        "sha256": "29cae62cba1b9222fa53aaea4b9becc04ff36c2d5a0e7c06649fa36437db1f45"
       }
     },
     {
       "name": "build/ysbase-console-desktop.exe",
       "digest": {
-        "sha256": "cb5aa60fe14b2ee96d95a6bd91ebde6b100a574c120d8125920bbd08b8e79960"
+        "sha256": "ec0544c143787023f81b8ff1e578896a967ebe88229652a21494562e68d7d633"
       }
     },
     {
       "name": "build/ysbased.elf",
       "digest": {
-        "sha256": "9a620563829d69d75ab85c2eecb1d5eb950f256fbc3a528e995301af287d35d1"
+        "sha256": "9696052c667a5374114db8046af15e73d5f45b822e0aab5af88db1ddae239b2b"
       }
     }
   ],
@@ -36,15 +36,15 @@
           "spid3r build src/main.matrix --release -o build/ysbased.exe",
           "spid3r build src/console/main.matrix --release -o build/ysbase-console.exe",
           "spid3r bundle src/console/desktop.matrix --target desktop --single-file --stub <spid3r-gui.exe> -o build/ysbase-console-desktop.exe",
-          "# YamOS ELF: python tools/build_yamos.py (see docs/benchmarks/PHASE8_YAMOS_QEMU_REPORT.md)"
+          "# YamOS ELF: python tools/build_yamos.py (see docs/benchmarks/yamos_qemu.md)"
         ],
         "spid3rVersion": "1.7.5",
         "targetTriple": "x86_64-pc-windows-msvc",
         "rustc": "1.99.1"
       },
       "internalParameters": {
-        "sourceCommit": "2b4303f97605e966d697a57a036272b302d6539d",
-        "sourceCommitDate": "2026-12-26T21:20:51+06:00",
+        "sourceCommit": "9d85ca916a0e9b37cf6e1e6d4f28c55e91fe659c",
+        "sourceCommitDate": "2026-12-29T06:24:12+06:00",
         "sourceTreeCleanAtM1Artifacts": false,
         "note": "M0/M1 artifacts are uncommitted working-tree changes on top of the tagged baseline commit; SOURCE_SHA256SUMS.txt pins every source file used."
       },
@@ -52,13 +52,13 @@
         {
           "uri": "git+https://github.com/needyamin/spid3r@v1.7.5",
           "digest": {
-            "sha256": "c3d7f0023a21f6fc75c88a7659e24daf88fccd3e520fafb6e57711d724980169"
+            "sha256": "b35472638539ed61b5e644462c674aefaafaf7890dcaaa64a4d3ec488f86ca88"
           }
         },
         {
           "uri": "file:SOURCE_SHA256SUMS.txt",
           "digest": {
-            "sha256": "31b3da3a61aa1b8453b95e561abc39f0533a9f9b3b30337955c674555abb540f"
+            "sha256": "52b23938e1b4100f22dd4d4830340a9ec287937af6971264baa05d4b5c35a04f"
           }
         }
       ]
@@ -68,20 +68,20 @@
         "id": "https://ysbase.dev/builders/local-clean-runner"
       },
       "metadata": {
-        "invocationId": "release-0.1.0-20261226T175051Z",
-        "startedOn": "2026-12-26T17:50:51Z",
-        "finishedOn": "2026-12-26T17:50:51Z",
+        "invocationId": "release-0.1.0-20261229T031654Z",
+        "startedOn": "2026-12-29T03:16:54Z",
+        "finishedOn": "2026-12-29T03:16:54Z",
         "host": {
           "os": "Windows-11-10.0.26300-SP0",
           "machine": "AMD64",
-          "python": "3.13.14"
+          "python": "3.15.0"
         }
       }
     }
   },
   "reproducibility": {
-    "bitReproducible": false,
-    "status": "not bit-reproducible at baseline",
-    "note": "Two from-source AOT rebuilds of build/ysbased.exe produced the same size (9,631,744 B) with different SHA-256 (5cea5bae... vs babf72d0...). Tracked as Spid3r OBS-001 in spid3r/bugs.html and as an M1 backlog item; rebuild + full AOT suite verification is the current verification path."
+    "bitReproducible": true,
+    "status": "bit-reproducible for same-filename release builds (Spid3r v1.7.5 OBS-001 fix)",
+    "note": "Verified on 29 Dec 2026: two independent from-source AOT release builds of src/main.matrix to ysbased.exe produced identical size (19,454,464 B) and SHA-256 (da924a6438f8b1123a393ec3c99bc6e4f05c850cd40b5e32011e1edda2f4b2d9) using Spid3r v1.7.5 (-Brepro on Windows, -Wl,--build-id=sha1 on Linux)."
   }
 }

@@ -46,8 +46,10 @@ Detect (gate / fuzz / user report)
 | ID | Severity | Status | Summary | Where |
 | :--- | :---: | :--- | :--- | :--- |
 | — | P0/P1 | — | **0 open P0/P1 defects in YSBASE** | this document |
-| BUG-001 | P2 | OPEN | Spid3r `run --engine vm --coverage` does not record lines executed in spawned tasks (`wire` coverage under-reported; workaround: exclude `wire` from VM coverage gate, rely on driver/E2E tests) | `spid3r/bugs.html` |
-| OBS-001 | P2 | UNCONFIRMED | Spid3r AOT release builds of the same source are not bit-reproducible (same size, different SHA-256; may be PE timestamp/LLVM metadata) | `spid3r/bugs.html` |
+| BUG-001 | P2 | FIXED (v1.7.5) | Spid3r `run --engine vm --coverage` now merges lines executed in spawned tasks (`wire` re-enabled in blocking coverage gate at 38%; measured 42.96%) | `spid3r/bugs.html` |
+| OBS-001 | P2 | FIXED (v1.7.5) | Spid3r same-filename AOT release rebuilds are now bit-reproducible (`-Brepro` on Windows, `-Wl,--build-id=sha1` on Linux; verified identical SHA-256 on `ysbased.exe`) | `spid3r/bugs.html` |
+| BUG-002..005, OBS-003, OBS-004 | P1/P2 | FIXED (v1.7.5) | Scoped AOT aliases, `Arc<UpvalueSlot>` GC lifetime, `json_parse` UTF-8 validation, `db_connect` error propagation, task-scoped mutex/rwlock guards — all verified via `tests/test_spid3r_fixes.matrix` | `spid3r/bugs.html` |
+| OBS-002 | P2 | OPEN | Stage-1 `native-tls 0.2` server acceptor lacks mTLS `client_ca` verification & session-resumption API (remains fail-closed; proxy template provided) | `spid3r/bugs.html` |
 
 ## 6. Roles
 

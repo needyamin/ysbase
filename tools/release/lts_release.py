@@ -92,8 +92,8 @@ def build_release() -> int:
                 "id": "SPID3R-BUG-004",
                 "severity": "HIGH",
                 "component": "spid3r::stdlib::json_parse",
-                "mitigation": "ASCII pre-check in YSBASE raft.matrix & columnar_disk.matrix",
-                "status": "MITIGATED_IN_YSBASE",
+                "mitigation": "Fixed upstream in Spid3r v1.7.5 (json_parse validates opening quote before slicing UTF-8)",
+                "status": "FIXED_UPSTREAM_V1_7_5",
             }
         ],
     }

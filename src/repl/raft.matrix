@@ -836,14 +836,6 @@ public class RaftNode {
         if rf_crc32c_str(full) != int(msg["crc32c"]) {
             return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
         }
-        let fbytes = bytes(full);
-        let fbi = 0;
-        while fbi < len(fbytes) {
-            if (fbytes.get(fbi) & 128) != 0 {
-                return map("type", "install_snap_resp", "range_id", self._range_id, "from", self._id, "to", from, "term", self._term, "ok", false, "next_offset", 0, "snap_index", sidx);
-            }
-            fbi = fbi + 1;
-        }
         let parsed = null;
         try {
             parsed = json_parse(full);
@@ -983,19 +975,11 @@ fn rf_validate_append_entries(ents) -> bool {
 }
 
 // Defensive JSON RPC decoder & dispatcher for Raft RPC fuzzing and wire ingress.
-// Workaround for upstream Spid3r json_parse UTF-8 char-boundary panic on malformed
-// non-ASCII JSON (logged in spid3r/bugs.html): reject non-ASCII bytes before parsing.
+// Spid3r v1.7.5 fixed BUG-004 (json_parse UTF-8 char-boundary panic), so valid
+// multi-byte UTF-8 JSON is accepted and malformed JSON fails catchably.
 public fn raft_dispatch_rpc_json(node, raw_json: string, now_ms: int) {
     if len(raw_json) == 0 or len(raw_json) > 65536 {
         return err("raft_bad_rpc:len");
-    }
-    let rb = bytes(raw_json);
-    let rbi = 0;
-    while rbi < len(rb) {
-        if (rb.get(rbi) & 128) != 0 {
-            return err("raft_bad_rpc:non_ascii");
-        }
-        rbi = rbi + 1;
     }
     let msg = null;
     try {

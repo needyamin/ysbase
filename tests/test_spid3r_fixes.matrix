@@ -1,0 +1,189 @@
+// tests/test_spid3r_fixes.matrix
+// Regression suite verifying all YSBASE issues unblocked by Spid3r v1.7.5 fixes:
+//   1. BUG-002: per-file AOT module alias scoping (sql/geo & resp/geo both aliased as `geo`)
+//   2. BUG-003: fresh QueryBudget (64 KiB arena) passed to execute_stmt SELECT releases cleanly
+//   3. OBS-004: repeated table-reading SELECTs do not retain YamGC cells in AOT
+//   4. BUG-004: json_parse() & Raft RPC JSON reject malformed multi-byte UTF-8 catchably
+//               and accept valid multi-byte UTF-8 JSON strings
+//   5. OBS-003: Shard.lock_shard() / unlock_shard() holds mutex across helper return
+//   6. BUG-005: db.db_connect() propagates pg_connect ErrorResponse (3D000) directly
+
+import "db" as db;
+import "platform/mod" as platform;
+import "sql/parser" as parser;
+import "sql/types" as sqltypes;
+import "resp/cmd_adv" as resp_adv;
+import "resp/geo" as geo;
+import "catalog/catalog" as cat_mod;
+import "plan/planner" as planner_mod;
+import "exec/budget" as budget_mod;
+import "exec/executor" as exec_mod;
+import "txn/shard" as shard_mod;
+import "repl/raft" as raft_mod;
+import "wire/server" as pgwire;
+
+fn run_sql(sql_text: string, c, pl, sess, b) {
+    let pr = parser.parse_sql(sql_text);
+    assert(pr.is_ok(), "parse failed: " + sql_text);
+    return exec_mod.execute_stmt(pr.unwrap(), [], c, pl, sess, b);
+}
+
+fn test_bug002_scoped_aliases() {
+    // src/sql/types.matrix imports `sql/geo` as `geo`
+    // src/resp/cmd_adv.matrix AND this file import `resp/geo` as `geo`
+    let pt_oid = sqltypes.resolve_type_oid("point").unwrap();
+    let pt = sqltypes.coerce_value("(1,2)", pt_oid);
+    assert(pt.is_ok(), "BUG-002: sql/types geo cast failed");
+    assert_eq(string(pt.unwrap()), "(1,2)");
+
+    let gh = geo.geo_hash_string(-122.4194, 37.7749);
+    assert(len(gh) > 0, "BUG-002: resp/geo hash failed");
+    let _adv_ref = resp_adv.resp_exec_adv;
+    println("  [OK] BUG-002 scoped module aliases (sql/geo & resp/geo as geo)");
+}
+
+fn test_bug003_and_obs004_gc_lifetime() {
+    let c = cat_mod.catalog_new();
+    let pl = planner_mod.planner_new();
+    let sess = exec_mod.session_new(1, 42);
+    let wb = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+    assert(run_sql("CREATE TABLE t_gc (id INT8 PRIMARY KEY, v INT8)", c, pl, sess, wb).is_ok());
+    assert(run_sql("INSERT INTO t_gc (id, v) VALUES (1, 100)", c, pl, sess, wb).is_ok());
+
+    let ast_s1 = parser.parse_sql("SELECT 1").unwrap();
+    let ast_cnt = parser.parse_sql("SELECT COUNT(*) FROM t_gc").unwrap();
+    let ast_sel = parser.parse_sql("SELECT v FROM t_gc WHERE v = 100").unwrap();
+
+    // Warmup so lazy caches/tables settle before taking the baseline.
+    let w = 0;
+    while w < 20 {
+        let bw = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+        assert(exec_mod.execute_stmt(ast_s1, [], c, pl, sess, bw).is_ok());
+        assert(exec_mod.execute_stmt(ast_cnt, [], c, pl, sess, bw).is_ok());
+        assert(exec_mod.execute_stmt(ast_sel, [], c, pl, sess, bw).is_ok());
+        w = w + 1;
+    }
+    let _g0 = platform.gc_collect();
+    let live_base = int(platform.gc_stats()["live_cells"]);
+
+    // BUG-003: 1,000 fresh QueryBudget (64 KiB arena) SELECT 1 calls
+    let i = 0;
+    while i < 1000 {
+        let b = budget_mod.query_budget_new(30000, 5000, 4194304, atomic_int(0));
+        let r = exec_mod.execute_stmt(ast_s1, [], c, pl, sess, b);
+        assert(r.is_ok(), "BUG-003 SELECT 1 failed");
+        i = i + 1;
+    }
+    let _g1 = platform.gc_collect();
+    let live_after_b3 = int(platform.gc_stats()["live_cells"]);
+    let delta_b3 = live_after_b3 - live_base;
+    println("  [INFO] BUG-003 live_cells base=" + log_escape(string(live_base)) + " after=" + log_escape(string(live_after_b3)) + " delta=" + log_escape(string(delta_b3)));
+    assert(delta_b3 < 200, "BUG-003: fresh QueryBudget leaked live cells: delta=" + string(delta_b3));
+
+    // OBS-004: 1,500 table-reading SELECTs (COUNT(*) + WHERE filter) with pooled budget
+    let pb = sess.exec_budget();
+    let j = 0;
+    while j < 1500 {
+        pb.reconfigure(30000, 5000, 4194304);
+        assert(exec_mod.execute_stmt(ast_cnt, [], c, pl, sess, pb).is_ok());
+        pb.reconfigure(30000, 5000, 4194304);
+        assert(exec_mod.execute_stmt(ast_sel, [], c, pl, sess, pb).is_ok());
+        j = j + 1;
+    }
+    let _g2 = platform.gc_collect();
+    let live_after_o4 = int(platform.gc_stats()["live_cells"]);
+    let delta_o4 = live_after_o4 - live_after_b3;
+    println("  [INFO] OBS-004 live_cells before=" + log_escape(string(live_after_b3)) + " after=" + log_escape(string(live_after_o4)) + " delta=" + log_escape(string(delta_o4)));
+    assert(delta_o4 < 100, "OBS-004: table-reading SELECT leaked live cells: delta=" + string(delta_o4));
+    println("  [OK] BUG-003 & OBS-004 GC lifetime clean");
+}
+
+fn test_bug004_json_utf8() {
+    // Exact crash bytes from YSBASE Raft fuzzer: {ب"type":"vote"}
+    let bad_bytes = bytes([123, 216, 168, 34, 116, 121, 112, 101, 34, 58, 34, 118, 111, 116, 101, 34, 125]);
+    let bad_str = bad_bytes.utf8();
+    let caught = false;
+    try {
+        let _x = json_parse(bad_str);
+    } catch (e) {
+        let _e = e;
+        caught = true;
+    }
+    assert(caught, "BUG-004: malformed UTF-8 JSON must throw catchable error");
+
+    let node = raft_mod.raft_node_new("n1", 1, ["n1", "n2", "n3"], [], false);
+    let r_bad = raft_mod.raft_dispatch_rpc_json(node, bad_str, 100);
+    assert(r_bad.is_err(), "BUG-004: raft_dispatch_rpc_json must reject malformed UTF-8 JSON");
+    assert_eq(string(r_bad.unwrap_err()), "raft_bad_rpc:json");
+
+    // Valid multi-byte UTF-8 JSON string MUST now succeed (no ASCII rejection).
+    let good_utf8 = "{\"type\":\"vote\",\"from\":\"n-ب\",\"term\":2,\"last_log_index\":0,\"last_log_term\":0}";
+    let r_ok = raft_mod.raft_dispatch_rpc_json(node, good_utf8, 100);
+    assert(r_ok.is_ok(), "BUG-004: valid UTF-8 Raft JSON should parse cleanly, got: " + string(r_ok));
+    println("  [OK] BUG-004 json_parse malformed UTF-8 catchable & valid UTF-8 accepted");
+}
+
+fn test_obs003_cross_function_mutex() {
+    let sh = shard_mod.shard_new(0, 0, 128, 128, 65536, 0);
+    let ch = channel();
+    let t1 = spawn fn() {
+        sh.lock_shard();
+        ch.send(1);
+        let s0 = platform.mono_ms();
+        while platform.mono_ms() - s0 < 80 {
+            let _t = platform.mono_ms();
+        }
+        sh.unlock_shard();
+        return 1;
+    };
+    let t2 = spawn fn() {
+        let _g = ch.recv();
+        let w0 = platform.mono_ms();
+        sh.lock_shard();
+        let waited = platform.mono_ms() - w0;
+        sh.unlock_shard();
+        return waited;
+    };
+    let _r1 = t1.join();
+    let waited = int(t2.join());
+    println("  [INFO] OBS-003 lock_shard/unlock_shard waited_ms=" + log_escape(string(waited)));
+    assert(waited >= 40, "OBS-003: cross-function lock_shard did not block second task (waited=" + string(waited) + "ms)");
+    println("  [OK] OBS-003 cross-function Shard.lock_shard/unlock_shard holds mutex");
+}
+
+fn test_bug005_and_bug002_live_pgwire() {
+    let srv = pgwire.pg_server_new();
+    let lr = srv.listen("127.0.0.1:0");
+    assert(lr.is_ok(), "listen failed");
+    let addr = lr.unwrap();
+    let _t = spawn fn() {
+        let _x = srv.serve_forever();
+        return 0;
+    };
+    sleep_ms(50);
+
+    // BUG-005: db_connect to non-existent DB returns err(...) directly with 3D000
+    let bad = db.db_connect("postgres://ysbase@" + addr + "/no_such_db?sslmode=disable");
+    assert(bad.is_err(), "BUG-005: db_connect must return err directly on 3D000");
+    assert(string(bad.unwrap_err()).contains("3D000"), "BUG-005: error must contain 3D000, got: " + string(bad.unwrap_err()));
+
+    // BUG-002 live server proof: SELECT '(1,2)'::point works inside AOT pgwire server
+    let conn = db.db_connect("postgres://ysbase@" + addr + "/ysbase?sslmode=disable").unwrap();
+    let rows = conn.query("SELECT '(1,2)'::point AS pt", []).unwrap();
+    assert_eq(len(rows), 1);
+    assert_eq(string(rows[0]["pt"]), "(1,2)");
+    let _cl = conn.close();
+    srv.stop();
+    println("  [OK] BUG-005 direct 3D000 error propagation & BUG-002 live '(1,2)'::point");
+}
+
+fn main() -> int {
+    println("Running YSBASE Spid3r v1.7.5 fixes regression suite...");
+    test_bug002_scoped_aliases();
+    test_bug003_and_obs004_gc_lifetime();
+    test_bug004_json_utf8();
+    test_obs003_cross_function_mutex();
+    test_bug005_and_bug002_live_pgwire();
+    println("SPID3R_FIXES_TESTS_OK");
+    return 0;
+}

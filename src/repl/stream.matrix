@@ -103,7 +103,10 @@ public class ReplPrimary {
     public fn listen(self, bind_addr: string, tls_cert: string, tls_pass: string) {
         let lr = null;
         if tls_cert != "" {
-            lr = platform.tls_listen(tls_cert, tls_pass, bind_addr, map("min_protocol", "1.3"));
+            lr = platform.tls_listen(tls_cert, tls_pass, bind_addr, map("min_protocol", "tls1.3"));
+            if lr.is_err() and string(lr.unwrap_err()).contains("no protocols available") {
+                lr = platform.tls_listen(tls_cert, tls_pass, bind_addr, map("min_protocol", "tls1.2"));
+            }
         } else {
             lr = platform.tcp_listen_opts(bind_addr, map("backlog", 32));
         }

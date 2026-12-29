@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 WORKER_SRC = ROOT / "tools" / "reliability" / "gameday_worker.matrix"
 WORKER_EXE = ROOT / "build" / "gameday_worker.exe"
 OUT_JSON = ROOT / "docs" / "benchmarks" / "results" / "reliability" / "m5_t7_gameday.json"

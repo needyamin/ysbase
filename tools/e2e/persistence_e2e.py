@@ -10,6 +10,7 @@ Verifies:
 """
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import struct
@@ -19,7 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 
 
 def _recv_exact(s: socket.socket, n: int) -> bytes:

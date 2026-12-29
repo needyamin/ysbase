@@ -32,7 +32,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 OUT_DIR = ROOT / "docs" / "resp"
 CLIENTS_DIR = ROOT / "tools" / "resp_clients"
 JARS_DIR = ROOT / "build" / "resp_clients_jars"

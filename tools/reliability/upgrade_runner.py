@@ -49,7 +49,7 @@ WORK = ROOT / "bench_tmp" / "m5_t6" / "run"
 OUT = ROOT / "docs" / "benchmarks" / "results" / "reliability" / "m5_t6_upgrade.json"
 FIXTURE_DIR = ROOT / "docs" / "benchmarks" / "results" / "reliability" / "upgrade_fixture_v1"
 BASELINE_TAG = "v0.1.0-baseline"
-CUR_EXE = ROOT / "build" / "ysbased.exe"
+CUR_EXE = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 CUR_TOOL = ROOT / "build" / "upgrade_engine_tool_cur.exe"
 BASE_EXE = WORK / "ysbased_v0.1.0_baseline.exe"
 BASE_TOOL = WORK / "m5_t6_tool_v010.exe"

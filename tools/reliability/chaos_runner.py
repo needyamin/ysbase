@@ -53,7 +53,7 @@ WORKER_SRC = ROOT / "tools" / "reliability" / "chaos_worker.matrix"
 WORKER_EXE = ROOT / "build" / "chaos_worker.exe"
 NET_SRC = ROOT / "tools" / "reliability" / "chaos_net_worker.matrix"
 NET_EXE = ROOT / "build" / "chaos_net_worker.exe"
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 
 
 # ------------------------------------------------------------------ build helpers

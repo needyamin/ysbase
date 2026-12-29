@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import os
 import argparse
 import hashlib
 import json
@@ -26,7 +27,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 
 
 def sqlite_type_to_ysbase(stype: str) -> str:

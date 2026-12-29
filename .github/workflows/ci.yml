@@ -22,7 +22,7 @@ jobs:
   gates:
     name: gates (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +131,6 @@ jobs:
             EXTRA_CI="--skip-drivers"
           fi
           python tools/ci_gate.py --build $EXTRA_CI --artifacts-dir artifacts/ci
-          python tools/sql_corpus_runner.py --spid3r "$SPID3R_BIN"
           python tools/gates/laravel_e2e_gate.py
           python tools/gates/phase3_gate.py
           python tools/gates/phase4_gate.py

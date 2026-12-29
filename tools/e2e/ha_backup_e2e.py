@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import http.client
 import json
 import shutil
@@ -14,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 
 
 def wait_line(proc: subprocess.Popen, prefix: str, timeout_s: float = 10.0) -> str:

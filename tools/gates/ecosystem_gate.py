@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 TMPDIR = ROOT / "build" / "m4t6_tmp"
 TLS_P12 = ROOT / "build" / "driver_dev.p12"
 TLS_PASS = "ysbase"

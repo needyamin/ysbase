@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 OUT_DIR = ROOT / "docs" / "resp"
 TMP = ROOT / "build" / "resp_import_tmp"
 CNAME = "ysbase_m3_redis_import"

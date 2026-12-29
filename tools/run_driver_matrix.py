@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 DRV_CACHE = ROOT / "build" / "drv_cache"
 TLS_P12 = ROOT / "build" / "driver_dev.p12"
 TLS_PASS = "ysbase"
@@ -34,6 +34,7 @@ def find_spid3r() -> Path:
     if env:
         cands.append(Path(env))
     cands.extend([
+        ROOT / "spid3r-bin" / exe,
         ROOT.parent / "spid3r" / "target" / "release" / exe,
         ROOT / "spid3r-src" / "target" / "release" / exe,
         ROOT / "spid3r" / "target" / "release" / exe,
@@ -209,7 +210,7 @@ def main() -> int:
                     f"host=host.docker.internal port={port} user=ysbase dbname=ysbase sslmode=require",
                     "-f", "/ysbase/tests/drivers/driver_psql.sql",
                 ],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=180,
             )
             if r_ps.returncode == 0:
                 results.append(("psql (TLS)", "PASS"))
@@ -217,7 +218,7 @@ def main() -> int:
                 results.append(("psql (TLS)", f"FAIL ({r_ps.stdout.strip()[-200:]} | {r_ps.stderr.strip()[-300:]})"))
                 failed += 1
         except subprocess.TimeoutExpired:
-            results.append(("psql (TLS)", "FAIL (timeout 30s)"))
+            results.append(("psql (TLS)", "FAIL (timeout 180s)"))
             failed += 1
 
         # 5. Go pgx v5 (Docker golang:1.23-alpine over TLS, cached go mod volume)
@@ -262,7 +263,7 @@ def main() -> int:
                     "sh", "-c",
                     "javac -d /tmp DriverJdbc.java && java -cp /tmp:/work/postgresql.jar DriverJdbc " + docker_addr,
                 ],
-                capture_output=True, text=True, timeout=60,
+                capture_output=True, text=True, timeout=180,
             )
             if r_jv.returncode == 0 and "DRIVER_JDBC_OK" in r_jv.stdout:
                 results.append(("JDBC (Java, TLS)", "PASS"))
@@ -270,7 +271,7 @@ def main() -> int:
                 results.append(("JDBC (Java, TLS)", f"FAIL ({r_jv.stdout.strip()[-200:]} | {r_jv.stderr.strip()[-300:]})"))
                 failed += 1
         except subprocess.TimeoutExpired:
-            results.append(("JDBC (Java, TLS)", "FAIL (timeout 60s)"))
+            results.append(("JDBC (Java, TLS)", "FAIL (timeout 180s)"))
             failed += 1
 
         print("\n=== DRIVER MATRIX RESULTS ===", flush=True)

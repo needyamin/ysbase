@@ -18,6 +18,7 @@ Verifies:
 
 from __future__ import annotations
 
+import os
 import concurrent.futures
 import http.client
 import json
@@ -30,7 +31,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-YSBASED = ROOT / "build" / "ysbased.exe"
+YSBASED = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
 
 
 def wait_lines(proc: subprocess.Popen, prefixes: list[str], timeout_s: float = 10.0) -> dict[str, str]:

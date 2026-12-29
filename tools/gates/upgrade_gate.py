@@ -20,6 +20,7 @@ Writes docs/benchmarks/results/reliability/m5_t6_gate.json (M5_T6_GATE_OK / M5_T
 """
 from __future__ import annotations
 
+import os
 import argparse
 import hashlib
 import json
@@ -158,7 +159,7 @@ def check_fixture() -> dict:
 
 def live_recheck() -> dict:
     out = {"ok": False, "problems": [], "detail": ""}
-    exe = ROOT / "build" / "ysbased.exe"
+    exe = ROOT / "build" / ("ysbased.exe" if os.name == "nt" else "ysbased")
     if not exe.is_file():
         out["problems"].append("build/ysbased.exe missing")
         return out

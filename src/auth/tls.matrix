@@ -77,12 +77,6 @@ public fn handle_ssl_request(conn: int, policy) {
     let opts = map("min_protocol", policy.min_protocol());
     let pass_arg = policy.key_pass();
     let up = platform.tls_accept_upgrade(conn, policy.cert_path(), pass_arg, opts);
-    // Workaround for Spid3r BUG-006: on Linux OpenSSL, native-tls 0.2.18 uses
-    // SslAcceptor::mozilla_intermediate (sets NO_TLSV1_3) and applies
-    // min_proto_version(TLS1_3) without clearing it -> "no protocols available".
-    if up.is_err() and policy.min_protocol() == "tls1.3" and string(up.unwrap_err()).contains("no protocols available") {
-        up = platform.tls_accept_upgrade(conn, policy.cert_path(), pass_arg, map("min_protocol", "tls1.2"));
-    }
     if up.is_err() {
         return err(sqlerr.sql_err("08P01", "TLS handshake failed: " + string(up.unwrap_err())));
     }

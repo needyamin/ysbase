@@ -187,9 +187,6 @@ public class RespServer {
 
     public fn listen_tls(self, bind_addr: string, cert_path: string, key_pass: string) {
         let lr = platform.tls_listen(cert_path, key_pass, bind_addr, map("min_protocol", "tls1.3"));
-        if lr.is_err() and string(lr.unwrap_err()).contains("no protocols available") {
-            lr = platform.tls_listen(cert_path, key_pass, bind_addr, map("min_protocol", "tls1.2"));
-        }
         if lr.is_err() { return lr; }
         self._tls_listener = lr.unwrap();
         let ar = platform.tcp_local_addr(self._tls_listener);

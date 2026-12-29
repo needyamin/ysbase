@@ -149,9 +149,8 @@ def test_raw_pgwire(host: str, port: int) -> None:
                 break
         assert b"Bob" in copied_data and b"Cara" in copied_data
 
-        # 4. Deterministic SQLSTATE 0A000 check (M4-T1 window functions and M4-T3
-        #    full-text search are supported; ts_rank remains an unsupported 0A000 construct)
-        _, _, e0 = simple_query(s, "SELECT ts_rank('a:1'::tsvector, 'a'::tsquery)")
+        # 4. Deterministic SQLSTATE 0A000 check (CREATE EXTENSION is unsupported in v1.0)
+        _, _, e0 = simple_query(s, "CREATE EXTENSION pgcrypto")
         assert e0 == "0A000", f"expected 0A000, got {e0}"
 
         # 5. Cleanup

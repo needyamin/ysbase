@@ -421,6 +421,27 @@ public fn host_check_key_file_acl(path: string) {
     ));
 }
 
+fn host_is_windows_path(path: string) -> bool {
+    if host_is_windows_canonical(path) {
+        return true;
+    }
+    let os_name = env("OS");
+    if os_name.is_some() {
+        let os_s = string(os_name.unwrap()).lower();
+        if os_s.contains("windows") {
+            return true;
+        }
+    }
+    let st_res = fs_stat(path);
+    if st_res.is_ok() {
+        let st = st_res.unwrap();
+        if st["canonical_path"] != null and host_is_windows_canonical(string(st["canonical_path"])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 public fn host_write_key_file(path: string, key_bytes) {
     if len(key_bytes) <= 0 {
         return err("write_key_file: key material must be non-empty");
@@ -428,6 +449,9 @@ public fn host_write_key_file(path: string, key_bytes) {
     let wr = write_bytes(path, key_bytes);
     if wr.is_err() {
         return wr;
+    }
+    if not host_is_windows_path(path) {
+        let _ch = exec_capture("chmod", ["600", path], null);
     }
     return host_check_key_file_acl(path);
 }

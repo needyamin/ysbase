@@ -319,8 +319,8 @@ class GateRunner:
         pass_count = len(re.findall(r":\s*PASS\b", combined))
         fail_lines = [ln.strip() for ln in combined.splitlines() if ": FAIL" in ln or "Traceback" in ln]
         ok = res["rc"] == 0 and not fail_lines and pass_count >= 6
-        detail = f"{pass_count} driver checks PASS" + (f"; failures: {fail_lines[:2]}" if fail_lines else "")
-        self.add("driver_matrix", "PASS" if ok else "FAIL", detail[:220], res, extra={"pass_count": pass_count})
+        detail = f"{pass_count} driver checks PASS" + (f"; failures: {'; '.join(ln[:80] for ln in fail_lines[:6])}" if fail_lines else "")
+        self.add("driver_matrix", "PASS" if ok else "FAIL", detail[:500], res, extra={"pass_count": pass_count})
 
     # -- report -------------------------------------------------------------
 

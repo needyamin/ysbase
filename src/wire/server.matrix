@@ -1910,6 +1910,7 @@ public class PgServer {
                     let _ss = proto.wr_send_single_byte(conn, 83); // 'S'
                     let up = tls_mod.handle_ssl_request(conn, self._tls_policy);
                     if up.is_err() {
+                        println("YSBASE_TLS_ERR: " + log_escape(string(up.unwrap_err())));
                         self._admission.release_conn();
                         let _c = platform.tcp_close(conn);
                         return;

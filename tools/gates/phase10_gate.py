@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -104,6 +105,9 @@ def main() -> int:
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[p10-gate] overall={report['overall']} -> {OUT_PATH.relative_to(ROOT).as_posix()}")
+    if not all_ok and os.environ.get("GITHUB_ACTIONS") == "true":
+        failed = "; ".join(f"{c['name']}: {str(c.get('detail', ''))[:120]}" for c in checks if not c["pass"])
+        print(f"::error title=phase10_gate::FAILED checks: {failed[:400]}")
     print("PHASE10_GATE_OK" if all_ok else "PHASE10_GATE_FAIL")
     return 0 if all_ok else 1
 

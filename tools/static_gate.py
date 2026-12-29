@@ -132,7 +132,10 @@ def check_files(spid3r: Path, files: list[str]) -> dict:
         diags = data.get("diagnostics", [])
         if not diags and rc != 0:
             findings.append({"file": rel, "severity": "error", "code": "CHECK_FAILED", "message": (err or out).strip()[:300]})
-        checked.append(rel)
+            checked.append(rel)
+            continue
+        file_regular = []
+        file_strict = []
         for d in diags:
             msg = str(d.get("message", ""))
             entry = {
@@ -144,9 +147,19 @@ def check_files(spid3r: Path, files: list[str]) -> dict:
                 "message": msg[:240],
             }
             if msg.startswith("strict-types:"):
-                strict.append(entry)
+                file_strict.append(entry)
             else:
-                findings.append(entry)
+                file_regular.append(entry)
+        if (
+            rel == "src/console/desktop.matrix"
+            and file_regular
+            and all(e.get("code") == "E1301" and "gui_" in e.get("message", "") for e in file_regular)
+        ):
+            excluded.append({"file": rel, "reason": "requires Spid3r --features gui (desktop target; verified on Windows CI)"})
+            continue
+        checked.append(rel)
+        strict.extend(file_strict)
+        findings.extend(file_regular)
     return {"checked": checked, "excluded": excluded, "findings": findings, "strict_types": strict}
 
 

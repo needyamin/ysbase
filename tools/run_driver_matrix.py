@@ -112,7 +112,12 @@ def main() -> int:
     ensure_tls_cert()
     port = free_port()
     local_addr = f"127.0.0.1:{port}"
-    docker_addr = f"host.docker.internal:{port}"
+    if sys.platform.startswith("linux"):
+        docker_net_args = ["--network", "host"]
+        docker_addr = local_addr
+    else:
+        docker_net_args = ["--add-host=host.docker.internal:host-gateway"]
+        docker_addr = f"host.docker.internal:{port}"
 
     workers = 0
     if "--workers" in sys.argv:
@@ -203,11 +208,11 @@ def main() -> int:
             r_ps = subprocess.run(
                 [
                     "docker", "run", "--rm",
-                    "--add-host=host.docker.internal:host-gateway",
+                    *docker_net_args,
                     "-v", f"{ROOT}:/ysbase:ro",
                     "postgres:16-alpine",
                     "psql",
-                    f"host=host.docker.internal port={port} user=ysbase dbname=ysbase sslmode=require",
+                    f"host={docker_addr.split(':')[0]} port={port} user=ysbase dbname=ysbase sslmode=require",
                     "-f", "/ysbase/tests/drivers/driver_psql.sql",
                 ],
                 capture_output=True, text=True, timeout=180,
@@ -228,7 +233,7 @@ def main() -> int:
             r_go = subprocess.run(
                 [
                     "docker", "run", "--rm",
-                    "--add-host=host.docker.internal:host-gateway",
+                    *docker_net_args,
                     "-v", f"{ROOT / 'tests' / 'drivers' / 'driver_pgx.go'}:/work/main.go:ro",
                     "-v", f"{go_cache}:/go/pkg/mod",
                     "-e", "YSBASE_SSLMODE=require",
@@ -254,7 +259,7 @@ def main() -> int:
             r_jv = subprocess.run(
                 [
                     "docker", "run", "--rm",
-                    "--add-host=host.docker.internal:host-gateway",
+                    *docker_net_args,
                     "-v", f"{ROOT / 'tests' / 'drivers' / 'DriverJdbc.java'}:/work/DriverJdbc.java:ro",
                     "-v", f"{jdbc_jar}:/work/postgresql.jar:ro",
                     "-e", "YSBASE_SSLMODE=require",
@@ -280,10 +285,25 @@ def main() -> int:
             if status != "PASS" and os.environ.get("GITHUB_ACTIONS") == "true":
                 clean = status.replace("\r", " ").replace("\n", " ")[:300]
                 print(f"::error title=driver_matrix::{name}: {clean}", flush=True)
+        if failed > 0:
+            srv.kill()
+            try:
+                so, se = srv.communicate(timeout=5)
+            except Exception:
+                so, se = "", ""
+            srv_lines = [ln.strip() for ln in (so + "\n" + se).splitlines() if ln.strip() and not ln.startswith("YSBASE_LISTENING")]
+            if srv_lines:
+                print("\n=== YSBASED SERVER LOGS ===", flush=True)
+                for ln in srv_lines[-20:]:
+                    print(" ", ln, flush=True)
+                if os.environ.get("GITHUB_ACTIONS") == "true":
+                    joined = " | ".join(srv_lines[-6:])[:400]
+                    print(f"::error title=driver_matrix_srv::{joined}", flush=True)
         return 1 if failed else 0
     finally:
-        srv.kill()
-        srv.wait(timeout=5)
+        if srv.poll() is None:
+            srv.kill()
+            srv.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -162,6 +163,9 @@ def main() -> int:
     out = ART_DIR / "phase7_gate.json"
     out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[p7-gate] overall={report['overall']} -> {out.relative_to(ROOT).as_posix()}")
+    if not all_ok and os.environ.get("GITHUB_ACTIONS") == "true":
+        failed = "; ".join(f"{c['name']}: {str(c.get('detail', ''))[:120]}" for c in checks if not c["pass"])
+        print(f"::error title=phase7_gate::FAILED checks: {failed[:400]}")
     print("PHASE7_GATE_OK" if all_ok else "PHASE7_GATE_FAIL")
     return 0 if all_ok else 1
 

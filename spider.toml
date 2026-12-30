@@ -10,7 +10,7 @@ icon = "assets/ysbase-icon.png"
 ysbased = "src/main.matrix"
 
 [app]
-product_name = "YSBASE Studio"
+product_name = "YSBASE Control Panel"
 identifier = "dev.ysbase.console"
 icon = "assets/ysbase-icon.png"
 width = 1280

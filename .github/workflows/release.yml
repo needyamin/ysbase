@@ -79,13 +79,6 @@ jobs:
       - name: Checkout YSBASE
         uses: actions/checkout@v4
 
-      - name: Checkout Spid3r v1.7.5 (for lightweight spid3r-gui stub)
-        uses: actions/checkout@v4
-        with:
-          repository: needyamin/spid3r
-          ref: v1.7.5
-          path: spid3r-src
-
       - name: Setup MSVC developer environment
         uses: ilammy/msvc-dev-cmd@v1
 
@@ -179,18 +172,7 @@ jobs:
           "SPID3R_RUNTIME_LIB=C:\spid3r\spid3r_lang.lib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "C:\spid3r" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Install Rust toolchain (for lightweight spid3r-gui stub)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.99.1"
-
-      - name: Cache spid3r-gui Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: spid3r-src
-          shared-key: ysbase-spid3r-gui-win
-
-      - name: Build YSBASE binaries and Studio Desktop app
+      - name: Build YSBASE binaries (engine, Web GUI, Control Panel)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -202,25 +184,22 @@ jobs:
           & $env:SPID3R_BIN build src\console\main.matrix --release -o build\ysbase-console.exe
           if ($LASTEXITCODE -ne 0) { throw "Failed to build build\ysbase-console.exe" }
 
-          # Build slim LLVM-free desktop GUI stub (WebView2) and bundle YSBASE Studio Desktop.
-          Push-Location spid3r-src
-          cargo build --release --locked --bin spid3r-gui --no-default-features --features gui,tls
-          if ($LASTEXITCODE -ne 0) { throw "Spid3r gui stub build failed." }
-          Pop-Location
-
-          & $env:SPID3R_BIN bundle src\console\desktop.matrix --target desktop --single-file `
-            --stub spid3r-src\target\release\spid3r-gui.exe `
-            -o build\ysbase-console-desktop.exe
-          if ($LASTEXITCODE -ne 0) { throw "Failed to bundle build\ysbase-console-desktop.exe" }
+          # XAMPP-style Control Panel (local web UI, no WebView2 dependency).
+          & $env:SPID3R_BIN build src\control\main.matrix --release --subsystem windows -o build\ysbase-control.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build build\ysbase-control.exe" }
 
           # Smoke-test compiled binaries.
           .\build\ysbased.exe version
           if ($LASTEXITCODE -ne 0) { throw "ysbased.exe version failed." }
           .\build\ysbase-console.exe --help
           if ($LASTEXITCODE -ne 0) { throw "ysbase-console.exe --help failed." }
-          if (-not (Test-Path "build\ysbase-console-desktop.exe")) {
-            throw "build\ysbase-console-desktop.exe missing after bundle."
+          if (-not (Test-Path "build\ysbase-control.exe")) {
+            throw "build\ysbase-control.exe missing after build."
           }
+          # Control Panel headless self-test: starts ysbased + ysbase-console on
+          # scratch ports, verifies both listeners, then stops them cleanly.
+          $ctlSelf = Start-Process -FilePath ".\build\ysbase-control.exe" -ArgumentList "selftest" -PassThru -Wait -NoNewWindow
+          if ($ctlSelf.ExitCode -ne 0) { throw "ysbase-control.exe selftest failed with exit code $($ctlSelf.ExitCode)." }
 
       - name: Stage release files and build ZIP, NSIS & Microsoft Store MSIX
         shell: pwsh
@@ -238,7 +217,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path (Join-Path $stage "bin"), (Join-Path $stage "docs"), (Join-Path $stage "assets"), $distDir | Out-Null
           Copy-Item -Force "build\ysbased.exe" (Join-Path $stage "bin\ysbased.exe")
           Copy-Item -Force "build\ysbase-console.exe" (Join-Path $stage "bin\ysbase-console.exe")
-          Copy-Item -Force "build\ysbase-console-desktop.exe" (Join-Path $stage "bin\ysbase-console-desktop.exe")
+          Copy-Item -Force "build\ysbase-control.exe" (Join-Path $stage "bin\ysbase-control.exe")
           Copy-Item -Force "docs\dev.html" (Join-Path $stage "docs\dev.html")
           Copy-Item -Force "assets\ysbase.ico" (Join-Path $stage "assets\ysbase.ico")
           Copy-Item -Force "README.md" (Join-Path $stage "README.md")
@@ -300,6 +279,15 @@ jobs:
             throw "Installed ysbased.exe version check failed."
           }
 
+          $installedCtl = Join-Path $installDir "bin\ysbase-control.exe"
+          if (-not (Test-Path $installedCtl)) {
+            throw "Installed Control Panel missing: $installedCtl"
+          }
+          $ctlTest = Start-Process -FilePath $installedCtl -ArgumentList "selftest" -PassThru -Wait -NoNewWindow
+          if ($ctlTest.ExitCode -ne 0) {
+            throw "Installed ysbase-control.exe selftest failed with exit code $($ctlTest.ExitCode)."
+          }
+
           $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
           if ($machinePath -notlike "*$installDir\bin*") {
             throw "Expected '$installDir\bin' in Machine PATH, got: $machinePath"
@@ -312,6 +300,9 @@ jobs:
           }
           if (Test-Path $installedExe) {
             throw "Uninstall left $installedExe behind."
+          }
+          if (Test-Path $installedCtl) {
+            throw "Uninstall left $installedCtl behind."
           }
           Remove-Item -Path $uninst -Force -ErrorAction SilentlyContinue
           Remove-Item -Path $installDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -653,10 +644,10 @@ jobs:
 
           ### Windows (Graphical Installer — NSIS)
           Download and run **\`ysbase-${VER}-windows-x64-setup.exe\`**.
-          Installs \`ysbased.exe\`, \`ysbase-console.exe\`, \`YSBASE Studio Desktop\`, Start Menu shortcuts, an uninstaller, and adds YSBASE to your system \`PATH\`.
+          Installs \`ysbased.exe\`, \`ysbase-control.exe\` (YSBASE Control Panel — the single GUI; open it to start/stop the engine and open the phpMyAdmin-style Web GUI), \`ysbase-console.exe\`, Start Menu shortcuts, an uninstaller, and adds YSBASE to your system \`PATH\`.
 
           ### Windows (Microsoft Store Package — \`.msix\`)
-          **\`ysbase-${VER}-windows-x64.msix\`** — unsigned Store submission package for Partner Center (\`ANSNEWTECH.YSBASE\`, Store ID \`9MV0WR2HPVSB\`). Exposes \`ysbased.exe\`, \`ysbase-console.exe\`, and \`ysbase-console-desktop.exe\` (\`YSBASE Studio\`).
+          **\`ysbase-${VER}-windows-x64.msix\`** — unsigned Store submission package for Partner Center (\`ANSNEWTECH.YSBASE\`, Store ID \`9MV0WR2HPVSB\`). Exposes \`ysbased.exe\`, \`ysbase-control.exe\` (\`YSBASE Control Panel\`), and \`ysbase-console.exe\` (\`YSBASE Web GUI\`).
 
           ### Windows (One-Line CLI Installer)
           \`\`\`powershell

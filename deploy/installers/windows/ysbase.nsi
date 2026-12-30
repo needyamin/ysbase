@@ -61,21 +61,18 @@ VIAddVersionKey "LegalCopyright" "${APP_PUBLISHER}"
 
 ; Installer pages
 !define MUI_WELCOMEPAGE_TITLE "Welcome to ${APP_NAME} ${VERSION} Setup"
-!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_NAME}, a PostgreSQL-compatible distributed database with built-in Redis/RESP support and YSBASE Studio, on your computer.$\r$\n$\r$\nClick Next to continue."
+!define MUI_WELCOMEPAGE_TEXT "This wizard will install ${APP_NAME}, a PostgreSQL-compatible distributed database with built-in Redis/RESP support, a Control Panel GUI and a phpMyAdmin-style Web GUI, on your computer.$\r$\n$\r$\nClick Next to continue."
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 
 !define MUI_FINISHPAGE_TITLE "${APP_NAME} ${VERSION} Installed"
-!define MUI_FINISHPAGE_TEXT "YSBASE has been installed on your computer.$\r$\n$\r$\nStart a local server from any new terminal:$\r$\n  ysbased serve --data-dir %USERPROFILE%\ysbase-data --allow-plaintext-loopback"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\bin\ysbase-console-desktop.exe"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch YSBASE Studio Desktop"
-!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchDesktopIfPresent"
+!define MUI_FINISHPAGE_TEXT "YSBASE has been installed on your computer.$\r$\n$\r$\nOpen the YSBASE Control Panel to start or stop the database engine, then click 'Open YSBASE Web GUI' to manage your databases in the browser — no commands needed.$\r$\n$\r$\nOr start a local server from any new terminal:$\r$\n  ysbased serve --data-dir %USERPROFILE%\ysbase-data --allow-plaintext-loopback"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\bin\ysbase-control.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch YSBASE Control Panel"
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchControlPanel"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
-!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\docs\dev.html"
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "Open Developer Guide"
-!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller pages
@@ -90,15 +87,20 @@ Function .onInit
     MessageBox MB_ICONSTOP|MB_OK "YSBASE requires 64-bit Windows (x64)."
     Abort
   ${EndIf}
+  ; Close a running Control Panel (and its child engine/console) so the
+  ; upgrade can replace the binaries instead of silently keeping old ones.
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ysbase-control.exe /F /T'
+  Pop $0
+  Sleep 800
 FunctionEnd
 
 Function un.onInit
   SetRegView 64
 FunctionEnd
 
-Function LaunchDesktopIfPresent
-  IfFileExists "$INSTDIR\bin\ysbase-console-desktop.exe" 0 +2
-    Exec '"$INSTDIR\bin\ysbase-console-desktop.exe"'
+Function LaunchControlPanel
+  IfFileExists "$INSTDIR\bin\ysbase-control.exe" 0 +2
+    Exec '"$INSTDIR\bin\ysbase-control.exe"'
 FunctionEnd
 
 Section "YSBASE Core Server & CLI (Required)" SecCore
@@ -108,6 +110,7 @@ Section "YSBASE Core Server & CLI (Required)" SecCore
   SetOutPath "$INSTDIR\bin"
   File "${STAGE_DIR}\bin\ysbased.exe"
   File "${STAGE_DIR}\bin\ysbase-console.exe"
+  File "${STAGE_DIR}\bin\ysbase-control.exe"
 
   SetOutPath "$INSTDIR\docs"
   File "${STAGE_DIR}\docs\dev.html"
@@ -138,11 +141,12 @@ Section "YSBASE Core Server & CLI (Required)" SecCore
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   IntFmt $0 "0x%08X" $0
   WriteRegDWORD HKLM "${REG_UNINSTALL_KEY}" "EstimatedSize" "$0"
-SectionEnd
 
-Section "YSBASE Studio Desktop App" SecDesktop
-  SetOutPath "$INSTDIR\bin"
-  File /nonfatal "${STAGE_DIR}\bin\ysbase-console-desktop.exe"
+  ; Clean up legacy extras from earlier versions so only the Control Panel remains.
+  Delete "$INSTDIR\bin\ysbase-console-desktop.exe"
+  Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Studio Desktop.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Quick Start Shell.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Developer Guide.lnk"
 SectionEnd
 
 Section "Add YSBASE to System PATH" SecPath
@@ -156,18 +160,15 @@ SectionEnd
 
 Section "Start Menu Shortcuts" SecStartMenu
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  IfFileExists "$INSTDIR\bin\ysbase-console-desktop.exe" 0 +2
-    CreateShortcut "$SMPROGRAMS\${APP_NAME}\YSBASE Studio Desktop.lnk" "$INSTDIR\bin\ysbase-console-desktop.exe" "" "$INSTDIR\assets\ysbase.ico" 0
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\YSBASE Quick Start Shell.lnk" "$SYSDIR\cmd.exe" '/k "title YSBASE CLI & echo YSBASE ready. Start server: ysbased serve --data-dir %USERPROFILE%\ysbase-data --allow-plaintext-loopback & ysbased version"' "$INSTDIR\assets\ysbase.ico" 0
-  CreateShortcut "$SMPROGRAMS\${APP_NAME}\YSBASE Developer Guide.lnk" "$INSTDIR\docs\dev.html" "" "$INSTDIR\assets\ysbase.ico" 0
+  IfFileExists "$INSTDIR\bin\ysbase-control.exe" 0 +2
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\YSBASE Control Panel.lnk" "$INSTDIR\bin\ysbase-control.exe" "" "$INSTDIR\assets\ysbase.ico" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall YSBASE.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\assets\ysbase.ico" 0
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Installs ysbased server/CLI, ysbase-console web admin, documentation, and uninstaller."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Installs the native YSBASE Studio Desktop application (WebView2)."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "Installs ysbased server/CLI, the YSBASE Control Panel (single GUI), the phpMyAdmin-style YSBASE Web GUI server, documentation, and uninstaller."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPath} "Appends the YSBASE bin directory to the system PATH so ysbased is available in new terminals."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Creates Start Menu shortcuts for Studio Desktop, Quick Start CLI shell, and documentation."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecStartMenu} "Creates Start Menu shortcuts for the YSBASE Control Panel and Uninstall."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
@@ -178,14 +179,16 @@ Section "Uninstall"
     nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\assets\update-path.ps1" -Action remove -Dir "$INSTDIR\bin" -Scope Machine'
     Pop $0
 
+  Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Control Panel.lnk"
+  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall YSBASE.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Studio Desktop.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Quick Start Shell.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\YSBASE Developer Guide.lnk"
-  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall YSBASE.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
   Delete "$INSTDIR\bin\ysbased.exe"
   Delete "$INSTDIR\bin\ysbase-console.exe"
+  Delete "$INSTDIR\bin\ysbase-control.exe"
   Delete "$INSTDIR\bin\ysbase-console-desktop.exe"
   RMDir "$INSTDIR\bin"
 

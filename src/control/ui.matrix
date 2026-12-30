@@ -1,0 +1,207 @@
+// src/control/ui.matrix
+// HTML shell for the YSBASE Control Panel desktop GUI.
+// Inline SVG icons only; zero external resources.
+
+fn icon_db() -> string {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><ellipse cx=\"12\" cy=\"5\" rx=\"8\" ry=\"3\"/><path d=\"M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5\"/><path d=\"M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6\"/></svg>";
+}
+
+fn icon_globe() -> string {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18\"/><path d=\"M12 3c2.5 2.5 4 5.6 4 9s-1.5 6.5-4 9c-2.5-2.5-4-5.6-4-9s1.5-6.5 4-9Z\"/></svg>";
+}
+
+fn icon_monitor() -> string {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2\"/><path d=\"M8 20h8\"/><path d=\"M12 16v4\"/></svg>";
+}
+
+fn icon_gear() -> string {
+    return "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z\"/></svg>";
+}
+
+// Original YSBASE project logo (mark), matching assets/ysbase-icon.svg.
+fn ysbase_logo_paths(id_prefix: string) -> string {
+    let lines = [
+        "  <defs>",
+        "    <linearGradient id='" + id_prefix + "-bg' x1='0%' y1='0%' x2='100%' y2='100%'>",
+        "      <stop offset='0%' stop-color='#0F1D40'/><stop offset='100%' stop-color='#1D4ED8'/>",
+        "    </linearGradient>",
+        "    <linearGradient id='" + id_prefix + "-top' x1='0%' y1='0%' x2='100%' y2='100%'>",
+        "      <stop offset='0%' stop-color='#BAE6FD'/><stop offset='100%' stop-color='#38BDF8'/>",
+        "    </linearGradient>",
+        "    <linearGradient id='" + id_prefix + "-r1' x1='100%' y1='0%' x2='0%' y2='100%'>",
+        "      <stop offset='0%' stop-color='#7DD3FC'/><stop offset='100%' stop-color='#38BDF8'/>",
+        "    </linearGradient>",
+        "    <linearGradient id='" + id_prefix + "-r2' x1='100%' y1='0%' x2='0%' y2='100%'>",
+        "      <stop offset='0%' stop-color='#60A5FA'/><stop offset='100%' stop-color='#3B82F6'/>",
+        "    </linearGradient>",
+        "  </defs>",
+        "  <rect x='16' y='16' width='480' height='480' rx='112' fill='url(#" + id_prefix + "-bg)'/>",
+        "  <rect x='18' y='18' width='476' height='476' rx='110' fill='none' stroke='#93C5FD' stroke-opacity='0.35' stroke-width='3.5'/>",
+        "  <polygon points='256,102 386,177 256,250 126,177' fill='url(#" + id_prefix + "-top)'/>",
+        "  <polygon points='256,140 320,177 256,214 192,177' fill='#FFFFFF' fill-opacity='0.92'/>",
+        "  <polygon points='116,195 244,269 244,336 116,262' fill='#FFFFFF'/>",
+        "  <polygon points='116,286 244,360 244,412 116,338' fill='#E2E8F0'/>",
+        "  <polygon points='396,195 268,269 268,336 396,262' fill='url(#" + id_prefix + "-r1)'/>",
+        "  <polygon points='396,286 268,360 268,412 396,338' fill='url(#" + id_prefix + "-r2)'/>"
+    ];
+    return lines.join("\n");
+}
+
+fn logo_mark() -> string {
+    return "<svg class='logo-svg' viewBox='0 0 512 512' aria-hidden='true'>\n" + ysbase_logo_paths("ysctl") + "\n</svg>";
+}
+
+public fn logo_svg() -> string {
+    let ns = "ht" + "tp://www.w3.org/2000/svg";
+    return "<svg xmlns='" + ns + "' viewBox='0 0 512 512' width='512' height='512'>\n"
+        + ysbase_logo_paths("ysfav")
+        + "\n</svg>\n";
+}
+
+public fn body_html() -> string {
+    let lines = [
+        "<div class=\"app\">",
+        "  <header class=\"topbar\">",
+        "    <div class=\"brand\">",
+        "      <div class=\"brand-mark logo\">", logo_mark(), "</div>",
+        "      <div>",
+        "        <div class=\"brand-title\">YSBASE <span>Control Panel</span></div>",
+        "        <div class=\"brand-sub\">Database engine &amp; services manager</div>",
+        "      </div>",
+        "    </div>",
+        "    <div class=\"top-actions\">",
+        "      <span id=\"global-pill\" class=\"pill pill-muted\"><span class=\"dot\"></span><span id=\"global-text\">Connecting...</span></span>",
+        "      <button type=\"button\" id=\"btn-start-all\" class=\"btn btn-primary\" data-action=\"start_all\">Start All</button>",
+        "      <button type=\"button\" id=\"btn-stop-all\" class=\"btn\" data-action=\"stop_all\">Stop All</button>",
+        "      <button type=\"button\" id=\"btn-settings\" class=\"btn btn-ghost\" data-action=\"open_settings\">", icon_gear(), " Settings</button>",
+        "      <button type=\"button\" id=\"btn-quit\" class=\"btn btn-ghost\" data-action=\"quit\" title=\"Stop services and exit the Control Panel\">Quit</button>",
+        "    </div>",
+        "  </header>",
+        "",
+        "  <div id=\"banner\" class=\"banner hidden\">",
+        "    <div class=\"banner-ico\"><span>!</span></div>",
+        "    <div class=\"banner-body\">",
+        "      <div id=\"banner-title\" class=\"banner-title\"></div>",
+        "      <div id=\"banner-text\" class=\"banner-text\"></div>",
+        "    </div>",
+        "    <div id=\"banner-actions\" class=\"banner-actions\"></div>",
+        "    <button type=\"button\" id=\"banner-close\" class=\"btn-icon\" title=\"Dismiss\" aria-label=\"Dismiss\">&times;</button>",
+        "  </div>",
+        "",
+        "  <main class=\"content\">",
+        "    <section class=\"grid\">",
+        "",
+        "      <!-- Engine -->",
+        "      <article class=\"card module\" id=\"card-engine\">",
+        "        <div class=\"card-head\">",
+        "          <div class=\"mod-icon eng\">", icon_db(), "</div>",
+        "          <div class=\"mod-title-wrap\">",
+        "            <h2>YSBASE Database Engine</h2>",
+        "            <div class=\"mod-desc\">PostgreSQL wire <code id=\"eng-pg-label\">:5432</code> &middot; Redis RESP <code id=\"eng-resp-label\">:6379</code></div>",
+        "          </div>",
+        "          <span id=\"eng-status-pill\" class=\"pill pill-muted\"><span class=\"dot\"></span><span id=\"eng-status-text\">Stopped</span></span>",
+        "        </div>",
+        "        <div class=\"meta-grid\">",
+        "          <div class=\"meta\"><div class=\"meta-k\">Process</div><div class=\"meta-v mono\" id=\"eng-pid\">&mdash;</div></div>",
+        "          <div class=\"meta\"><div class=\"meta-k\">Uptime</div><div class=\"meta-v mono\" id=\"eng-uptime\">&mdash;</div></div>",
+        "          <div class=\"meta wide\"><div class=\"meta-k\">Data directory</div><div class=\"meta-v mono ellipsis\" id=\"eng-data\">&mdash;</div></div>",
+        "        </div>",
+        "        <div id=\"eng-error\" class=\"callout hidden\">",
+        "          <div class=\"callout-text\" id=\"eng-error-text\"></div>",
+        "          <div class=\"callout-actions\">",
+        "            <button type=\"button\" class=\"btn btn-sm\" data-action=\"open_settings\">Change Ports</button>",
+        "            <button type=\"button\" class=\"btn btn-sm btn-danger hidden\" id=\"btn-stop-external\" data-action=\"stop_external_engine\">Stop External YSBASE</button>",
+        "          </div>",
+        "        </div>",
+        "        <div class=\"card-actions\">",
+        "          <button type=\"button\" class=\"btn btn-primary\" id=\"btn-eng-start\" data-action=\"start_engine\">&#9654; Start</button>",
+        "          <button type=\"button\" class=\"btn\" id=\"btn-eng-stop\" data-action=\"stop_engine\">&#9632; Stop</button>",
+        "          <button type=\"button\" class=\"btn\" id=\"btn-eng-restart\" data-action=\"restart_engine\">&#8635; Restart</button>",
+        "          <span class=\"spacer\"></span>",
+        "          <button type=\"button\" class=\"btn btn-ghost\" data-action=\"open_data_dir\">Open Data Folder</button>",
+        "        </div>",
+        "      </article>",
+        "",
+        "      <!-- Web GUI (phpMyAdmin-style) -->",
+        "      <article class=\"card module\" id=\"card-console\">",
+        "        <div class=\"card-head\">",
+        "          <div class=\"mod-icon con\">", icon_globe(), "</div>",
+        "          <div class=\"mod-title-wrap\">",
+        "            <h2>YSBASE Web GUI</h2>",
+        "            <div class=\"mod-desc\">phpMyAdmin-style database manager on <code id=\"con-port-label\">127.0.0.1:8080</code></div>",
+        "          </div>",
+        "          <span id=\"con-status-pill\" class=\"pill pill-muted\"><span class=\"dot\"></span><span id=\"con-status-text\">Stopped</span></span>",
+        "        </div>",
+        "        <div class=\"meta-grid\">",
+        "          <div class=\"meta\"><div class=\"meta-k\">Process</div><div class=\"meta-v mono\" id=\"con-pid\">&mdash;</div></div>",
+        "          <div class=\"meta\"><div class=\"meta-k\">Uptime</div><div class=\"meta-v mono\" id=\"con-uptime\">&mdash;</div></div>",
+        "          <div class=\"meta wide\"><div class=\"meta-k\">Address</div><div class=\"meta-v mono ellipsis\" id=\"con-url\">&mdash;</div></div>",
+        "        </div>",
+        "        <div id=\"con-error\" class=\"callout hidden\">",
+        "          <div class=\"callout-text\" id=\"con-error-text\"></div>",
+        "          <div class=\"callout-actions\">",
+        "            <button type=\"button\" class=\"btn btn-sm\" data-action=\"open_settings\">Change Ports</button>",
+        "          </div>",
+        "        </div>",
+        "        <div class=\"card-actions\">",
+        "          <button type=\"button\" class=\"btn btn-primary\" id=\"btn-con-open\" data-action=\"open_console\">Open YSBASE Web GUI &#8599;</button>",
+        "          <span class=\"spacer\"></span>",
+        "          <button type=\"button\" class=\"btn\" id=\"btn-con-start\" data-action=\"start_console\">&#9654; Start</button>",
+        "          <button type=\"button\" class=\"btn\" id=\"btn-con-stop\" data-action=\"stop_console\">&#9632; Stop</button>",
+        "          <button type=\"button\" class=\"btn\" id=\"btn-con-restart\" data-action=\"restart_console\">&#8635; Restart</button>",
+        "        </div>",
+        "      </article>",
+        "    </section>",
+        "",
+        "    <!-- Log -->",
+        "    <section class=\"card log-card\">",
+        "      <div class=\"log-head\">",
+        "        <div class=\"log-title\"><span class=\"live-dot\"></span> Live Log <span class=\"log-count\" id=\"log-count\"></span></div>",
+        "        <div class=\"log-actions\">",
+        "          <button type=\"button\" class=\"btn btn-xs\" data-action=\"clear_log\">Clear</button>",
+        "          <button type=\"button\" class=\"btn btn-xs\" id=\"btn-copy-log\">Copy</button>",
+        "        </div>",
+        "      </div>",
+        "      <div id=\"log-view\" class=\"log-view\"><div class=\"log-empty\" id=\"log-empty\">No output yet. Start the engine to see live logs here.</div></div>",
+        "    </section>",
+        "  </main>",
+        "",
+        "  <footer class=\"footer\">",
+        "    <span id=\"foot-config\" class=\"mono\"></span>",
+        "    <span class=\"foot-note\">Closing this window keeps services running. Use Quit to stop the panel and its services.</span>",
+        "  </footer>",
+        "",
+        "  <!-- Settings modal -->",
+        "  <div id=\"settings-modal\" class=\"modal hidden\">",
+        "    <div class=\"modal-backdrop\" data-action=\"close_settings\"></div>",
+        "    <div class=\"modal-panel\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Settings\">",
+        "      <div class=\"modal-head\"><h3>Settings</h3><button type=\"button\" class=\"btn-icon\" data-action=\"close_settings\" aria-label=\"Close\">&times;</button></div>",
+        "      <div class=\"modal-body\">",
+        "        <label class=\"field\"><span class=\"field-label\">Data directory</span>",
+        "          <div class=\"input-row\"><input id=\"set-data-dir\" class=\"input mono\" type=\"text\" spellcheck=\"false\" autocomplete=\"off\"><button type=\"button\" class=\"btn\" data-action=\"pick_folder\">Browse&hellip;</button></div>",
+        "        </label>",
+        "        <div class=\"field-row\">",
+        "          <label class=\"field\"><span class=\"field-label\">PostgreSQL port</span><input id=\"set-pg-port\" class=\"input\" type=\"number\" min=\"1\" max=\"65535\"></label>",
+        "          <label class=\"field\"><span class=\"field-label\">RESP (Redis) port</span><input id=\"set-resp-port\" class=\"input\" type=\"number\" min=\"1\" max=\"65535\"></label>",
+        "        </div>",
+        "        <div class=\"field-row\">",
+        "          <label class=\"field\"><span class=\"field-label\">Web console port</span><input id=\"set-console-port\" class=\"input\" type=\"number\" min=\"1\" max=\"65535\"></label>",
+        "          <label class=\"field\"><span class=\"field-label\">Worker threads</span><input id=\"set-workers\" class=\"input\" type=\"number\" min=\"0\" max=\"1024\"></label>",
+        "        </div>",
+        "        <label class=\"check\"><input id=\"set-auto-start\" type=\"checkbox\"><span>Start the database engine automatically when the Control Panel opens</span></label>",
+        "        <label class=\"check\"><input id=\"set-auto-ports\" type=\"checkbox\"><span>If a port is busy, automatically switch to the next free port</span></label>",
+        "        <div id=\"settings-error\" class=\"callout hidden\"><div class=\"callout-text\" id=\"settings-error-text\"></div></div>",
+        "        <div class=\"hint\">Port, data directory and worker changes are applied by restarting the engine. Restarting keeps your data.</div>",
+        "      </div>",
+        "      <div class=\"modal-foot\">",
+        "        <button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_settings\">Cancel</button>",
+        "        <button type=\"button\" class=\"btn btn-primary\" data-action=\"save_settings\">Save &amp; Apply</button>",
+        "      </div>",
+        "    </div>",
+        "  </div>",
+        "",
+        "  <div id=\"toast\" class=\"toast hidden\"></div>",
+        "</div>"
+    ];
+    return lines.join("\n");
+}

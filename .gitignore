@@ -1,5 +1,6 @@
 # Build & native artifacts
 build/
+dist/
 bench_tmp/
 .workbuddy-ai/
 data/

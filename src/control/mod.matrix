@@ -1,0 +1,6 @@
+// src/control/mod.matrix
+// YSBASE Control Panel (XAMPP-style desktop service manager).
+
+public fn module_info() {
+    return map("module", "control", "status", "ready");
+}

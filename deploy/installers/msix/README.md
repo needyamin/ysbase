@@ -18,16 +18,16 @@ This directory contains the Microsoft Store MSIX manifest template (`AppxManifes
 
 Three `<Application>` entries (Store maximum is 8), each exposing a `windows.appExecutionAlias` so Windows puts the CLI tools on `PATH` automatically under `%LOCALAPPDATA%\Microsoft\WindowsApps`:
 
-- `bin\ysbase-console-desktop.exe` — **YSBASE Studio** (native desktop SQL & cluster console)
 - `bin\ysbased.exe` — **YSBASE Server CLI (`ysbased`)**
-- `bin\ysbase-console.exe` — **YSBASE Web Console (`ysbase-console`)**
+- `bin\ysbase-control.exe` — **YSBASE Control Panel** (the single GUI; starts the engine and opens the Web GUI)
+- `bin\ysbase-console.exe` — **YSBASE Web GUI (`ysbase-console`, phpMyAdmin-style)**
 - `docs\dev.html`, `README.md`, and the 6 required Store PNG tiles under `Assets\`
 
 ## Submitting to Microsoft Partner Center
 
 1. Download `ysbase-<version>-windows-x64.msix` from the GitHub Release assets (built by `.github/workflows/release.yml` using Windows SDK `makeappx.exe`).
 2. Upload the unsigned `.msix` directly to **Partner Center → Submissions → Packages**. Microsoft Store signs the package automatically upon certification.
-3. Because this package declares `runFullTrust`, include a brief certification note stating that YSBASE is a local/distributed database server (`ysbased`), web admin console (`ysbase-console`), and desktop SQL client (`ysbase-console-desktop`).
+3. Because this package declares `runFullTrust`, include a brief certification note stating that YSBASE is a local/distributed database server (`ysbased`), control panel (`ysbase-control`), and web admin console (`ysbase-console`).
 
 ## Local Packaging & Sideload Testing (Optional)
 

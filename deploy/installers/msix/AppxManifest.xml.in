@@ -17,7 +17,7 @@
     <DisplayName>YSBASE</DisplayName>
     <PublisherDisplayName>@MSIX_PUBLISHER_DISPLAY@</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>YSBASE PostgreSQL-compatible distributed database engine (pgwire v3 + Redis/RESP + Columnar OLAP) with YSBASE Studio Desktop and Web Console.</Description>
+    <Description>YSBASE PostgreSQL-compatible distributed database engine (pgwire v3 + Redis/RESP + Columnar OLAP) with the YSBASE Control Panel and phpMyAdmin-style Web GUI.</Description>
   </Properties>
 
   <Dependencies>
@@ -30,12 +30,12 @@
 
   <Applications>
     <Application
-      Id="YsbaseStudio"
-      Executable="bin\ysbase-console-desktop.exe"
+      Id="YsbaseControl"
+      Executable="bin\ysbase-control.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="YSBASE Studio"
-        Description="YSBASE Studio native desktop SQL &amp; cluster console"
+        DisplayName="YSBASE Control Panel"
+        Description="Start and stop the YSBASE database engine and web console, edit ports, and watch live logs"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
@@ -45,9 +45,9 @@
           Square71x71Logo="Assets\Square71x71Logo.png" />
       </uap:VisualElements>
       <Extensions>
-        <uap5:Extension Category="windows.appExecutionAlias" Executable="bin\ysbase-console-desktop.exe" EntryPoint="Windows.FullTrustApplication">
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="bin\ysbase-control.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
-            <uap5:ExecutionAlias Alias="ysbase-console-desktop.exe" />
+            <uap5:ExecutionAlias Alias="ysbase-control.exe" />
           </uap5:AppExecutionAlias>
         </uap5:Extension>
       </Extensions>
@@ -77,8 +77,8 @@
       Executable="bin\ysbase-console.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="YSBASE Web Console (ysbase-console)"
-        Description="YSBASE browser-based admin console server (pgwire v3 client)"
+        DisplayName="YSBASE Web GUI (ysbase-console)"
+        Description="YSBASE phpMyAdmin-style browser database manager server (pgwire v3 client)"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png" />

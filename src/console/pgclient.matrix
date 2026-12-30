@@ -143,8 +143,10 @@ public fn split_sql_statements(sql_text: string) {
     return out;
 }
 
-public fn connect_role(db_addr: string, role: string) {
-    let dsn = "postgres://" + role + "@" + db_addr + "/ysbase?sslmode=disable";
+public fn connect_role(db_addr: string, role: string, db_name = "ysbase") {
+    let dbn = string(db_name).trim().lower();
+    if dbn == "" or not is_safe_ident(dbn) { dbn = "ysbase"; }
+    let dsn = "postgres://" + role + "@" + db_addr + "/" + dbn + "?sslmode=disable";
     return db.db_connect(dsn, map("timeout_ms", 15000));
 }
 
@@ -200,12 +202,12 @@ fn rows_to_grid(rows, page: int, page_size: int) {
     );
 }
 
-public fn exec_worksheet(db_addr: string, role: string, sql_text: string, page: int, page_size: int, on_pid = null) {
+public fn exec_worksheet(db_addr: string, role: string, sql_text: string, page: int, page_size: int, on_pid = null, db_name = "ysbase") {
     let stmts = split_sql_statements(sql_text);
     if len(stmts) == 0 {
         return err("no SQL statements to execute");
     }
-    let cr = connect_role(db_addr, role);
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -312,7 +314,7 @@ public fn exec_worksheet(db_addr: string, role: string, sql_text: string, page: 
     ));
 }
 
-public fn run_explain(db_addr: string, role: string, sql_text: string) {
+public fn run_explain(db_addr: string, role: string, sql_text: string, db_name = "ysbase") {
     let stmts = split_sql_statements(sql_text);
     if len(stmts) == 0 {
         return err("no SQL statement provided");
@@ -322,7 +324,7 @@ public fn run_explain(db_addr: string, role: string, sql_text: string) {
     if not target.trim().upper().starts_with("EXPLAIN") {
         q = "EXPLAIN " + target;
     }
-    let cr = connect_role(db_addr, role);
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -353,8 +355,8 @@ public fn run_explain(db_addr: string, role: string, sql_text: string) {
     ));
 }
 
-public fn cancel_backend_pid(db_addr: string, role: string, target_pid: int) {
-    let cr = connect_role(db_addr, role);
+public fn cancel_backend_pid(db_addr: string, role: string, target_pid: int, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -372,8 +374,8 @@ public fn cancel_backend_pid(db_addr: string, role: string, target_pid: int) {
     return ok(map("pid", target_pid, "canceled", ok_flag));
 }
 
-public fn fetch_schema(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn fetch_schema(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -415,11 +417,11 @@ public fn fetch_schema(db_addr: string, role: string) {
     ));
 }
 
-public fn fetch_table_meta(db_addr: string, role: string, table_name: string) {
+public fn fetch_table_meta(db_addr: string, role: string, table_name: string, db_name = "ysbase") {
     if not is_safe_ident(table_name) {
         return err("invalid table name");
     }
-    let sr = fetch_schema(db_addr, role);
+    let sr = fetch_schema(db_addr, role, db_name);
     if sr.is_err() { return sr; }
     let sc = sr.unwrap();
     let tbls = sc["tables"];
@@ -448,11 +450,11 @@ public fn fetch_table_meta(db_addr: string, role: string, table_name: string) {
     return ok(map("table", found, "columns", cols));
 }
 
-public fn fetch_table_rows(db_addr: string, role: string, table_name: string, page: int, page_size: int) {
+public fn fetch_table_rows(db_addr: string, role: string, table_name: string, page: int, page_size: int, db_name = "ysbase") {
     if not is_safe_ident(table_name) {
         return err("invalid table name");
     }
-    let mr = fetch_table_meta(db_addr, role, table_name);
+    let mr = fetch_table_meta(db_addr, role, table_name, db_name);
     if mr.is_err() { return mr; }
     let meta = mr.unwrap();
     let col_defs = meta["columns"];
@@ -469,7 +471,7 @@ public fn fetch_table_rows(db_addr: string, role: string, table_name: string, pa
     if ps > 500 { ps = 500; }
     let off = (p - 1) * ps;
 
-    let cr = connect_role(db_addr, role);
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -568,8 +570,8 @@ public fn build_pk_row_sql(op: string, table_name: string, pk_col: string, pk_va
     return err("unsupported row operation '" + op + "'");
 }
 
-public fn fetch_status(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn fetch_status(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -628,8 +630,8 @@ public fn format_csv(cols, rows) -> string {
 
 // ------------------------------------------------------------ Phase 5 Security
 
-public fn fetch_roles_and_grants(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn fetch_roles_and_grants(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -644,8 +646,8 @@ public fn fetch_roles_and_grants(db_addr: string, role: string) {
     return ok(map("roles", roles, "grants", grants));
 }
 
-public fn fetch_rls_policies(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn fetch_rls_policies(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -657,11 +659,11 @@ public fn fetch_rls_policies(db_addr: string, role: string) {
     return ok(map("policies", policies));
 }
 
-public fn test_rls_isolation(db_addr: string, role: string, table_name: string, tenant_a: string, tenant_b: string) {
+public fn test_rls_isolation(db_addr: string, role: string, table_name: string, tenant_a: string, tenant_b: string, db_name = "ysbase") {
     if not is_safe_ident(table_name) {
         return err("invalid table name");
     }
-    let cr = connect_role(db_addr, role);
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -701,8 +703,8 @@ public fn test_rls_isolation(db_addr: string, role: string, table_name: string, 
     ));
 }
 
-public fn fetch_audit_status(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn fetch_audit_status(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -719,8 +721,8 @@ public fn fetch_audit_status(db_addr: string, role: string) {
     return ok(map("status", status, "checkpoints", cps));
 }
 
-public fn seal_audit_checkpoint(db_addr: string, role: string) {
-    let cr = connect_role(db_addr, role);
+public fn seal_audit_checkpoint(db_addr: string, role: string, db_name = "ysbase") {
+    let cr = connect_role(db_addr, role, db_name);
     if cr.is_err() {
         return err("database connection failed: " + string(cr.unwrap_err()));
     }
@@ -736,6 +738,52 @@ public fn seal_audit_checkpoint(db_addr: string, role: string) {
         sealed = bool(rows[0]["sealed"]);
     }
     return ok(map("sealed", sealed));
+}
+
+// List all databases known to the server (SHOW DATABASES) with table counts.
+public fn list_databases(db_addr: string, role: string, current = "ysbase") {
+    let cr = connect_role(db_addr, role, "ysbase");
+    if cr.is_err() {
+        return err("database connection failed: " + string(cr.unwrap_err()));
+    }
+    let conn = cr.unwrap();
+    let qr = conn.query("SHOW DATABASES");
+    let _cl = conn.close();
+    if qr.is_err() {
+        return err(string(qr.unwrap_err()));
+    }
+    let rows = qr.unwrap();
+    let dbs = [];
+    let i = 0;
+    while i < len(rows) {
+        let nm = "";
+        if rows[i].has("datname") {
+            nm = string(rows[i]["datname"]).trim().lower();
+        }
+        if nm != "" {
+            let cnt = 0;
+            let cr2 = connect_role(db_addr, role, nm);
+            if cr2.is_ok() {
+                let c2 = cr2.unwrap();
+                let tr = c2.query("SELECT COUNT(*) AS cnt FROM ys_tables");
+                if tr.is_ok() {
+                    let trows = tr.unwrap();
+                    if len(trows) > 0 and trows[0].has("cnt") {
+                        cnt = int(trows[0]["cnt"]);
+                    }
+                }
+                let _c2 = c2.close();
+            }
+            dbs.push(map(
+                "name", nm,
+                "tables", cnt,
+                "is_current", nm == string(current).lower(),
+                "protected", nm == "ysbase"
+            ));
+        }
+        i = i + 1;
+    }
+    return ok(map("databases", dbs, "current", string(current).lower()));
 }
 
 public fn check_db_reachable(db_addr: string) -> bool {

@@ -1,0 +1,1670 @@
+// src/control/manager.matrix
+// Service manager for the YSBASE Control Panel (XAMPP-style desktop GUI).
+// Supervises ysbased.exe and ysbase-console.exe as child processes, persists
+// user settings, probes ports, and keeps a ring buffer of live log lines.
+// ZERO imports of YSBASE storage/SQL internals: the engine is an opaque child.
+
+fn safe_exe_dir() -> string {
+    try {
+        let r = exe_path();
+        if is_ok(r) {
+            let p = string(r.unwrap());
+            if p != "" {
+                return dirname(p);
+            }
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return "";
+}
+
+fn safe_cwd() -> string {
+    try {
+        let r = cwd();
+        if is_ok(r) {
+            return string(r.unwrap());
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return ".";
+}
+
+fn env_nonempty(name: string) -> string {
+    try {
+        let v = env(name);
+        if v.is_some() and v.unwrap() != null {
+            let s = string(v.unwrap()).trim();
+            if s != "" {
+                return s;
+            }
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return "";
+}
+
+// Locate a sibling binary: installed layout (same directory as the panel),
+// YSBASE_HOME override, or the repository build/ directory during development.
+public fn find_binary(name: string) -> string {
+    let exe_dir = safe_exe_dir();
+    let cwd_dir = safe_cwd();
+    let home = env_nonempty("YSBASE_HOME");
+    let cands = [];
+    if home != "" {
+        cands.push(path_join(home, name));
+        cands.push(path_join(path_join(home, "bin"), name));
+    }
+    if exe_dir != "" {
+        cands.push(path_join(exe_dir, name));
+        cands.push(path_join(path_join(exe_dir, "bin"), name));
+        cands.push(path_join(path_join(exe_dir, ".."), name));
+    }
+    cands.push(path_join(path_join(cwd_dir, "build"), name));
+    cands.push(path_join(path_join(cwd_dir, "bin"), name));
+    cands.push(path_join(cwd_dir, name));
+    let i = 0;
+    while i < len(cands) {
+        let p = string(cands[i]);
+        try {
+            if is_file(p) {
+                return p;
+            }
+        } catch (e) {
+            let _e = e;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+public fn default_settings() -> map {
+    let data_dir = "";
+    let up = env_nonempty("USERPROFILE");
+    if up != "" {
+        data_dir = path_join(up, "ysbase-data");
+    } else {
+        let home = env_nonempty("HOME");
+        if home != "" {
+            data_dir = path_join(home, "ysbase-data");
+        } else {
+            data_dir = path_join(safe_cwd(), "ysbase-data");
+        }
+    }
+    return map(
+        "data_dir", data_dir,
+        "pg_port", 5432,
+        "resp_port", 6379,
+        "console_port", 8080,
+        "workers", 8,
+        "auto_start", true,
+        "auto_ports", true
+    );
+}
+
+public fn config_dir() -> string {
+    let la = env_nonempty("LOCALAPPDATA");
+    if la != "" {
+        return path_join(la, "YSBASE");
+    }
+    let home = env_nonempty("HOME");
+    if home != "" {
+        return path_join(home, ".ysbase");
+    }
+    return path_join(safe_cwd(), ".ysbase");
+}
+
+public fn config_path() -> string {
+    return path_join(config_dir(), "control.json");
+}
+
+fn valid_port(v) -> bool {
+    if type_of(v) != "int" {
+        return false;
+    }
+    let n = int(v);
+    return n >= 1 and n <= 65535;
+}
+
+public fn load_settings() -> map {
+    let d = default_settings();
+    let p = config_path();
+    try {
+        if not file_exists(p) {
+            return d;
+        }
+        let rr = read_file(p);
+        if is_err(rr) {
+            return d;
+        }
+        let v = json_parse(string(rr.unwrap()));
+        if type_of(v) != "map" {
+            return d;
+        }
+        if v.has("data_dir") and v["data_dir"] != null and type_of(v["data_dir"]) == "string" {
+            let dd = string(v["data_dir"]).trim();
+            if dd != "" {
+                d["data_dir"] = dd;
+            }
+        }
+        if v.has("pg_port") and valid_port(v["pg_port"]) {
+            d["pg_port"] = int(v["pg_port"]);
+        }
+        if v.has("resp_port") and valid_port(v["resp_port"]) {
+            d["resp_port"] = int(v["resp_port"]);
+        }
+        if v.has("console_port") and valid_port(v["console_port"]) {
+            d["console_port"] = int(v["console_port"]);
+        }
+        if v.has("workers") and type_of(v["workers"]) == "int" {
+            let w = int(v["workers"]);
+            if w >= 0 and w <= 1024 {
+                d["workers"] = w;
+            }
+        }
+        if v.has("auto_start") and type_of(v["auto_start"]) == "bool" {
+            d["auto_start"] = v["auto_start"];
+        }
+        if v.has("auto_ports") and type_of(v["auto_ports"]) == "bool" {
+            d["auto_ports"] = v["auto_ports"];
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// Context / state
+// ---------------------------------------------------------------------------
+
+public fn make_ctx(opts) -> map {
+    let cfg = load_settings();
+    let headless = false;
+    if type_of(opts) == "map" {
+        if opts.has("headless") and opts["headless"] == true {
+            headless = true;
+        }
+        if opts.has("settings") and type_of(opts["settings"]) == "map" {
+            let ov = opts["settings"];
+            for k in ov.keys() {
+                cfg[k] = ov[k];
+            }
+        }
+    }
+    let ctx = map(
+        "headless", headless,
+        "cfg", mutex(cfg),
+        "log", mutex(map("lines", [], "seq", 0)),
+        "cache", mutex(map()),
+        "run_seq", mutex(0),
+        "state", mutex(map(
+            "engine", map(
+                "status", "stopped", "pid", 0, "handle", 0, "owned", false,
+                "error", "", "port_owner", "", "run_id", 0, "stopping", false,
+                "started_at", 0, "last_line", "", "exit_code", 0
+            ),
+            "console", map(
+                "status", "stopped", "pid", 0, "handle", 0, "owned", false,
+                "error", "", "run_id", 0, "stopping", false,
+                "started_at", 0, "last_line", "", "exit_code", 0
+            )
+        )),
+        "paths", map(
+            "ysbased", find_binary("ysbased.exe"),
+            "console", find_binary("ysbase-console.exe")
+        )
+    );
+    return ctx;
+}
+
+public fn log_append(ctx, source: string, line: string) {
+    let clean = line.replace("\r", "").trim();
+    if clean == "" {
+        return;
+    }
+    let entry = "[" + source + "] " + clean;
+    ctx["log"].with(fn(l) {
+        let lines = l["lines"];
+        lines.push(entry);
+        if len(lines) > 400 {
+            lines = lines.slice(len(lines) - 400, len(lines));
+        }
+        l["lines"] = lines;
+        l["seq"] = int(l["seq"]) + 1;
+        return l;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Port probing
+// ---------------------------------------------------------------------------
+
+public fn port_in_use(port: int) -> bool {
+    let r = tcp_connect("127.0.0.1:" + string(port), 250);
+    if is_ok(r) {
+        tcp_close(r.unwrap());
+        return true;
+    }
+    return false;
+}
+
+// Resolve the process listening on a loopback port (Windows netstat + tasklist).
+public fn port_owner(ctx, port: int) -> map {
+    let key = string(port);
+    let now = unix_ms();
+    let cached = ctx["cache"].query(fn(c) {
+        if c.has(key) {
+            let e = c[key];
+            if now - int(e["ts"]) < 4000 {
+                return e;
+            }
+        }
+        return null;
+    });
+    if cached != null {
+        return cached;
+    }
+    let res = map("found", false, "pid", 0, "name", "", "ts", now);
+    let nr = exec_capture("netstat", ["-ano", "-p", "tcp"], null);
+    if is_ok(nr) {
+        let out = string(nr.unwrap()["stdout"]);
+        let lines = out.split("\n");
+        let i = 0;
+        while i < len(lines) and res["found"] == false {
+            let ln = lines[i].trim();
+            if ln.contains("LISTENING") {
+                let toks = [];
+                for t in ln.split(" ") {
+                    let tt = t.trim();
+                    if tt != "" {
+                        toks.push(tt);
+                    }
+                }
+                if len(toks) >= 5 {
+                    let local = string(toks[1]);
+                    let pid_s = string(toks[len(toks) - 1]);
+                    if local.ends_with(":" + string(port)) {
+                        let pid = 0;
+                        try {
+                            pid = int(pid_s);
+                        } catch (e) {
+                            pid = 0;
+                        }
+                        if pid > 0 {
+                            res["found"] = true;
+                            res["pid"] = pid;
+                            let name = "";
+                            let tr = exec_capture("tasklist", ["/FI", "PID eq " + string(pid), "/FO", "CSV", "/NH"], null);
+                            if is_ok(tr) {
+                                let tout = string(tr.unwrap()["stdout"]).trim();
+                                let parts = tout.split("\"");
+                                if len(parts) >= 2 {
+                                    name = string(parts[1]).trim();
+                                }
+                            }
+                            res["name"] = name;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    ctx["cache"].with(fn(c) {
+        c[key] = res;
+        return c;
+    });
+    return res;
+}
+
+fn owner_label(own) -> string {
+    if own["found"] != true {
+        return "";
+    }
+    let name = string(own["name"]);
+    if name == "" {
+        name = "unknown process";
+    }
+    return name + " (PID " + string(own["pid"]) + ")";
+}
+
+// ---------------------------------------------------------------------------
+// Automatic port selection (keeps the panel usable when 5432/6379/8080 are
+// already taken by another app such as Docker Desktop)
+// ---------------------------------------------------------------------------
+
+fn store_cfg(ctx, next) -> bool {
+    let cd = dir_create(config_dir());
+    if is_err(cd) {
+        return false;
+    }
+    let wr = write_file_atomic(config_path(), json_write(next, 2));
+    if is_err(wr) {
+        return false;
+    }
+    ctx["cfg"].with(fn(c) {
+        return next;
+    });
+    return true;
+}
+
+fn port_busy_for(ctx, port: int) -> map {
+    let r = map("busy", false, "label", "", "own_ysbase", false);
+    if not port_in_use(port) {
+        return r;
+    }
+    let own = port_owner(ctx, port);
+    let label = owner_label(own);
+    if label == "" {
+        label = "another process";
+    }
+    r["busy"] = true;
+    r["label"] = label;
+    let nm = string(own["name"]).lower();
+    if nm == "ysbased.exe" or nm == "ysbase-console.exe" {
+        r["own_ysbase"] = true;
+    }
+    return r;
+}
+
+// First free port in [start, start + 100] that is not one of the two reserved
+// ports. Returns 0 when the whole range is occupied.
+public fn next_free_port(ctx, start: int, avoid_a: int, avoid_b: int) -> int {
+    let _c = ctx;
+    let p = start;
+    let limit = start + 100;
+    if limit > 65535 {
+        limit = 65535;
+    }
+    while p <= limit {
+        if p != avoid_a and p != avoid_b and not port_in_use(p) {
+            return p;
+        }
+        p = p + 1;
+    }
+    return 0;
+}
+
+// Move any busy configured port to the next free one and persist the result.
+// `force` ignores the auto_ports setting (used by the "Use Free Ports" button).
+fn relocate_busy_ports(ctx, force: bool) -> map {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let auto = cfg["auto_ports"] != false;
+    let out = map(
+        "ok", true,
+        "changed", false,
+        "message", "",
+        "pg_port", int(cfg["pg_port"]),
+        "resp_port", int(cfg["resp_port"]),
+        "console_port", int(cfg["console_port"])
+    );
+    if not auto and not force {
+        return out;
+    }
+    let est = string(ctx["state"].query(fn(s) { return s["engine"]["status"]; }));
+    let cst = string(ctx["state"].query(fn(s) { return s["console"]["status"]; }));
+    let pg = int(cfg["pg_port"]);
+    let resp = int(cfg["resp_port"]);
+    let cport = int(cfg["console_port"]);
+    let npg = pg;
+    let nresp = resp;
+    let ncport = cport;
+    let notes = [];
+    // Engine ports: only when the engine is not running (managed or external).
+    if est != "running" and est != "starting" and est != "stopping" and est != "external" {
+        let bpg = port_busy_for(ctx, pg);
+        if bpg["busy"] == true and bpg["own_ysbase"] != true {
+            let cand = next_free_port(ctx, pg + 1, resp, cport);
+            if cand > 0 {
+                notes.push("Port " + string(pg) + " is busy (" + string(bpg["label"]) + "); switched PostgreSQL to " + string(cand) + ".");
+                npg = cand;
+            }
+        }
+        let bresp = port_busy_for(ctx, resp);
+        if bresp["busy"] == true and bresp["own_ysbase"] != true {
+            let cand2 = next_free_port(ctx, resp + 1, npg, cport);
+            if cand2 > 0 {
+                notes.push("Port " + string(resp) + " is busy (" + string(bresp["label"]) + "); switched RESP to " + string(cand2) + ".");
+                nresp = cand2;
+            }
+        }
+    }
+    if cst != "running" and cst != "starting" and cst != "stopping" {
+        let bcon = port_busy_for(ctx, cport);
+        if bcon["busy"] == true and bcon["own_ysbase"] != true {
+            let cand3 = next_free_port(ctx, cport + 1, npg, nresp);
+            if cand3 > 0 {
+                notes.push("Port " + string(cport) + " is busy (" + string(bcon["label"]) + "); switched Web Console to " + string(cand3) + ".");
+                ncport = cand3;
+            }
+        }
+    }
+    if len(notes) == 0 {
+        return out;
+    }
+    let next = map(
+        "data_dir", string(cfg["data_dir"]),
+        "pg_port", npg,
+        "resp_port", nresp,
+        "console_port", ncport,
+        "workers", int(cfg["workers"]),
+        "auto_start", cfg["auto_start"] == true,
+        "auto_ports", auto
+    );
+    if not store_cfg(ctx, next) {
+        out["ok"] = false;
+        out["message"] = "Found free ports but could not save settings to " + config_path() + ".";
+        return out;
+    }
+    let i = 0;
+    while i < len(notes) {
+        log_append(ctx, "panel", string(notes[i]));
+        i = i + 1;
+    }
+    out["changed"] = true;
+    out["pg_port"] = npg;
+    out["resp_port"] = nresp;
+    out["console_port"] = ncport;
+    out["message"] = "Switched to free ports: PostgreSQL " + string(npg) + ", RESP " + string(nresp) + ", Console " + string(ncport) + ".";
+    return out;
+}
+
+public fn ensure_free_ports(ctx) -> map {
+    return relocate_busy_ports(ctx, false);
+}
+
+public fn use_free_ports(ctx) -> map {
+    let r = relocate_busy_ports(ctx, true);
+    if r["ok"] != true {
+        return r;
+    }
+    let est = string(ctx["state"].query(fn(s) { return s["engine"]["status"]; }));
+    let msg = string(r["message"]);
+    if est == "stopped" or est == "error" {
+        let sr = start_engine(ctx);
+        let m2 = string(sr["message"]);
+        if msg != "" {
+            msg = msg + " " + m2;
+        } else {
+            msg = m2;
+        }
+        return map("ok", sr["ok"], "message", msg, "changed", r["changed"]);
+    }
+    if msg == "" {
+        msg = "Ports are already free.";
+    }
+    return map("ok", true, "message", msg, "changed", r["changed"]);
+}
+
+fn refresh_runtime(ctx) {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let pg = int(cfg["pg_port"]);
+    let st = ctx["state"].query(fn(x) { return x["engine"]; });
+    let status = string(st["status"]);
+    if status == "stopped" {
+        if port_in_use(pg) {
+            let own = port_owner(ctx, pg);
+            let label = owner_label(own);
+            let name = string(own["name"]).lower();
+            ctx["state"].with(fn(x) {
+                let e = x["engine"];
+                if e["status"] == "stopped" {
+                    e["port_owner"] = label;
+                    if name == "ysbased.exe" {
+                        e["status"] = "external";
+                        e["pid"] = int(own["pid"]);
+                        e["owned"] = false;
+                    }
+                    x["engine"] = e;
+                }
+                return x;
+            });
+        } else if string(st["port_owner"]) != "" {
+            ctx["state"].with(fn(x) {
+                let e = x["engine"];
+                e["port_owner"] = "";
+                x["engine"] = e;
+                return x;
+            });
+        }
+    } else if status == "external" {
+        if not port_in_use(pg) {
+            ctx["state"].with(fn(x) {
+                let e = x["engine"];
+                e["status"] = "stopped";
+                e["pid"] = 0;
+                e["port_owner"] = "";
+                x["engine"] = e;
+                return x;
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine supervision
+// ---------------------------------------------------------------------------
+
+fn set_engine_error(ctx, msg: string) {
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        e["status"] = "error";
+        e["error"] = msg;
+        e["pid"] = 0;
+        e["handle"] = 0;
+        e["owned"] = false;
+        e["stopping"] = false;
+        s["engine"] = e;
+        return s;
+    });
+}
+
+fn set_console_error(ctx, msg: string) {
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        c["status"] = "error";
+        c["error"] = msg;
+        c["pid"] = 0;
+        c["handle"] = 0;
+        c["owned"] = false;
+        c["stopping"] = false;
+        s["console"] = c;
+        return s;
+    });
+}
+
+fn mark_engine_running(ctx, run_id) {
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        if int(e["run_id"]) == run_id and e["status"] == "starting" {
+            e["status"] = "running";
+            s["engine"] = e;
+        }
+        return s;
+    });
+}
+
+fn mark_console_running(ctx, run_id) {
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        if int(c["run_id"]) == run_id and c["status"] == "starting" {
+            c["status"] = "running";
+            s["console"] = c;
+        }
+        return s;
+    });
+}
+
+fn record_engine_line(ctx, run_id, ln: string) {
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        if int(e["run_id"]) == run_id {
+            e["last_line"] = ln;
+            s["engine"] = e;
+        }
+        return s;
+    });
+}
+
+fn record_console_line(ctx, run_id, ln: string) {
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        if int(c["run_id"]) == run_id {
+            c["last_line"] = ln;
+            s["console"] = c;
+        }
+        return s;
+    });
+}
+
+fn engine_monitor(ctx, h, run_id) {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let pg = int(cfg["pg_port"]);
+    let exit_code = -1;
+    let exited = false;
+    while not exited {
+        let lr = proc_read_line(h, 250);
+        if is_err(lr) {
+            let w = proc_try_wait(h);
+            if is_ok(w) and w.unwrap() != null {
+                exit_code = int(w.unwrap());
+                exited = true;
+                break;
+            }
+            let cur = ctx["state"].query(fn(s) { return s["engine"]; });
+            if string(cur["status"]) == "starting" and port_in_use(pg) {
+                mark_engine_running(ctx, run_id);
+            }
+            continue;
+        }
+        let lv = lr.unwrap();
+        if lv == null {
+            exited = true;
+            break;
+        }
+        let ln = string(lv);
+        log_append(ctx, "engine", ln);
+        record_engine_line(ctx, run_id, ln);
+        if ln.contains("YSBASE_LISTENING") or ln.contains("YSBASE_RESP_LISTENING") {
+            mark_engine_running(ctx, run_id);
+        }
+    }
+    // Drain any buffered trailing output so the failure reason is captured.
+    let d = 0;
+    while d < 60 {
+        let dl = proc_read_line(h, 20);
+        if is_err(dl) {
+            break;
+        }
+        let dv = dl.unwrap();
+        if dv == null {
+            break;
+        }
+        let dln = string(dv);
+        log_append(ctx, "engine", dln);
+        record_engine_line(ctx, run_id, dln);
+        d = d + 1;
+    }
+    if exit_code < 0 {
+        let w2 = proc_try_wait(h);
+        if is_ok(w2) and w2.unwrap() != null {
+            exit_code = int(w2.unwrap());
+        } else {
+            let w3 = proc_wait(h, 500);
+            if is_ok(w3) {
+                exit_code = int(w3.unwrap());
+            }
+        }
+    }
+    let _cl = proc_close(h);
+    let cur = ctx["state"].query(fn(s) { return s["engine"]; });
+    if int(cur["run_id"]) != run_id {
+        return;
+    }
+    let was_stopping = cur["stopping"] == true;
+    let last_line = string(cur["last_line"]);
+    let mut_error = "";
+    let mut_status = "stopped";
+    if not was_stopping and exit_code != 0 {
+        mut_status = "error";
+        mut_error = "Engine exited unexpectedly (exit code " + string(exit_code) + ").";
+        if last_line != "" {
+            mut_error = mut_error + " " + last_line;
+        }
+    }
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        if int(e["run_id"]) == run_id {
+            e["status"] = mut_status;
+            e["error"] = mut_error;
+            e["pid"] = 0;
+            e["handle"] = 0;
+            e["owned"] = false;
+            e["stopping"] = false;
+            e["exit_code"] = exit_code;
+            s["engine"] = e;
+        }
+        return s;
+    });
+    if was_stopping {
+        log_append(ctx, "panel", "Engine stopped.");
+    } else if exit_code != 0 {
+        log_append(ctx, "panel", "Engine stopped unexpectedly (exit code " + string(exit_code) + ").");
+    } else {
+        log_append(ctx, "panel", "Engine stopped.");
+    }
+}
+
+public fn start_engine(ctx) -> map {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let st = ctx["state"].query(fn(s) { return s["engine"]; });
+    let status = string(st["status"]);
+    if status == "running" or status == "starting" {
+        return map("ok", true, "message", "Engine is already running.");
+    }
+    if status == "stopping" {
+        return map("ok", false, "message", "Engine is still stopping. Try again in a moment.");
+    }
+    if status == "external" {
+        return map("ok", false, "message", "YSBASE is already running outside this Control Panel. Stop it first.");
+    }
+    let exe = string(ctx["paths"]["ysbased"]);
+    if exe == "" or not is_file(exe) {
+        let msg = "ysbased.exe was not found next to the Control Panel. Reinstall YSBASE or set YSBASE_HOME.";
+        set_engine_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    let _rel = ensure_free_ports(ctx);
+    let cfg2 = ctx["cfg"].query(fn(c) { return c; });
+    let pg = int(cfg2["pg_port"]);
+    let resp = int(cfg2["resp_port"]);
+    let cport = int(cfg2["console_port"]);
+    let conflict = "";
+    if pg == resp or pg == cport or resp == cport {
+        conflict = "Ports must be different (PostgreSQL " + string(pg) + ", RESP " + string(resp) + ", Console " + string(cport) + "). Change them in Settings.";
+    } else if port_in_use(pg) {
+        let own = port_owner(ctx, pg);
+        let label = owner_label(own);
+        if label == "" {
+            label = "another process";
+        }
+        conflict = "Port " + string(pg) + " is already in use by " + label + ". Stop that process or change the YSBASE PostgreSQL port in Settings.";
+    } else if port_in_use(resp) {
+        let own2 = port_owner(ctx, resp);
+        let label2 = owner_label(own2);
+        if label2 == "" {
+            label2 = "another process";
+        }
+        conflict = "Port " + string(resp) + " is already in use by " + label2 + ". Stop that process or change the YSBASE RESP port in Settings.";
+    }
+    if conflict != "" {
+        set_engine_error(ctx, conflict);
+        log_append(ctx, "panel", "Cannot start engine: " + conflict);
+        return map("ok", false, "message", conflict);
+    }
+    let data_dir = string(cfg2["data_dir"]);
+    let dc = dir_create(data_dir);
+    if is_err(dc) {
+        let msg = "Cannot create data directory '" + data_dir + "': " + string(dc.unwrap_err());
+        set_engine_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    let args = [
+        "serve",
+        "--listen", "127.0.0.1:" + string(pg),
+        "--resp-listen", "127.0.0.1:" + string(resp),
+        "--data-dir", data_dir,
+        "--allow-plaintext-loopback",
+        "--workers", string(int(cfg2["workers"]))
+    ];
+    log_append(ctx, "panel", "Starting engine: " + exe + " " + args.join(" "));
+    let hr = proc_spawn(exe, args, map("hidden", true, "merge_stderr", true, "cwd", data_dir));
+    if is_err(hr) {
+        let msg = "Failed to start ysbased.exe: " + string(hr.unwrap_err());
+        set_engine_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    let h = hr.unwrap();
+    let pid = 0;
+    let pr = proc_pid(h);
+    if is_ok(pr) {
+        pid = int(pr.unwrap());
+    }
+    let run_id = ctx["run_seq"].with(fn(x) { return x + 1; });
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        e["status"] = "starting";
+        e["pid"] = pid;
+        e["handle"] = h;
+        e["owned"] = true;
+        e["error"] = "";
+        e["port_owner"] = "";
+        e["run_id"] = run_id;
+        e["stopping"] = false;
+        e["started_at"] = unix_ms();
+        e["last_line"] = "";
+        e["exit_code"] = 0;
+        s["engine"] = e;
+        return s;
+    });
+    spawn fn() {
+        engine_monitor(ctx, h, run_id);
+    };
+    return map("ok", true, "message", "Engine starting...");
+}
+
+public fn stop_engine(ctx) -> map {
+    let st = ctx["state"].query(fn(s) { return s["engine"]; });
+    let status = string(st["status"]);
+    if status == "stopped" {
+        return map("ok", true, "message", "Engine is already stopped.");
+    }
+    if status == "external" {
+        return map("ok", false, "message", "YSBASE is running outside this Control Panel. Use 'Stop external' to terminate it.");
+    }
+    if status == "stopping" {
+        return map("ok", true, "message", "Engine is already stopping...");
+    }
+    let h = int(st["handle"]);
+    if st["owned"] == true and h != 0 {
+        ctx["state"].with(fn(s) {
+            let e = s["engine"];
+            e["stopping"] = true;
+            e["status"] = "stopping";
+            s["engine"] = e;
+            return s;
+        });
+        log_append(ctx, "panel", "Stopping engine...");
+        let _kr = proc_kill(h);
+        return map("ok", true, "message", "Engine stopping...");
+    }
+    set_engine_error(ctx, "");
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        e["status"] = "stopped";
+        e["error"] = "";
+        e["pid"] = 0;
+        e["owned"] = false;
+        s["engine"] = e;
+        return s;
+    });
+    return map("ok", true, "message", "Engine stopped.");
+}
+
+public fn stop_external_engine(ctx) -> map {
+    let st = ctx["state"].query(fn(s) { return s["engine"]; });
+    if string(st["status"]) != "external" {
+        return map("ok", false, "message", "No external YSBASE engine is running.");
+    }
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let own = port_owner(ctx, int(cfg["pg_port"]));
+    if string(own["name"]).lower() != "ysbased.exe" {
+        return map("ok", false, "message", "The port is held by " + owner_label(own) + ", not ysbased.exe.");
+    }
+    let pid = int(own["pid"]);
+    log_append(ctx, "panel", "Stopping external ysbased.exe (PID " + string(pid) + ")...");
+    let tr = exec_capture("taskkill", ["/PID", string(pid), "/F"], null);
+    if is_err(tr) {
+        return map("ok", false, "message", "taskkill failed: " + string(tr.unwrap_err()));
+    }
+    let code = int(tr.unwrap()["code"]);
+    if code != 0 {
+        return map("ok", false, "message", "taskkill failed: " + string(tr.unwrap()["stderr"]).trim());
+    }
+    ctx["state"].with(fn(s) {
+        let e = s["engine"];
+        e["status"] = "stopped";
+        e["pid"] = 0;
+        e["port_owner"] = "";
+        s["engine"] = e;
+        return s;
+    });
+    return map("ok", true, "message", "External engine stopped.");
+}
+
+// ---------------------------------------------------------------------------
+// Console supervision
+// ---------------------------------------------------------------------------
+
+fn console_monitor(ctx, h, run_id) {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let cport = int(cfg["console_port"]);
+    let exit_code = -1;
+    let exited = false;
+    while not exited {
+        let lr = proc_read_line(h, 250);
+        if is_err(lr) {
+            let w = proc_try_wait(h);
+            if is_ok(w) and w.unwrap() != null {
+                exit_code = int(w.unwrap());
+                exited = true;
+                break;
+            }
+            let cur = ctx["state"].query(fn(s) { return s["console"]; });
+            if string(cur["status"]) == "starting" and port_in_use(cport) {
+                mark_console_running(ctx, run_id);
+            }
+            continue;
+        }
+        let lv = lr.unwrap();
+        if lv == null {
+            exited = true;
+            break;
+        }
+        let ln = string(lv);
+        log_append(ctx, "console", ln);
+        record_console_line(ctx, run_id, ln);
+        if ln.contains("YSBASE_CONSOLE_LISTENING") {
+            mark_console_running(ctx, run_id);
+        }
+    }
+    let d = 0;
+    while d < 60 {
+        let dl = proc_read_line(h, 20);
+        if is_err(dl) {
+            break;
+        }
+        let dv = dl.unwrap();
+        if dv == null {
+            break;
+        }
+        let dln = string(dv);
+        log_append(ctx, "console", dln);
+        record_console_line(ctx, run_id, dln);
+        d = d + 1;
+    }
+    if exit_code < 0 {
+        let w2 = proc_try_wait(h);
+        if is_ok(w2) and w2.unwrap() != null {
+            exit_code = int(w2.unwrap());
+        } else {
+            let w3 = proc_wait(h, 500);
+            if is_ok(w3) {
+                exit_code = int(w3.unwrap());
+            }
+        }
+    }
+    let _cl = proc_close(h);
+    let cur = ctx["state"].query(fn(s) { return s["console"]; });
+    if int(cur["run_id"]) != run_id {
+        return;
+    }
+    let was_stopping = cur["stopping"] == true;
+    let last_line = string(cur["last_line"]);
+    let mut_error = "";
+    let mut_status = "stopped";
+    if not was_stopping and exit_code != 0 {
+        mut_status = "error";
+        mut_error = "Web console exited unexpectedly (exit code " + string(exit_code) + ").";
+        if last_line != "" {
+            mut_error = mut_error + " " + last_line;
+        }
+    }
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        if int(c["run_id"]) == run_id {
+            c["status"] = mut_status;
+            c["error"] = mut_error;
+            c["pid"] = 0;
+            c["handle"] = 0;
+            c["owned"] = false;
+            c["stopping"] = false;
+            c["exit_code"] = exit_code;
+            s["console"] = c;
+        }
+        return s;
+    });
+    if was_stopping {
+        log_append(ctx, "panel", "Web console stopped.");
+    } else if exit_code != 0 {
+        log_append(ctx, "panel", "Web console stopped unexpectedly (exit code " + string(exit_code) + ").");
+    } else {
+        log_append(ctx, "panel", "Web console stopped.");
+    }
+}
+
+public fn start_console(ctx) -> map {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let st = ctx["state"].query(fn(s) { return s["console"]; });
+    let status = string(st["status"]);
+    if status == "running" or status == "starting" {
+        return map("ok", true, "message", "Web console is already running.");
+    }
+    if status == "stopping" {
+        return map("ok", false, "message", "Web console is still stopping. Try again in a moment.");
+    }
+    let exe = string(ctx["paths"]["console"]);
+    if exe == "" or not is_file(exe) {
+        let msg = "ysbase-console.exe was not found next to the Control Panel. Reinstall YSBASE or set YSBASE_HOME.";
+        set_console_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    let _rel = ensure_free_ports(ctx);
+    let cfg2 = ctx["cfg"].query(fn(c) { return c; });
+    let cport = int(cfg2["console_port"]);
+    let pg = int(cfg2["pg_port"]);
+    let resp = int(cfg2["resp_port"]);
+    if cport == pg or cport == resp {
+        let msg = "Console port " + string(cport) + " clashes with the engine ports. Change it in Settings.";
+        set_console_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    if port_in_use(cport) {
+        let own = port_owner(ctx, cport);
+        let label = owner_label(own);
+        if label == "" {
+            label = "another process";
+        }
+        let msg = "Port " + string(cport) + " is already in use by " + label + ". Stop that process or change the console port in Settings.";
+        set_console_error(ctx, msg);
+        log_append(ctx, "panel", "Cannot start web console: " + msg);
+        return map("ok", false, "message", msg);
+    }
+    let args = ["--listen", "127.0.0.1:" + string(cport), "--db", "127.0.0.1:" + string(pg)];
+    log_append(ctx, "panel", "Starting web console: " + exe + " " + args.join(" "));
+    let hr = proc_spawn(exe, args, map("hidden", true, "merge_stderr", true));
+    if is_err(hr) {
+        let msg = "Failed to start ysbase-console.exe: " + string(hr.unwrap_err());
+        set_console_error(ctx, msg);
+        log_append(ctx, "panel", msg);
+        return map("ok", false, "message", msg);
+    }
+    let h = hr.unwrap();
+    let pid = 0;
+    let pr = proc_pid(h);
+    if is_ok(pr) {
+        pid = int(pr.unwrap());
+    }
+    let run_id = ctx["run_seq"].with(fn(x) { return x + 1; });
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        c["status"] = "starting";
+        c["pid"] = pid;
+        c["handle"] = h;
+        c["owned"] = true;
+        c["error"] = "";
+        c["run_id"] = run_id;
+        c["stopping"] = false;
+        c["started_at"] = unix_ms();
+        c["last_line"] = "";
+        c["exit_code"] = 0;
+        s["console"] = c;
+        return s;
+    });
+    spawn fn() {
+        console_monitor(ctx, h, run_id);
+    };
+    return map("ok", true, "message", "Web console starting...");
+}
+
+public fn stop_console(ctx) -> map {
+    let st = ctx["state"].query(fn(s) { return s["console"]; });
+    let status = string(st["status"]);
+    if status == "stopped" {
+        return map("ok", true, "message", "Web console is already stopped.");
+    }
+    if status == "stopping" {
+        return map("ok", true, "message", "Web console is already stopping...");
+    }
+    let h = int(st["handle"]);
+    if st["owned"] == true and h != 0 {
+        ctx["state"].with(fn(s) {
+            let c = s["console"];
+            c["stopping"] = true;
+            c["status"] = "stopping";
+            s["console"] = c;
+            return s;
+        });
+        log_append(ctx, "panel", "Stopping web console...");
+        let _kr = proc_kill(h);
+        return map("ok", true, "message", "Web console stopping...");
+    }
+    ctx["state"].with(fn(s) {
+        let c = s["console"];
+        c["status"] = "stopped";
+        c["error"] = "";
+        c["pid"] = 0;
+        c["owned"] = false;
+        s["console"] = c;
+        return s;
+    });
+    return map("ok", true, "message", "Web console stopped.");
+}
+
+// ---------------------------------------------------------------------------
+// Composite actions
+// ---------------------------------------------------------------------------
+
+fn wait_module_status(ctx, module: string, want: string, timeout_ms: int) -> bool {
+    let t0 = now_ms();
+    while now_ms() - t0 < timeout_ms {
+        let st = ctx["state"].query(fn(s) {
+            if module == "engine" {
+                return s["engine"]["status"];
+            }
+            return s["console"]["status"];
+        });
+        if string(st) == want {
+            return true;
+        }
+        sleep_ms(100);
+    }
+    return false;
+}
+
+fn restart_engine_task(ctx) {
+    let cur = ctx["state"].query(fn(s) { return s["engine"]["status"]; });
+    let status = string(cur);
+    if status == "running" or status == "starting" {
+        let _sr = stop_engine(ctx);
+        let _w = wait_module_status(ctx, "engine", "stopped", 4000);
+    }
+    let _st = start_engine(ctx);
+}
+
+fn restart_console_task(ctx) {
+    let cur = ctx["state"].query(fn(s) { return s["console"]["status"]; });
+    let status = string(cur);
+    if status == "running" or status == "starting" {
+        let _sr = stop_console(ctx);
+        let _w = wait_module_status(ctx, "console", "stopped", 4000);
+    }
+    let _st = start_console(ctx);
+}
+
+public fn restart_engine_async(ctx) -> map {
+    spawn fn() {
+        restart_engine_task(ctx);
+    };
+    return map("ok", true, "message", "Restarting engine...");
+}
+
+public fn restart_console_async(ctx) -> map {
+    spawn fn() {
+        restart_console_task(ctx);
+    };
+    return map("ok", true, "message", "Restarting web console...");
+}
+
+public fn start_all(ctx) -> map {
+    let r1 = start_engine(ctx);
+    let r2 = start_console(ctx);
+    let m1 = string(r1["message"]);
+    let m2 = string(r2["message"]);
+    let okv = r1["ok"] == true or r2["ok"] == true;
+    return map("ok", okv, "message", m1 + " " + m2);
+}
+
+public fn stop_all(ctx) -> map {
+    let r1 = stop_console(ctx);
+    let r2 = stop_engine(ctx);
+    return map("ok", true, "message", string(r2["message"]) + " " + string(r1["message"]));
+}
+
+// Blocking stop used by the window close handler.
+public fn shutdown_sync(ctx) {
+    let sc = ctx["state"].query(fn(s) { return s["console"]; });
+    if sc["owned"] == true and int(sc["handle"]) != 0 {
+        let _k1 = proc_kill(int(sc["handle"]));
+    }
+    let se = ctx["state"].query(fn(s) { return s["engine"]; });
+    if se["owned"] == true and int(se["handle"]) != 0 {
+        let _k2 = proc_kill(int(se["handle"]));
+    }
+    let t0 = now_ms();
+    while now_ms() - t0 < 1500 {
+        let cur = ctx["state"].query(fn(s) {
+            return map("e", s["engine"]["owned"], "c", s["console"]["owned"]);
+        });
+        if cur["e"] != true and cur["c"] != true {
+            break;
+        }
+        sleep_ms(80);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence
+// ---------------------------------------------------------------------------
+
+fn to_int_or(v, dflt: int) -> int {
+    if type_of(v) == "int" {
+        return int(v);
+    }
+    if type_of(v) == "float" {
+        return int(v);
+    }
+    if type_of(v) == "string" {
+        try {
+            return int(string(v).trim());
+        } catch (e) {
+            return dflt;
+        }
+    }
+    return dflt;
+}
+
+public fn save_settings(ctx, data) -> map {
+    if type_of(data) != "map" {
+        return map("ok", false, "message", "Invalid settings payload.");
+    }
+    let cur = ctx["cfg"].query(fn(c) { return c; });
+    let next = map(
+        "data_dir", string(cur["data_dir"]),
+        "pg_port", int(cur["pg_port"]),
+        "resp_port", int(cur["resp_port"]),
+        "console_port", int(cur["console_port"]),
+        "workers", int(cur["workers"]),
+        "auto_start", cur["auto_start"] == true,
+        "auto_ports", cur["auto_ports"] != false
+    );
+    if data.has("data_dir") and data["data_dir"] != null {
+        let dd = string(data["data_dir"]).trim();
+        if dd == "" {
+            return map("ok", false, "message", "Data directory cannot be empty.");
+        }
+        next["data_dir"] = dd;
+    }
+    if data.has("pg_port") {
+        next["pg_port"] = to_int_or(data["pg_port"], -1);
+    }
+    if data.has("resp_port") {
+        next["resp_port"] = to_int_or(data["resp_port"], -1);
+    }
+    if data.has("console_port") {
+        next["console_port"] = to_int_or(data["console_port"], -1);
+    }
+    if data.has("workers") {
+        next["workers"] = to_int_or(data["workers"], -1);
+    }
+    if data.has("auto_start") and type_of(data["auto_start"]) == "bool" {
+        next["auto_start"] = data["auto_start"];
+    }
+    if data.has("auto_ports") and type_of(data["auto_ports"]) == "bool" {
+        next["auto_ports"] = data["auto_ports"];
+    }
+    let pg = int(next["pg_port"]);
+    let resp = int(next["resp_port"]);
+    let cport = int(next["console_port"]);
+    let workers = int(next["workers"]);
+    if pg < 1 or pg > 65535 {
+        return map("ok", false, "message", "PostgreSQL port must be between 1 and 65535.");
+    }
+    if resp < 1 or resp > 65535 {
+        return map("ok", false, "message", "RESP port must be between 1 and 65535.");
+    }
+    if cport < 1 or cport > 65535 {
+        return map("ok", false, "message", "Console port must be between 1 and 65535.");
+    }
+    if pg == resp or pg == cport or resp == cport {
+        return map("ok", false, "message", "PostgreSQL, RESP and Console ports must all be different.");
+    }
+    if workers < 0 or workers > 1024 {
+        return map("ok", false, "message", "Worker count must be between 0 and 1024.");
+    }
+    let dc = dir_create(string(next["data_dir"]));
+    if is_err(dc) {
+        return map("ok", false, "message", "Cannot create data directory: " + string(dc.unwrap_err()));
+    }
+    let was_running = false;
+    let se = ctx["state"].query(fn(s) { return s["engine"]["status"]; });
+    let es = string(se);
+    if es == "running" or es == "starting" {
+        was_running = true;
+    }
+    let cd = dir_create(config_dir());
+    if is_err(cd) {
+        return map("ok", false, "message", "Cannot create config directory: " + string(cd.unwrap_err()));
+    }
+    let wr = write_file_atomic(config_path(), json_write(next, 2));
+    if is_err(wr) {
+        return map("ok", false, "message", "Cannot save settings: " + string(wr.unwrap_err()));
+    }
+    ctx["cfg"].with(fn(c) {
+        return next;
+    });
+    log_append(ctx, "panel", "Settings saved to " + config_path());
+    return map("ok", true, "message", "Settings saved.", "engine_was_running", was_running);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot + action dispatcher
+// ---------------------------------------------------------------------------
+
+public fn snapshot(ctx, since_seq: int) -> map {
+    refresh_runtime(ctx);
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let s = ctx["state"].query(fn(x) { return x; });
+    let e = s["engine"];
+    let c = s["console"];
+    let l = ctx["log"].query(fn(x) { return x; });
+    let total = int(l["seq"]);
+    let lines = l["lines"];
+    let delta = [];
+    if since_seq >= 0 and since_seq <= total {
+        let start = total - len(lines);
+        if since_seq >= start and since_seq < total {
+            delta = lines.slice(since_seq - start, len(lines));
+        } else if since_seq < start {
+            delta = lines;
+        }
+    } else {
+        delta = lines;
+    }
+    let pg = int(cfg["pg_port"]);
+    let cport = int(cfg["console_port"]);
+    return map(
+        "ok", true,
+        "engine", map(
+            "status", string(e["status"]),
+            "pid", int(e["pid"]),
+            "owned", e["owned"] == true,
+            "error", string(e["error"]),
+            "port_owner", string(e["port_owner"]),
+            "started_at", int(e["started_at"]),
+            "pg_port", pg,
+            "resp_port", int(cfg["resp_port"]),
+            "data_dir", string(cfg["data_dir"])
+        ),
+        "console", map(
+            "status", string(c["status"]),
+            "pid", int(c["pid"]),
+            "owned", c["owned"] == true,
+            "error", string(c["error"]),
+            "port", cport,
+            "url", "http://127.0.0.1:" + string(cport)
+        ),
+        "paths", map(
+            "ysbased", string(ctx["paths"]["ysbased"]),
+            "console", string(ctx["paths"]["console"]),
+            "config", config_path()
+        ),
+        "settings", map(
+            "data_dir", string(cfg["data_dir"]),
+            "pg_port", pg,
+            "resp_port", int(cfg["resp_port"]),
+            "console_port", cport,
+            "workers", int(cfg["workers"]),
+            "auto_start", cfg["auto_start"] == true,
+            "auto_ports", cfg["auto_ports"] != false
+        ),
+        "log", map("seq", total, "lines", delta),
+        "now_ms", unix_ms()
+    );
+}
+
+// Chromium-based browsers (Edge, Chrome) support `--app=<url>`: a chromeless
+// desktop-app window (no tabs, no address bar, own taskbar entry). Used for
+// the Control Panel so it behaves like a native GUI window on Windows.
+fn find_chromium_exe() -> string {
+    let cands = [];
+    let pf = env_nonempty("ProgramFiles");
+    let pf86 = env_nonempty("ProgramFiles(x86)");
+    let la = env_nonempty("LOCALAPPDATA");
+    if pf86 != "" {
+        cands.push(path_join(path_join(path_join(path_join(pf86, "Microsoft"), "Edge"), "Application"), "msedge.exe"));
+        cands.push(path_join(path_join(path_join(path_join(pf86, "Google"), "Chrome"), "Application"), "chrome.exe"));
+    }
+    if pf != "" {
+        cands.push(path_join(path_join(path_join(path_join(pf, "Microsoft"), "Edge"), "Application"), "msedge.exe"));
+        cands.push(path_join(path_join(path_join(path_join(pf, "Google"), "Chrome"), "Application"), "chrome.exe"));
+    }
+    if la != "" {
+        cands.push(path_join(path_join(path_join(path_join(la, "Google"), "Chrome"), "Application"), "chrome.exe"));
+        cands.push(path_join(path_join(path_join(path_join(la, "Microsoft"), "Edge"), "Application"), "msedge.exe"));
+    }
+    cands.push("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe");
+    cands.push("C:/Program Files/Microsoft/Edge/Application/msedge.exe");
+    cands.push("C:/Program Files/Google/Chrome/Application/chrome.exe");
+    cands.push("C:/Program Files (x86)/Google/Chrome/Application/chrome.exe");
+    let i = 0;
+    while i < len(cands) {
+        let p = string(cands[i]);
+        try {
+            if is_file(p) {
+                return p;
+            }
+        } catch (e) {
+            let _e = e;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+public fn launch_app_window(url: string) -> bool {
+    if os_name() != "windows" {
+        return false;
+    }
+    let exe = find_chromium_exe();
+    if exe == "" {
+        return false;
+    }
+    let profile = path_join(config_dir(), "panel-window");
+    try {
+        dir_create(profile);
+    } catch (e) {
+        let _e = e;
+    }
+    let r = spawn_process(exe, [
+        "--app=" + url,
+        "--window-size=1240,880",
+        "--user-data-dir=" + profile,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-features=Translate",
+        "--disable-background-mode"
+    ], map("hidden", false, "detached", true));
+    return is_ok(r);
+}
+
+fn launch_browser_url(url: string) -> bool {
+    let osn = os_name();
+    let r = err("unsupported platform");
+    if osn == "windows" {
+        r = spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
+    } else if osn == "macos" {
+        r = spawn_process("open", [url], map("hidden", true, "detached", true));
+    } else {
+        r = spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
+    }
+    return is_ok(r);
+}
+
+fn open_url_safe(ctx, url: string) -> map {
+    if not url.starts_with("http://127.0.0.1:") and not url.starts_with("https://127.0.0.1:") {
+        return map("ok", false, "message", "Refusing to open non-loopback URL.");
+    }
+    if ctx["headless"] == true {
+        return map("ok", true, "message", "(headless) would open " + url);
+    }
+    if ctx.has("open_url_fn") and ctx["open_url_fn"] != null {
+        try {
+            let _r = ctx["open_url_fn"](url);
+            return map("ok", true, "message", "Opened " + url + " in your browser.");
+        } catch (e) {
+            return map("ok", false, "message", "Could not open browser: " + string(e));
+        }
+    }
+    if launch_browser_url(url) {
+        return map("ok", true, "message", "Opened " + url + " in your browser.");
+    }
+    return map("ok", false, "message", "Could not open browser for " + url);
+}
+
+fn pick_folder_safe(ctx) -> map {
+    if ctx["headless"] == true {
+        return map("ok", true, "path", "");
+    }
+    if ctx.has("pick_folder_fn") and ctx["pick_folder_fn"] != null {
+        try {
+            let picked = ctx["pick_folder_fn"]();
+            if picked == null {
+                return map("ok", true, "path", "");
+            }
+            return map("ok", true, "path", string(picked));
+        } catch (e) {
+            return map("ok", false, "path", "", "message", string(e));
+        }
+    }
+    return map("ok", false, "path", "", "message", "Folder picker is only available in the desktop window. Type the data directory path manually.");
+}
+
+fn open_data_dir(ctx) -> map {
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    let dir = string(cfg["data_dir"]);
+    let _dc = dir_create(dir);
+    if ctx["headless"] == true {
+        return map("ok", true, "message", "(headless) would open " + dir);
+    }
+    let osn = os_name();
+    let rr = err("unsupported platform");
+    if osn == "windows" {
+        rr = spawn_process("explorer.exe", [dir], map("detached", true));
+    } else if osn == "macos" {
+        rr = spawn_process("open", [dir], map("detached", true));
+    } else {
+        rr = spawn_process("xdg-open", [dir], map("detached", true));
+    }
+    if is_err(rr) {
+        return map("ok", false, "message", "Could not open data folder: " + string(rr.unwrap_err()));
+    }
+    return map("ok", true, "message", "Opened " + dir);
+}
+
+fn open_studio(ctx) -> map {
+    let _c = ctx;
+    return map("ok", false, "message", "YSBASE Studio Desktop has been removed. Use the YSBASE Web GUI (phpMyAdmin-style) instead.");
+}
+
+public fn handle_action(ctx, arg) -> map {
+    let action = "";
+    let since = 0;
+    let data = map();
+    if type_of(arg) == "map" {
+        if arg.has("action") and arg["action"] != null {
+            action = string(arg["action"]);
+        }
+        if arg.has("since_seq") and arg["since_seq"] != null {
+            since = to_int_or(arg["since_seq"], 0);
+        }
+        if arg.has("data") and type_of(arg["data"]) == "map" {
+            data = arg["data"];
+        }
+    }
+    if action == "state" {
+        return snapshot(ctx, since);
+    } else if action == "start_engine" {
+        return start_engine(ctx);
+    } else if action == "stop_engine" {
+        return stop_engine(ctx);
+    } else if action == "restart_engine" {
+        return restart_engine_async(ctx);
+    } else if action == "stop_external_engine" {
+        return stop_external_engine(ctx);
+    } else if action == "start_console" {
+        return start_console(ctx);
+    } else if action == "stop_console" {
+        return stop_console(ctx);
+    } else if action == "restart_console" {
+        return restart_console_async(ctx);
+    } else if action == "start_all" {
+        return start_all(ctx);
+    } else if action == "stop_all" {
+        return stop_all(ctx);
+    } else if action == "save_settings" {
+        return save_settings(ctx, data);
+    } else if action == "use_free_ports" {
+        return use_free_ports(ctx);
+    } else if action == "clear_log" {
+        ctx["log"].with(fn(l) {
+            l["lines"] = [];
+            return l;
+        });
+        return map("ok", true, "message", "Log cleared.");
+    } else if action == "open_data_dir" {
+        return open_data_dir(ctx);
+    } else if action == "open_studio" {
+        return open_studio(ctx);
+    } else if action == "open_url" {
+        let url = "";
+        if arg.has("url") and arg["url"] != null {
+            url = string(arg["url"]);
+        }
+        return open_url_safe(ctx, url);
+    } else if action == "pick_folder" {
+        return pick_folder_safe(ctx);
+    } else if action == "info" {
+        return map(
+            "ok", true,
+            "paths", ctx["paths"],
+            "config", config_path(),
+            "defaults", default_settings()
+        );
+    }
+    return map("ok", false, "message", "Unknown action: " + action);
+}
+
+// ---------------------------------------------------------------------------
+// Headless self-test (used by CI / verification; no GUI calls)
+// ---------------------------------------------------------------------------
+
+public fn selftest() -> int {
+    let pg = to_int_or(env_nonempty("YSBASE_SELFTEST_PG"), 15433);
+    let resp = to_int_or(env_nonempty("YSBASE_SELFTEST_RESP"), 16380);
+    let cport = to_int_or(env_nonempty("YSBASE_SELFTEST_CONSOLE"), 18080);
+    let ddir = path_join(path_join(safe_cwd(), "build"), "_ctl_selftest_data");
+    let ctx = make_ctx(map(
+        "headless", true,
+        "settings", map(
+            "data_dir", ddir,
+            "pg_port", pg,
+            "resp_port", resp,
+            "console_port", cport,
+            "workers", 4,
+            "auto_start", false
+        )
+    ));
+    println("[selftest] ysbased=" + string(ctx["paths"]["ysbased"]));
+    println("[selftest] console=" + string(ctx["paths"]["console"]));
+    println("[selftest] config=" + config_path());
+    if string(ctx["paths"]["ysbased"]) == "" {
+        println("[selftest] FAIL: ysbased.exe not found");
+        return 1;
+    }
+    if string(ctx["paths"]["console"]) == "" {
+        println("[selftest] FAIL: ysbase-console.exe not found");
+        return 1;
+    }
+    if port_in_use(pg) {
+        println("[selftest] FAIL: test port " + string(pg) + " is already in use");
+        return 1;
+    }
+    let r1 = start_engine(ctx);
+    println("[selftest] start_engine: " + string(r1["message"]));
+    if r1["ok"] != true {
+        return 1;
+    }
+    if not wait_module_status(ctx, "engine", "running", 8000) {
+        let st = ctx["state"].query(fn(s) { return s["engine"]; });
+        println("[selftest] FAIL: engine did not reach running (status=" + string(st["status"]) + " err=" + string(st["error"]) + ")");
+        let _st = stop_engine(ctx);
+        return 1;
+    }
+    let s1 = snapshot(ctx, 0);
+    println("[selftest] engine running pid=" + string(s1["engine"]["pid"]) + " pg_open=" + string(port_in_use(pg)) + " resp_open=" + string(port_in_use(resp)));
+    if not port_in_use(pg) or not port_in_use(resp) {
+        println("[selftest] FAIL: engine ports not listening");
+        let _st = stop_engine(ctx);
+        return 1;
+    }
+    let r2 = start_console(ctx);
+    println("[selftest] start_console: " + string(r2["message"]));
+    if r2["ok"] != true {
+        let _st = stop_engine(ctx);
+        return 1;
+    }
+    if not wait_module_status(ctx, "console", "running", 8000) {
+        let st = ctx["state"].query(fn(s) { return s["console"]; });
+        println("[selftest] FAIL: console did not reach running (status=" + string(st["status"]) + " err=" + string(st["error"]) + ")");
+        let _st = stop_console(ctx);
+        let _st2 = stop_engine(ctx);
+        return 1;
+    }
+    println("[selftest] console running port_open=" + string(port_in_use(cport)));
+    if not port_in_use(cport) {
+        println("[selftest] FAIL: console port not listening");
+        let _st = stop_console(ctx);
+        let _st2 = stop_engine(ctx);
+        return 1;
+    }
+    let s2 = snapshot(ctx, 0);
+    let lines = s2["log"]["lines"];
+    println("[selftest] captured log lines=" + string(len(lines)));
+    let i = 0;
+    while i < len(lines) and i < 8 {
+        println("[selftest] log: " + string(lines[i]));
+        i = i + 1;
+    }
+    let r3 = stop_console(ctx);
+    println("[selftest] stop_console: " + string(r3["message"]));
+    let r4 = stop_engine(ctx);
+    println("[selftest] stop_engine: " + string(r4["message"]));
+    let okc = wait_module_status(ctx, "console", "stopped", 5000);
+    let oke = wait_module_status(ctx, "engine", "stopped", 5000);
+    println("[selftest] stopped console=" + string(okc) + " engine=" + string(oke) + " pg_open=" + string(port_in_use(pg)) + " console_open=" + string(port_in_use(cport)));
+    if not okc or not oke or port_in_use(pg) or port_in_use(cport) {
+        println("[selftest] FAIL: services did not stop cleanly");
+        return 1;
+    }
+    println("[selftest] PASS");
+    return 0;
+}

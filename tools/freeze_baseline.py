@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 RELEASE_BINARIES = [
     "build/ysbased.exe",
     "build/ysbase-console.exe",
-    "build/ysbase-console-desktop.exe",
+    "build/ysbase-control.exe",
     "build/ysbased.elf",
 ]
 

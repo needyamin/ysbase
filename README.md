@@ -22,7 +22,8 @@ YSBASE is a PostgreSQL-compatible distributed database engine with expressive, p
 - **Modern SQL & indexing** — cost-based query optimizer (CBO), online DDL, SQL:2023 analytics (window functions, recursive CTEs, `MERGE`), JSONB, full-text GIN, and vector (`IVFFlat`/`HNSW`) indexes.
 - **Distributed & resilient** — Multi-Raft consensus, HLC Parallel Commits, multi-region Geo-DR, automatic failover with fencing, and encrypted microsecond PITR.
 - **Zero-trust security** — TLS 1.3, SCRAM-SHA-256, dual-CA mTLS, `FORCE RLS`, live AES-256-GCM key rotation, and tamper-evident Ed25519 Merkle audit chains.
-- **YSBASE Studio included** — built-in zero-CDN SQL workbench, schema designer, security center, and live monitor as both a web console and a native desktop app over `pgwire v3`.
+- **phpMyAdmin-style Web GUI** — built-in zero-CDN browser database manager over `pgwire v3`: browse tables, edit rows, run SQL with `EXPLAIN`, manage users, RLS policies, and audit seals.
+- **XAMPP-style Control Panel (the only GUI)** — open **YSBASE Control Panel** (`ysbase-control.exe`) to start/stop the engine and the Web GUI with one click, watch live logs, change ports or data directory, and click **Open YSBASE Web GUI** once the engine is running. It opens a dedicated app window (Edge/Chrome app mode, no tabs or address bar) backed by a loopback-only dashboard (`http://127.0.0.1:8090`), starts the engine automatically, and names any process that is blocking a port.
 - **Portable native binaries** — compiled with zero third-party runtime dependencies and a strict OS-isolation boundary inside `src/platform/`.
 
 ## Install
@@ -31,7 +32,7 @@ Choose your platform from [GitHub Releases](https://github.com/needyamin/ysbase/
 
 | Platform | Method | Asset / Command |
 | :--- | :--- | :--- |
-| **Windows x64** | Graphical Installer (NSIS) | `ysbase-<ver>-windows-x64-setup.exe` |
+| **Windows x64** | Graphical Installer (NSIS) | `ysbase-<ver>-windows-x64-setup.exe` (installs **YSBASE Control Panel** — the only GUI; open it to start the engine and open the Web GUI) |
 | **Windows x64** | Microsoft Store (`.msix`) | `ysbase-<ver>-windows-x64.msix` (Store ID `9MV0WR2HPVSB`) |
 | **Windows x64** | CLI One-Liner (PowerShell) | `irm https://github.com/needyamin/ysbase/releases/latest/download/install.ps1 \| iex` |
 | **macOS** | Native Installer (`.pkg`) | `ysbase-<ver>-macos-arm64.pkg` · `ysbase-<ver>-macos-x64.pkg` |
@@ -58,9 +59,24 @@ git clone https://github.com/needyamin/ysbase.git
 cd ysbase
 spid3r build src/main.matrix --release -o build/ysbased
 spid3r build src/console/main.matrix --release -o build/ysbase-console
+spid3r build src/control/main.matrix --release --subsystem windows -o build/ysbase-control
 ```
 
 ## Quick Start
+
+### GUI (recommended): YSBASE Control Panel
+
+After installing on Windows, open **YSBASE Control Panel** from the Start Menu (or run `ysbase-control.exe`).
+It opens a dedicated desktop window (Edge/Chrome app mode — no tabs, no address bar) with **Start / Stop / Restart**
+buttons for the database engine and the Web GUI, a live log, port settings, and an **Open YSBASE Web GUI** button
+(starts the engine and Web GUI if needed, then opens the phpMyAdmin-style browser manager).
+The engine starts automatically when the panel opens. If 5432 / 6379 / 8080 are already taken by another app
+(for example Docker Desktop), the panel automatically switches to the next free ports, saves them to its config,
+and logs the change; port conflicts are also reported with the name and PID of the process holding the port.
+You can turn this off in Settings ("If a port is busy, automatically switch to the next free port"). The window is served by a loopback-only dashboard at `http://127.0.0.1:8090` (it falls
+back to a normal browser tab if no Chromium-based browser is installed).
+
+### CLI
 
 ```sh
 # 1. Verify installation
@@ -76,11 +92,11 @@ ysbased serve \
 # 3. Connect with any PostgreSQL client
 psql -h 127.0.0.1 -p 5432 -U ysbase
 
-# 4. Launch YSBASE Studio web console (http://127.0.0.1:8080)
+# 4. Launch the YSBASE Web GUI (phpMyAdmin-style, http://127.0.0.1:8080)
 ysbase-console --listen 127.0.0.1:8080 --db 127.0.0.1:5432
 ```
 
-Non-loopback binds fail closed unless `--tls-cert <pkcs12_path>` is provided. Default local Studio dev logins match their usernames (`admin`/`admin`, `editor`/`editor`, `analyst`/`analyst`) — override them with `--admin-pass`, `--editor-pass`, and `--analyst-pass`.
+Non-loopback binds fail closed unless `--tls-cert <pkcs12_path>` is provided. Default local Web GUI dev logins match their usernames (`admin`/`admin`, `editor`/`editor`, `analyst`/`analyst`) — override them with `--admin-pass`, `--editor-pass`, and `--analyst-pass`.
 
 ## Learning YSBASE
 

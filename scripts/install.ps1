@@ -224,6 +224,7 @@ try {
     & $ysbasedExe version
     Write-Host ""
     Write-Host "Quick start:"
+    Write-Host "  ysbase-control                  # GUI: start/stop the engine from your browser"
     Write-Host "  ysbased serve --data-dir `"$HOME\ysbase-data`" --allow-plaintext-loopback"
     Write-Host "  psql -h 127.0.0.1 -p 5432 -U ysbase"
     Write-Host "  ysbase-console"

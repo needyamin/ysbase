@@ -64,7 +64,7 @@ $resolvedStage = (Resolve-Path $StageDir).Path
 foreach ($req in @(
     "bin\ysbased.exe",
     "bin\ysbase-console.exe",
-    "bin\ysbase-console-desktop.exe",
+    "bin\ysbase-control.exe",
     "docs\dev.html",
     "README.md"
 )) {
@@ -97,7 +97,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $msixStage "bin"), (Join-Pa
 try {
     Copy-Item -Force (Join-Path $resolvedStage "bin\ysbased.exe") (Join-Path $msixStage "bin\ysbased.exe")
     Copy-Item -Force (Join-Path $resolvedStage "bin\ysbase-console.exe") (Join-Path $msixStage "bin\ysbase-console.exe")
-    Copy-Item -Force (Join-Path $resolvedStage "bin\ysbase-console-desktop.exe") (Join-Path $msixStage "bin\ysbase-console-desktop.exe")
+    Copy-Item -Force (Join-Path $resolvedStage "bin\ysbase-control.exe") (Join-Path $msixStage "bin\ysbase-control.exe")
     Copy-Item -Force (Join-Path $resolvedStage "docs\dev.html") (Join-Path $msixStage "docs\dev.html")
     Copy-Item -Force (Join-Path $resolvedStage "README.md") (Join-Path $msixStage "README.md")
     Copy-Item -Force (Join-Path $assetsSrcDir "*.png") (Join-Path $msixStage "Assets\")
@@ -161,7 +161,7 @@ try {
             "AppxManifest.xml",
             "bin/ysbased.exe",
             "bin/ysbase-console.exe",
-            "bin/ysbase-console-desktop.exe",
+            "bin/ysbase-control.exe",
             "Assets/StoreLogo.png",
             "Assets/Square44x44Logo.png",
             "Assets/Square71x71Logo.png",

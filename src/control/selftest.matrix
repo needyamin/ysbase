@@ -1,0 +1,7 @@
+// src/control/selftest.matrix
+// Headless manager self-test for the YSBASE Control Panel.
+import "control/manager" as mgr;
+
+fn main() -> int {
+    return mgr.selftest();
+}

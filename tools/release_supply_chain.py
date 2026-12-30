@@ -36,8 +36,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = ROOT / "docs" / "release"
 RELEASE_BINARIES = [
     ("build/ysbased.exe", "APPLICATION", "YSBASE server + CLI (single binary)"),
-    ("build/ysbase-console.exe", "APPLICATION", "YSBASE Studio Console (web)"),
-    ("build/ysbase-console-desktop.exe", "APPLICATION", "YSBASE Studio Console (desktop single-file app)"),
+    ("build/ysbase-console.exe", "APPLICATION", "YSBASE Web GUI server (phpMyAdmin-style console)"),
+    ("build/ysbase-control.exe", "APPLICATION", "YSBASE Control Panel (local web service manager)"),
     ("build/ysbased.elf", "APPLICATION", "YSBASE YamOS Stage 2 ELF (x86_64-unknown-yamos)"),
 ]
 SOURCE_GLOBS = [
@@ -113,7 +113,7 @@ def main() -> int:
     build_cmds = [
         "spid3r build src/main.matrix --release -o build/ysbased.exe",
         "spid3r build src/console/main.matrix --release -o build/ysbase-console.exe",
-        "spid3r bundle src/console/desktop.matrix --target desktop --single-file --stub <spid3r-gui.exe> -o build/ysbase-console-desktop.exe",
+        "spid3r build src/control/main.matrix --release --subsystem windows -o build/ysbase-control.exe",
         "# YamOS ELF: python tools/build_yamos.py (see docs/benchmarks/yamos_qemu.md)",
     ]
 

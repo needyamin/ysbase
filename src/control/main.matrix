@@ -1,0 +1,326 @@
+// src/control/main.matrix
+// YSBASE Control Panel — local control panel (XAMPP-style).
+// Serves the dashboard on http://127.0.0.1:8090 and opens it in a chromeless
+// desktop app window (Edge/Chrome --app=), falling back to the default browser.
+// The database engine and web console are supervised as child processes
+// (see control/manager.matrix). Loopback only; no WebView2 needed.
+//
+// Run:      ysbase-control.exe [--port 8090] [--no-browser] [--no-auto-start]
+// Self-test: ysbase-control.exe selftest
+
+import "http" as http;
+import "web" as web;
+import "control/manager" as mgr;
+import "control/ui" as ui;
+import "control/ui_css" as uicss;
+import "control/ui_js" as uijs;
+
+fn arg_value(argv, name: string) -> string {
+    let i = 0;
+    while i < len(argv) {
+        if argv[i] == name and i + 1 < len(argv) {
+            return string(argv[i + 1]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn has_flag(argv, name: string) -> bool {
+    let i = 0;
+    while i < len(argv) {
+        if argv[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn parse_port_arg(s: string) -> int {
+    if s == "" {
+        return 0;
+    }
+    try {
+        let n = int(s.trim());
+        if n >= 1 and n <= 65535 {
+            return n;
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return 0;
+}
+
+fn env_str(name: string) -> string {
+    try {
+        let v = env(name);
+        if v.is_some() and v.unwrap() != null {
+            return string(v.unwrap()).trim();
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return "";
+}
+
+fn bridge_js() -> string {
+    let lines = [
+        "window.spid3r = {",
+        "  invoke: function (method, arg) {",
+        "    return fetch('/api/ctl', {",
+        "      method: 'POST',",
+        "      headers: { 'Content-Type': 'application/json' },",
+        "      body: JSON.stringify(arg || {})",
+        "    }).then(function (r) {",
+        "      if (!r.ok) { throw new Error('HTTP ' + r.status); }",
+        "      return r.json();",
+        "    });",
+        "  }",
+        "};"
+    ];
+    return lines.join("\n");
+}
+
+fn page_html() -> string {
+    let lines = [
+        "<!doctype html>",
+        "<html lang=\"en\">",
+        "<head>",
+        "<meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+        "<title>YSBASE Control Panel</title>",
+        "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">",
+        "<style>",
+        uicss.app_css(),
+        "</style>",
+        "</head>",
+        "<body>",
+        ui.body_html(),
+        "<script>",
+        bridge_js(),
+        "</script>",
+        "<script>",
+        uijs.app_js(),
+        "</script>",
+        "</body>",
+        "</html>"
+    ];
+    return lines.join("\n");
+}
+
+fn open_browser(url: string) {
+    // Prefer a chromeless app window (Edge/Chrome --app=) so the panel looks
+    // and feels like a native desktop window; fall back to the default browser.
+    let app_opened = false;
+    try {
+        app_opened = mgr.launch_app_window(url);
+    } catch (e) {
+        let _e = e;
+    }
+    if app_opened {
+        return null;
+    }
+    let osn = os_name();
+    let r = err("unsupported platform");
+    if osn == "windows" {
+        r = spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
+    } else if osn == "macos" {
+        r = spawn_process("open", [url], map("hidden", true, "detached", true));
+    } else {
+        r = spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
+    }
+    if is_err(r) {
+        println("ysbase-control: could not open browser: " + string(r.unwrap_err()));
+    }
+}
+
+fn no_store(res) {
+    let _h = web.response_set_header(res, "Cache-Control", "no-store");
+    return res;
+}
+
+fn main() -> int {
+    let argv = args();
+    if has_flag(argv, "--selftest") or has_flag(argv, "selftest") {
+        return mgr.selftest();
+    }
+
+    // Settings overrides: environment first, then explicit CLI flags.
+    let overrides = map();
+    let epg = parse_port_arg(env_str("YSBASE_CTL_PG_PORT"));
+    if epg > 0 {
+        overrides["pg_port"] = epg;
+    }
+    let erp = parse_port_arg(env_str("YSBASE_CTL_RESP_PORT"));
+    if erp > 0 {
+        overrides["resp_port"] = erp;
+    }
+    let ecp = parse_port_arg(env_str("YSBASE_CTL_CONSOLE_PORT"));
+    if ecp > 0 {
+        overrides["console_port"] = ecp;
+    }
+    let edd = env_str("YSBASE_CTL_DATA_DIR");
+    if edd != "" {
+        overrides["data_dir"] = edd;
+    }
+    if env_str("YSBASE_CTL_NO_AUTO_START") == "1" {
+        overrides["auto_start"] = false;
+    }
+    let pg = parse_port_arg(arg_value(argv, "--pg-port"));
+    if pg > 0 {
+        overrides["pg_port"] = pg;
+    }
+    let rp = parse_port_arg(arg_value(argv, "--resp-port"));
+    if rp > 0 {
+        overrides["resp_port"] = rp;
+    }
+    let cp = parse_port_arg(arg_value(argv, "--console-port"));
+    if cp > 0 {
+        overrides["console_port"] = cp;
+    }
+    let dd = arg_value(argv, "--data-dir");
+    if dd != "" {
+        overrides["data_dir"] = dd;
+    }
+    if has_flag(argv, "--no-auto-start") {
+        overrides["auto_start"] = false;
+    }
+    let opts = map();
+    if len(overrides.keys()) > 0 {
+        opts["settings"] = overrides;
+    }
+    let ctx = mgr.make_ctx(opts);
+    mgr.log_append(ctx, "panel", "YSBASE Control Panel starting.");
+    // If 5432 / 6379 / 8080 are already taken (e.g. by Docker Desktop), move to
+    // the next free ports right away so the engine can start out of the box.
+    let _rel = mgr.ensure_free_ports(ctx);
+
+    let no_browser = has_flag(argv, "--no-browser") or env_str("YSBASE_CTL_NO_BROWSER") == "1";
+    let base_port = 8090;
+    let ap = parse_port_arg(arg_value(argv, "--port"));
+    if ap > 0 {
+        base_port = ap;
+    }
+    let ep = parse_port_arg(env_str("YSBASE_CTL_HTTP_PORT"));
+    if ep > 0 {
+        base_port = ep;
+    }
+
+    let srv = new http.HttpServer();
+    srv.logging = false;
+    srv.opts.set("reactor", false);
+    srv.opts.set("access_log", false);
+
+    let app = web.web_app();
+    app.get("/", fn(req) {
+        let _r = req;
+        let res = web.html_response(200, page_html());
+        return no_store(res);
+    });
+    app.get("/api/ping", fn(req) {
+        let _r = req;
+        let res = web.json_response(200, map("ok", true, "app", "ysbase-control", "pid", os_pid()));
+        return no_store(res);
+    });
+    app.post("/api/ctl", fn(req) {
+        let raw = "";
+        if req.has("body") and req["body"] != null {
+            raw = string(req["body"]);
+        }
+        let arg = map();
+        if raw.trim() != "" {
+            try {
+                arg = json_parse(raw);
+            } catch (e) {
+                return web.json_response(400, map("ok", false, "message", "Invalid JSON request: " + string(e)));
+            }
+        }
+        if type_of(arg) != "map" {
+            return web.json_response(400, map("ok", false, "message", "Request must be a JSON object."));
+        }
+        let action = "";
+        if arg.has("action") and arg["action"] != null {
+            action = string(arg["action"]);
+        }
+        if action == "quit" {
+            mgr.shutdown_sync(ctx);
+            mgr.log_append(ctx, "panel", "Control Panel shutting down.");
+            spawn fn() {
+                sleep_ms(200);
+                let _s = srv.shutdown();
+                return 0;
+            };
+            return web.json_response(200, map("ok", true, "message", "Services stopped and the Control Panel is shutting down. You can close this window."));
+        }
+        let result = mgr.handle_action(ctx, arg);
+        return no_store(web.json_response(200, result));
+    });
+    app.get("/favicon.svg", fn(req) {
+        let _r = req;
+        return http.http_response(200, map("content-type", "image/svg+xml; charset=utf-8"), ui.logo_svg());
+    });
+    app.get("/favicon.ico", fn(req) {
+        let _r = req;
+        return http.http_response(204, map(), "");
+    });
+
+    let handler = fn(req) {
+        return app.handle(req);
+    };
+    srv.route("*", "/", handler);
+    srv.route("*", "/*", handler);
+
+    // Bind the first free port in [base_port, base_port + 11]. If a YSBASE
+    // Control Panel is already listening, just open its URL in the browser.
+    let chosen = 0;
+    let bound_addr = "";
+    let p = base_port;
+    let tries = 0;
+    while tries < 12 and chosen == 0 {
+        let probe = http.http_fetch("GET", "http://127.0.0.1:" + string(p) + "/api/ping", null, null, map("timeout_ms", 400));
+        if is_ok(probe) {
+            let pm = probe.unwrap();
+            if int(pm["status"]) == 200 and string(pm["body"]).contains("ysbase-control") {
+                let existing_url = "http://127.0.0.1:" + string(p) + "/";
+                println("YSBASE_CONTROL_ALREADY_RUNNING " + existing_url);
+                if not no_browser {
+                    open_browser(existing_url);
+                }
+                return 0;
+            }
+        }
+        try {
+            bound_addr = srv.bind("127.0.0.1:" + string(p));
+            chosen = p;
+        } catch (e) {
+            let _e = e;
+        }
+        p = p + 1;
+        tries = tries + 1;
+    }
+    if chosen == 0 {
+        println("ysbase-control: no free port in range " + string(base_port) + "-" + string(base_port + 11));
+        return 1;
+    }
+    let url = "http://" + bound_addr + "/";
+    println("YSBASE_CONTROL_LISTENING " + url);
+    mgr.log_append(ctx, "panel", "Control Panel UI: " + url);
+
+    if not no_browser {
+        open_browser(url);
+    }
+
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    if cfg["auto_start"] == true {
+        spawn fn() {
+            sleep_ms(350);
+            let r = mgr.start_engine(ctx);
+            let _m = r;
+            return 0;
+        };
+    }
+
+    let _served = srv.serve(-1);
+    return 0;
+}

@@ -611,7 +611,7 @@
         <div class="sb-group-label">Core Engine</div>
         <a href="#sql">SQL, CBO &amp; Online DDL</a>
         <a href="#resp">Redis / RESP2 &amp; RESP3</a>
-        <a href="#studio">YSBASE Studio Console</a>
+        <a href="#studio">YSBASE Web GUI (phpMyAdmin-style)</a>
 
         <div class="sb-group-label">Distributed &amp; Security</div>
         <a href="#cluster">Multi-Raft &amp; Geo-DR</a>
@@ -703,12 +703,12 @@
             <tr>
               <td><strong>Windows x64</strong></td>
               <td>Graphical Installer (NSIS)</td>
-              <td><code>ysbase-&lt;ver&gt;-windows-x64-setup.exe</code> — installs <code>ysbased.exe</code>, <code>ysbase-console.exe</code>, <strong>YSBASE Studio Desktop</strong>, Start Menu shortcuts, uninstaller, and adds <code>bin\</code> to system <code>PATH</code>.</td>
+              <td><code>ysbase-&lt;ver&gt;-windows-x64-setup.exe</code> — installs <code>ysbased.exe</code>, <code>ysbase-console.exe</code>, <code>ysbase-control.exe</code> (<strong>YSBASE Control Panel</strong> — the only GUI), Start Menu shortcuts, uninstaller, and adds <code>bin\</code> to system <code>PATH</code>.</td>
             </tr>
             <tr>
               <td><strong>Windows x64</strong></td>
               <td>Microsoft Store (<code>.msix</code>)</td>
-              <td><code>ysbase-&lt;ver&gt;-windows-x64.msix</code> — Store package (<code>ANSNEWTECH.YSBASE</code>, Store ID <code>9MV0WR2HPVSB</code>) exposing <code>ysbased.exe</code>, <code>ysbase-console.exe</code>, and <strong>YSBASE Studio</strong> via Windows App Execution Aliases.</td>
+              <td><code>ysbase-&lt;ver&gt;-windows-x64.msix</code> — Store package (<code>ANSNEWTECH.YSBASE</code>, Store ID <code>9MV0WR2HPVSB</code>) exposing <code>ysbased.exe</code>, <code>ysbase-control.exe</code> (Control Panel), and <code>ysbase-console.exe</code> (Web GUI) via Windows App Execution Aliases.</td>
             </tr>
             <tr>
               <td><strong>Windows x64</strong></td>
@@ -764,12 +764,11 @@ cd ysbase
 # Server + CLI single native binary
 spid3r build src/main.matrix --release -o build/ysbased.exe        # Linux/macOS: -o build/ysbased
 
-# Optional YSBASE Studio web console
+# phpMyAdmin-style YSBASE Web GUI server (browser manager)
 spid3r build src/console/main.matrix --release -o build/ysbase-console.exe
 
-# Optional YSBASE Studio native desktop app (Windows WebView2, zero-CDN)
-spid3r bundle src/console/desktop.matrix --target desktop --single-file \
-  --stub path/to/spid3r-gui.exe -o build/ysbase-console-desktop.exe
+# YSBASE Control Panel (single desktop GUI: start/stop engine + open Web GUI)
+spid3r build src/control/main.matrix --release --subsystem windows -o build/ysbase-control.exe
 
 # Confirm version &amp; active platform adapter
 ./build/ysbased.exe version</code></pre>
@@ -840,13 +839,13 @@ cd deploy/terraform &amp;&amp; terraform init &amp;&amp; terraform plan</code></
           </li>
 
           <li>
-            <strong>Open Studio Desktop/Web or connect with <code>psql</code> / <code>redis-cli</code></strong>
+            <strong>Open the YSBASE Control Panel / Web GUI or connect with <code>psql</code> / <code>redis-cli</code></strong>
             <div class="code-block">
               <div class="code-head"><span>powershell</span><button type="button" class="copy-btn">Copy</button></div>
-              <pre><code># Native desktop studio (zero-CDN WebView2 app)
-.\build\ysbase-console-desktop.exe
+              <pre><code># Control Panel (starts engine + Web GUI from one window)
+.\build\ysbase-control.exe
 
-# Or standalone web console on http://127.0.0.1:8080
+# Or standalone phpMyAdmin-style web console on http://127.0.0.1:8080
 .\build\ysbase-console.exe --listen 127.0.0.1:8080 --db 127.0.0.1:5432
 
 # Or standard CLIs
@@ -854,7 +853,7 @@ psql "host=127.0.0.1 port=5432 user=admin dbname=ysbase sslmode=disable"
 redis-cli -h 127.0.0.1 -p 6379 PING</code></pre>
             </div>
             <div class="callout">
-              <strong>Default Studio dev logins:</strong> <code>admin</code> / <code>admin</code> (<code>ys_admin</code>),
+              <strong>Default Web GUI dev logins:</strong> <code>admin</code> / <code>admin</code> (<code>ys_admin</code>),
               <code>editor</code> / <code>editor</code> (<code>ys_editor</code>), and <code>analyst</code> / <code>analyst</code> (<code>ys_readonly</code>).
               Override them in production via <code>--admin-pass</code> / <code>--editor-pass</code> / <code>--analyst-pass</code>.
               Owner/superuser logins (<code>owner</code>, <code>postgres</code>, <code>ysbase_owner</code>) are blocked by policy in the console.
@@ -1175,7 +1174,7 @@ FROM embeddings ORDER BY vec &lt;=&gt; '[0.1, 0.2, 0.3]'::vector LIMIT 5;</code>
 
       <!-- 9. STUDIO -->
       <section id="studio">
-        <h2>YSBASE Studio (Desktop &amp; Web Console) <span class="sec-tag">Strict CSP · Zero-CDN · pgwire v3 only</span></h2>
+        <h2>YSBASE Web GUI (phpMyAdmin-style) <span class="sec-tag">Strict CSP · Zero-CDN · pgwire v3 only</span></h2>
         <div class="grid-3">
           <div class="card">
             <h4>Multi-Tab SQL Worksheet</h4>
@@ -1317,7 +1316,7 @@ python tools/rollout/shadow_parity_daemon.py --self-test</code></pre>
             <text x="440" y="53" text-anchor="middle" font-size="10.5" fill="#64748b">redis-cli · redis-py · ioredis · go-redis · Jedis</text>
 
             <rect x="610" y="16" width="250" height="48" rx="8" fill="none" stroke="#15803d" stroke-width="1.6"/>
-            <text x="735" y="37" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor">YSBASE Studio &amp; Ops</text>
+            <text x="735" y="37" text-anchor="middle" font-size="12.5" font-weight="700" fill="currentColor">YSBASE Web GUI &amp; Ops</text>
             <text x="735" y="53" text-anchor="middle" font-size="10.5" fill="#64748b">Desktop / Web · K8s Operator · Prometheus · OTel</text>
 
             <line x1="145" y1="64" x2="145" y2="86" stroke="#64748b" stroke-width="1.4"/>
@@ -1452,7 +1451,7 @@ python tools/rollout/shadow_parity_daemon.py --self-test</code></pre>
 │   ├── auth/ · crypto/ · audit/# TLS 1.3, SCRAM, federation, FIPS, KMS/HSM, masking, ABAC
 │   ├── repl/ · backup/ · cluster/  # Multi-Raft, sharding, dist SQL, locality, WORM Geo-DR
 │   ├── ops/ · sim/             # Upgrades, introspection, self-healing, mem_governor, Nemesis
-│   └── console/                # YSBASE Studio (strict CSP, zero-CDN, web + desktop)
+│   └── console/                # YSBASE Web GUI (strict CSP, zero-CDN, phpMyAdmin-style)
 ├── specs/tla/                  # TLA+ formal specifications &amp; TLC configs
 ├── integrations/               # Kafka/Debezium, Spark/Trino/DuckDB, Airflow/dbt, Laravel
 ├── deploy/                     # K8s Operator/CRD, Helm, Ansible, Terraform, Docker, Grafana

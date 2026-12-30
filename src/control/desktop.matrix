@@ -1,0 +1,168 @@
+// src/control/main.matrix
+// YSBASE Control Panel — native desktop GUI (Spid3r `gui` / `spid3r bundle`).
+// XAMPP-style launcher: start/stop the database engine and web console, watch
+// live logs, edit ports/data directory, and launch YSBASE Studio.
+// The engine is supervised as an opaque child process (proc_spawn); no engine
+// internals are imported here.
+
+import "control/manager" as mgr;
+import "control/ui" as ui;
+import "control/ui_css" as uicss;
+import "control/ui_js" as uijs;
+
+fn arg_value(argv, name: string) -> string {
+    let i = 0;
+    while i < len(argv) {
+        if argv[i] == name and i + 1 < len(argv) {
+            return string(argv[i + 1]);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+fn has_flag(argv, name: string) -> bool {
+    let i = 0;
+    while i < len(argv) {
+        if argv[i] == name {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn parse_port_arg(s: string) -> int {
+    if s == "" {
+        return 0;
+    }
+    try {
+        let n = int(s.trim());
+        if n >= 1 and n <= 65535 {
+            return n;
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return 0;
+}
+
+fn env_str(name: string) -> string {
+    try {
+        let v = env(name);
+        if v.is_some() and v.unwrap() != null {
+            return string(v.unwrap()).trim();
+        }
+    } catch (e) {
+        let _e = e;
+    }
+    return "";
+}
+
+fn main() -> int {
+    let argv = args();
+    if has_flag(argv, "--selftest") or has_flag(argv, "selftest") {
+        return mgr.selftest();
+    }
+
+    // Settings overrides: environment first, then explicit CLI flags (bundled exe).
+    let overrides = map();
+    let epg = parse_port_arg(env_str("YSBASE_CTL_PG_PORT"));
+    if epg > 0 {
+        overrides["pg_port"] = epg;
+    }
+    let erp = parse_port_arg(env_str("YSBASE_CTL_RESP_PORT"));
+    if erp > 0 {
+        overrides["resp_port"] = erp;
+    }
+    let ecp = parse_port_arg(env_str("YSBASE_CTL_CONSOLE_PORT"));
+    if ecp > 0 {
+        overrides["console_port"] = ecp;
+    }
+    let edd = env_str("YSBASE_CTL_DATA_DIR");
+    if edd != "" {
+        overrides["data_dir"] = edd;
+    }
+    if env_str("YSBASE_CTL_NO_AUTO_START") == "1" {
+        overrides["auto_start"] = false;
+    }
+    let pg = parse_port_arg(arg_value(argv, "--pg-port"));
+    if pg > 0 {
+        overrides["pg_port"] = pg;
+    }
+    let rp = parse_port_arg(arg_value(argv, "--resp-port"));
+    if rp > 0 {
+        overrides["resp_port"] = rp;
+    }
+    let cp = parse_port_arg(arg_value(argv, "--console-port"));
+    if cp > 0 {
+        overrides["console_port"] = cp;
+    }
+    let dd = arg_value(argv, "--data-dir");
+    if dd != "" {
+        overrides["data_dir"] = dd;
+    }
+    if has_flag(argv, "--no-auto-start") {
+        overrides["auto_start"] = false;
+    }
+    let opts = map();
+    if len(overrides.keys()) > 0 {
+        opts["settings"] = overrides;
+    }
+    let ctx = mgr.make_ctx(opts);
+    ctx["pick_folder_fn"] = fn() {
+        return gui_folder_dialog(map("title", "Select YSBASE data directory"));
+    };
+    ctx["open_url_fn"] = fn(url) {
+        return gui_open_url(string(url));
+    };
+    mgr.log_append(ctx, "panel", "YSBASE Control Panel ready.");
+    if string(ctx["paths"]["ysbased"]) == "" {
+        mgr.log_append(ctx, "panel", "ysbased.exe was not found. Reinstall YSBASE or set YSBASE_HOME.");
+    }
+    if string(ctx["paths"]["console"]) == "" {
+        mgr.log_append(ctx, "panel", "ysbase-console.exe was not found. Reinstall YSBASE or set YSBASE_HOME.");
+    }
+
+    gui_title("YSBASE Control Panel");
+    gui_size(1100, 840);
+    gui_min_size(880, 640);
+    gui_theme("system");
+    gui_bg_color("#eef2f7");
+
+    gui_ipc_handle("ctl", fn(arg) {
+        let action = "";
+        if type_of(arg) == "map" and arg.has("action") and arg["action"] != null {
+            action = string(arg["action"]);
+        }
+        if action == "quit" {
+            spawn fn() {
+                sleep_ms(120);
+                gui_close();
+                return 0;
+            };
+            return map("ok", true, "message", "Services stopped and the Control Panel is closing.");
+        }
+        return mgr.handle_action(ctx, arg);
+    });
+
+    gui_on("before_close", fn(payload) {
+        let _p = payload;
+        mgr.shutdown_sync(ctx);
+        return null;
+    });
+
+    gui_set_html(ui.body_html());
+    gui_eval("document.body.style.margin='0';document.body.style.padding='0';document.documentElement.style.height='100%';var __st=document.createElement('style');__st.textContent=" + json_stringify(uicss.app_css()) + ";document.head.appendChild(__st);");
+    gui_eval(uijs.app_js());
+
+    let cfg = ctx["cfg"].query(fn(c) { return c; });
+    if cfg["auto_start"] == true {
+        spawn fn() {
+            sleep_ms(500);
+            let r = mgr.start_engine(ctx);
+            let _m = r;
+        };
+    }
+    return 0;
+}

@@ -127,6 +127,28 @@ fn require_auth_and_csrf(auth, req, is_mutating: bool) {
     return map("ok", true, "session", sess);
 }
 
+fn sanitize_db(raw: string) -> string {
+    let d = raw.trim().lower();
+    if d == "" or not pgc.is_safe_ident(d) {
+        return "ysbase";
+    }
+    return d;
+}
+
+fn db_from_body(body) -> string {
+    if body != null and type_of(body) == "map" and body.has("db") and body["db"] != null {
+        return sanitize_db(string(body["db"]));
+    }
+    return "ysbase";
+}
+
+fn db_from_query(req) -> string {
+    if req.has("query") and type_of(req["query"]) == "map" and req["query"].has("db") and req["query"]["db"] != null {
+        return sanitize_db(string(req["query"]["db"]));
+    }
+    return "ysbase";
+}
+
 fn err_status_for_pg(msg: string) -> int {
     let l = msg.lower();
     if l.contains("insufficient_privilege") or l.contains("42501") {
@@ -254,10 +276,11 @@ public fn build_console_app(cfg) {
         let page_size = 50;
         if body.has("page") and body["page"] != null { page = int(body["page"]); }
         if body.has("page_size") and body["page_size"] != null { page_size = int(body["page_size"]); }
+        let dbn = db_from_body(body);
 
         let qr = pgc.exec_worksheet(db_addr, sess["role"], sql_text, page, page_size, fn(pid) {
             auth.set_active_pid(sess["sid"], pid);
-        });
+        }, dbn);
         if qr.is_err() {
             let em = string(qr.unwrap_err());
             auth.append_history(sess["sid"], sql_text, "err", 0, 0);
@@ -278,7 +301,7 @@ public fn build_console_app(cfg) {
         let sql_text = "";
         if body.has("sql") and body["sql"] != null { sql_text = string(body["sql"]).trim(); }
         if sql_text == "" { return web.json_response(400, map("error", "sql is required")); }
-        let xr = pgc.run_explain(db_addr, sess["role"], sql_text);
+        let xr = pgc.run_explain(db_addr, sess["role"], sql_text, db_from_body(body));
         if xr.is_err() {
             let em = string(xr.unwrap_err());
             return web.json_response(err_status_for_pg(em), map("error", em));
@@ -291,17 +314,19 @@ public fn build_console_app(cfg) {
         if not ar["ok"] { return ar["res"]; }
         let sess = ar["session"];
         let target_pid = auth.get_active_pid(sess["sid"]);
+        let cancel_db = "ysbase";
         let br = parse_body_json(req);
         if br.is_ok() {
             let body = br.unwrap();
             if body.has("pid") and body["pid"] != null {
                 target_pid = int(body["pid"]);
             }
+            cancel_db = db_from_body(body);
         }
         if target_pid <= 0 {
             return web.json_response(200, map("pid", 0, "canceled", false));
         }
-        let cr = pgc.cancel_backend_pid(db_addr, sess["role"], target_pid);
+        let cr = pgc.cancel_backend_pid(db_addr, sess["role"], target_pid, cancel_db);
         if cr.is_err() {
             let em = string(cr.unwrap_err());
             return web.json_response(err_status_for_pg(em), map("error", em));
@@ -346,11 +371,22 @@ public fn build_console_app(cfg) {
         return web.json_response(200, map("format", "csv", "content", pgc.format_csv(cols, rows)));
     });
 
+    // Databases list (SHOW DATABASES) with per-database table counts.
+    app.get("/api/databases", fn(req) {
+        let ar = require_auth_and_csrf(auth, req, false);
+        if not ar["ok"] { return ar["res"]; }
+        let dr = pgc.list_databases(db_addr, ar["session"]["role"], db_from_query(req));
+        if dr.is_err() {
+            return web.json_response(500, map("error", string(dr.unwrap_err())));
+        }
+        return web.json_response(200, dr.unwrap());
+    });
+
     // Schema browser & PK-guarded data editor.
     app.get("/api/schema", fn(req) {
         let ar = require_auth_and_csrf(auth, req, false);
         if not ar["ok"] { return ar["res"]; }
-        let sr = pgc.fetch_schema(db_addr, ar["session"]["role"]);
+        let sr = pgc.fetch_schema(db_addr, ar["session"]["role"], db_from_query(req));
         if sr.is_err() {
             return web.json_response(500, map("error", string(sr.unwrap_err())));
         }
@@ -368,7 +404,7 @@ public fn build_console_app(cfg) {
             if req["query"].has("page") { page = int(req["query"]["page"]); }
             if req["query"].has("page_size") { page_size = int(req["query"]["page_size"]); }
         }
-        let rr = pgc.fetch_table_rows(db_addr, ar["session"]["role"], tname, page, page_size);
+        let rr = pgc.fetch_table_rows(db_addr, ar["session"]["role"], tname, page, page_size, db_from_query(req));
         if rr.is_err() {
             let em = string(rr.unwrap_err());
             return web.json_response(err_status_for_pg(em), map("error", em));
@@ -394,7 +430,7 @@ public fn build_console_app(cfg) {
         if body.has("values") { vals = body["values"]; }
 
         // Server-side PK guard: verify table's actual primary key via pgwire catalog.
-        let mr = pgc.fetch_table_meta(db_addr, ar["session"]["role"], tname);
+        let mr = pgc.fetch_table_meta(db_addr, ar["session"]["role"], tname, db_from_body(body));
         if mr.is_err() {
             return web.json_response(400, map("error", string(mr.unwrap_err())));
         }
@@ -430,8 +466,9 @@ public fn build_console_app(cfg) {
         if body.has("op") and body["op"] != null { op = string(body["op"]); }
         if body.has("pk_val") { pk_val = body["pk_val"]; }
         if body.has("values") { vals = body["values"]; }
+        let dbn = db_from_body(body);
 
-        let mr = pgc.fetch_table_meta(db_addr, sess["role"], tname);
+        let mr = pgc.fetch_table_meta(db_addr, sess["role"], tname, dbn);
         if mr.is_err() {
             return web.json_response(400, map("error", string(mr.unwrap_err())));
         }
@@ -444,7 +481,7 @@ public fn build_console_app(cfg) {
             return web.json_response(400, map("error", string(sql_r.unwrap_err())));
         }
         let gen_sql = sql_r.unwrap();
-        let qr = pgc.exec_worksheet(db_addr, sess["role"], gen_sql, 1, 50, null);
+        let qr = pgc.exec_worksheet(db_addr, sess["role"], gen_sql, 1, 50, null, dbn);
         if qr.is_err() {
             let em = string(qr.unwrap_err());
             auth.append_history(sess["sid"], gen_sql, "err", 0, 0);
@@ -467,7 +504,7 @@ public fn build_console_app(cfg) {
         let sql_text = "";
         if body.has("sql") and body["sql"] != null { sql_text = string(body["sql"]).trim(); }
         if sql_text == "" { return web.json_response(400, map("error", "sql is required")); }
-        let qr = pgc.exec_worksheet(db_addr, sess["role"], sql_text, 1, 50, null);
+        let qr = pgc.exec_worksheet(db_addr, sess["role"], sql_text, 1, 50, null, db_from_body(body));
         if qr.is_err() {
             let em = string(qr.unwrap_err());
             auth.append_history(sess["sid"], sql_text, "err", 0, 0);
@@ -481,7 +518,7 @@ public fn build_console_app(cfg) {
     app.get("/api/status", fn(req) {
         let ar = require_auth_and_csrf(auth, req, false);
         if not ar["ok"] { return ar["res"]; }
-        let sr = pgc.fetch_status(db_addr, ar["session"]["role"]);
+        let sr = pgc.fetch_status(db_addr, ar["session"]["role"], db_from_query(req));
         if sr.is_err() {
             return web.json_response(500, map("error", string(sr.unwrap_err())));
         }
@@ -492,7 +529,7 @@ public fn build_console_app(cfg) {
     app.get("/api/security/roles", fn(req) {
         let ar = require_auth_and_csrf(auth, req, false);
         if not ar["ok"] { return ar["res"]; }
-        let rr = pgc.fetch_roles_and_grants(db_addr, ar["session"]["role"]);
+        let rr = pgc.fetch_roles_and_grants(db_addr, ar["session"]["role"], db_from_query(req));
         if rr.is_err() { return web.json_response(500, map("error", string(rr.unwrap_err()))); }
         return web.json_response(200, rr.unwrap());
     });
@@ -500,7 +537,7 @@ public fn build_console_app(cfg) {
     app.get("/api/security/rls", fn(req) {
         let ar = require_auth_and_csrf(auth, req, false);
         if not ar["ok"] { return ar["res"]; }
-        let rr = pgc.fetch_rls_policies(db_addr, ar["session"]["role"]);
+        let rr = pgc.fetch_rls_policies(db_addr, ar["session"]["role"], db_from_query(req));
         if rr.is_err() { return web.json_response(500, map("error", string(rr.unwrap_err()))); }
         return web.json_response(200, rr.unwrap());
     });
@@ -518,7 +555,7 @@ public fn build_console_app(cfg) {
         if body.has("tenant_a") and body["tenant_a"] != null { ta = string(body["tenant_a"]); }
         if body.has("tenant_b") and body["tenant_b"] != null { tb = string(body["tenant_b"]); }
         if tname == "" { return web.json_response(400, map("error", "table is required")); }
-        let tr = pgc.test_rls_isolation(db_addr, ar["session"]["role"], tname, ta, tb);
+        let tr = pgc.test_rls_isolation(db_addr, ar["session"]["role"], tname, ta, tb, db_from_body(body));
         if tr.is_err() { return web.json_response(400, map("error", string(tr.unwrap_err()))); }
         return web.json_response(200, tr.unwrap());
     });
@@ -526,7 +563,7 @@ public fn build_console_app(cfg) {
     app.get("/api/security/audit", fn(req) {
         let ar = require_auth_and_csrf(auth, req, false);
         if not ar["ok"] { return ar["res"]; }
-        let ar2 = pgc.fetch_audit_status(db_addr, ar["session"]["role"]);
+        let ar2 = pgc.fetch_audit_status(db_addr, ar["session"]["role"], db_from_query(req));
         if ar2.is_err() { return web.json_response(500, map("error", string(ar2.unwrap_err()))); }
         return web.json_response(200, ar2.unwrap());
     });
@@ -538,7 +575,10 @@ public fn build_console_app(cfg) {
         if not cauth.role_can_ddl(sess["role"]) {
             return web.json_response(403, map("error", "insufficient_privilege: role '" + sess["role"] + "' cannot seal audit checkpoints"));
         }
-        let sr = pgc.seal_audit_checkpoint(db_addr, sess["role"]);
+        let seal_db = db_from_query(req);
+        let br_s = parse_body_json(req);
+        if br_s.is_ok() { seal_db = db_from_body(br_s.unwrap()); }
+        let sr = pgc.seal_audit_checkpoint(db_addr, sess["role"], seal_db);
         if sr.is_err() {
             let em = string(sr.unwrap_err());
             return web.json_response(err_status_for_pg(em), map("error", em));

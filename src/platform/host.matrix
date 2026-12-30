@@ -189,6 +189,10 @@ public fn host_read_bytes(path: string) {
     return read_bytes(path);
 }
 
+public fn host_read_file(path: string) {
+    return read_file(path);
+}
+
 public fn host_write_bytes(path: string, data) {
     return write_bytes(path, data);
 }
@@ -478,6 +482,10 @@ public fn host_tcp_connect(addr: string) {
     return tcp_connect(addr);
 }
 
+public fn host_tcp_connect_timeout(addr: string, timeout_ms: int) {
+    return tcp_connect(addr, timeout_ms);
+}
+
 public fn host_tcp_read_into(conn: int, buf, off: int, max_len: int) {
     return tcp_read_into(conn, buf, off, max_len);
 }
@@ -575,4 +583,14 @@ public fn host_poller_wait(pid: int, timeout_ms: int, max_events: int) {
 
 public fn host_poller_close(pid: int) {
     return poller_close(pid);
+}
+
+// --------------------------------------------------------- child processes
+
+public fn host_spawn_process(exe: string, args, opts) {
+    return spawn_process(exe, args, opts);
+}
+
+public fn host_exec_capture(cmd: string, args, stdin_text) {
+    return exec_capture(cmd, args, stdin_text);
 }

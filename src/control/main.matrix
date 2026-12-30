@@ -10,6 +10,7 @@
 
 import "http" as http;
 import "web" as web;
+import "platform/mod" as platform;
 import "control/manager" as mgr;
 import "control/ui" as ui;
 import "control/ui_css" as uicss;
@@ -124,11 +125,11 @@ fn open_browser(url: string) {
     let osn = os_name();
     let r = err("unsupported platform");
     if osn == "windows" {
-        r = spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
     } else if osn == "macos" {
-        r = spawn_process("open", [url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("open", [url], map("hidden", true, "detached", true));
     } else {
-        r = spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
     }
     if is_err(r) {
         println("ysbase-control: could not open browser: " + string(r.unwrap_err()));

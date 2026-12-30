@@ -223,6 +223,10 @@ public fn read_bytes(path: string) {
     return backend.host_read_bytes(path);
 }
 
+public fn read_file(path: string) {
+    return backend.host_read_file(path);
+}
+
 public fn write_bytes(path: string, data) {
     if sim.sim_active() { return sim.sim_write_bytes(path, data); }
     return backend.host_write_bytes(path, data);
@@ -258,6 +262,10 @@ public fn tcp_accept_timeout(listener: int, timeout_ms: int) {
 
 public fn tcp_connect(addr: string) {
     return backend.host_tcp_connect(addr);
+}
+
+public fn tcp_connect_timeout(addr: string, timeout_ms: int) {
+    return backend.host_tcp_connect_timeout(addr, timeout_ms);
 }
 
 public fn tcp_read_into(conn: int, buf, off: int, max_len: int) {
@@ -416,4 +424,14 @@ public fn io_submit_batch(ops) {
 
 public fn async_io_new(num_workers: int, queue_cap: int) {
     return aio.async_io_new(num_workers, queue_cap);
+}
+
+// --------------------------------------------------------- child processes
+
+public fn spawn_process(exe: string, args, opts) {
+    return backend.host_spawn_process(exe, args, opts);
+}
+
+public fn exec_capture(cmd: string, args, stdin_text) {
+    return backend.host_exec_capture(cmd, args, stdin_text);
 }

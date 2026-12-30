@@ -4,6 +4,8 @@
 // user settings, probes ports, and keeps a ring buffer of live log lines.
 // ZERO imports of YSBASE storage/SQL internals: the engine is an opaque child.
 
+import "platform/mod" as platform;
+
 fn safe_exe_dir() -> string {
     try {
         let r = exe_path();
@@ -135,7 +137,7 @@ public fn load_settings() -> map {
         if not file_exists(p) {
             return d;
         }
-        let rr = read_file(p);
+        let rr = platform.read_file(p);
         if is_err(rr) {
             return d;
         }
@@ -243,9 +245,9 @@ public fn log_append(ctx, source: string, line: string) {
 // ---------------------------------------------------------------------------
 
 public fn port_in_use(port: int) -> bool {
-    let r = tcp_connect("127.0.0.1:" + string(port), 250);
+    let r = platform.tcp_connect_timeout("127.0.0.1:" + string(port), 250);
     if is_ok(r) {
-        tcp_close(r.unwrap());
+        platform.tcp_close(r.unwrap());
         return true;
     }
     return false;
@@ -268,7 +270,7 @@ public fn port_owner(ctx, port: int) -> map {
         return cached;
     }
     let res = map("found", false, "pid", 0, "name", "", "ts", now);
-    let nr = exec_capture("netstat", ["-ano", "-p", "tcp"], null);
+    let nr = platform.exec_capture("netstat", ["-ano", "-p", "tcp"], null);
     if is_ok(nr) {
         let out = string(nr.unwrap()["stdout"]);
         let lines = out.split("\n");
@@ -297,7 +299,7 @@ public fn port_owner(ctx, port: int) -> map {
                             res["found"] = true;
                             res["pid"] = pid;
                             let name = "";
-                            let tr = exec_capture("tasklist", ["/FI", "PID eq " + string(pid), "/FO", "CSV", "/NH"], null);
+                            let tr = platform.exec_capture("tasklist", ["/FI", "PID eq " + string(pid), "/FO", "CSV", "/NH"], null);
                             if is_ok(tr) {
                                 let tout = string(tr.unwrap()["stdout"]).trim();
                                 let parts = tout.split("\"");
@@ -337,11 +339,11 @@ fn owner_label(own) -> string {
 // ---------------------------------------------------------------------------
 
 fn store_cfg(ctx, next) -> bool {
-    let cd = dir_create(config_dir());
+    let cd = platform.dir_create(config_dir());
     if is_err(cd) {
         return false;
     }
-    let wr = write_file_atomic(config_path(), json_write(next, 2));
+    let wr = platform.write_atomic(config_path(), json_write(next, 2));
     if is_err(wr) {
         return false;
     }
@@ -767,7 +769,7 @@ public fn start_engine(ctx) -> map {
         return map("ok", false, "message", conflict);
     }
     let data_dir = string(cfg2["data_dir"]);
-    let dc = dir_create(data_dir);
+    let dc = platform.dir_create(data_dir);
     if is_err(dc) {
         let msg = "Cannot create data directory '" + data_dir + "': " + string(dc.unwrap_err());
         set_engine_error(ctx, msg);
@@ -869,7 +871,7 @@ public fn stop_external_engine(ctx) -> map {
     }
     let pid = int(own["pid"]);
     log_append(ctx, "panel", "Stopping external ysbased.exe (PID " + string(pid) + ")...");
-    let tr = exec_capture("taskkill", ["/PID", string(pid), "/F"], null);
+    let tr = platform.exec_capture("taskkill", ["/PID", string(pid), "/F"], null);
     if is_err(tr) {
         return map("ok", false, "message", "taskkill failed: " + string(tr.unwrap_err()));
     }
@@ -1270,7 +1272,7 @@ public fn save_settings(ctx, data) -> map {
     if workers < 0 or workers > 1024 {
         return map("ok", false, "message", "Worker count must be between 0 and 1024.");
     }
-    let dc = dir_create(string(next["data_dir"]));
+    let dc = platform.dir_create(string(next["data_dir"]));
     if is_err(dc) {
         return map("ok", false, "message", "Cannot create data directory: " + string(dc.unwrap_err()));
     }
@@ -1280,11 +1282,11 @@ public fn save_settings(ctx, data) -> map {
     if es == "running" or es == "starting" {
         was_running = true;
     }
-    let cd = dir_create(config_dir());
+    let cd = platform.dir_create(config_dir());
     if is_err(cd) {
         return map("ok", false, "message", "Cannot create config directory: " + string(cd.unwrap_err()));
     }
-    let wr = write_file_atomic(config_path(), json_write(next, 2));
+    let wr = platform.write_atomic(config_path(), json_write(next, 2));
     if is_err(wr) {
         return map("ok", false, "message", "Cannot save settings: " + string(wr.unwrap_err()));
     }
@@ -1410,11 +1412,11 @@ public fn launch_app_window(url: string) -> bool {
     }
     let profile = path_join(config_dir(), "panel-window");
     try {
-        dir_create(profile);
+        platform.dir_create(profile);
     } catch (e) {
         let _e = e;
     }
-    let r = spawn_process(exe, [
+    let r = platform.spawn_process(exe, [
         "--app=" + url,
         "--window-size=1240,880",
         "--user-data-dir=" + profile,
@@ -1430,11 +1432,11 @@ fn launch_browser_url(url: string) -> bool {
     let osn = os_name();
     let r = err("unsupported platform");
     if osn == "windows" {
-        r = spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("cmd.exe", ["/D", "/S", "/C", "start", "", url], map("hidden", true, "detached", true));
     } else if osn == "macos" {
-        r = spawn_process("open", [url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("open", [url], map("hidden", true, "detached", true));
     } else {
-        r = spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
+        r = platform.spawn_process("xdg-open", [url], map("hidden", true, "detached", true));
     }
     return is_ok(r);
 }
@@ -1481,18 +1483,18 @@ fn pick_folder_safe(ctx) -> map {
 fn open_data_dir(ctx) -> map {
     let cfg = ctx["cfg"].query(fn(c) { return c; });
     let dir = string(cfg["data_dir"]);
-    let _dc = dir_create(dir);
+    let _dc = platform.dir_create(dir);
     if ctx["headless"] == true {
         return map("ok", true, "message", "(headless) would open " + dir);
     }
     let osn = os_name();
     let rr = err("unsupported platform");
     if osn == "windows" {
-        rr = spawn_process("explorer.exe", [dir], map("detached", true));
+        rr = platform.spawn_process("explorer.exe", [dir], map("detached", true));
     } else if osn == "macos" {
-        rr = spawn_process("open", [dir], map("detached", true));
+        rr = platform.spawn_process("open", [dir], map("detached", true));
     } else {
-        rr = spawn_process("xdg-open", [dir], map("detached", true));
+        rr = platform.spawn_process("xdg-open", [dir], map("detached", true));
     }
     if is_err(rr) {
         return map("ok", false, "message", "Could not open data folder: " + string(rr.unwrap_err()));
